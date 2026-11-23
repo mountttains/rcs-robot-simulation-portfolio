@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$ExePath,
     [string]$OutDir
 )
@@ -84,24 +84,38 @@ function GetStatusText([IntPtr]$handle) {
 
 # 找到画布控件句柄。keybd_event 走系统级注入，在无交互桌面/被过滤时会静默失效，
 # 因此改用 PostMessage 直接投递 WM_KEYDOWN/WM_KEYUP 给画布，走的是同一套 WinForms 消息处理。
+#
+# 定位方式：取面积最大的子窗口，而不是 EnumChildWindows 的第一个。
+# 早期版本按「非 statusbar 的第一个」取，M1 补充顶部参数面板后该面板排在画布之前，
+# 于是把键盘消息投给了面板，导致 W/A/D 全部失效。画布是唯一铺满剩余客户区的控件，
+# 按面积取对它既不依赖控件创建顺序，也不会因后续新增面板而再次失效。
 $canvasHandle = [IntPtr]::Zero
-$childList = New-Object System.Collections.ArrayList
+$largestArea = 0
 $enumCallback = [M1NativeV2+EnumProc]{
     param($hWnd, $lParam)
     $sb = New-Object System.Text.StringBuilder 256
     [void][M1NativeV2]::GetClassName($hWnd, $sb, 256)
-    # 状态栏类名含 statusbar，剩下的就是画布
-    if ($sb.ToString() -notmatch 'statusbar') { $script:childList.Add($hWnd) | Out-Null }
+    # 状态栏类名含 statusbar，明确排除；其余按面积取最大者
+    if ($sb.ToString() -notmatch 'statusbar') {
+        $r = New-Object M1NativeV2+RECT
+        if ([M1NativeV2]::GetWindowRect($hWnd, [ref]$r)) {
+            # RECT 字段名是 Left/Top/Right/Bottom，写错访问器会静默得到 0，导致永远选不中画布
+            $area = ([int]$r.Right - [int]$r.Left) * ([int]$r.Bottom - [int]$r.Top)
+            if ($area -gt $script:largestArea) {
+                $script:largestArea = $area
+                $script:canvasHandle = $hWnd
+            }
+        }
+    }
     return $true
 }
 [void][M1NativeV2]::EnumChildWindows($h, $enumCallback, [IntPtr]::Zero)
-if ($childList.Count -gt 0) { $canvasHandle = $childList[0] }
 if ($canvasHandle -eq [IntPtr]::Zero) {
     Write-Host '[FAIL] 未找到画布子窗口，无法投递键盘消息'
     $proc.Kill()
     exit 1
 }
-Write-Host "canvas hwnd=$canvasHandle"
+Write-Host "canvas hwnd=$canvasHandle (area=$largestArea)"
 
 function SendKey([int]$virtualKey) {
     [void][M1NativeV2]::PostMessage($canvasHandle, [M1NativeV2]::WM_KEYDOWN, [IntPtr]$virtualKey, [IntPtr]::Zero)
