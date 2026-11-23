@@ -70,13 +70,13 @@ public sealed class Robot
     public double SpeedMps { get; private set; }
 
     /// <summary>最大速度，单位 m/s。对应手册课题 2 的默认 1.5 m/s。</summary>
-    public double MaxSpeedMps { get; }
+    public double MaxSpeedMps { get; private set; }
 
     /// <summary>
     /// 加速度，单位 m/s²。手册附录 A 将默认值列为待导师确认项，
     /// 因此这里只作为可配置参数存在，代码不内置任何「权威」默认值。
     /// </summary>
-    public double AccelerationMps2 { get; }
+    public double AccelerationMps2 { get; private set; }
 
     public RobotState State { get; private set; }
 
@@ -89,6 +89,32 @@ public sealed class Robot
 
     /// <summary>是否仍在沿预设路线行进（还有未完成的格子）。</summary>
     public bool HasPendingRouteCells => _pendingRouteCells.Count > 0;
+
+    /// <summary>
+    /// 调整最大速度与加速度。原地修改而不是重建实例，
+    /// 这样正在执行的路线与当前位置都不会丢失；当前速度按新上限立即收敛。
+    /// </summary>
+    public void ConfigureMotion(double maxSpeedMps, double accelerationMps2)
+    {
+        if (!(maxSpeedMps > 0.0) || double.IsInfinity(maxSpeedMps))
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSpeedMps), maxSpeedMps, "最大速度必须是有限正数。");
+        }
+
+        if (!double.IsFinite(accelerationMps2) || accelerationMps2 <= 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(accelerationMps2), accelerationMps2, "加速度必须是有限正数。");
+        }
+
+        MaxSpeedMps = maxSpeedMps;
+        AccelerationMps2 = accelerationMps2;
+
+        // 调低上限后，当前速度不能滞留在上限之上，否则下一 tick 会先超速再回落。
+        if (SpeedMps > MaxSpeedMps)
+        {
+            SpeedMps = MaxSpeedMps;
+        }
+    }
 
     /// <summary>
     /// 按手册课题 3 左转 90°。仅在空闲状态接受，移动中返回 false 表示命令未生效。

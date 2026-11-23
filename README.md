@@ -7,8 +7,7 @@
 ## 当前状态
 
 - **当前里程碑：M1（单机器人运动与键控，对应课题 2、3）——已通过全部验收**
-- 已验证（2026-11-23，批次 #3）：编译 0 警告 0 错误、**84 项单元测试通过**、VS 内 MSBuild 构建成功、机器人渲染、W/↑ 前进一格、A/← 左转、D/→ 右转（真实按键消息验证）。
-- 唯一未通过项：**VS 2026 内无法编译**——缺「.NET 桌面开发」工作负载（命令行构建正常）。
+- 已验证（2026-11-23，批次 #3、#4）：编译 0 警告 0 错误、**105 项单元测试通过**、VS 内 MSBuild 构建成功；机器人渲染、W/↑ 前进一格、A/← 左转、D/→ 右转、**速度/加速度滑杆调参、自动演示、停止按钮**均经真实交互验证通过。
 - 详见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)。
 
 > 本项目遵守"只记录真实完成的工作"原则：未经实际编译/运行验证的内容一律标注为待验证。
@@ -65,7 +64,7 @@ RcsRobotSimulation/
 │       ├── Controls/  GridCanvasControl.cs · GridCellEventArgs.cs
 │       └── Rendering/  GridRenderer.cs · RobotRenderer.cs
 ├── tests/
-│   └── RobotSim.Core.Tests/      # xUnit（84 项）
+│   └── RobotSim.Core.Tests/      # xUnit（105 项）
 └── tools/
     ├── verify-m0.ps1             # M0：网格线数量/间距
     ├── verify-m0-interaction.ps1 # M0：缩放/锚点/平移/命中/最小化恢复
@@ -116,6 +115,17 @@ cd D:\Projects\RcsRobotSimulation
 | `A` 或 `←` | 左转 90° |
 | `D` 或 `→` | 右转 90° |
 
+### M1 顶部参数面板
+
+| 控件 | 效果 |
+|---|---|
+| 速度滑杆 | 调整最大速度（0.2~5.0 m/s），拖动即生效 |
+| 加速度滑杆 | 调整加速度（0.2~10.0 m/s²），拖动即生效 |
+| 自动演示 | 让机器人沿内置矩形环线自动巡航一圈 |
+| 停止 | 立即停车，速度归零 |
+
+调整参数**不会中断正在执行的路线**——机器人会带着新参数继续走完。
+
 状态栏实时显示：机器人编号、所在格、朝向、运动状态、当前速度/上限、加速度。
 前方越界时拒绝前进并弹出一次提示，机器人身上出现红色圆圈标记阻挡状态。
 
@@ -132,6 +142,7 @@ $exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows\RobotSim.WinForms.exe"
 
 # M1
 .\tools\verify-m1.ps1            -ExePath $exe -OutDir  "docs\m1-shots"
+.\tools\verify-m1-ui.ps1         -ExePath $exe -OutDir  "docs\m1-shots"
 ```
 
 脚本均以**退出码**表示结论（0 = 通过），并会自行启动/关闭被测程序。运行时会抢占前台焦点与鼠标位置，请在机器空闲时执行。

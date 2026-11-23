@@ -27,6 +27,14 @@ public sealed class MainForm : Form
     /// <summary>单轮仿真循环最多补算的 tick 数，避免系统卡顿后无限追赶（手册 3.4 节）。</summary>
     private const int MaxCatchUpTicksPerLoop = 5;
 
+    /// <summary>速度调节范围，单位 m/s。下限取非零值，避免设置成 0 后机器人永远不动。</summary>
+    private const double MinSpeedMps = 0.2;
+    private const double MaxSpeedLimitMps = 5.0;
+
+    /// <summary>加速度调节范围，单位 m/s²。</summary>
+    private const double MinAccelerationMps2 = 0.2;
+    private const double MaxAccelerationLimitMps2 = 10.0;
+
     private readonly GridCanvasControl _canvas = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _hintLabel = new();
@@ -34,6 +42,14 @@ public sealed class MainForm : Form
     private readonly ToolStripStatusLabel _speedLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
+
+    private readonly Panel _controlPanel = new();
+    private readonly TrackBar _speedTrackBar = new();
+    private readonly TrackBar _accelerationTrackBar = new();
+    private readonly Label _speedValueLabel = new();
+    private readonly Label _accelerationValueLabel = new();
+    private readonly Button _demoRouteButton = new();
+    private readonly Button _stopButton = new();
 
     private readonly System.Windows.Forms.Timer _simulationTimer = new();
     private readonly SimulationEngine _engine;
@@ -95,6 +111,7 @@ public sealed class MainForm : Form
     private void BuildLayout()
     {
         _canvas.Dock = DockStyle.Fill;
+        BuildControlPanel();
 
         _hintLabel.Spring = true;
         _hintLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -115,9 +132,83 @@ public sealed class MainForm : Form
             _cursorLabel,
         });
 
-        // 先加画布再加状态栏，保证 Dock 顺序为「状态栏贴底、画布填满剩余区域」。
+        // 添加顺序决定 Dock 的占位顺序：先 Fill 的画布会先被计算，
+        // 因此必须把 Top/Bottom 的兄弟控件放在画布之前加入，否则画布会盖住它们。
+        Controls.Add(_controlPanel);
         Controls.Add(_canvas);
         Controls.Add(_statusStrip);
+    }
+
+    private void BuildControlPanel()
+    {
+        _controlPanel.Dock = DockStyle.Top;
+        _controlPanel.Height = 44;
+        _controlPanel.Padding = new Padding(8, 6, 8, 6);
+        _controlPanel.BackColor = Color.FromArgb(240, 243, 247);
+
+        var speedCaption = new Label
+        {
+            Text = "速度",
+            AutoSize = true,
+            Location = new Point(8, 12),
+        };
+
+        _speedTrackBar.Minimum = (int)(MinSpeedMps * 10);
+        _speedTrackBar.Maximum = (int)(MaxSpeedLimitMps * 10);
+        _speedTrackBar.TickFrequency = 5;
+        _speedTrackBar.SmallChange = 1;
+        _speedTrackBar.LargeChange = 5;
+        _speedTrackBar.AutoSize = false;
+        _speedTrackBar.Size = new Size(150, 28);
+        _speedTrackBar.Location = new Point(44, 4);
+        _speedTrackBar.Value = (int)(RobotDefaults.MaxSpeedMps * 10);
+
+        _speedValueLabel.AutoSize = true;
+        _speedValueLabel.Location = new Point(200, 12);
+        _speedValueLabel.Text = $"{RobotDefaults.MaxSpeedMps:0.0} m/s";
+
+        var accelerationCaption = new Label
+        {
+            Text = "加速度",
+            AutoSize = true,
+            Location = new Point(276, 12),
+        };
+
+        _accelerationTrackBar.Minimum = (int)(MinAccelerationMps2 * 10);
+        _accelerationTrackBar.Maximum = (int)(MaxAccelerationLimitMps2 * 10);
+        _accelerationTrackBar.TickFrequency = 10;
+        _accelerationTrackBar.SmallChange = 1;
+        _accelerationTrackBar.LargeChange = 5;
+        _accelerationTrackBar.AutoSize = false;
+        _accelerationTrackBar.Size = new Size(150, 28);
+        _accelerationTrackBar.Location = new Point(330, 4);
+        _accelerationTrackBar.Value = (int)(AccelerationMps2 * 10);
+
+        _accelerationValueLabel.AutoSize = true;
+        _accelerationValueLabel.Location = new Point(486, 12);
+        _accelerationValueLabel.Text = $"{AccelerationMps2:0.0} m/s²";
+
+        _demoRouteButton.Text = "自动演示";
+        _demoRouteButton.AutoSize = false;
+        _demoRouteButton.Size = new Size(84, 28);
+        _demoRouteButton.Location = new Point(576, 6);
+
+        _stopButton.Text = "停止";
+        _stopButton.AutoSize = false;
+        _stopButton.Size = new Size(60, 28);
+        _stopButton.Location = new Point(666, 6);
+
+        _controlPanel.Controls.AddRange(new Control[]
+        {
+            speedCaption,
+            _speedTrackBar,
+            _speedValueLabel,
+            accelerationCaption,
+            _accelerationTrackBar,
+            _accelerationValueLabel,
+            _demoRouteButton,
+            _stopButton,
+        });
     }
 
     private void WireEvents()
@@ -127,6 +218,37 @@ public sealed class MainForm : Form
         _canvas.SimulationCommandRequested += (_, command) => _engine.Enqueue(command);
         _simulationTimer.Tick += (_, _) => AdvanceSimulation();
         _simulationTimer.Interval = RenderIntervalMs;
+
+        _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
+        _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
+        _demoRouteButton.Click += (_, _) => StartDemoRoute();
+        _stopButton.Click += (_, _) => _engine.Enqueue(new SimulationCommand.Stop());
+    }
+
+    /// <summary>
+    /// 把两个滑块的当前值作为一条命令投递。合并成一条命令是必要的：
+    /// 分别投递会出现「先改速度、再改加速度」的中间态，运动中会产生一次无意义的轨迹跳变。
+    /// </summary>
+    private void ApplyMotionConfiguration()
+    {
+        double speed = _speedTrackBar.Value / 10.0;
+        double acceleration = _accelerationTrackBar.Value / 10.0;
+
+        _speedValueLabel.Text = $"{speed:0.0} m/s";
+        _accelerationValueLabel.Text = $"{acceleration:0.0} m/s²";
+
+        _engine.Enqueue(new SimulationCommand.ConfigureMotion(speed, acceleration));
+    }
+
+    private void StartDemoRoute()
+    {
+        SimulationSnapshot snapshot = _engine.GetSnapshot();
+        IReadOnlyList<GridPosition> route = DemoRoutes.CreateRectangleLoop(
+            _canvas.Map,
+            snapshot.Robot.Cell);
+
+        _engine.Enqueue(new SimulationCommand.FollowRoute(route));
+        _canvas.Focus();
     }
 
     private void AdvanceSimulation()

@@ -124,33 +124,12 @@ public sealed class SimulationEngine
                 break;
 
             case SimulationCommand.ConfigureMotion configure:
-                _robot = ReconfigureMotion(configure.MaxSpeedMps, configure.AccelerationMps2);
+                // 原地调整参数即可，不必重建 Robot——重建会丢掉正在执行的路线。
+                _robot.ConfigureMotion(configure.MaxSpeedMps, configure.AccelerationMps2);
                 break;
 
             default:
                 throw new NotSupportedException($"未处理的仿真命令：{command.GetType().Name}");
         }
-    }
-
-    private Robot ReconfigureMotion(double maxSpeedMps, double accelerationMps2)
-    {
-        // 速度与加速度是构造时只读的，改配置等价于换一个机器人实例；
-        // 位置/朝向沿用当前值，保证改参数不会让机器人瞬移。
-        GridPosition cell = _robot.Cell;
-        var reconfigured = new Robot(
-            _robot.RobotId,
-            _map,
-            cell,
-            _robot.Heading,
-            maxSpeedMps,
-            accelerationMps2);
-
-        if (_robot.TargetCell is { } target && _robot.State == RobotState.Moving)
-        {
-            // 运动中改参数：重新开始这一腿，避免用新加速度续算旧轨迹导致位置跳变。
-            reconfigured.StartRoute(new[] { cell, target });
-        }
-
-        return reconfigured;
     }
 }
