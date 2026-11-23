@@ -132,10 +132,12 @@ public sealed class MainForm : Form
             _cursorLabel,
         });
 
-        // 添加顺序决定 Dock 的占位顺序：先 Fill 的画布会先被计算，
-        // 因此必须把 Top/Bottom 的兄弟控件放在画布之前加入，否则画布会盖住它们。
-        Controls.Add(_controlPanel);
+        // WinForms 按 z-order 反向处理 Dock：后加入的控件排在 z-order 前列，
+        // 因此 Dock=Fill 的画布必须先加入，Top/Bottom 的兄弟控件后加入，
+        // 否则画布会占满整个客户区并盖住参数面板与状态栏（实测会盖掉顶部 44px，
+        // 导致地图上边框不可见，M0 网格验证脚本报「未能识别地图边框」）。
         Controls.Add(_canvas);
+        Controls.Add(_controlPanel);
         Controls.Add(_statusStrip);
     }
 
