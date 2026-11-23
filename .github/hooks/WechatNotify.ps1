@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 
 # 脚本版本（语义化）。扩展拿它和内置模板比对，判断工作区副本是否为旧版。
 # 改动本脚本的行为后请同步递增此版本号，否则升级提醒会错判。
-$ScriptVersion = '1.2.7'
+$ScriptVersion = '1.3.0'
 
 $StateFile = Join-Path $env:TEMP 'libiao-copilot-wechatnotify.state'
 $LogFile = Join-Path $env:TEMP 'libiao-copilot-wechatnotify.log'
@@ -108,6 +108,76 @@ function Get-ModelName($SelectedModel) {
 	return ''
 }
 
+# ---- 本轮摘要解析 ----
+# 约定：回复末尾带一段固定结构的摘要，hook 优先用它组装推送内容；
+# 缺失时回退到截断正文，保证任何情况下都有内容可发。
+# 为什么用文本约定而不是让 hook 自己猜语义：hook 无法可靠判断哪句是"问题"、
+# 哪句是"知识点"，让模型按固定小标题输出是唯一稳定且零额外调用的做法。
+$SummaryMaxChars = 900
+
+# 已知小标题及其归一到哪个字段。长词必须排在短词前面，
+# 否则「解决结果」会被「结果」抢先切走前半段。
+$KnownHeadings = [ordered]@{
+	'解决结果' = 'result'
+	'解决方案' = 'solution'
+	'知识点'   = 'knowledge'
+	'问题'     = 'problem'
+	'结果'     = 'result'
+	'方案'     = 'solution'
+}
+
+function Get-SectionMap([string] $Text) {
+	# 一次扫描找出全文所有已知小标题的位置，再按位置切片。
+	# 这样 markdown（### 问题）与纯文本（问题：）走同一条路径，
+	# 不会出现「换个格式就采不到」的脆弱匹配。
+	if ([string]::IsNullOrWhiteSpace($Text)) { return @{} }
+
+	$names = ($KnownHeadings.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
+	# inline 组承接「问题：连接失败」这种标题与内容同行的写法；空标题时该组为空串。
+	$pattern = '(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?<name>' + $names + ')[ \t]*[:：]?[ \t]*(?<inline>[^\r\n]*)\r?$'
+
+	$matches = [regex]::Matches($Text, $pattern)
+	$sections = @{}
+	$headings = [ordered]@{}
+	for ($i = 0; $i -lt $matches.Count; $i++) {
+		$match = $matches[$i]
+		$field = $KnownHeadings[$match.Groups['name'].Value]
+		# 同一字段出现多次时保留第一次，避免正文里的重复词覆盖真正的小节。
+		if ($headings.Contains($field)) { continue }
+
+		$inline = $match.Groups['inline'].Value.Trim()
+		$stopAt = if ($i + 1 -lt $matches.Count) { $matches[$i + 1].Index } else { $Text.Length }
+		$bodyStart = $match.Index + $match.Length
+		$body = if ($bodyStart -lt $stopAt) { $Text.Substring($bodyStart, $stopAt - $bodyStart) } else { '' }
+
+		$sections[$field] = if ($inline) { $inline } else { $body.Trim() }
+		$headings[$field] = $true
+	}
+	return $sections
+}
+
+function Get-TurnSummaryParts([string] $AssistantContent) {
+	$result = [ordered]@{ problem = ''; result = ''; solution = ''; knowledge = '' }
+	if ([string]::IsNullOrWhiteSpace($AssistantContent)) { return $result }
+
+	$sections = Get-SectionMap $AssistantContent
+	foreach ($field in @('problem', 'result', 'solution', 'knowledge')) {
+		if ($sections.ContainsKey($field)) { $result[$field] = $sections[$field] }
+	}
+	return $result
+}
+
+function Compress-Text([string] $Text, [int] $MaxChars) {
+	# 企微文本消息对换行与空白敏感，先压成单行再截断，避免消息里出现大段空行。
+	if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+	$flat = ($Text -replace '\r?\n+', ' ') -replace '[ \t]{2,}', ' '
+	$flat = $flat.Trim()
+	# 去掉列表符号与标题残余标记，让一行读起来像人话
+	$flat = $flat -replace '(^|\s)[-*•]\s+', '$1'
+	if ($flat.Length -gt $MaxChars) { return $flat.Substring(0, $MaxChars) + '…' }
+	return $flat
+}
+
 function Get-LastCredits($Session) {
 	if ($null -eq $Session.requests -or $Session.requests.Count -eq 0) { return $null }
 	$value = $Session.requests[-1].copilotCredits
@@ -199,17 +269,27 @@ try {
 	if ([string]::IsNullOrWhiteSpace($transcriptPath)) { exit 0 }
 	if (-not (Test-Path -LiteralPath $transcriptPath)) { exit 0 }
 
-	# 只关心 user.message：第一条当会话摘要，最后一条当本轮起点与去重依据
+	# 只关心 user.message 与 assistant.message：
+	# 第一条 user 当会话摘要；最后一条 user 是本轮起点与去重依据；
+	# 每次见到新的 user.message 就清空 assistant 累积，于是循环结束时
+	# $lastAssistantContent 恰好是本轮（最后一次提问之后）的最终回复。
 	$firstUserContent = $null
 	$lastUserContent = $null
 	$lastUserTimestamp = $null
+	$lastAssistantContent = $null
 	foreach ($line in [System.IO.File]::ReadLines($transcriptPath)) {
-		if ($line -notmatch '"type"\s*:\s*"user\.message"') { continue }
+		if ($line -notmatch '"type"\s*:\s*"(user|assistant)\.message"') { continue }
 		try { $entry = $line | ConvertFrom-Json } catch { continue }
-		if ($entry.type -ne 'user.message') { continue }
-		if ($null -eq $firstUserContent) { $firstUserContent = [string] $entry.data.content }
-		$lastUserContent = [string] $entry.data.content
-		$lastUserTimestamp = ([datetimeoffset] $entry.timestamp).ToString('o')
+		if ($entry.type -eq 'user.message') {
+			$content = [string] $entry.data.content
+			if ($null -eq $firstUserContent) { $firstUserContent = $content }
+			$lastUserContent = $content
+			$lastUserTimestamp = ([datetimeoffset] $entry.timestamp).ToString('o')
+			$lastAssistantContent = $null
+		} elseif ($entry.type -eq 'assistant.message') {
+			$content = [string] $entry.data.content
+			if (-not [string]::IsNullOrWhiteSpace($content)) { $lastAssistantContent = $content }
+		}
 	}
 
 	if ($null -eq $lastUserTimestamp) { exit 0 }
@@ -264,13 +344,52 @@ try {
 		$credits = [math]::Truncate([double] $sessionInfo.credits).ToString('0', [System.Globalization.CultureInfo]::InvariantCulture)
 	}
 
+	# 本轮内容：优先用回复末尾的结构化摘要，缺失时回退到正文截断。
+	$turnProblem = ($lastUserContent -replace '\s+', ' ').Trim()
+	$turnSummaryParts = Get-TurnSummaryParts $lastAssistantContent
+	$hasStructured = -not (
+		[string]::IsNullOrWhiteSpace($turnSummaryParts.problem) -and
+		[string]::IsNullOrWhiteSpace($turnSummaryParts.result) -and
+		[string]::IsNullOrWhiteSpace($turnSummaryParts.solution) -and
+		[string]::IsNullOrWhiteSpace($turnSummaryParts.knowledge))
+
+	if (-not [string]::IsNullOrWhiteSpace($turnSummaryParts.problem)) {
+		$turnProblem = Compress-Text $turnSummaryParts.problem 300
+	} elseif ($turnProblem.Length -gt 300) {
+		$turnProblem = $turnProblem.Substring(0, 300) + '…'
+	}
+
 	$lines = @(
 		'⏱️ 本轮对话已结束'
-		'耗时：{0}' -f (Format-Duration $durationSeconds)
-		'项目：{0}' -f $workspaceName
-		'会话：{0}' -f $summary
-		'模型：{0}' -f $modelName
+		''
+		'【问题】'
+		$(if ($turnProblem) { $turnProblem } else { '（未记录）' })
 	)
+
+	if ($hasStructured) {
+		$lines += ''
+		$lines += '【解决结果】'
+		$lines += $(if ($turnSummaryParts.result) { Compress-Text $turnSummaryParts.result 400 } else { '（未记录）' })
+		$lines += ''
+		$lines += '【解决方案】'
+		$lines += $(if ($turnSummaryParts.solution) { Compress-Text $turnSummaryParts.solution 500 } else { '（未记录）' })
+		$lines += ''
+		$lines += '【知识点】'
+		$lines += $(if ($turnSummaryParts.knowledge) { Compress-Text $turnSummaryParts.knowledge 400 } else { '（未记录）' })
+	} elseif (-not [string]::IsNullOrWhiteSpace($lastAssistantContent)) {
+		# 没按约定写摘要时，至少把回复开头发出去，避免消息只剩元信息。
+		$lines += ''
+		$lines += '【回复摘要】'
+		$lines += (Compress-Text $lastAssistantContent $SummaryMaxChars)
+	}
+
+	$lines += ''
+	$lines += '———'
+	$lines += ('项目：{0}｜耗时：{1}' -f $workspaceName, (Format-Duration $durationSeconds))
+	if (-not [string]::IsNullOrWhiteSpace($sessionInfo.title)) {
+		$lines += ('会话：{0}' -f $summary)
+	}
+	$lines += ('模型：{0}' -f $modelName)
 	if ($credits) {
 		$lines += ('Credits：{0}' -f $credits)
 	}
