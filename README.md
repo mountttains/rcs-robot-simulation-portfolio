@@ -6,8 +6,8 @@
 
 ## 当前状态
 
-- **当前里程碑：M0（GDI+ 网格绘制与地图视口系统，对应课题 1）——已通过全部验收**
-- 已验证（2026-11-23，批次 #2）：解决方案可编译（0 警告 0 错误）、27 项单元测试通过、程序可启动、30×30 网格渲染正确（31/31 线）、滚轮缩放与锚点不漂移、中键拖拽平移、点击命中网格坐标、最小化恢复无残影、缩放上下限钳制。
+- **当前里程碑：M1（单机器人运动与键控，对应课题 2、3）——已通过全部验收**
+- 已验证（2026-11-23，批次 #3）：编译 0 警告 0 错误、**84 项单元测试通过**、VS 内 MSBuild 构建成功、机器人渲染、W/↑ 前进一格、A/← 左转、D/→ 右转（真实按键消息验证）。
 - 唯一未通过项：**VS 2026 内无法编译**——缺「.NET 桌面开发」工作负载（命令行构建正常）。
 - 详见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)。
 
@@ -20,11 +20,11 @@
 | 操作系统 | Windows 10/11 64 位（实测 **Windows 11 家庭版 10.0.26300**） |
 | .NET SDK | .NET 10 SDK 或更高（**实测 11.0.100**） |
 | .NET 运行时 | 运行 `net10.0-windows` 需 .NET 10 运行时（**本机已装 `WindowsDesktop.App 10.0.15`**） |
-| IDE | Visual Studio 2026（Community 18.12.12412.261）—— **需安装「.NET 桌面开发」工作负载**，本机当前缺失，VS 内编译会报 `MSB4236` |
+| IDE | Visual Studio 2026（Community 18.12.12412.261）—— **「.NET 桌面开发」工作负载已安装** |
 | 编辑器 | Visual Studio Code（AI 辅助编码主工作区） |
 | 显示器 DPI | 实测 144 dpi（150% 缩放） |
 
-> **注意**：本机 `dotnet` 不在 `PATH` 中，命令行需用全路径 `"C:\Program Files\dotnet\dotnet.exe"`。若要在终端直接使用 `dotnet`，请把 `C:\Program Files\dotnet` 加入 `PATH`。
+> **注意**：本机 `dotnet` 不在 `PATH` 中。命令行需用全路径 `"C:\Program Files\dotnet\dotnet.exe"`；**VS 内构建也要求 `dotnet` 在 `PATH`**，否则 VS MSBuild 会报找不到 .NET SDK。建议把 `C:\Program Files\dotnet` 加入系统 `PATH`。
 
 ### 目标框架
 
@@ -54,21 +54,25 @@ RcsRobotSimulation/
 │   ├── m0_verify.png             # M0 渲染验证截图
 │   └── m0-shots/                 # 交互验收截图（baseline/zoom/pan/pre_minimize/restore）
 ├── src/
-│   ├── RobotSim.Core/            # 地图、坐标、视口（不依赖 UI）
+│   ├── RobotSim.Core/            # 地图、坐标、视口、机器人、仿真（不依赖 UI）
 │   │   ├── Map/  GridMap.cs · GridMapDefaults.cs · GridPosition.cs · WorldPosition.cs
-│   │   └── Viewport/  ViewTransform.cs · ScreenPoint.cs · WorldBounds.cs
+│   │   ├── Viewport/  ViewTransform.cs · ScreenPoint.cs · WorldBounds.cs
+│   │   ├── Robots/  Heading.cs · HeadingExtensions.cs · MotionKinematics.cs · Robot.cs · RobotState.cs
+│   │   └── Simulation/  SimulationCommand.cs · SimulationEngine.cs · RobotDefaults.cs
 │   └── RobotSim.WinForms/        # Windows 桌面界面
 │       ├── Program.cs
 │       ├── Forms/MainForm.cs
 │       ├── Controls/  GridCanvasControl.cs · GridCellEventArgs.cs
-│       └── Rendering/GridRenderer.cs
+│       └── Rendering/  GridRenderer.cs · RobotRenderer.cs
 ├── tests/
-│   └── RobotSim.Core.Tests/      # xUnit 坐标转换与视口测试（27 项）
+│   └── RobotSim.Core.Tests/      # xUnit（84 项）
 └── tools/
-    ├── verify-m0.ps1             # 启动 + DPI 感知捕获 + 网格线数量/间距验证
-    ├── verify-m0-interaction.ps1 # 真实输入消息验证缩放/锚点/平移/命中/最小化恢复
-    ├── verify-m0-zoom-limits.ps1 # 缩放上下限钳制验证
-    └── analyze-grid-lines.ps1    # 离线分析截图中网格线条数与间距
+    ├── verify-m0.ps1             # M0：网格线数量/间距
+    ├── verify-m0-interaction.ps1 # M0：缩放/锚点/平移/命中/最小化恢复
+    ├── verify-m0-zoom-limits.ps1 # M0：缩放上下限钳制
+    ├── verify-m1.ps1             # M1：机器人渲染 + W/A/D 键控
+    ├── analyze-grid-lines.ps1    # 离线分析截图中网格线
+    └── install-vs-desktop-workload.ps1  # 安装 VS「.NET 桌面开发」工作负载
 ```
 
 ## 使用 Visual Studio 2026 打开与运行
@@ -92,29 +96,45 @@ cd D:\Projects\RcsRobotSimulation
 & "C:\Program Files\dotnet\dotnet.exe" run --project src\RobotSim.WinForms\RobotSim.WinForms.csproj
 ```
 
-## 可重复验收（M0）
+## 操作说明
 
-```powershell
-$exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows\RobotSim.WinForms.exe"
-.\tools\verify-m0.ps1           -ExePath $exe -OutPath "docs\m0_verify.png"
-.\tools\verify-m0-interaction.ps1 -ExePath $exe -OutDir "docs\m0-shots"
-.\tools\verify-m0-zoom-limits.ps1 -ExePath $exe
-```
-
-三个脚本都以**退出码**表示结论（0 = 通过），并会自行启动/关闭被测程序。运行时会抢占前台焦点与鼠标位置，请在机器空闲时执行。
-
-## M0 操作说明
+### M0 视口操作
 
 | 操作 | 效果 |
 |---|---|
 | 鼠标滚轮 | 以指针位置为锚点缩放 |
 | 按住鼠标中键拖动 | 平移地图 |
 | 按住空格 + 左键拖动 | 平移地图 |
-| 双击画布 | 视图复位（整图居中、完整可见） |
-| `Home` 键 | 视图复位 |
+| 双击画布 / `Home` 键 | 视图复位（整图居中、完整可见） |
 | 移动鼠标 | 状态栏显示命中的网格行列与世界坐标 |
 
-状态栏还显示当前缩放倍数。窗口尺寸变化时，若尚未手动缩放/平移，视图会自动重新自适应。
+### M1 机器人键控（画布需先获得焦点，启动时已自动获取）
+
+| 操作 | 效果 |
+|---|---|
+| `W` 或 `↑` | 朝当前朝向前进一格（带加减速过程） |
+| `A` 或 `←` | 左转 90° |
+| `D` 或 `→` | 右转 90° |
+
+状态栏实时显示：机器人编号、所在格、朝向、运动状态、当前速度/上限、加速度。
+前方越界时拒绝前进并弹出一次提示，机器人身上出现红色圆圈标记阻挡状态。
+
+## 可重复验收
+
+```powershell
+$dotnet = "C:\Program Files\dotnet\dotnet.exe"
+$exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows\RobotSim.WinForms.exe"
+
+# M0
+.\tools\verify-m0.ps1            -ExePath $exe -OutPath "docs\m0_verify.png"
+.\tools\verify-m0-interaction.ps1 -ExePath $exe -OutDir  "docs\m0-shots"
+.\tools\verify-m0-zoom-limits.ps1 -ExePath $exe
+
+# M1
+.\tools\verify-m1.ps1            -ExePath $exe -OutDir  "docs\m1-shots"
+```
+
+脚本均以**退出码**表示结论（0 = 通过），并会自行启动/关闭被测程序。运行时会抢占前台焦点与鼠标位置，请在机器空闲时执行。
 
 ## 相关文档
 

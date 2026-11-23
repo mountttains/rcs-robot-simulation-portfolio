@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using RobotSim.Core.Map;
+using RobotSim.Core.Simulation;
 using RobotSim.Core.Viewport;
 using RobotSim.WinForms.Rendering;
 
@@ -10,6 +11,10 @@ namespace RobotSim.WinForms.Controls;
 /// 网格地图画布。承载 GDI+ 绘制、滚轮缩放、中键/空格+左键平移，以及网格命中测试。
 /// 只负责把输入翻译成视口变化并抛出事件，不实现任何仿真算法。
 /// </summary>
+/// <remarks>
+/// M1 起本控件还负责把机器人快照画到网格之上。快照由外部（<see cref="MainForm"/>）
+/// 通过 <see cref="UpdateRobotSnapshot"/> 推入，控件不持有仿真引擎，也不做运动计算。
+/// </remarks>
 public sealed class GridCanvasControl : Control
 {
     /// <summary>滚轮每格（120 delta）对应的缩放倍数。</summary>
@@ -19,6 +24,7 @@ public sealed class GridCanvasControl : Control
     private const double FitPaddingPixels = 24.0;
 
     private readonly GridRenderer _renderer = new();
+    private readonly RobotRenderer _robotRenderer = new();
     private readonly ViewTransform _view = new();
 
     private GridPosition? _hoveredCell;
@@ -26,6 +32,7 @@ public sealed class GridCanvasControl : Control
     private bool _isPanning;
     private bool _isPanModifierDown;
     private bool _hasUserAdjustedView;
+    private RobotSnapshot? _robotSnapshot;
 
     public GridCanvasControl()
     {
@@ -53,11 +60,24 @@ public sealed class GridCanvasControl : Control
     /// <summary>在地图上按下鼠标左键时触发。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
 
+    /// <summary>需要向仿真引擎投递命令时触发（M1 起）。</summary>
+    public event EventHandler<SimulationCommand>? SimulationCommandRequested;
+
     /// <summary>当前显示的地图。</summary>
     public GridMap Map { get; }
 
     /// <summary>当前缩放倍数。</summary>
     public double Zoom => _view.Zoom;
+
+    /// <summary>
+    /// 推入最新机器人快照并请求重绘。由 UI 定时器在 UI 线程调用，
+    /// 因此这里不需要加锁——跨线程同步在仿真引擎内部完成。
+    /// </summary>
+    public void UpdateRobotSnapshot(RobotSnapshot? snapshot)
+    {
+        _robotSnapshot = snapshot;
+        Invalidate();
+    }
 
     /// <summary>把缩放和平移复位，让整张地图居中且完整可见。</summary>
     public void ResetView()
@@ -89,6 +109,12 @@ public sealed class GridCanvasControl : Control
 
         base.OnPaint(e);
         _renderer.Draw(e.Graphics, Map, _view, ClientSize);
+
+        if (_robotSnapshot is { } robot)
+        {
+            // 机器人画在网格之上，保证机身覆盖网格线，视觉上「站在格子里」。
+            _robotRenderer.Draw(e.Graphics, robot, Map, _view);
+        }
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -196,11 +222,31 @@ public sealed class GridCanvasControl : Control
         {
             _isPanModifierDown = true;
             e.Handled = true;
+            return;
         }
-        else if (e.KeyCode == Keys.Home)
+
+        if (e.KeyCode == Keys.Home)
         {
             ResetView();
             e.Handled = true;
+            return;
+        }
+
+        // 课题 3 只要求三种控制：前进、左转、右转。方向键不额外映射为平移，
+        // 避免与「朝向」语义混淆（North 是朝向而不是屏幕上箭头键）。
+        SimulationCommand? command = e.KeyCode switch
+        {
+            Keys.W or Keys.Up => new SimulationCommand.MoveForward(),
+            Keys.A or Keys.Left => new SimulationCommand.TurnLeft(),
+            Keys.D or Keys.Right => new SimulationCommand.TurnRight(),
+            _ => null,
+        };
+
+        if (command is not null)
+        {
+            SimulationCommandRequested?.Invoke(this, command);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
         }
     }
 
@@ -236,6 +282,7 @@ public sealed class GridCanvasControl : Control
         if (disposing)
         {
             _renderer.Dispose();
+            _robotRenderer.Dispose();
         }
 
         base.Dispose(disposing);
