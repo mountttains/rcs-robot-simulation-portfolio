@@ -22,11 +22,14 @@ public class Win32Input {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
+    [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int max);
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
     public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
     public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     public const uint MOUSEEVENTF_WHEEL = 0x0800;
+    public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     public struct RECT { public int Left, Top, Right, Bottom; }
     public struct POINT { public int X, Y; }
 }
@@ -67,10 +70,53 @@ $clientOffsetX = $clientOrigin.X - $winRect.Left
 $clientOffsetY = $clientOrigin.Y - $winRect.Top
 $clientW = $clientRect.Right
 $clientH = $clientRect.Bottom
-# 状态栏固定在客户区底部约 24px 高，其文字/分隔线会串成伪等间隔暗像素。
-# 这里只排除状态栏，保留地图完整（含底部边框）。
-$drawH = $clientH - 40
-Write-Host "window ${winW}x${winH}; client ${clientW}x${clientH} at window-relative ($clientOffsetX,$clientOffsetY); scan area ${clientW}x${drawH}"
+# 客户区由上到下依次是：顶部参数面板（速度/加速度滑杆、按钮）、画布、底部状态栏。
+# 参数面板的 TrackBar 刻度线与按钮边缘、状态栏的文字与分隔线，都会被当成伪网格线，
+# 因此扫描区必须同时挖掉这两条。高度从子窗口类名实测取得，不写死：
+# 参数面板与状态栏都是「宽度接近整个客户区的薄横条」，用类名区分不现实，
+# 改用位置区分——取贴近客户区顶部的那条作为参数面板，贴近底部的那条作为状态栏。
+$topBandH = 0
+$bottomBandH = 0
+$enumHandles = New-Object System.Collections.ArrayList
+$chiEnumCallback = [Win32Input+EnumProc]{
+    param($hWnd, $lParam)
+    $sb = New-Object System.Text.StringBuilder 256
+    [void][Win32Input]::GetClassName($hWnd, $sb, 256)
+    $r = New-Object Win32Input+RECT
+    if ([Win32Input]::GetWindowRect($hWnd, [ref]$r)) {
+        [void]$script:enumHandles.Add([pscustomobject]@{
+            Handle = $hWnd
+            ClassName = $sb.ToString()
+            Rect = $r
+        })
+    }
+    return $true
+}
+[void][Win32Input]::EnumChildWindows($h, $chiEnumCallback, [IntPtr]::Zero)
+
+$clientTopScreen = $winRect.Top + $clientOffsetY
+$clientBottomScreen = $clientTopScreen + $clientH
+foreach ($item in $enumHandles) {
+    $bandH = $item.Rect.Bottom - $item.Rect.Top
+    $bandW = $item.Rect.Right - $item.Rect.Left
+    # 只看接近整宽的薄横条
+    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 70) { continue }
+    if (($item.Rect.Top - $clientTopScreen) -le 8 -and $bandH -gt $topBandH) { $topBandH = $bandH }
+    if (($clientBottomScreen - $item.Rect.Bottom) -le 8 -and $bandH -gt $bottomBandH) { $bottomBandH = $bandH }
+}
+if ($topBandH -eq 0) { $topBandH = 44 }      # 兜底：实测参数面板 44px
+if ($bottomBandH -eq 0) { $bottomBandH = 40 } # 兜底：实测状态栏约 35~40px
+
+$drawTop = $topBandH
+$drawH = $clientH - $topBandH - $bottomBandH
+# 下游所有屏幕坐标都按 ($clientOrigin.X + x, $clientOrigin.Y + y) 换算，
+# 而 $lum 的行 y 是相对绘图区顶部的。把 drawTop 并入 clientOrigin.Y，
+# 使「绘图区坐标」与「屏幕坐标」之间的换算保持单一入口，避免每处都加偏移出错。
+$clientOrigin.Y = $clientOrigin.Y + $drawTop
+# 截图内的绘图区起点也要下移 drawTop（$clientOffsetY 是「相对窗口左上角」，语义不变，
+# 因此这里单独维护一个用于截图取样的绝对起点）。
+$drawOffsetY = $clientOffsetY + $drawTop
+Write-Host "window ${winW}x${winH}; client ${clientW}x${clientH} at window-relative ($clientOffsetX,$clientOffsetY); bands top=${topBandH} bottom=${bottomBandH}; drawing area y=${drawTop}..$($drawTop + $drawH) (${clientW}x${drawH})"
 
 $lineThreshold = 238.0
 
@@ -85,12 +131,12 @@ function Capture([string]$name) {
     return $bmp
 }
 
-# 只取客户区绘图部分，转成亮度矩阵（排除窗口边框、标题栏、状态栏）。
+# 只取客户区绘图部分，转成亮度矩阵（排除窗口边框、标题栏、顶部参数面板、底部状态栏）。
 function GetDrawingLum($bmp) {
     $lum = New-Object 'double[][]' $drawH
     for ($y = 0; $y -lt $drawH; $y++) {
         $row = New-Object 'double[]' $clientW
-        $srcY = $clientOffsetY + $y
+        $srcY = $drawOffsetY + $y
         for ($x = 0; $x -lt $clientW; $x++) {
             $c = $bmp.GetPixel($clientOffsetX + $x, $srcY)
             $row[$x] = 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B
@@ -134,12 +180,19 @@ function GetLineStarts([double[]]$values) {
 # 再用该方向的线范围作为另一方向的扫描窗口，窗口内取暗像素最少的列/行。
 function GetVerticalLineStarts($lum, [int]$fromX = 2, [int]$toX = -1) {
     if ($toX -lt 0) { $toX = $clientW - 2 }
-    $best = @()
+    $scanWidth = $toX - $fromX + 1
+    # 逐行提取候选线序列，按「序列内容的指纹」投票，取票数最高者。
+    # 不能只取最长序列：扫描线穿过机器人时，机身边缘会产生两个碎片间隙，
+    # 被当成两条额外网格线（实测 32 而非 31），而「最长」恰好会选中这种坏行。
+    # 大多数行看到的都是真实网格线，因此众数（出现次数最多的序列）才是正确答案。
+    $votes = @{}
     for ($y = 2; $y -lt ($drawH - 2); $y++) {
         $n = 0
         $row = $lum[$y]
         for ($x = $fromX; $x -le $toX; $x++) { if ($row[$x] -lt $lineThreshold) { $n++ } }
         if ($n -lt 15) { continue }
+        # 地图上/下边框是贯穿整行的实线，会被当成一条超长「网格线」，跳过这类行
+        if ($n -gt ($scanWidth * 0.5)) { continue }
         $positions = @()
         $inLine = $false; $start = 0
         for ($x = $fromX; $x -le $toX; $x++) {
@@ -149,9 +202,17 @@ function GetVerticalLineStarts($lum, [int]$fromX = 2, [int]$toX = -1) {
         }
         if ($inLine) { $positions += $start }
         $run = GetUniformRun $positions 8 200
-        if ($run.Count -gt $best.Count) { $best = $run }
+        if ($run.Count -lt 2) { continue }
+        $key = ($run -join ',')
+        if ($votes.ContainsKey($key)) {
+            $votes[$key].Count++
+        } else {
+            $votes[$key] = [pscustomobject]@{ Count = 1; Run = $run }
+        }
     }
-    return , $best
+    if ($votes.Count -eq 0) { return , @() }
+    $winner = $votes.Values | Sort-Object -Property @{ Expression = 'Count'; Descending = $true }, @{ Expression = { $_.Run.Count }; Descending = $true } | Select-Object -First 1
+    return , $winner.Run
 }
 
 function GetHorizontalLineStarts($lum, [int]$fromX = 2, [int]$toX = -1) {
@@ -267,7 +328,9 @@ function GetStatusText([IntPtr]$handle) {
 }
 
 function GetHoveredWorld($status) {
-    $m = [regex]::Match($status, '世界\s*\((-?\d+(?:\.\d+)?)\s*m,\s*(-?\d+(?:\.\d+)?)\s*m\)')
+    # 状态栏文案是「网格 (r, c)  (x m, y m)」，世界坐标前面没有「世界」二字。
+    # 早期版本按「世界 (x m, y m)」匹配，永远匹配不到，导致平移验证拿到 null 哨兵值 999。
+    $m = [regex]::Match($status, '\((-?\d+(?:\.\d+)?)\s*m,\s*(-?\d+(?:\.\d+)?)\s*m\)')
     if (-not $m.Success) { return $null }
     return @{ X = [double]$m.Groups[1].Value; Y = [double]$m.Groups[2].Value }
 }
