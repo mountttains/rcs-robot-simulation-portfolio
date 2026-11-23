@@ -1,5 +1,71 @@
 # 测试报告（TEST_REPORT）
 
+## 测试批次 #5 — Pre-M2 Gate：脚本定位修复与 SkiaSharp 依赖验证
+
+| 项目 | 内容 |
+|---|---|
+| 测试日期 | 2026-11-23 |
+| 测试基线 | `5384de0`（本轮改动前 HEAD） |
+| 测试目标 | ① 修复自动化脚本的控件定位缺陷并重建 M0/M1 回归基线；② 在**临时工程**中验证 SkiaSharp 可安装、可绘制、可在 WinForms 中启动，为 M2 是否可开工提供依据 |
+| 结论 | **全部通过。** 5 个运行脚本全 PASS（退出码均为 0）；单元测试 105/105；SkiaSharp 6 项验证 ALL PASS |
+| 执行命令 | `tools/verify-m0.ps1`、`tools/verify-m0-interaction.ps1`、`tools/verify-m0-zoom-limits.ps1`、`tools/verify-m1.ps1`、`tools/verify-m1-ui.ps1`、`dotnet test` |
+
+### 回归基线实测结果
+
+| 编号 | 脚本 | 退出码 | 实际结果 |
+|---|---|---|---|
+| G1 | `verify-m0.ps1` | **0** | 地图边框 X[316..1083] Y[112..880]；竖线 31 条、横线 31 条；竖向 pitch 25.53 px（期望 25.53）、横向 25.57 px（期望 25.57）→ `PASS: 30x30 grid rendered as expected` |
+| G2 | `verify-m0-interaction.ps1` | **0** | 6 项全 PASS：基线 31/31；缩放 25.53→38.87 px（期望 38.83）；锚点漂移 **0 px**；中键平移实测世界位移 (-1.697, -0.99) m（期望 -1.696, -0.989）；网格/世界坐标一致；最小化恢复后线序 28/21 且漂移 0 |
+| G3 | `verify-m0-zoom-limits.ps1` | **0** | 3 项全 PASS：上限 20、下限 0.1、上限>初始>下限 |
+| G4 | `verify-m1.ps1` | **0** | 7 项全 PASS：机身像素 144、位移 dY=-26px（期望约 -27）、格 (15,15)→(14,15)、朝向 北→东→北、状态栏速度/加速度正确 |
+| G5 | `verify-m1-ui.ps1` | **0** | 6 项全 PASS：参数控件与按钮齐备、加速度 2.0→6.0 m/s²、自动演示移动、停止后空闲且速度 0.00、停止后仍渲染 37 px |
+| G6 | `dotnet test` | **0** | `Failed: 0, Passed: 105, Skipped: 0, Total: 105` |
+
+### 本轮定位并修复的缺陷
+
+| 编号 | 缺陷 | 根因 | 性质 | 处理 |
+|---|---|---|---|---|
+| D1 | `verify-m0.ps1` 报「未能识别地图边框」；`verify-m0-interaction.ps1` 报「基线网格线数量不是 31/31」 | **真实产品布局缺陷**。`MainForm.BuildLayout` 的 `Controls.Add` 顺序为 `_controlPanel → _canvas → _statusStrip`，而 WinForms 按 z-order 反向处理 Dock，`Dock=Fill` 的画布必须**先**加入。实测参数面板 `rel=(11,45) size=1378×44` 与画布 `rel=(11,45) size=1378×859` 起点完全相同，即画布被面板盖住顶部 44px，地图上边框因此完全不可见 | 产品代码 | 改为 `_canvas → _controlPanel → _statusStrip`，并在注释中写明 z-order 规则与故障现象 |
+| D2 | `verify-m0-interaction.ps1` 扫描区未排除顶部参数面板 | 脚本按 `$drawH = $clientH - 40` 只挖掉状态栏；参数面板的 TrackBar 刻度线与按钮边缘被当成伪网格线 | 测试脚本 | 用 `EnumChildWindows` + `GetWindowRect` 实测上下两条薄横条高度（实测 top=44 / bottom=35），按位置而非写死值区分，`drawTop` 并入坐标入口 |
+| D3 | `verify-m0-interaction.ps1` 竖线数 32（应为 31） | 逐行取「最长等间隔序列」时，扫描线恰好穿过机器人图元（格 15,15），机身边缘产生两个 13px 碎片间隙被当成两条额外线 | 测试脚本 | 改为**众数投票**：714 行给出 31 条、22 行给出 32 条，取出现次数最多的序列 |
+| D4 | `verify-m0-interaction.ps1` 平移检查始终 FAIL，实测值恒为哨兵 `999` | `GetHoveredWorld` 的正则要求 `世界 (x m, y m)`，但 `MainForm.UpdateCursorStatus` 实际输出 `网格 (13, 4)  (2.702 m, 7.271 m)`，**不含「世界」二字**，正则永远匹配失败 | 测试脚本 | 去掉「世界」前缀要求，直接匹配 `(x m, y m)` |
+| D5 | `verify-m1.ps1` 3 项 FAIL（W 前进 / 格坐标 / D 右转） | 画布定位用 `childList[0]`，参数面板排在画布之前 | 测试脚本 | 已于 `5384de0` 改为按面积最大筛选；本轮复测仍全 PASS |
+
+> 说明：D1 是**产品缺陷**（用户可见的地图顶部被面板遮盖），D2~D5 是**测试脚本缺陷**。两者必须分开记录，不能把 D1 当成脚本问题掩盖过去。
+
+### SkiaSharp 依赖验证（临时工程，未污染正式项目）
+
+工程位置：`%TEMP%\skiagate\app`（验证后已清理）。目标框架 `net10.0-windows10.0.19041.0`。
+
+| 编号 | 验证项 | 结果 |
+|---|---|---|
+| S1 | 能够成功安装并还原依赖 | ✅ `dotnet add package SkiaSharp.Views.WindowsForms --version 4.157.0` 退出码 0，`Restored ... in 708 ms` |
+| S2 | 能够创建 SKBitmap | ✅ `300x300, colorType=Bgra8888, alpha=Premul` |
+| S3 | 最小绘图并保存 PNG | ✅ 保存 `skia-minimal-draw.png` **1866 字节**；回读解码成功，non-white 像素 **15141** |
+| S4 | 能够加载 Windows 原生 SkiaSharp 库 | ✅ 原生库位于 `runtimes/win-x64/native/libSkiaSharp.dll`（13,187,896 字节），`LoadLibrary` 成功；原生互通实测 `bytesPerPixel=4` |
+| S5 | WinForms 中创建 SKControl | ✅ `SKControl` 实例化成功，`PaintSurface` 触发 **1 次**，画布 `400x300` |
+| S6 | 能够成功编译并启动 | ✅ 编译 0 警告 0 错误；进程实际启动并正常退出（退出码 0） |
+
+### SkiaSharp 关键结论
+
+1. **原生依赖无需显式引用。** 显式 `PackageReference` 只有 **1 个**（`SkiaSharp.Views.WindowsForms`），`project.assets.json` 显示 `SkiaSharp/4.157.0`、`SkiaSharp.NativeAssets.Win32/4.157.0`、`SkiaSharp.Views.Desktop.Common/4.157.0` 均由传递依赖解析。**不需要**额外添加 `SkiaSharp.NativeAssets.Win32`。
+2. **必须指定 TargetPlatformVersion。** 包内 `lib` 目录只有 `net10.0-windows10.0.19041`、`net9.0-windows10.0.19041`、`net462`、`net48`，**没有裸 `net10.0-windows`**。若不指定 TPV，NuGet 会回退到 `net48` 并产生 `NU1701` 警告（实测 3 条：`SkiaSharp.Views.WindowsForms`、`OpenTK`、`OpenTK.GLControl`）。加上 `net10.0-windows10.0.19041.0` 后 NU1701 完全消失。
+3. **会引入 OpenTK 传递依赖。** 实测解析出 12 个 `OpenTK.*` 包（4.8.2 + GLControl 4.0.1）。这是 `SkiaSharp.Views.WindowsForms` 为 `SKGLControl` 引入的，即便只用 `SKControl` 也无法免除，属于包体积代价。
+4. **NuGet 网络：源站不可达，官方中国区镜像可用。** `.NET` 的 HTTP 栈访问 `api.nuget.org` 时报 `Received an unexpected EOF or 0 bytes from the transport stream`，而 `curl`（Schannel）同一地址返回正常；`api.nuget.org` 的包下载会 302 重定向到 `nuget.azure.cn`。把 `https://nuget.azure.cn/v3/index.json` 加为包源后安装成功。该域名证书由 DigiCert 签发、主体为 `CN=nuget.azure.cn, O=Shanghai Blue Cloud Technology Co., Ltd.`，属微软官方中国区节点。
+
+### 未通过的验收项
+
+无。
+
+### 遗留风险 / 待观察
+
+1. **正式项目尚未引入 SkiaSharp。** 本轮全部验证在临时工程完成，`RobotSim.WinForms.csproj` 依赖仍为零，未做任何 M2 迁移。
+2. **`ApplicationHighDpiMode` 与 `SKControl.CanvasSize` 的关系未验证。** 项目当前是 `SystemAware`，`SKControl` 用物理像素；切 M2 后需实测两者是否一致。
+3. **`SKControl` 内部仍走 GDI+ 位块传输**（`LockBits` + `SKSurface.Create` + `DrawImage`），每帧多一次拷贝，30FPS 下的开销需在 M2.5 实测。
+4. **NuGet 源配置写在用户级 `%APPDATA%\NuGet\NuGet.Config`**，属本机环境改动，不在仓库内。
+
+---
+
 ## 测试批次 #4 — M1 补充：参数面板与自动演示
 
 | 项目 | 内容 |
