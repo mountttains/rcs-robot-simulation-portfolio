@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>RobotSim.WinForms</RootNamespace>
+    <AssemblyName>RobotSim.WinForms</AssemblyName>
+    <!-- M0 只支持窗口级 DPI 感知，避免缩放时网格线错位；后续课题再评估 PerMonitorV2。 -->
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <!--
+      本机当前只安装了更高版本的 .NET 运行时（11.x），没有 net10.0 运行时。
+      目标框架保持 net10.0-windows 不变，仅在缺少 10.x 运行时允许向上改用已安装的运行时。
+      若后续安装了 .NET 10 运行时，此项可移除。
+    -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RobotSim.Core\RobotSim.Core.csproj" />
+  </ItemGroup>
+
+</Project>
