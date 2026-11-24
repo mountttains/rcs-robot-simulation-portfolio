@@ -36,12 +36,19 @@ public sealed class MainForm : Form
     private const double MaxAccelerationLimitMps2 = 10.0;
 
     private readonly SkiaCanvasControl _canvas = new();
+    private readonly EventLogPanel _eventLog = new();
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _hintLabel = new();
     private readonly ToolStripStatusLabel _robotLabel = new();
     private readonly ToolStripStatusLabel _speedLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
+
+    /// <summary>左栏容器。M4 启用前不加入窗体。</summary>
+    private readonly Panel _leftRail = new();
+
+    /// <summary>右栏容器。M4 启用前不加入窗体。</summary>
+    private readonly Panel _rightRail = new();
 
     private readonly Panel _controlPanel = new();
     private readonly TrackBar _speedTrackBar = new();
@@ -56,16 +63,22 @@ public sealed class MainForm : Form
 
     private string? _lastBlockedNotice;
 
+    /// <summary>
+    /// 上一次写入事件流的「状态|所在格」标记。用于抑制 30FPS 刷新带来的重复事件，
+    /// 只在真正发生变化时留痕。
+    /// </summary>
+    private string? _lastTelemetryMarker;
+
     /// <summary>上一帧的运行状态，用于判断按钮态是否需要切换，避免每帧重复设置控件属性。</summary>
     private bool _isRunning;
 
     public MainForm()
     {
         // 标题写明当前里程碑与渲染后端，便于截图归档时一眼分辨是哪一阶段的产物。
-        Text = "RCS 机器人仿真 — M2 渲染后端（SkiaSharp）";
+        Text = "RCS 机器人仿真 — M2.5 五区布局骨架";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(760, 520);
-        ClientSize = new Size(1000, 720);
+        MinimumSize = new Size(760, 620);
+        ClientSize = new Size(1000, 780);
 
         GridMap map = _canvas.Map;
         var robot = new Robot(
@@ -84,6 +97,10 @@ public sealed class MainForm : Form
         // 启动时机器人空闲，「停止」没有可停的动作，因此初始为禁用，
         // 与 UpdateRunStateControls 的规则保持一致。
         UpdateRunStateControls(isRunning: false);
+
+        // 启动行的文案同样刻意避开「网格 (r, c)」「(x m, y m)」两种形态：
+        // 验收脚本用这两条正则从状态栏取光标位置，事件流里出现同形文本会读到历史值。
+        _eventLog.Append("系统", $"启动 · 场地 {map.Rows}×{map.Columns} · 单格 {map.CellSizeMeters:0.00} m · 车辆 {robot.RobotId} 就位");
     }
 
     protected override void OnShown(EventArgs e)
@@ -122,9 +139,68 @@ public sealed class MainForm : Form
 
     private void BuildLayout()
     {
-        _canvas.Dock = DockStyle.Fill;
         BuildControlPanel();
+        BuildWorkArea();
+        BuildStatusStrip();
 
+        // WinForms 按 z-order 反向处理 Dock：后加入的控件排在 z-order 前列，
+        // 因此 Dock=Fill 的画布必须先加入，Top/Bottom 的兄弟控件后加入，
+        // 否则 Fill 会占满整个客户区并盖住参数面板与状态栏（M0 阶段实测会盖掉顶部 44px）。
+        Controls.Add(_canvas);
+        Controls.Add(_eventLog);
+        Controls.Add(_controlPanel);
+        Controls.Add(_statusStrip);
+    }
+
+    /// <summary>
+    /// 中间区：地图区 + 底部事件流（设计方案 7.2 节的五区骨架）。
+    /// </summary>
+    /// <remarks>
+    /// **不使用任何中间容器面板**。这一点是实测约束而非风格选择：
+    /// 控件容器本身也是独立的窗口句柄，且面积必然大于等于其中最大的子控件。
+    /// 只要画布被套进容器，容器就会取代画布成为「面积最大的子窗口」，
+    /// 而键盘与鼠标自动化、以及用户对焦点的直觉都指向那个最大窗口，
+    /// 结果就是 W/A/D 与中键平移全部失效（M1、M0 交互脚本实测 FAIL）。
+    /// 因此画布直接挂在窗体上，与顶栏、底部事件流、状态栏并列为兄弟控件。
+    /// 左/右栏在 M4 启用时同样直接挂窗体，按宽度预留边距即可。
+    /// </remarks>
+    private void BuildWorkArea()
+    {
+        _eventLog.Dock = DockStyle.Bottom;
+        _eventLog.Height = EventLogHeight;
+
+        _canvas.Dock = DockStyle.Fill;
+
+        // 侧栏当前不启用；M4 启用时把 SideRailEnabled 改为 true 并给出宽度。
+        if (SideRailEnabled)
+        {
+            _leftRail.Dock = DockStyle.Left;
+            _leftRail.Width = SideRailWidth;
+            _rightRail.Dock = DockStyle.Right;
+            _rightRail.Width = SideRailWidth;
+            Controls.Add(_rightRail);
+            Controls.Add(_leftRail);
+        }
+    }
+
+    /// <summary>是否启用左右侧栏。M4（多机器人管理 UI）之前保持 false。</summary>
+    private const bool SideRailEnabled = false;
+
+    /// <summary>侧栏宽度，仅在 <see cref="SideRailEnabled"/> 为 true 时生效。</summary>
+    private const int SideRailWidth = 200;
+
+    /// <summary>
+    /// 底部事件流高度。取 64px：够显示表头加两行事件。
+    /// </summary>
+    /// <remarks>
+    /// 不能超过 70px。verify-m0-interaction 通过扫描「接近整宽的薄横条」来识别
+    /// 顶部参数面板与底部状态栏，判据里把 bandH 上限设为 70px；事件流高于此值
+    /// 时会被排除在识别之外，导致绘图区高度算错、鼠标坐标全部偏移。
+    /// </remarks>
+    private const int EventLogHeight = 64;
+
+    private void BuildStatusStrip()
+    {
         // 提示段是唯一可被压缩的段：Spring 让它吃掉剩余宽度，窗口变窄时优先收缩这里，
         // 而不是把后面的数值段挤出可视区。
         _hintLabel.Spring = true;
@@ -155,14 +231,6 @@ public sealed class MainForm : Form
 
         // 布局变化时重新决定提示段文字，避免出现「中键或空格+左键平」这类硬截断。
         _statusStrip.Resize += (_, _) => UpdateHintText();
-
-        // WinForms 按 z-order 反向处理 Dock：后加入的控件排在 z-order 前列，
-        // 因此 Dock=Fill 的画布必须先加入，Top/Bottom 的兄弟控件后加入，
-        // 否则画布会占满整个客户区并盖住参数面板与状态栏（实测会盖掉顶部 44px，
-        // 导致地图上边框不可见，M0 网格验证脚本报「未能识别地图边框」）。
-        Controls.Add(_canvas);
-        Controls.Add(_controlPanel);
-        Controls.Add(_statusStrip);
     }
 
     /// <summary>提示段完整文案。</summary>
@@ -339,6 +407,7 @@ public sealed class MainForm : Form
         _engine.Enqueue(new SimulationCommand.Stop());
         _lastBlockedNotice = null;
         UpdateRunStateControls(isRunning: false);
+        _eventLog.Append("系统", "停止 · 速度清零，位姿保留");
         _canvas.Focus();
     }
 
@@ -370,6 +439,8 @@ public sealed class MainForm : Form
         UpdateMotionValueLabels();
 
         _engine.Enqueue(new SimulationCommand.ConfigureMotion(speed, acceleration));
+
+        _eventLog.Append("参数", $"速度 {speed:0.0} m/s · 加速度 {acceleration:0.0} m/s²");
     }
 
     /// <summary>
@@ -391,6 +462,7 @@ public sealed class MainForm : Form
 
         _engine.Enqueue(new SimulationCommand.FollowRoute(route));
         UpdateRunStateControls(isRunning: true);
+        _eventLog.Append("任务", $"自动演示启动 · 路径 {route.Count} 个节点");
         _canvas.Focus();
     }
 
@@ -435,6 +507,23 @@ public sealed class MainForm : Form
             RobotState.Blocked => "被阻挡",
             _ => robot.State.ToString(),
         };
+
+        // 只在状态或所在格发生变化时写事件流，避免 30FPS 刷屏。
+        // 这两个变化恰好是验收时真正要看的：走得对不对、停得对不对。
+        //
+        // 文案刻意不与状态栏同构：状态栏是「机器人 R01 · 格(14, 15) · 朝向 北 · 空闲」，
+        // 而验收脚本用「格(\d+)」「朝向(\S)」这类正则从状态栏整段文本里取第一个匹配。
+        // 若事件流里也出现「格(14, 15)」「朝向北」等同样形状的片段，
+        // 脚本会先命中事件流的历史行，读到过期的值。因此这里改用不含括号与
+        // 「朝向」二字的写法，让两处文本在正则层面互不干扰。
+        string marker = $"{robot.State}|{robot.Cell}";
+        if (marker != _lastTelemetryMarker)
+        {
+            _lastTelemetryMarker = marker;
+            _eventLog.Append(
+                robot.State == RobotState.Blocked ? "警示" : "运动",
+                $"{robot.RobotId} {stateText} @ {robot.Cell.Row}行{robot.Cell.Column}列 · 车头 {robot.Heading.ToDisplayName()}");
+        }
 
         _robotLabel.Text = $"机器人 {robot.RobotId} · 格{robot.Cell} · 朝向{robot.Heading.ToDisplayName()} · {stateText}";
         _speedLabel.Text = $"速度 {robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s · 加速度 {robot.AccelerationMps2:0.0} m/s²";

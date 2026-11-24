@@ -100,9 +100,26 @@ foreach ($item in $enumHandles) {
     $bandH = $item.Rect.Bottom - $item.Rect.Top
     $bandW = $item.Rect.Right - $item.Rect.Left
     # 只看接近整宽的薄横条
-    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 70) { continue }
+    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 90) { continue }
     if (($item.Rect.Top - $clientTopScreen) -le 8 -and $bandH -gt $topBandH) { $topBandH = $bandH }
-    if (($clientBottomScreen - $item.Rect.Bottom) -le 8 -and $bandH -gt $bottomBandH) { $bottomBandH = $bandH }
+}
+
+# 底部可能有多条堆叠的横条（例如底部事件流 + 状态栏），必须把它们的高度累加。
+# 早期版本只取「最靠底的一条」，当界面新增底部面板后，绘图区高度会被高估，
+# 后续像素探针就会扫进面板区域并误判为「平移后仍有内容」。
+$bottomBands = @()
+foreach ($item in $enumHandles) {
+    $bandH = $item.Rect.Bottom - $item.Rect.Top
+    $bandW = $item.Rect.Right - $item.Rect.Left
+    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 90) { continue }
+    if ($item.Rect.Top -gt ($clientTopScreen + 8)) {
+        $bottomBands += [pscustomobject]@{ Top = $item.Rect.Top; Height = $bandH }
+    }
+}
+if ($bottomBands.Count -gt 0) {
+    # 取所有底部横条中最靠上的 Top 作为绘图区下边界。
+    $lowestTop = ($bottomBands | Measure-Object -Property Top -Minimum).Minimum
+    $bottomBandH = $clientBottomScreen - $lowestTop
 }
 if ($topBandH -eq 0) { $topBandH = 44 }      # 兜底：实测参数面板 44px
 if ($bottomBandH -eq 0) { $bottomBandH = 40 } # 兜底：实测状态栏约 35~40px
