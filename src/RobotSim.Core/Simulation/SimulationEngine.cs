@@ -5,7 +5,7 @@ using RobotSim.Core.Robots;
 namespace RobotSim.Core.Simulation;
 
 /// <summary>
-/// 仿真引擎。按手册 3.4 节：唯一拥有并修改机器人状态的线程是仿真循环，
+/// 仿真引擎。按设计方案 3.4 节：唯一拥有并修改机器人状态的线程是仿真循环，
 /// 其他线程通过 <see cref="Enqueue"/> 投递命令，通过 <see cref="GetSnapshot"/> 读取只读快照。
 /// </summary>
 /// <remarks>
@@ -31,7 +31,7 @@ public sealed class SimulationEngine
         _robot = robot;
     }
 
-    /// <summary>固定的仿真步长，单位秒。手册 3.4 节建议 0.05s（20Hz）。</summary>
+    /// <summary>固定的仿真步长，单位秒。设计方案 3.4 节建议 0.05s（20Hz）。</summary>
     public double StepSeconds { get; init; } = 0.05;
 
     /// <summary>当前机器人（只读视图，供引擎内部与测试使用）。</summary>

@@ -63,7 +63,7 @@ public sealed class GridMap
 
     /// <summary>
     /// 把世界坐标换算为网格坐标。坐标落在地图之外时返回 false，
-    /// 并按手册 4.1 节要求不做边缘钳制，以免鼠标点到地图外时误选边缘格。
+    /// 并按设计方案 4.1 节要求不做边缘钳制，以免鼠标点到地图外时误选边缘格。
     /// </summary>
     public bool TryGetCell(WorldPosition world, out GridPosition cell)
     {

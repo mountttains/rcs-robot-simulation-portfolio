@@ -4,7 +4,7 @@ namespace RobotSim.Core.Robots;
 
 /// <summary>
 /// 单个机器人。持有位置、朝向、速度等运行期状态，运动推进由 <see cref="Advance"/> 完成。
-/// 按手册 3.4 节要求，本类型只允许仿真线程修改，UI 侧只能读取快照。
+/// 按设计方案 3.4 节要求，本类型只允许仿真线程修改，UI 侧只能读取快照。
 /// </summary>
 /// <remarks>
 /// 运动被约束为四方向、网格对齐：机器人在相邻格中心之间直线移动，
@@ -69,11 +69,11 @@ public sealed class Robot
     /// <summary>当前速度，单位 m/s。</summary>
     public double SpeedMps { get; private set; }
 
-    /// <summary>最大速度，单位 m/s。对应手册课题 2 的默认 1.5 m/s。</summary>
+    /// <summary>最大速度，单位 m/s。对应设计方案课题 2 的默认 1.5 m/s。</summary>
     public double MaxSpeedMps { get; private set; }
 
     /// <summary>
-    /// 加速度，单位 m/s²。手册附录 A 将默认值列为待导师确认项，
+    /// 加速度，单位 m/s²。设计方案附录 A 将默认值列为待导师确认项，
     /// 因此这里只作为可配置参数存在，代码不内置任何「权威」默认值。
     /// </summary>
     public double AccelerationMps2 { get; private set; }
@@ -117,7 +117,7 @@ public sealed class Robot
     }
 
     /// <summary>
-    /// 按手册课题 3 左转 90°。仅在空闲状态接受，移动中返回 false 表示命令未生效。
+    /// 按设计方案课题 3 左转 90°。仅在空闲状态接受，移动中返回 false 表示命令未生效。
     /// </summary>
     public bool TryTurnLeft()
     {
@@ -130,7 +130,7 @@ public sealed class Robot
         return true;
     }
 
-    /// <summary>按手册课题 3 右转 90°。仅在空闲状态接受。</summary>
+    /// <summary>按设计方案课题 3 右转 90°。仅在空闲状态接受。</summary>
     public bool TryTurnRight()
     {
         if (State != RobotState.Idle)
@@ -143,7 +143,7 @@ public sealed class Robot
     }
 
     /// <summary>
-    /// 按手册课题 3 朝当前朝向前进一格。目标格越界或不可通行时拒绝并置为
+    /// 按设计方案课题 3 朝当前朝向前进一格。目标格越界或不可通行时拒绝并置为
     /// <see cref="RobotState.Blocked"/>，位置与朝向均不变。
     /// </summary>
     public bool TryMoveForward()
@@ -165,7 +165,7 @@ public sealed class Robot
     }
 
     /// <summary>
-    /// 按手册课题 2 让机器人沿预设测试路线依次经过各格中心。
+    /// 按设计方案课题 2 让机器人沿预设测试路线依次经过各格中心。
     /// 路线中的起点若等于当前格会被跳过；其余格子必须四邻接且在地图内。
     /// </summary>
     public void StartRoute(IEnumerable<GridPosition> routeCells)

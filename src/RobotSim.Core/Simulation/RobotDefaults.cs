@@ -6,7 +6,7 @@ namespace RobotSim.Core.Simulation;
 /// M1 阶段的机器人默认参数。
 /// </summary>
 /// <remarks>
-/// 手册 4.2 节把「默认加速度」列为待导师确认项（附录 A P0），
+/// 设计方案 4.2 节把「默认加速度」列为待导师确认项（附录 A P0），
 /// 因此这里不提供加速度的默认值——调用方必须显式给出，
 /// 避免把猜测固化成看似权威的常量。
 /// </remarks>
@@ -15,7 +15,7 @@ public static class RobotDefaults
     /// <summary>课题 2 明确的默认线速度，单位 m/s。</summary>
     public const double MaxSpeedMps = 1.5;
 
-    /// <summary>仿真步长，单位秒。手册 3.4 节建议 0.05s（20Hz）。</summary>
+    /// <summary>仿真步长，单位秒。设计方案 3.4 节建议 0.05s（20Hz）。</summary>
     public const double SimulationStepSeconds = 0.05;
 
     /// <summary>

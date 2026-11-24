@@ -2,7 +2,7 @@ namespace RobotSim.Core.Robots;
 
 /// <summary>
 /// 直线运动的运动学计算。只做纯函数运算，不持有状态，便于单元测试。
-/// 手册 5.2 节规定的公式集中在这里，UI 层不得重复实现。
+/// 设计方案 5.2 节规定的公式集中在这里，UI 层不得重复实现。
 /// </summary>
 public static class MotionKinematics
 {

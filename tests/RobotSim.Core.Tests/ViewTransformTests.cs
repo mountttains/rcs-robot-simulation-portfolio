@@ -3,7 +3,7 @@ using RobotSim.Core.Viewport;
 
 namespace RobotSim.Core.Tests;
 
-/// <summary>ViewTransform 的交付/缩放/平移与坐标往返测试（对应设计手册 3.5 节）。</summary>
+/// <summary>ViewTransform 的交付/缩放/平移与坐标往返测试（对应设计方案 3.5 节）。</summary>
 public sealed class ViewTransformTests
 {
     private const double Tolerance = 1e-9;

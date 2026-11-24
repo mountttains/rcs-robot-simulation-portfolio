@@ -3,7 +3,7 @@ using RobotSim.Core.Robots;
 namespace RobotSim.Core.Simulation;
 
 /// <summary>
-/// 仿真命令。UI/网络线程只投递命令，不直接改机器人状态（手册 3.4 节跨线程规则）。
+/// 仿真命令。UI/网络线程只投递命令，不直接改机器人状态（设计方案 3.4 节跨线程规则）。
 /// </summary>
 public abstract record SimulationCommand
 {

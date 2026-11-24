@@ -3,7 +3,7 @@ using RobotSim.Core.Robots;
 namespace RobotSim.Core.Tests;
 
 /// <summary>
-/// 运动学纯函数测试。手册 5.2 节的公式是本类的唯一实现，
+/// 运动学纯函数测试。设计方案 5.2 节的公式是本类的唯一实现，
 /// 这里用可手算的数值锁死行为，避免后续重构悄悄改掉物理语义。
 /// </summary>
 public class MotionKinematicsTests
@@ -65,7 +65,7 @@ public class MotionKinematicsTests
     [Fact]
     public void Advance_KinematicsManualCheck_1_5mpsForHalfSecond()
     {
-        // 手册课题 2 的最小验证：1.5 m/s × 0.5 s = 0.75 m
+        // 设计方案课题 2 的最小验证：1.5 m/s × 0.5 s = 0.75 m
         MotionStep step = MotionKinematics.Advance(
             currentSpeed: 1.5,
             acceleration: 0.0,

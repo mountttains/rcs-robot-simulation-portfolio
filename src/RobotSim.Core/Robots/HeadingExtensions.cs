@@ -7,11 +7,11 @@ namespace RobotSim.Core.Robots;
 /// </summary>
 public static class HeadingExtensions
 {
-    /// <summary>按手册课题 3 要求左转 90°。</summary>
+    /// <summary>按设计方案课题 3 要求左转 90°。</summary>
     public static Heading TurnLeft(this Heading heading) =>
         (Heading)(((int)heading + 3) % 4);
 
-    /// <summary>按手册课题 3 要求右转 90°。</summary>
+    /// <summary>按设计方案课题 3 要求右转 90°。</summary>
     public static Heading TurnRight(this Heading heading) =>
         (Heading)(((int)heading + 1) % 4);
 

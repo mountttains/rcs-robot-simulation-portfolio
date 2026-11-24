@@ -2,7 +2,7 @@ using RobotSim.Core.Map;
 
 namespace RobotSim.Core.Tests;
 
-/// <summary>GridMap 的坐标换算与边界行为测试（对应设计手册 4.1 节约定）。</summary>
+/// <summary>GridMap 的坐标换算与边界行为测试（对应设计方案 4.1 节约定）。</summary>
 public sealed class GridMapTests
 {
     private static GridMap CreateDefaultMap() =>
