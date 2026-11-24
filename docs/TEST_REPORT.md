@@ -1,5 +1,118 @@
 # 测试报告（TEST_REPORT）
 
+## 测试批次 #7 — UI 完善：顶栏布局、状态栏降级、按钮联动
+
+| 项目 | 内容 |
+|---|---|
+| 测试日期 | 2026-11-24 |
+| 测试目标 | 按 `RCS系统设计方案.md` 第 9 章「界面设计」修复已记录的 UI 缺陷 |
+| 结论 | **全部通过。** 6 个运行脚本全 PASS（退出码均为 0）；单元测试 105/105；按钮互斥联动经 UI Automation 实测通过 |
+| 执行命令 | `verify-m0.ps1`、`verify-m0-interaction.ps1`、`verify-m0-zoom-limits.ps1`、`verify-m1.ps1`、`verify-m1-ui.ps1`、`verify-m2-skia.ps1`、`dotnet test` |
+
+### 修复的 UI 缺陷
+
+| 编号 | v2 文档记录的问题 | 根因 | 处理 |
+|---|---|---|---|
+| U1 | 窗口变窄时状态栏提示被**从中间硬截断**（如 `中键或空格+左键平` 后直接接 `机器人 R01`），缺少省略号或自适应隐藏策略 | 提示段用 `Spring=true` 但其余数值段也用默认 AutoSize 参与竞争，`ToolStripStatusLabel` 只会做字符级硬截断 | 提示段改为 `AutoSize=false` + `Spring=true` 独占可压缩空间；数值段全部显式 `AutoSize=true` 不参与压缩；新增 `UpdateHintText()` 按实测文本宽度在**完整文案 / 紧凑文案**两档间显式降级，杜绝半截词 |
+| U2 | 顶栏控件用绝对坐标（`Location = new Point(8,12)` 等），窗口变窄时「停止」压到加速度数值上，变宽时右侧大片空白 | `BuildControlPanel` 全部硬编码坐标 | 改为 `TableLayoutPanel` 八列布局（1% 留白 + 6 个 AutoSize 控件列 + 99% 留白）。窗口变宽时留白只增长在右侧，控件组保持左对齐、间距恒定；变窄时按 AutoSize 顺序挤压也不会重叠。加速度数值与两个按钮用 `FlowLayoutPanel` 串成一组，保证顺序不乱 |
+| U3 | 「自动演示 / 停止」两按钮无状态联动，运行中仍可重复点「自动演示」叠加多条路线 | `WireEvents` 里只做了命令投递，没有任何可用性切换 | 新增 `UpdateRunStateControls(bool)`：运行中「自动演示」禁用、「停止」可用，空闲时相反；由 `AdvanceSimulation` 按 `Robot.State == Moving` 驱动切换，走完路线自动回到空闲态。初始状态显式置为「演示可用 / 停止禁用」 |
+| U4 | 窗口标题停留在 M1，与当前里程碑不符 | 标题硬编码未随里程碑更新 | 改为 `RCS 机器人仿真 — M2 渲染后端（SkiaSharp）` |
+| U5 | 数值标签宽度随数字位数变化（`1.5` vs `10.0`）导致滑块左右抖动 | 标签 `AutoSize=true` 且无最小宽度 | 给两个数值标签设 `MinimumSize`（58 / 66 px），消除抖动 |
+
+### 回归结果（既有断言未做任何修改）
+
+| 编号 | 脚本 | 退出码 | 实际结果 |
+|---|---|---|---|
+| U-R1 | `verify-m0.ps1` | **0** | 地图边框与 31/31 网格线识别正常，pitch 与 Skia 版一致 |
+| U-R2 | `verify-m0-interaction.ps1` | **0** | 6 项全 PASS：缩放锚点漂移 0 px、平移世界位移与理论值一致、坐标换算一致 |
+| U-R3 | `verify-m0-zoom-limits.ps1` | **0** | 3 项全 PASS：上限 20、下限 0.1 |
+| U-R4 | `verify-m1.ps1` | **0** | 7 项全 PASS：W/A/D 键控、格坐标切换、朝向转换 |
+| U-R5 | `verify-m1-ui.ps1` | **0** | 6 项全 PASS：**顶栏改成 TableLayoutPanel 后 UIA 仍能定位控件并调参**，加速度 2.0→6.0 m/s² |
+| U-R6 | `verify-m2-skia.ps1` | **0** | 5 项全 PASS：Skia 后端渲染正常 |
+| U-R7 | `dotnet test` | **0** | `Failed: 0, Passed: 105, Skipped: 0, Total: 105` |
+
+### 按钮联动实测（UI Automation）
+
+| 步骤 | 自动演示 | 停止 | 判定 |
+|---|---|---|---|
+| 启动后初始 | Enabled=True | **Enabled=False** | PASS |
+| 点击「自动演示」 | **Enabled=False** | Enabled=True | PASS |
+| 点击「停止」 | Enabled=True | **Enabled=False** | PASS |
+
+三态闭环完整，确认互斥关系生效。
+
+### 布局实测（两种窗口宽度）
+
+| 窗口 | 顶栏表现 | 状态栏表现 |
+|---|---|---|
+| 1300×800 | 控件从左紧凑排列、间距均匀、无重叠、右侧留白 | 提示显示**完整文案** |
+| 780×560 | 控件全部完整可见、无重叠 | 提示自动降级为**紧凑文案** `W/A/D 控制 · 滚轮缩放 · 中键或空格平移 · Home 复位`，无半截词 |
+
+截图归档：`docs/m2-shots/ui-wide.png`、`ui-narrow.png`、`ui-before.png`、`ui-after.png`。
+
+### 未做的项（有意保留）
+
+- v2 第 11 章列出的「待核对项」（旋转步进 90°/45°、`cellSize` 反解、双击语义）属**设计确认**范畴，不是 UI 缺陷，未擅自改动。
+- 课题 8 的机器人管理 UI（DataGridView 状态列表、增删机器、产能显示）属 **M4** 范围，当前单机器人阶段不提前引入。
+
+---
+
+## 测试批次 #6 — M2：GDI+ 渲染替换为 SkiaSharp
+
+| 项目 | 内容 |
+|---|---|
+| 测试日期 | 2026-11-23 |
+| 测试目标 | 把 WinForms 绘制后端从 GDI+ 换成 SkiaSharp，保持全部公开契约与既有验收断言不变 |
+| 结论 | **全部通过。** 7 个运行脚本/基准全 PASS（退出码均为 0）；单元测试 105/105；绘制耗时 p95 6.35 ms |
+| 执行命令 | `verify-m0.ps1`、`verify-m0-interaction.ps1`、`verify-m0-zoom-limits.ps1`、`verify-m1.ps1`、`verify-m1-ui.ps1`、`verify-m2-skia.ps1`、`verify-m2-stress.ps1`、`bench-m2-draw.ps1`、`dotnet test` |
+
+### 回归结果（断言未做任何修改）
+
+| 编号 | 脚本 | 退出码 | 实际结果 |
+|---|---|---|---|
+| M2-R1 | `verify-m0.ps1` | **0** | 地图边框 X[316..1083] Y[112..880]；竖线 31 条、横线 31 条；pitch 25.53/25.57 px，**与 GDI+ 版完全一致** → 像素级对齐无偏差 |
+| M2-R2 | `verify-m0-interaction.ps1` | **0** | 6 项全 PASS：31/31；缩放 25.53→38.87 px；锚点漂移 **0 px**；平移实测 (-1.697,-0.99) m（期望 -1.696,-0.989）；坐标一致；最小化恢复漂移 0 |
+| M2-R3 | `verify-m0-zoom-limits.ps1` | **0** | 3 项全 PASS：上限 20、下限 0.1、序关系正确 |
+| M2-R4 | `verify-m1.ps1` | **0** | 7 项全 PASS：dY=-25 px、格 (15,15)→(14,15)、朝向 北→东→北。**该结果同时证明 `ControlStyles.Selectable` 补丁生效** |
+| M2-R5 | `verify-m1-ui.ps1` | **0** | 6 项全 PASS：加速度 2.0→6.0 m/s²、演示移动、停止后空闲、停止后渲染 36 px |
+| M2-R6 | `verify-m2-skia.ps1`（新增） | **0** | 5 项全 PASS：子窗口 11 个、非背景像素 19.31%、深色像素 15630、机身蓝 2522、朝向黄 435 |
+| M2-R7 | `dotnet test` | **0** | `Failed: 0, Passed: 105, Skipped: 0, Total: 105` |
+
+### 性能与稳定性（M2.5）
+
+| 编号 | 项目 | 实测 | 判据 | 结果 |
+|---|---|---|---|---|
+| P1 | 端到端单帧绘制（Skia） | min 2.683 / **p50 3.492** / p95 **6.347** / max 7.525 ms | p95 < 16 ms | **PASS** |
+| P2 | 端到端单帧绘制（GDI+ 对照） | min 2.342 / **p50 2.962** / p95 **5.186** / max 7.016 ms | p95 < 16 ms | PASS |
+| P3 | 稳定性压力（120 s，10578 次滚轮） | 进程存活、无崩溃 | 无崩溃 | **PASS** |
+| P4 | 内存收敛性 | 基线 24.78 MB → 稳态 32.77 MB（连续 47 s 不变）→ 末段 34.3 s 内增长 **0.34 MB** | 末段增长 < 1.0 MB | **PASS** |
+
+> P1 与 P2 的对照结论：Skia 端到端 p95 比 GDI+ 高约 **22%**（6.35 vs 5.19 ms），原因是 `SKControl` 内部走 `LockBits` + `DrawImage` 做一次位图复制。两者都远低于 33.33 ms 帧预算，当前场景不构成瓶颈。
+
+### 本轮修正的三处计划偏差
+
+| 编号 | 计划原文 | 实际 | 影响与处理 |
+|---|---|---|---|
+| E1 | 「`MainForm.cs` 第 49 行画布字段」 | 实际在**第 38 行** | 按实际行号定位，改 `private readonly GridCanvasControl` → `SkiaCanvasControl` |
+| E2 | 「`SKControl` 自带双缓冲即可」 | `SKControl` 构造函数只设 `DoubleBuffered` + `ResizeRedraw`，**不含 `ControlStyles.Selectable`** | **若不补，键盘焦点拿不到，M1 的 W/A/D 全部失效**。已在 `SkiaCanvasControl` 显式补 `SetStyle(ControlStyles.Selectable, true)` + `TabStop = true`，M2-R4 全 PASS 证明有效 |
+| E3 | 「`Invalidate()` → `InvalidateSurface()`」 | WinForms 版 `SKControl` **没有** `InvalidateSurface`（反射确认其公开方法为空集，`Invalidate*` 全部继承自 `Control`） | 统一使用继承的 `Invalidate()`，5 处调用全部改为 `Invalidate()` |
+
+### 实施中发现并处理的技术要点
+
+| 编号 | 问题 | 处理 |
+|---|---|---|
+| F1 | 包只提供 `net10.0-windows10.0.19041` 资产，不写平台版本会回退 net48 并触发 NU1701 | TFM 改为 `net10.0-windows10.0.19041.0`，`dotnet restore` 无 NU1701 |
+| F2 | v4 弃用 `SKPath.MoveTo/LineTo/Close`（CS0618） | 改用 `SKPathBuilder` + `Detach()`；箭头路径按朝向预建 4 个缓存在字段里，绘制时用 `Translate`+`Scale` 定位，避免每帧分配 |
+| F3 | `SKControl` 不会用 `BackColor` 填充画面 | 在 `OnPaintSurface` 里 `canvas.Clear(new SKColor(248,249,251))` 显式清屏 |
+| F4 | `SKPaint.MeasureText` 在 v4 已移除，`DrawText` 签名变更 | 改用 `SKFont` + `font.MeasureText(text, out SKRect)` + `canvas.DrawText(text,x,y,SKTextAlign.Left,font,paint)` |
+| F5 | `PrintWindow` 对 `SKControl` 抓不到内容 | M2 新增脚本统一用 `CopyFromScreen`；既有脚本经实测仍可用 |
+
+### 保留项说明
+
+`GridRenderer.cs`、`RobotRenderer.cs`、`GridCanvasControl.cs` **均未删除**，按计划保留到 M2 全量验收通过且用户确认后再清理。当前 `MainForm` 已切到 `SkiaCanvasControl`，GDI+ 三件套不再被引用，仅作迁移对照。
+
+---
+
 ## 测试批次 #5 — Pre-M2 Gate：脚本定位修复与 SkiaSharp 依赖验证
 
 | 项目 | 内容 |
@@ -110,9 +223,9 @@
 
 ### 遗留风险 / 待观察
 
-- **仿真与 UI 同线程**：仍由 WinForms `Timer` 直接调用 `engine.StepMany`。手册 3.4 节建议仿真独立线程；M1 单机器人可接受，M4 多机器人前必须拆分。
-- 滑杆范围是 UI 侧的显示约定（速度 0.2~5.0 m/s、加速度 0.2~10.0 m/s²），引擎不限制该范围，仅校验正数。手册未规定上限，属于工程取值。
-- 加速度默认值仍为待确认项（手册附录 A P0），当前 2.0 m/s² 是显式声明的可调参数初值。
+- **仿真与 UI 同线程**：仍由 WinForms `Timer` 直接调用 `engine.StepMany`。设计方案 3.4 节建议仿真独立线程；M1 单机器人可接受，M4 多机器人前必须拆分。
+- 滑杆范围是 UI 侧的显示约定（速度 0.2~5.0 m/s、加速度 0.2~10.0 m/s²），引擎不限制该范围，仅校验正数。设计方案未规定上限，属于工程取值。
+- 加速度默认值仍为待确认项（设计方案附录 A P0），当前 2.0 m/s² 是显式声明的可调参数初值。
 
 ---
 
@@ -175,9 +288,9 @@
 
 ### 遗留风险 / 待观察
 
-- **仿真与 UI 同线程**：当前用 WinForms `Timer` 直接调用 `engine.StepMany`。手册 3.4 节建议仿真独立线程 + 线程安全命令队列；M1 单机器人可接受，M4 多机器人前必须拆分。
+- **仿真与 UI 同线程**：当前用 WinForms `Timer` 直接调用 `engine.StepMany`。设计方案 3.4 节建议仿真独立线程 + 线程安全命令队列；M1 单机器人可接受，M4 多机器人前必须拆分。
 - **UI 未暴露可调参数**：引擎已支持 `ConfigureMotion`（命令级可调）与 `FollowRoute`（自动演示），但界面还没有滑杆和入口按钮。课题 2 的"速度/加速度可调"目前需改代码才能调，**验收时应向导师说明这一点**。
-- 加速度默认值仍为待确认项（手册附录 A P0）。当前 `MainForm.AccelerationMps2 = 2.0` 是显式声明的可调参数取值，未被包装成"权威默认值"。
+- 加速度默认值仍为待确认项（设计方案附录 A P0）。当前 `MainForm.AccelerationMps2 = 2.0` 是显式声明的可调参数取值，未被包装成"权威默认值"。
 
 ---
 

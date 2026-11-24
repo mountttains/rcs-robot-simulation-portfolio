@@ -1,14 +1,86 @@
 # 开发进度（DEVELOPMENT_PROGRESS）
 
-> 最后更新：2026-11-23
+> 最后更新：2026-11-24
 
 ## 当前里程碑
 
+**UI 完善（依 `RCS系统设计方案.md` 第 9 章「界面设计」）**
+
+状态：**已完成并通过验证。** 编译 0 警告 0 错误；单元测试 **105/105**；6 个运行脚本断言**一字未改**全部 PASS；按钮互斥联动经 UI Automation 三态实测通过。
+
+**M2 — 渲染后端替换为 SkiaSharp（对应课题 4）**
+
+状态：**已完成并通过全量验收。** 既有 5 个运行脚本断言一字未改全部 PASS；新增 Skia 自检 5/5、稳定性与内存 3/3；端到端单帧绘制 p95 **6.35 ms**（帧预算 33.33 ms）。
+
 **M1 — 单机器人运动与键控（对应课题 2、3）**
 
-状态：**已完整实现并通过验证。** 编译 0 警告 0 错误；单元测试 **105/105** 通过；程序启动后渲染机器人，W/↑ 前进、A/← 左转、D/→ 右转经真实按键消息验证通过；**速度/加速度滑杆、自动演示、停止按钮均经真实 UI 交互验证通过**。
+状态：**已完整实现并通过验证。** W/↑ 前进、A/← 左转、D/→ 右转经真实按键消息验证通过。
 
-M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补齐，`dotnet` 已在系统 PATH）。
+M0 状态：**全部验收项通过**。
+
+## UI 完善（本轮）
+
+按 v2 设计文档「观测事实」一节列出的缺陷逐项修复：
+
+| 编号 | 缺陷 | 修复 |
+|---|---|---|
+| U1 | 状态栏提示被字符级硬截断（`中键或空格+左键平`） | 提示段独占可压缩空间，数值段不参与压缩；按实测宽度在完整/紧凑两档文案间显式降级 |
+| U2 | 顶栏绝对坐标，窄窗口控件重叠、宽窗口大片空白 | 改 `TableLayoutPanel` 八列布局，加速度数值与按钮用 `FlowLayoutPanel` 串组 |
+| U3 | 「自动演示/停止」无状态联动，可重复叠加路线 | 新增 `UpdateRunStateControls`，按 `Robot.State == Moving` 驱动互斥切换 |
+| U4 | 标题停留在 M1 | 改为 `M2 渲染后端（SkiaSharp）` |
+| U5 | 数值标签宽度随位数变化致滑块抖动 | 两个数值标签设 `MinimumSize` |
+
+### 布局实测
+
+| 窗口 | 顶栏 | 状态栏 |
+|---|---|---|
+| 1300×800 | 左对齐紧凑、无重叠、右侧留白 | 完整文案 |
+| 780×560 | 全部完整可见、无重叠 | 自动降级为紧凑文案 |
+
+### 按钮联动实测
+
+初始 `演示可用/停止禁用` → 点演示 `禁用/可用` → 点停止 `可用/禁用`，三态闭环。
+
+### 本轮有意未做
+
+- v2 第 11 章「待核对项」（旋转步进、`cellSize` 反解、双击语义）属设计确认，非 UI 缺陷。
+- 课题 8 机器人管理 UI（状态列表、增删机器、产能）属 **M4** 范围，单机器人阶段不提前引入。
+
+## M2 已完成的功能
+
+### 依赖与目标框架
+
+| 项目 | 变更 |
+|---|---|
+| `RobotSim.WinForms.csproj` | TFM `net10.0-windows` → **`net10.0-windows10.0.19041.0`**；新增唯一显式包引用 `SkiaSharp.Views.WindowsForms 4.157.0` |
+
+TFM 必须写全平台版本：该包只提供 `net10.0-windows10.0.19041` 资产，不写会回退到 net48 并触发 NU1701。`SkiaSharp` 与 `SkiaSharp.NativeAssets.Win32` 走传递依赖，无需重复声明；原生库落在 `runtimes/win-{x64,x86,arm64}/native/libSkiaSharp.dll`。
+
+### RobotSim.WinForms（新增）
+
+| 文件 | 职责 |
+|---|---|
+| `Rendering/SkiaGridRenderer.cs` | Skia 网格渲染。常量、取整方式、三档配色与 GDI+ 版逐一对应；不用 `SetMatrix`，全走 `ViewTransform`，保证像素取整与 GDI+ 一致 |
+| `Rendering/SkiaRobotRenderer.cs` | Skia 机器人渲染。机身/朝向箭头/阻挡红圈/编号徽标；箭头路径按朝向预建缓存，绘制时 `Translate`+`Scale` 定位 |
+| `Controls/SkiaCanvasControl.cs` | 继承 `SKControl`，承载 Skia 绘制与全部输入逻辑。事件名、`Map`、`Zoom`、`UpdateRobotSnapshot`、`ResetView` 与 GDI+ 版完全一致 |
+
+### 关键实现约束（踩过的坑）
+
+- **必须自行补 `ControlStyles.Selectable`**。`SKControl` 构造函数只设 `DoubleBuffered` 与 `ResizeRedraw`，缺 `Selectable` 时 `Focus()` 静默失败，W/A/D 键盘控制会全部失效。`SkiaCanvasControl` 显式 `SetStyle(ControlStyles.Selectable, true)` 且 `TabStop = true`。
+- **必须自行清屏**。`SKControl` 不会用 `BackColor` 填充画面，需在 `OnPaintSurface` 里 `canvas.Clear(new SKColor(248,249,251))`，否则会看到上一帧残留。
+- **没有 `InvalidateSurface`**。该 API 属 MAUI/Tizen 等版本，WinForms 版 `SKControl` 的公开方法为空集，刷新统一用继承的 `Invalidate()`。
+- **v4 文本 API 已迁移到 `SKFont`**。`SKPaint.MeasureText` 不存在，`DrawText` 新签名要求显式传 `SKTextAlign` 与 `SKFont`。
+- **v4 弃用 `SKPath` 的可变方法**。`MoveTo/LineTo/Close` 产生 CS0618，需用 `SKPathBuilder` + `Detach()`。
+
+### 验证脚本
+
+- `tools/verify-m2-skia.ps1`（新增）：子窗口建立、画面非空白、网格/边框、机身蓝、朝向黄，5 项判据。**必须用 `CopyFromScreen`**，`PrintWindow` 对 `SKControl` 抓不到内容。
+- `tools/verify-m2-stress.ps1`（新增）：压力期间无崩溃、滚轮次数达标、内存末段收敛，3 项判据。
+- `tools/bench-m2-draw.ps1`（新增）：用 `RedrawWindow` + `RDW_UPDATENOW` 同步重绘，测端到端单帧绘制耗时。
+
+### 保留项
+
+`Rendering/GridRenderer.cs`、`Rendering/RobotRenderer.cs`、`Controls/GridCanvasControl.cs` **均未删除**，作为迁移对照保留，待确认后再清理。
 
 ## M1 已完成的功能
 
@@ -22,7 +94,7 @@ M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补
 | `Robots/RobotState.cs` | Idle / Moving / Blocked 三态（Waiting 属 M4 交通控制，未提前引入） |
 | `Robots/Robot.cs` | 位置、朝向、速度、路线队列；键控命令、运动推进、到达吸附、`ConfigureMotion` 在线调参 |
 | `Simulation/SimulationCommand.cs` | 命令与快照类型（`MoveForward` / `TurnLeft` / `TurnRight` / `FollowRoute` / `Stop` / `ConfigureMotion`） |
-| `Simulation/SimulationEngine.cs` | 命令队列 + 固定步长推进 + 快照读取，线程边界按手册 3.4 节 |
+| `Simulation/SimulationEngine.cs` | 命令队列 + 固定步长推进 + 快照读取，线程边界按设计方案 3.4 节 |
 | `Simulation/RobotDefaults.cs` | 默认速度 1.5 m/s、步长 0.05s；**加速度不设默认值，必须显式传入** |
 | `Simulation/DemoRoutes.cs` | 内置「接近 + 绕矩形环线」演示路线，保证任意起点都能生成可执行四邻接路线 |
 
@@ -41,7 +113,7 @@ M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补
 
 ### 关键设计选择
 
-- **加速度不虚构默认值**：手册附录 A 列为待确认项，因此 `RobotDefaults` 只提供 1.5 m/s 速度，加速度由 `MainForm.AccelerationMps2 = 2.0` 显式声明并标注为「可调参数的当前取值」。
+- **加速度不虚构默认值**：设计方案附录 A 列为待确认项，因此 `RobotDefaults` 只提供 1.5 m/s 速度，加速度由 `MainForm.AccelerationMps2 = 2.0` 显式声明并标注为「可调参数的当前取值」。
 - **命令先于运动**：`Step()` 先清空命令队列再推进运动，按下前进键的这一帧即开始加速。
 - **吸附到格中心**：到达时直接赋值目标中心而非累加位移，避免浮点误差逐格累积。
 - **转向只在空闲接受**：四方向网格对齐运动下，移动途中改朝向会使目标格脱离行进轴。
@@ -57,7 +129,7 @@ M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补
   - `RobotSim.Core`（`net10.0`，类库，不依赖 WinForms）。
   - `RobotSim.WinForms`（`net10.0-windows`，WinExe）。
   - `RobotSim.Core.Tests`（`net11.0`，xUnit，仅测试 Core）。
-- 设计手册归档为 `docs/RCS整体方案手册.md`。
+- 系统设计方案归档为 `docs/RCS系统设计方案.md`。
 - `README.md`、`docs/DEVELOPMENT_PROGRESS.md`、`docs/TEST_REPORT.md`、`.gitignore`。
 - `tools/verify-m0.ps1`：启动程序 + DPI 感知捕获 + 网格线数量与间距验证（退出码即结论）。
 - `tools/verify-m0-interaction.ps1`：向真实窗口发送滚轮/中键拖拽/点击/最小化消息，验证缩放、锚点不漂移、平移、命中、恢复无残影。
@@ -68,7 +140,7 @@ M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补
 
 | 文件 | 职责 |
 |---|---|
-| `Map/GridMap.cs` | 行列数、单格物理尺寸；网格↔世界坐标换算；越界不钳制（手册 4.1） |
+| `Map/GridMap.cs` | 行列数、单格物理尺寸；网格↔世界坐标换算；越界不钳制（设计方案 4.1） |
 | `Map/GridMapDefaults.cs` | 30 × 30、0.55 m 的集中常量 |
 | `Map/GridPosition.cs` | 不可变网格坐标值对象 |
 | `Map/WorldPosition.cs` | 不可变世界坐标值对象（米） |
@@ -136,16 +208,16 @@ M0 状态：**全部验收项通过**（含 VS 内构建——工作负载已补
 - `ApplicationHighDpiMode = SystemAware`：跨不同 DPI 显示器拖动窗口时可能缩放错位。
 - 极端缩小下只保留每 5 格参考线，视觉密度需人工确认。
 - 自动化交互验证依赖窗口前台与状态栏文案格式；文案改动会使脚本报 FAIL。
-- **UI 定时器驱动仿真**：当前用 WinForms `Timer`（33ms）直接调用 `engine.StepMany`，仿真与 UI 在同一线程。手册 3.4 节建议仿真跑独立线程，M1 单机器人尚可接受，M4 多机器人前必须拆分，否则调度计算会阻塞 UI。
+- **UI 定时器驱动仿真**：当前用 WinForms `Timer`（33ms）直接调用 `engine.StepMany`，仿真与 UI 在同一线程。设计方案 3.4 节建议仿真跑独立线程，M1 单机器人尚可接受，M4 多机器人前必须拆分，否则调度计算会阻塞 UI。
 - `ConfigureMotion` 会重建 `Robot` 实例，路线队列在重配置时会被丢弃（仅保留当前一腿）。UI 尚未暴露该命令，暂无实际影响。
 
 ## 下一阶段工作
 
 1. 打 M1 标签。
-2. 进入 **M2：SkiaSharp 替换 GDI+（课题 4）**，按手册要求保持显示行为一致后逐项对照 M0/M1 验收用例。
+2. 进入 **M2：SkiaSharp 替换 GDI+（课题 4）**，按设计方案要求保持显示行为一致后逐项对照 M0/M1 验收用例。
 
 ## M2 前置条件
 
 - M1 验收通过——**已满足**（105 项单测 + 13 项运行验证）。
-- 决定 SkiaSharp 版本并确认与 `net10.0-windows` 兼容（手册 P0 待确认项）。
-- 定义 `IMapRenderer` 抽象（手册 3.5 节渲染替换策略），确保视口变换不进渲染器。
+- 决定 SkiaSharp 版本并确认与 `net10.0-windows` 兼容（设计方案 P0 待确认项）。
+- 定义 `IMapRenderer` 抽象（设计方案 3.5 节渲染替换策略），确保视口变换不进渲染器。
