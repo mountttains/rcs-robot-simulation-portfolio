@@ -145,9 +145,6 @@ public sealed class MainForm : Form
     /// <summary>用户最近一次点击的目的地。规划失败时仍保留，用于在图上标出「点了哪里」。</summary>
     private GridPosition? _pendingGoalCell;
 
-    /// <summary>已记录的最近一次规划失败原因，避免每帧重复写事件流。</summary>
-    private PathFailureReason _reportedFailure = PathFailureReason.None;
-
     /// <summary>验收演示当前处于第几步；0 表示未在演示。</summary>
     private int _showcaseStage;
 
@@ -647,7 +644,6 @@ public sealed class MainForm : Form
     private void RequestDestination(GridPosition cell, string sourceLabel)
     {
         _pendingGoalCell = cell;
-        _reportedFailure = PathFailureReason.None;
 
         _fleet.SetGoal("R01", cell);
         _eventLog.Append("任务", $"{sourceLabel} {cell}，开始规划");
@@ -1062,7 +1058,6 @@ public sealed class MainForm : Form
             return;
         }
 
-        _reportedFailure = PathFailureReason.None;
         _canvas.UpdatePathOverlay(robot.RemainingPath, goal);
     }
 
