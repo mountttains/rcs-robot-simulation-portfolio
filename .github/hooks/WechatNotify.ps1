@@ -1,11 +1,11 @@
-﻿# Stop hook：agent 轮次结束时推送企业微信通知。
+# Stop hook：agent 轮次结束时推送企业微信通知。
 # 由 .github/hooks/WechatNotify.json 调用，输入从 stdin 读，stdout 必须保持为空。
 
 $ErrorActionPreference = 'Stop'
 
 # 脚本版本（语义化）。扩展拿它和内置模板比对，判断工作区副本是否为旧版。
 # 改动本脚本的行为后请同步递增此版本号，否则升级提醒会错判。
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '3.1.0'
 
 $StateFile = Join-Path $env:TEMP 'libiao-copilot-wechatnotify.state'
 $LogFile = Join-Path $env:TEMP 'libiao-copilot-wechatnotify.log'
@@ -62,6 +62,15 @@ $Webhook = ''
 $MinDurationSeconds = 600
 $SessionSummaryChars = 60
 
+# 正文低于这个字节数就不推送。实测正常结束的轮次正文最少约 1100 字节；
+# 一两百字节的多是「收到」「我先看看」这类过渡语，发出去群里只看到一行元信息。
+$MinContentBytes = 400
+
+# 企微 markdown_v2 的 content 上限是 4096 字节（不是字符）。
+# 留出余量给分页标记、元信息行与 JSON 组装，避免单条刚好压线被服务端截断。
+# 为什么不用 text：text 上限只有 2048 字节，实测历史轮次有 20% 超限被静默截断。
+$MaxMessageBytes = 3800
+
 $configFile = Join-Path $PSScriptRoot 'WechatNotify.local.psd1'
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
 	try {
@@ -70,6 +79,7 @@ if (Test-Path -LiteralPath $configFile -PathType Leaf) {
 		if ($localConfig.ContainsKey('Webhook')) { $Webhook = [string] $localConfig.Webhook }
 		if ($localConfig.ContainsKey('MinDurationSeconds')) { $MinDurationSeconds = [int] $localConfig.MinDurationSeconds }
 		if ($localConfig.ContainsKey('SessionSummaryChars')) { $SessionSummaryChars = [int] $localConfig.SessionSummaryChars }
+		if ($localConfig.ContainsKey('MaxMessageBytes')) { $MaxMessageBytes = [int] $localConfig.MaxMessageBytes }
 	} catch {
 		Write-WechatNotifyLog ('读取本地配置失败，已回退默认值：{0}' -f $_.Exception.Message)
 	}
@@ -108,74 +118,106 @@ function Get-ModelName($SelectedModel) {
 	return ''
 }
 
-# ---- 本轮摘要解析 ----
-# 约定：回复末尾带一段固定结构的摘要，hook 优先用它组装推送内容；
-# 缺失时回退到截断正文，保证任何情况下都有内容可发。
-# 为什么用文本约定而不是让 hook 自己猜语义：hook 无法可靠判断哪句是"问题"、
-# 哪句是"知识点"，让模型按固定小标题输出是唯一稳定且零额外调用的做法。
-$SummaryMaxChars = 900
-
-# 已知小标题及其归一到哪个字段。长词必须排在短词前面，
-# 否则「解决结果」会被「结果」抢先切走前半段。
-$KnownHeadings = [ordered]@{
-	'解决结果' = 'result'
-	'解决方案' = 'solution'
-	'知识点'   = 'knowledge'
-	'问题'     = 'problem'
-	'结果'     = 'result'
-	'方案'     = 'solution'
+function Get-ByteCount([string] $Text) {
+	if ([string]::IsNullOrEmpty($Text)) { return 0 }
+	return [System.Text.Encoding]::UTF8.GetByteCount($Text)
 }
 
-function Get-SectionMap([string] $Text) {
-	# 一次扫描找出全文所有已知小标题的位置，再按位置切片。
-	# 这样 markdown（### 问题）与纯文本（问题：）走同一条路径，
-	# 不会出现「换个格式就采不到」的脆弱匹配。
-	if ([string]::IsNullOrWhiteSpace($Text)) { return @{} }
+function Split-MarkdownByBytes([string] $Text, [int] $MaxBytes) {
+	# 把长回复切成若干条 markdown 消息，尽力保持结构不被撕坏。
+	#
+	# 为什么不再「压缩重排」：重排必然丢信息（原实现把换行压成空格、每段砍到几百字），
+	# 读者拿到的是一份二手摘要，反而比原回复难读。原文本身就是最好的摘要。
+	#
+	# 切分优先级（从好到差）：
+	#   1. 空行（段落边界）—— 用户几乎察觉不到这里断开了
+	#   2. 行边界（列表项、标题行）—— 仍然可读，只是少一个空行
+	#   3. 硬切（极少见，只在单行或单个代码块本身超限时）
+	# 代码块（``` 围栏）内部尽量不作切点：在代码块中间断开会让前后两条都渲染错乱。
+	# 但代码块本身超过上限时仍必须切，否则整条会被服务端截断——那不叫保留结构，叫丢内容。
+	# 处理方式是为断开处补上闭合围栏、在下一段重新开局，读起来是两个完整代码块。
+	if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+	# 单段时也必须返回数组。PowerShell 会把单元素数组展平成元素本身，
+	# 于是 `$chunks[0]` 变成取字符串的第一个字符——表现就是整条消息只推出一个字。
+	if ((Get-ByteCount $Text) -le $MaxBytes) { return , @($Text) }
 
-	$names = ($KnownHeadings.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
-	# inline 组承接「问题：连接失败」这种标题与内容同行的写法；空标题时该组为空串。
-	$pattern = '(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?<name>' + $names + ')[ \t]*[:：]?[ \t]*(?<inline>[^\r\n]*)\r?$'
+	$lines = $Text -split "`n"
+	$chunks = [System.Collections.Generic.List[string]]::new()
+	$current = [System.Collections.Generic.List[string]]::new()
+	# 注意：$currentBytes 必须在循环体里就地维护，不能交给 $flush 去改。
+	# PowerShell 的 scriptblock 在自己的作用域里赋值，改了也不会回写父作用域，
+	# 于是每切一次 $currentBytes 都归零失败、下一行立刻又触发切分，最终把整段切成碎片。
+	$currentBytes = 0
+	$inFence = $false
+	$fenceMarker = '```'
 
-	$matches = [regex]::Matches($Text, $pattern)
-	$sections = @{}
-	$headings = [ordered]@{}
-	for ($i = 0; $i -lt $matches.Count; $i++) {
-		$match = $matches[$i]
-		$field = $KnownHeadings[$match.Groups['name'].Value]
-		# 同一字段出现多次时保留第一次，避免正文里的重复词覆盖真正的小节。
-		if ($headings.Contains($field)) { continue }
-
-		$inline = $match.Groups['inline'].Value.Trim()
-		$stopAt = if ($i + 1 -lt $matches.Count) { $matches[$i + 1].Index } else { $Text.Length }
-		$bodyStart = $match.Index + $match.Length
-		$body = if ($bodyStart -lt $stopAt) { $Text.Substring($bodyStart, $stopAt - $bodyStart) } else { '' }
-
-		$sections[$field] = if ($inline) { $inline } else { $body.Trim() }
-		$headings[$field] = $true
+	# 在当前位置切一刀。若正处于代码块内，先补闭合围栏，并在下一段开头重开。
+	# 返回本次切分后应该重置到的字节计数（代码块重开时不是 0）。
+	$flush = {
+		if ($current.Count -eq 0) { return -1 }
+		if ($inFence) {
+			$current.Add($fenceMarker)
+			$chunks.Add(($current -join "`n").Trim())
+			$current.Clear()
+			$current.Add($fenceMarker)
+			return ((Get-ByteCount $fenceMarker) + 1)
+		}
+		$chunks.Add(($current -join "`n").Trim())
+		$current.Clear()
+		return 0
 	}
-	return $sections
-}
 
-function Get-TurnSummaryParts([string] $AssistantContent) {
-	$result = [ordered]@{ problem = ''; result = ''; solution = ''; knowledge = '' }
-	if ([string]::IsNullOrWhiteSpace($AssistantContent)) { return $result }
+	foreach ($line in $lines) {
+		$lineBytes = (Get-ByteCount $line) + 1
+		$isFenceLine = $line -match '^\s*(```|~~~)'
 
-	$sections = Get-SectionMap $AssistantContent
-	foreach ($field in @('problem', 'result', 'solution', 'knowledge')) {
-		if ($sections.ContainsKey($field)) { $result[$field] = $sections[$field] }
+		# 单行自己就超限：只能硬切。这是唯一会切断一行的情形。
+		if ((-not $inFence) -and $lineBytes -gt $MaxBytes) {
+			$resetTo = & $flush
+			if ($resetTo -ge 0) { $currentBytes = $resetTo }
+			$builder = [System.Text.StringBuilder]::new()
+			$used = 0
+			foreach ($ch in $line.ToCharArray()) {
+				$chBytes = if ([int] $ch -lt 128) { 1 } else { [System.Text.Encoding]::UTF8.GetByteCount([string] $ch) }
+				if ($used + $chBytes -gt $MaxBytes) {
+					$chunks.Add($builder.ToString())
+					[void] $builder.Clear()
+					$used = 0
+				}
+				[void] $builder.Append($ch)
+				$used += $chBytes
+			}
+			if ($builder.Length -gt 0) {
+				$current.Add($builder.ToString())
+				$currentBytes = $used + 1
+			}
+			continue
+		}
+
+		$wouldOverflow = ($currentBytes + $lineBytes) -gt $MaxBytes
+		if ($wouldOverflow -and $current.Count -gt 0) {
+			$resetTo = & $flush
+			if ($resetTo -ge 0) { $currentBytes = $resetTo }
+		}
+
+		$current.Add($line)
+		$currentBytes += $lineBytes
+		if ($isFenceLine) {
+			$inFence = -not $inFence
+			if ($inFence) { $fenceMarker = $line.Trim() }
+		}
 	}
-	return $result
-}
 
-function Compress-Text([string] $Text, [int] $MaxChars) {
-	# 企微文本消息对换行与空白敏感，先压成单行再截断，避免消息里出现大段空行。
-	if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
-	$flat = ($Text -replace '\r?\n+', ' ') -replace '[ \t]{2,}', ' '
-	$flat = $flat.Trim()
-	# 去掉列表符号与标题残余标记，让一行读起来像人话
-	$flat = $flat -replace '(^|\s)[-*•]\s+', '$1'
-	if ($flat.Length -gt $MaxChars) { return $flat.Substring(0, $MaxChars) + '…' }
-	return $flat
+	if ($current.Count -gt 0) { $chunks.Add(($current -join "`n").Trim()) }
+
+	# 清理空块（切点恰好落在空行上会产生空字符串）
+	$result = [System.Collections.Generic.List[string]]::new()
+	foreach ($chunk in $chunks) {
+		if (-not [string]::IsNullOrWhiteSpace($chunk)) { $result.Add($chunk) }
+	}
+	# 同上：只有一段时 `return $result.ToArray()` 会被展平为字符串，
+	# 调用方拿到的就不是数组而是单个字符串，索引后只剩一个字符。
+	return , $result.ToArray()
 }
 
 function Get-LastCredits($Session) {
@@ -277,6 +319,9 @@ try {
 	$lastUserContent = $null
 	$lastUserTimestamp = $null
 	$lastAssistantContent = $null
+	# 最后一条非空回复是否还带着待执行的工具调用。中途停下时 transcript 里就是这种形态，
+	# 此时 content 只是「我先看看…」这类过渡语，推出去等于发了一句废话。
+	$lastAssistantHasPendingTools = $false
 	foreach ($line in [System.IO.File]::ReadLines($transcriptPath)) {
 		if ($line -notmatch '"type"\s*:\s*"(user|assistant)\.message"') { continue }
 		try { $entry = $line | ConvertFrom-Json } catch { continue }
@@ -286,9 +331,14 @@ try {
 			$lastUserContent = $content
 			$lastUserTimestamp = ([datetimeoffset] $entry.timestamp).ToString('o')
 			$lastAssistantContent = $null
+			$lastAssistantHasPendingTools = $false
 		} elseif ($entry.type -eq 'assistant.message') {
 			$content = [string] $entry.data.content
-			if (-not [string]::IsNullOrWhiteSpace($content)) { $lastAssistantContent = $content }
+			if (-not [string]::IsNullOrWhiteSpace($content)) {
+				$lastAssistantContent = $content
+				$toolRequests = $entry.data.toolRequests
+				$lastAssistantHasPendingTools = ($null -ne $toolRequests) -and (@($toolRequests).Count -gt 0)
+			}
 		}
 	}
 
@@ -304,6 +354,13 @@ try {
 	$durationSeconds = [int] ($endTime - $startTime).TotalSeconds
 
 	if ($durationSeconds -lt $MinDurationSeconds) { exit 0 }
+
+	# 本轮还没结束：模型写完这句过渡语后还要继续调工具，最终答复尚未产生。
+	# 必须在这里退出且不能写去重状态——否则真正结束时那次 Stop 会被当成重复而跳过。
+	if ($lastAssistantHasPendingTools) {
+		Write-WechatNotifyLog '本轮还有待执行工具调用，最终答复未产生，跳过本次推送'
+		exit 0
+	}
 
 	# 同一个 session 的同一轮只通知一次（autopilot 会连续触发多次 Stop）
 	$stateKey = '{0}|{1}' -f $evt.session_id, $lastUserTimestamp
@@ -322,19 +379,21 @@ try {
 		if ($root) { $workspaceName = Split-Path $root -Leaf }
 	} catch { }
 
-	$summary = ''
-	if (-not [string]::IsNullOrWhiteSpace($firstUserContent)) {
-		$summary = ($firstUserContent -replace '\s+', ' ').Trim()
-		if ($summary.Length -gt $SessionSummaryChars) {
-			$summary = $summary.Substring(0, $SessionSummaryChars) + '…'
-		}
-	}
-
 	$sessionInfo = Get-SessionInfo $transcriptPath ([string] $evt.session_id)
+
+	# 会话标题：给复盘提供「这一整轮在哪个话题下」的上下文。
+	# 只保留很短的截断，因为它只是元信息的一个字段，不该抢占正文的注意力。
+	$sessionTitle = ''
 	if (-not [string]::IsNullOrWhiteSpace($sessionInfo.title)) {
-		$summary = ($sessionInfo.title -replace '\s+', ' ').Trim()
+		$sessionTitle = ($sessionInfo.title -replace '\s+', ' ').Trim()
 	}
-	$modelName = '未知'
+	if (-not $sessionTitle -and -not [string]::IsNullOrWhiteSpace($firstUserContent)) {
+		$sessionTitle = ($firstUserContent -replace '\s+', ' ').Trim()
+	}
+	if ($sessionTitle.Length -gt $SessionSummaryChars) {
+		$sessionTitle = $sessionTitle.Substring(0, $SessionSummaryChars) + '…'
+	}
+	$modelName = ''
 	if (-not [string]::IsNullOrWhiteSpace($sessionInfo.selectedModel)) {
 		$modelName = $sessionInfo.selectedModel -replace '\s+', ' '
 	}
@@ -344,67 +403,73 @@ try {
 		$credits = [math]::Truncate([double] $sessionInfo.credits).ToString('0', [System.Globalization.CultureInfo]::InvariantCulture)
 	}
 
-	# 本轮内容：优先用回复末尾的结构化摘要，缺失时回退到正文截断。
-	$turnProblem = ($lastUserContent -replace '\s+', ' ').Trim()
-	$turnSummaryParts = Get-TurnSummaryParts $lastAssistantContent
-	$hasStructured = -not (
-		[string]::IsNullOrWhiteSpace($turnSummaryParts.problem) -and
-		[string]::IsNullOrWhiteSpace($turnSummaryParts.result) -and
-		[string]::IsNullOrWhiteSpace($turnSummaryParts.solution) -and
-		[string]::IsNullOrWhiteSpace($turnSummaryParts.knowledge))
+	# 直推原文：不做摘要抽取、不重排、不压缩。
+	# 为什么要改：此前按「问题/结果/方案/知识点」四段抽取再重排，每一步都在丢信息
+	# （段落被压成单行、每段砍到几百字、正文里的分点被抹平），读者拿到的是二手摘要。
+	# 原文本身就是最好的摘要，且模型写回复时已经组织过逻辑，再多一层加工只会变差。
+	$bodyText = [string] $lastAssistantContent
+	if ([string]::IsNullOrWhiteSpace($bodyText)) { exit 0 }
 
-	if (-not [string]::IsNullOrWhiteSpace($turnSummaryParts.problem)) {
-		$turnProblem = Compress-Text $turnSummaryParts.problem 300
-	} elseif ($turnProblem.Length -gt 300) {
-		$turnProblem = $turnProblem.Substring(0, 300) + '…'
+	# 只做两件无损处理：
+	#   1. 统一换行符，避免 CRLF 在企微里显示成多余空行
+	#   2. 去掉本地绝对路径前缀，避免把开发机的目录结构发到群里
+	$bodyText = $bodyText -replace "`r`n", "`n"
+	$bodyText = $bodyText -replace '(?i)[a-z]:\\[^\s`"''）)]*[\\/]', ''
+	$bodyText = $bodyText.Trim()
+	if ([string]::IsNullOrWhiteSpace($bodyText)) { exit 0 }
+
+	# 内容过短就不发：实测正常结束的轮次正文最少也有 1000 字节，
+	# 低于这个量级的多半是「收到」「马上」这类过渡语，
+	# 推出去群里只能看到一行元信息，比不发更打扰人。
+	if ((Get-ByteCount $bodyText) -lt $MinContentBytes) {
+		Write-WechatNotifyLog ('正文仅 {0} 字节，低于门槛 {1}，跳过推送' -f (Get-ByteCount $bodyText), $MinContentBytes)
+		exit 0
 	}
 
-	$lines = @(
-		'⏱️ 本轮对话已结束'
-		''
-		'【问题】'
-		$(if ($turnProblem) { $turnProblem } else { '（未记录）' })
-	)
+	# 元信息只留一行，放在最前面：读者需要先知道「这是什么、什么时候、花了多久」。
+	# 不再附带工具调用数、改动文件清单——正文里本来就有，重复反而干扰阅读。
+	$metaParts = @($workspaceName, $endTime.ToLocalTime().ToString('MM-dd HH:mm'), ('耗时 {0}' -f (Format-Duration $durationSeconds)))
+	if ($credits) { $metaParts += ('Credits {0}' -f $credits) }
+	if ($modelName) { $metaParts += $modelName }
+	$metaLine = '> {0}' -f ($metaParts -join '｜')
+	if ($sessionTitle) { $metaLine += ('｜会话：{0}' -f $sessionTitle) }
 
-	if ($hasStructured) {
-		$lines += ''
-		$lines += '【解决结果】'
-		$lines += $(if ($turnSummaryParts.result) { Compress-Text $turnSummaryParts.result 400 } else { '（未记录）' })
-		$lines += ''
-		$lines += '【解决方案】'
-		$lines += $(if ($turnSummaryParts.solution) { Compress-Text $turnSummaryParts.solution 500 } else { '（未记录）' })
-		$lines += ''
-		$lines += '【知识点】'
-		$lines += $(if ($turnSummaryParts.knowledge) { Compress-Text $turnSummaryParts.knowledge 400 } else { '（未记录）' })
-	} elseif (-not [string]::IsNullOrWhiteSpace($lastAssistantContent)) {
-		# 没按约定写摘要时，至少把回复开头发出去，避免消息只剩元信息。
-		$lines += ''
-		$lines += '【回复摘要】'
-		$lines += (Compress-Text $lastAssistantContent $SummaryMaxChars)
+	# 先把原文切条，第一段前插元信息。
+	# 为什么不截断：截断丢的是结论本身，比多发一两条消息代价大得多。
+	# 预算要扣掉两条固定开销，否则第一段加上脑袋就压线超限：
+	#   元信息行 + 空行，以及（多段时）分页标记行 + 空行
+	$overhead = (Get-ByteCount $metaLine) + 2
+	$chunkBudget = $MaxMessageBytes - $overhead
+	# 分页标记按分 99 段估算（实际远小于此），它的开销一次性扣掉更省事
+	$chunkBudget -= 40
+	if ($chunkBudget -lt 500) { $chunkBudget = 500 }
+
+	$chunks = Split-MarkdownByBytes $bodyText $chunkBudget
+	if ($chunks.Count -eq 0) { exit 0 }
+
+	$messages = [System.Collections.Generic.List[string]]::new()
+	for ($i = 0; $i -lt $chunks.Count; $i++) {
+		$chunk = $chunks[$i]
+		if ($chunks.Count -gt 1) {
+			# 多段时标上序号，否则群里看不出还有后续，也看不出是否漏收
+			$chunk = ('**〔{0}/{1}〕**' -f ($i + 1), $chunks.Count) + "`n`n" + $chunk
+		}
+		if ($i -eq 0) { $chunk = $metaLine + "`n`n" + $chunk }
+		$messages.Add($chunk)
 	}
 
-	$lines += ''
-	$lines += '———'
-	$lines += ('项目：{0}｜耗时：{1}' -f $workspaceName, (Format-Duration $durationSeconds))
-	if (-not [string]::IsNullOrWhiteSpace($sessionInfo.title)) {
-		$lines += ('会话：{0}' -f $summary)
-	}
-	$lines += ('模型：{0}' -f $modelName)
-	if ($credits) {
-		$lines += ('Credits：{0}' -f $credits)
-	}
-	$lines += ('时间：{0}' -f $endTime.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))
-	$content = $lines -join "`n"
-
-	$body = @{ msgtype = 'text'; text = @{ content = $content } } | ConvertTo-Json -Depth 5 -Compress
-	$bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-
-	$response = Invoke-RestMethod -Uri $Webhook -Method Post -ContentType 'application/json; charset=utf-8' `
-		-Body $bytes -TimeoutSec 10 -ErrorAction Stop
-	if ($response.errcode -eq 0) {
-		Write-WechatNotifyLog ('已发送：会话={0} 耗时={1}秒' -f $evt.session_id, $durationSeconds)
-	} else {
-		Write-WechatNotifyLog ('企业微信返回 errcode={0} errmsg={1}' -f $response.errcode, $response.errmsg)
+	foreach ($content in $messages) {
+		$body = @{ msgtype = 'markdown_v2'; markdown_v2 = @{ content = $content } } | ConvertTo-Json -Depth 5 -Compress
+		$bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+		$response = Invoke-RestMethod -Uri $Webhook -Method Post -ContentType 'application/json; charset=utf-8' `
+			-Body $bytes -TimeoutSec 10 -ErrorAction Stop
+		if ($response.errcode -eq 0) {
+			Write-WechatNotifyLog ('已发送：会话={0} 耗时={1}秒 段={2}/{3} 字节={4}' -f `
+				$evt.session_id, $durationSeconds, ($messages.IndexOf($content) + 1), $messages.Count, (Get-ByteCount $content))
+		} else {
+			Write-WechatNotifyLog ('企业微信返回 errcode={0} errmsg={1}' -f $response.errcode, $response.errmsg)
+			break
+		}
 	}
 } catch {
 	# hook 报错会污染 stdout 甚至阻塞 agent，一律静默
