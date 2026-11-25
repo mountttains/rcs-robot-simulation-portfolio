@@ -36,6 +36,10 @@ public class NavNative {
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
+    public const uint WM_RBUTTONUP = 0x0205;
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_KEYUP = 0x0101;
 
     /// <summary>把客户区坐标打包成 lParam。</summary>
     public static IntPtr MakeLParam(int x, int y) {
@@ -160,6 +164,26 @@ function ClickCanvas([int]$cx, [int]$cy) {
     Start-Sleep -Milliseconds 300
 }
 
+# 右键取消：与左键点击走同一条生产消息路径（OnMouseDown → CancelRequested）。
+function RightClickCanvas([int]$cx, [int]$cy) {
+    $lp = [NavNative]::MakeLParam($cx, $cy)
+    [void][NavNative]::PostMessage($canvasHandle, [NavNative]::WM_MOUSEMOVE, [IntPtr]::Zero, $lp)
+    Start-Sleep -Milliseconds 120
+    [void][NavNative]::PostMessage($canvasHandle, [NavNative]::WM_RBUTTONDOWN, [IntPtr]2, $lp)
+    Start-Sleep -Milliseconds 120
+    [void][NavNative]::PostMessage($canvasHandle, [NavNative]::WM_RBUTTONUP, [IntPtr]::Zero, $lp)
+    Start-Sleep -Milliseconds 400
+}
+
+# 向画布投递按键。Esc 在 WinForms 里默认被 ProcessDialogKey 拦走，
+# 产品侧已把 Escape 声明为输入键（IsInputKey），这里投递的是同一套消息。
+function PressKey([int]$virtualKey) {
+    [void][NavNative]::PostMessage($canvasHandle, [NavNative]::WM_KEYDOWN, [IntPtr]$virtualKey, [IntPtr]0)
+    Start-Sleep -Milliseconds 120
+    [void][NavNative]::PostMessage($canvasHandle, [NavNative]::WM_KEYUP, [IntPtr]$virtualKey, [IntPtr]0)
+    Start-Sleep -Milliseconds 400
+}
+
 # 先探明地图在画布中的实际范围：扫一条水平线和一条垂直线，
 # 找出状态栏能给出有效网格坐标的像素区间。地图用 FitToView 自适应，
 # 缩放与留边由视口决定，脚本自己按画布尺寸推算必然与产品实现分叉。
@@ -257,6 +281,55 @@ $shot1.Bitmap.Save((Join-Path $OutDir 'nav_planned.png'), [System.Drawing.Imagin
 $shot2.Bitmap.Save((Join-Path $OutDir 'nav_arrived.png'), [System.Drawing.Imaging.ImageFormat]::Png)
 
 $bmp0.Dispose(); $bmp1.Dispose(); $bmp2.Dispose()
+
+# ---------- 取消目的地：右键清标记 ----------
+# 这条用例针对「误触设了目的地」：设完立刻右键，路径高亮与目的地标记都必须消失。
+# 用像素判据而不是读事件流：事件流是自绘控件，文本不在 UIA 树里。
+#
+# 目标点要和上一段区分开：机器人此刻正停在刚才那个目的地上，
+# 再点同一格会规划出「单格路径」，路径像素太少，判据就变成在测阈值而不是测行为。
+$cancelX = [int]($canvasW * 0.25)
+$cancelY = [int]($canvasH * 0.75)
+ClickCanvas $cancelX $cancelY
+Start-Sleep -Milliseconds 900
+$pathBeforeCancel = CountColor (Capture).Bitmap 24 160 88 18
+Write-Host "[cancel] pathPixels after click=$pathBeforeCancel"
+
+RightClickCanvas $cancelX $cancelY
+Start-Sleep -Milliseconds 300
+
+$shotCancel = Capture
+$pathAfterCancel = CountColor $shotCancel.Bitmap 24 160 88 18
+$statusAfterCancel = GetStatusText $h
+Write-Host "[cancel] pathPixels after right-click=$pathAfterCancel status: $statusAfterCancel"
+
+$results['右键取消前确有路径高亮'] = ($pathBeforeCancel -gt 30)
+$results['右键取消后路径高亮清空'] = ($pathAfterCancel -lt 30)
+
+# 取消同时要停运动：不清命令队列里的路线，机器人会继续跑到已取消的目的地。
+$stateAfterCancel = GetRobotState $statusAfterCancel
+$results['右键取消后机器人不再移动'] = ($stateAfterCancel -ne '移动中')
+$shotCancel.Bitmap.Dispose()
+
+# ---------- 取消目的地：Esc 也能取消 ----------
+# 再换一个落点，理由同上：不能复用刚被取消过的那一格。
+$escX = [int]($canvasW * 0.75)
+$escY = [int]($canvasH * 0.75)
+ClickCanvas $escX $escY
+Start-Sleep -Milliseconds 900
+$pathBeforeEsc = CountColor (Capture).Bitmap 24 160 88 18
+
+PressKey 0x1B   # VK_ESCAPE
+Start-Sleep -Milliseconds 300
+
+$shotEsc = Capture
+$pathAfterEsc = CountColor $shotEsc.Bitmap 24 160 88 18
+$statusAfterEsc = GetStatusText $h
+Write-Host "[cancel esc] pathPixels before=$pathBeforeEsc after=$pathAfterEsc status: $statusAfterEsc"
+
+$results['Esc取消后路径高亮清空'] = ($pathAfterEsc -lt 30)
+$results['Esc取消后机器人不再移动'] = ((GetRobotState $statusAfterEsc) -ne '移动中')
+$shotEsc.Bitmap.Dispose()
 
 # ---------- 点击障碍格被拒绝 ----------
 # 墙在第 15 行（缺口在第 9 列）。

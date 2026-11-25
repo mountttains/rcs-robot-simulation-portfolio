@@ -114,6 +114,16 @@ public sealed class MainForm : Form
     /// <summary>已经接管过的那份规划结果，用于判断「是否产生了新的一次规划」。</summary>
     private PathResult? _adoptedPath;
 
+    /// <summary>
+    /// 丢弃下一次出现的新规划结果，不把它画到图上。
+    /// </summary>
+    /// <remarks>
+    /// 用户取消时，<see cref="SimulationCommand.NavigateTo"/> 可能已经在命令队列里排着，
+    /// 引擎会把它的规划结果写进 LastPath。若不管，取消后下一帧会浮出一条通往
+    /// 「已取消目的地」的绿线，看上去像取消没生效。
+    /// </remarks>
+    private bool _suppressPendingPlan;
+
     /// <summary>已记录的最近一次规划失败原因，避免每帧重复写事件流。</summary>
     private PathFailureReason _reportedFailure = PathFailureReason.None;
 
@@ -479,9 +489,10 @@ public sealed class MainForm : Form
     }
 
     private const string HintText =
-        "左键点击设目的地 · W/↑ 前进 · A/← 左转 · D/→ 右转 · 滚轮缩放 · 中键或空格+左键平移 · 双击或 Home 复位";
+        "左键点击设目的地 · 右键或 Esc 取消 · W/↑ 前进 · A/← 左转 · D/→ 右转 · 滚轮缩放 · 中键或空格+左键平移 · 双击或 Home 复位";
 
-    private const string HintTextCompact = "点击设目的地 · W/A/D 控制 · 滚轮缩放 · 中键平移 · Home 复位";
+    private const string HintTextCompact =
+        "左键设目的地 · 右键取消 · W/A/D 控制 · 滚轮缩放 · 中键平移 · Home 复位";
 
     private void UpdateHintText()
     {
@@ -525,6 +536,7 @@ public sealed class MainForm : Form
         _simulationTimer.Interval = RenderIntervalMs;
 
         _canvas.CellClicked += (_, e) => HandleCellClicked(e);
+        _canvas.CancelRequested += (_, _) => CancelDestination();
 
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
@@ -553,8 +565,8 @@ public sealed class MainForm : Form
         {
             // 点障碍格时同时清掉旧路径：否则画面上留着一条通往别处的绿线，
             // 用户会以为「这次点击也规划成功了」。
-            _activePath = null;
-            _pendingGoalCell = null;
+            ClearGoalOverlay();
+            UpdateRunStateControls(_isRunning);
             _eventLog.Append("警示", $"目的地 {cell} 是障碍格，已拒绝");
             return;
         }
@@ -564,10 +576,45 @@ public sealed class MainForm : Form
         // 清掉「已接管」标记，让下一次规划结果被当作新结果接管。
         // 不清的话，重复点击同一目的地会因引用未变而不再刷新路径。
         _adoptedPath = null;
+        _suppressPendingPlan = false;
 
         _engine.Enqueue(new SimulationCommand.NavigateTo(cell));
         _eventLog.Append("任务", $"设置目的地 {cell}，开始规划");
+        UpdateRunStateControls(_isRunning);
         _canvas.Focus();
+    }
+
+    /// <summary>
+    /// 取消当前目的地（右键或 Esc）。误触设了目的地、或想中途放弃任务时使用。
+    /// </summary>
+    /// <remarks>
+    /// 取消同时投递 Stop：只清界面标记而不停命令队列里的路线，
+    /// 机器人会继续朝「已取消」的目的地跑完，与用户看到的画面矛盾。
+    /// </remarks>
+    private void CancelDestination()
+    {
+        if (_pendingGoalCell is null && _activePath is null)
+        {
+            // 没有可取消的东西时不出声。右键经常被随手按下，刷一条「已取消」只是噪音。
+            _canvas.Focus();
+            return;
+        }
+
+        _engine.Enqueue(new SimulationCommand.Stop());
+        _lastBlockedNotice = null;
+        ClearGoalOverlay();
+        UpdateRunStateControls(isRunning: false);
+        _eventLog.Append("系统", "取消目的地 · 路线已清除，位姿保留");
+        _canvas.Focus();
+    }
+
+    /// <summary>清掉画面上的路径高亮与目的地标记，并丢弃可能已经排队的规划结果。</summary>
+    private void ClearGoalOverlay()
+    {
+        _activePath = null;
+        _pendingGoalCell = null;
+        _suppressPendingPlan = true;
+        _canvas.UpdatePathOverlay(null, null);
     }
 
     private static string DescribeCommand(SimulationCommand command) => command switch
@@ -582,19 +629,30 @@ public sealed class MainForm : Form
     {
         _engine.Enqueue(new SimulationCommand.Stop());
         _lastBlockedNotice = null;
+
+        // 停止也要清掉路径与目的地标记。只停运动而把绿线与红框留在图上，
+        // 用户会以为机器人还在执行那个任务。
+        ClearGoalOverlay();
+
         UpdateRunStateControls(isRunning: false);
         _eventLog.Append("系统", "停止 · 速度清零，位姿保留");
         _canvas.Focus();
     }
 
     /// <summary>
-    /// 运行中禁用「自动演示」、启用「停止」，形成互斥。
+    /// 运行中禁用「自动演示」；「停止」只要还在跑或还有待执行的目的地即可点。
     /// 用背景色区分可点与不可点，比只靠灰化更容易一眼分辨。
     /// </summary>
+    /// <remarks>
+    /// 停止按钮不能只在运动时可点：误触设了目的地、机器人尚未起步时也需要一条撤销出口，
+    /// 否则唯一的取消入口是灰的，用户只能再点一个别处来覆盖。
+    /// </remarks>
     private void UpdateRunStateControls(bool isRunning)
     {
+        bool canStop = isRunning || _pendingGoalCell is not null;
+
         _demoRouteButton.Enabled = !isRunning;
-        _stopButton.Enabled = isRunning;
+        _stopButton.Enabled = canStop;
 
         _demoRouteButton.BackColor = isRunning
             ? UiTheme.Mix(UiTheme.Accent, UiTheme.Card, 0.62)
@@ -679,7 +737,10 @@ public sealed class MainForm : Form
         if (path is { Success: true } && !ReferenceEquals(path, _adoptedPath))
         {
             _adoptedPath = path;
-            _activePath = path.Cells;
+
+            // 取消后浮现的第一份规划结果属于已被放弃的任务，接管但不显示。
+            _activePath = _suppressPendingPlan ? null : path.Cells;
+            _suppressPendingPlan = false;
         }
 
         // 到达终点后路径要从画面上消失。

@@ -72,6 +72,9 @@ public sealed class SkiaCanvasControl : SKControl
     /// <summary>在地图上按下鼠标左键时触发。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
 
+    /// <summary>请求取消当前目的地时触发（右键或 Esc）。</summary>
+    public event EventHandler? CancelRequested;
+
     /// <summary>需要向仿真引擎投递命令时触发（M1 起）。</summary>
     public event EventHandler<SimulationCommand>? SimulationCommandRequested;
 
@@ -126,8 +129,10 @@ public sealed class SkiaCanvasControl : SKControl
         Invalidate();
     }
 
+    // Escape 默认被当作「对话框键」交由 Form.ProcessDialogKey 处理，不会走到 KeyDown。
+    // 没有声明成输入键，Esc 取消目的地就永远收不到消息。
     protected override bool IsInputKey(Keys keyData) =>
-        (keyData & Keys.KeyCode) == Keys.Space || base.IsInputKey(keyData);
+        (keyData & Keys.KeyCode) is Keys.Space or Keys.Escape || base.IsInputKey(keyData);
 
     protected override void OnPaintSurface(SKPaintSurfaceEventArgs e)
     {
@@ -206,6 +211,14 @@ public sealed class SkiaCanvasControl : SKControl
         if (e.Button == MouseButtons.Left)
         {
             CellClicked?.Invoke(this, CreateCellEventArgs(e.Location));
+            return;
+        }
+
+        // 右键取消目的地，与「左键设定」成对。误触设目的地后最直觉的撤销动作就是右键，
+        // 而且它不落在任何一个格子上，不会被误读成「又设了一个新目的地」。
+        if (e.Button == MouseButtons.Right)
+        {
+            CancelRequested?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -266,6 +279,14 @@ public sealed class SkiaCanvasControl : SKControl
         {
             ResetView();
             e.Handled = true;
+            return;
+        }
+
+        if (e.KeyCode == Keys.Escape)
+        {
+            CancelRequested?.Invoke(this, EventArgs.Empty);
+            e.Handled = true;
+            e.SuppressKeyPress = true;
             return;
         }
 
