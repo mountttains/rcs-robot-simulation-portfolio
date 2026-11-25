@@ -6,9 +6,10 @@
 
 ## 当前状态
 
-- **当前里程碑：UI 完善（依 `docs/系统设计方案-v2.md` 修复顶栏布局、状态栏降级、按钮联动）——已通过全部验收**
-- **M2（渲染后端替换为 SkiaSharp，对应课题 4）——已通过全量验收**
-- 已验证（2026-11-24，批次 #7）：编译 0 警告 0 错误、**105 项单元测试通过**；6 个运行脚本**断言一字未改**全部 PASS；按钮互斥联动经 UI Automation 三态实测通过。
+- **当前里程碑：M3 — 寻路与单机任务（已完成）。** 下一步 M4 多机与管理 UI，推进计划见 [`docs/PARALLEL_PLAN.md`](docs/PARALLEL_PLAN.md)
+- 已验证（2026-11-25）：编译 0 警告 0 错误、**180 项单元测试通过**；9 个窗口级脚本全部 PASS。
+- 已完成能力：网格视口（M0）→ 单机运动与键控（M1）→ Skia 渲染后端（M2）→ A*/Dijkstra 寻路与点击导航、右键/Esc 取消（M3）。
+- **一键验收演示**：顶部「验收演示」按钮把 M0 视口 → 算法对比 → M3 导航 → M1 键控串成自动序列，随时可打开观察或中止。
 - M2 性能实测：端到端单帧绘制 **p50 3.49 ms / p95 6.35 ms**（帧预算 33.33 ms）；120 秒压力 10578 次滚轮无崩溃、内存收敛。
 - 详见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)。
 
@@ -49,7 +50,8 @@ RcsRobotSimulation/
 ├── README.md
 ├── .gitignore
 ├── docs/
-│   ├── RCS系统设计方案.md        # 系统设计依据
+│   ├── RCS系统设计方案.md        # 系统设计依据（唯一事实源）
+│   ├── PARALLEL_PLAN.md          # M4 起的并行推进计划（支线契约）
 │   ├── DEVELOPMENT_PROGRESS.md   # 开发进度
 │   ├── TEST_REPORT.md            # 测试报告
 │   ├── m0_verify.png             # M0 渲染验证截图
@@ -58,15 +60,16 @@ RcsRobotSimulation/
 │   ├── RobotSim.Core/            # 地图、坐标、视口、机器人、仿真（不依赖 UI）
 │   │   ├── Map/  GridMap.cs · GridMapDefaults.cs · GridPosition.cs · WorldPosition.cs
 │   │   ├── Viewport/  ViewTransform.cs · ScreenPoint.cs · WorldBounds.cs
-│   │   ├── Robots/  Heading.cs · HeadingExtensions.cs · MotionKinematics.cs · Robot.cs · RobotState.cs
-│   │   └── Simulation/  SimulationCommand.cs · SimulationEngine.cs · RobotDefaults.cs
+│   │   ├── Robots/  Heading.cs · HeadingExtensions.cs · MotionKinematics.cs · Robot.cs · RobotState.cs · RobotOperationMode.cs
+│   │   ├── Pathfinding/  AStarPathfinder.cs · DijkstraPathfinder.cs · GridNeighbors.cs · Pathfinder.cs · PathResult.cs · PathfindingTestMaps.cs
+│   │   └── Simulation/  SimulationCommand.cs · SimulationEngine.cs · SimulationClock.cs · DemoRoutes.cs · DemoScenarios.cs · RobotDefaults.cs
 │   └── RobotSim.WinForms/        # Windows 桌面界面
 │       ├── Program.cs
 │       ├── Forms/MainForm.cs
-│       ├── Controls/  SkiaCanvasControl.cs · GridCanvasControl.cs · GridCellEventArgs.cs
-│       └── Rendering/ SkiaGridRenderer.cs · SkiaRobotRenderer.cs · GridRenderer.cs · RobotRenderer.cs
+│       ├── Controls/  SkiaCanvasControl.cs · EventLogPanel.cs · RobotDetailPanel.cs · MetricTile.cs · SectionCard.cs · UiTheme.cs · GridCellEventArgs.cs
+│       └── Rendering/  SkiaGridRenderer.cs · SkiaRobotRenderer.cs · SkiaOverlayRenderer.cs
 ├── tests/
-│   └── RobotSim.Core.Tests/      # xUnit（105 项）
+│   └── RobotSim.Core.Tests/      # xUnit（180 项）
 └── tools/
     ├── verify-m0.ps1             # M0：网格线数量/间距
     ├── verify-m0-interaction.ps1 # M0：缩放/锚点/平移/命中/最小化恢复
@@ -76,6 +79,10 @@ RcsRobotSimulation/
     ├── verify-m2-skia.ps1        # M2：Skia 后端渲染自检
     ├── verify-m2-stress.ps1      # M2：稳定性与内存收敛
     ├── bench-m2-draw.ps1         # M2：单帧绘制耗时基准
+    ├── verify-m3-navigation.ps1  # M3：点击导航、右键/Esc 取消、障碍拒绝（15 项）
+    ├── verify-m3-showcase.ps1    # M3：一键验收演示入口（6 项）
+    ├── verify-m3-clock.ps1       # M3：运动学一致性回归守卫（4 项）
+    ├── verify-text-clipping.ps1  # 文字裁切检查
     ├── analyze-grid-lines.ps1    # 离线分析截图中网格线
     └── install-vs-desktop-workload.ps1  # 安装 VS「.NET 桌面开发」工作负载
 ```
@@ -129,19 +136,37 @@ cd D:\Projects\RcsRobotSimulation
 | 加速度滑杆 | 调整加速度（0.2~10.0 m/s²），拖动即生效 |
 | 自动演示 | 让机器人沿内置矩形环线自动巡航一圈 |
 | 停止 | 立即停车，速度归零 |
+| **验收演示** | **一键串演 M0 视口 → 算法对比 → M3 导航 → M1 键控**，再按一次中止 |
 
 「自动演示」与「停止」为**互斥状态**：空闲时只有「自动演示」可用，运行中只有「停止」可用并高亮。路线走完后自动回到空闲态，可再次演示。
+
+「验收演示」运行期间「自动演示」禁用，按钮文案改为「中止演示」，随时可打断。
 
 调整参数**不会中断正在执行的路线**——机器人会带着新参数继续走完。
 
 状态栏实时显示：机器人编号、所在格、朝向、运动状态、当前速度/上限、加速度。
 前方越界时拒绝前进并弹出一次提示，机器人身上出现红色圆圈标记阻挡状态。
 
+### M3 寻路与导航
+
+| 操作 | 效果 |
+|---|---|
+| 左键点击空地 | 设目的地 → A* 规划 → 路径高亮 → 机器人沿路径行驶 → 到达回空闲 |
+| 左键点击障碍格 | 拒绝并写一条警示，不投递命令 |
+| 右键 / `Esc` | 取消当前目的地，同时停车并清除路径与目的地标记 |
+
+进入自动导航后模式显示 `AUTO`，到达或停止后回到 `MANUAL`。按 W/A/D 可在 AUTO 模式下**强行接管**，机器人先吸附到最近格中心再执行手动命令。
+
+路径高亮为绿色，目的地为红棕半透明框，障碍为灰色斜纹。
+
 ## 可重复验收
 
 ```powershell
 $dotnet = "C:\Program Files\dotnet\dotnet.exe"
 $exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe"
+
+# 单元测试
+& $dotnet test tests\RobotSim.Core.Tests\RobotSim.Core.Tests.csproj
 
 # M0
 .\tools\verify-m0.ps1            -ExePath $exe -OutPath "docs\m0_verify.png"
@@ -156,12 +181,22 @@ $exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.Win
 .\tools\verify-m2-skia.ps1       -ExePath $exe -OutDir  "docs\m2-shots"
 .\tools\verify-m2-stress.ps1     -ExePath $exe -DurationSeconds 120
 .\tools\bench-m2-draw.ps1        -ExePath $exe -Iterations 200
+
+# M3
+.\tools\verify-m3-navigation.ps1 -ExePath $exe -OutDir  "docs\m3-shots"
+.\tools\verify-m3-showcase.ps1   -ExePath $exe -OutDir  "docs\m3-shots"
+.\tools\verify-m3-clock.ps1      -ExePath $exe -OutDir  "docs\m3-shots"
+.\tools\verify-text-clipping.ps1 -ExePath $exe -OutDir  "docs\m3-shots"
 ```
 
 脚本均以**退出码**表示结论（0 = 通过），并会自行启动/关闭被测程序。运行时会抢占前台焦点与鼠标位置，请在机器空闲时执行。
 
+> **注意**：`verify-m3-clock.ps1` 的定位是**运动学一致性回归守卫**，不承担「证明时间基准修复生效」的职责。
+> 原因见设计方案 9.4.1 的反向实验记录：本机定时器分辨率巧合使旧实现也接近正确，窗口级脚本无法区分两者。
+
 ## 相关文档
 
 - 设计依据：[`docs/RCS系统设计方案.md`](docs/RCS系统设计方案.md)
+- 并行推进计划：[`docs/PARALLEL_PLAN.md`](docs/PARALLEL_PLAN.md)
 - 开发进度：[`docs/DEVELOPMENT_PROGRESS.md`](docs/DEVELOPMENT_PROGRESS.md)
 - 测试报告：[`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)

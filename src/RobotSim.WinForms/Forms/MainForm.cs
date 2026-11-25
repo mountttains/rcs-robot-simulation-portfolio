@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
@@ -94,9 +95,26 @@ public sealed class MainForm : Form
     private readonly Label _accelerationValueLabel = new();
     private readonly Button _demoRouteButton = new();
     private readonly Button _stopButton = new();
+    private readonly Button _showcaseButton = new();
 
     private readonly System.Windows.Forms.Timer _simulationTimer = new();
     private readonly SimulationEngine _engine;
+
+    /// <summary>
+    /// 真实经过时间 → 仿真步数的换算器。修设计方案 9.4.1：不能按常量推算 tick。
+    /// </summary>
+    private readonly SimulationClock _clock =
+        new(RobotDefaults.SimulationStepSeconds, MaxCatchUpTicksPerLoop);
+
+    /// <summary>
+    /// 上一轮循环的时间戳，用于取真实经过时间。
+    /// </summary>
+    /// <remarks>
+    /// 用 <see cref="Stopwatch"/> 而不是 <see cref="Environment.TickCount64"/>：
+    /// 前者精度足够分辨 33ms 级别的间隔，后者在部分系统上只有 10–16ms 分辨率，
+    /// 会让相邻两轮测出相同时间而抖动。
+    /// </remarks>
+    private long _lastTickTimestamp;
 
     private string? _lastBlockedNotice;
     private string? _lastTelemetryMarker;
@@ -126,6 +144,12 @@ public sealed class MainForm : Form
 
     /// <summary>已记录的最近一次规划失败原因，避免每帧重复写事件流。</summary>
     private PathFailureReason _reportedFailure = PathFailureReason.None;
+
+    /// <summary>验收演示当前处于第几步；0 表示未在演示。</summary>
+    private int _showcaseStage;
+
+    /// <summary>当前演示步骤的截止时刻（<see cref="Stopwatch"/> 时间戳）。超时就放弃该步，避免卡死。</summary>
+    private long _showcaseDeadline;
 
     /// <summary>告警计数。当前只有「被阻挡」一个来源，M4 起由交通与任务失败补充。</summary>
     private int _alarmCount;
@@ -169,6 +193,10 @@ public sealed class MainForm : Form
         _canvas.Focus();
         UpdateViewStatus();
         UpdateHintText();
+
+        // 起表必须在启动定时器之前：否则第一轮会拿「进程启动到窗口显示」这段
+        // 未定义间隔当经过时间，直接顶到单轮上限并记一笔丢弃。
+        _lastTickTimestamp = Stopwatch.GetTimestamp();
         _simulationTimer.Start();
     }
 
@@ -339,6 +367,13 @@ public sealed class MainForm : Form
         StylePrimaryButton(_demoRouteButton, "自动演示", 84);
         _demoRouteButton.Margin = new Padding(0, 0, UiTheme.Gap, 0);
         StyleSecondaryButton(_stopButton, "停止", 60);
+        _stopButton.Margin = new Padding(0, 0, UiTheme.Gap, 0);
+
+        // 已经完成的课题按 M0 → M3 顺序落了三个能力层，但操作方式互不相干：
+        // 视口靠鼠标、运动靠键盘、导航靠点击。给一条「按下去就自己演」的入口，
+        // 让演示与验收不依赖操作者的即兴选点。
+        StyleSecondaryButton(_showcaseButton, "验收演示", 96);
+        _showcaseButton.Margin = new Padding(0, 0, 0, UiTheme.Gap);
 
         layout.Controls.Add(CreateCaption("速度"), 0, 0);
         layout.Controls.Add(_speedTrackBar, 1, 0);
@@ -361,6 +396,7 @@ public sealed class MainForm : Form
         };
         actions.Controls.Add(_demoRouteButton);
         actions.Controls.Add(_stopButton);
+        actions.Controls.Add(_showcaseButton);
         layout.Controls.Add(actions, 7, 0);
 
         _controlBar.Controls.Add(layout);
@@ -542,6 +578,7 @@ public sealed class MainForm : Form
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _demoRouteButton.Click += (_, _) => StartDemoRoute();
         _stopButton.Click += (_, _) => StopSimulation();
+        _showcaseButton.Click += (_, _) => RunShowcaseDemo();
 
         _controlBar.DpiChangedAfterParent += (_, _) => UpdateMotionValueLabels();
     }
@@ -571,6 +608,20 @@ public sealed class MainForm : Form
             return;
         }
 
+        RequestDestination(cell, "设置目的地");
+        _canvas.Focus();
+    }
+
+    /// <summary>
+    /// 把「前往某格」投递给引擎，并同步界面侧的目的地标记。
+    /// </summary>
+    /// <remarks>
+    /// 点击与验收演示都需要这一步，抽出来是为了两条入口不会各自演化出不同行为：
+    /// 漏清 <c>_adoptedPath</c> 会让重复前往同一格不再刷新路径，
+    /// 漏清 <c>_suppressPendingPlan</c> 会让取消标记一直压着下一次正常规划。
+    /// </remarks>
+    private void RequestDestination(GridPosition cell, string sourceLabel)
+    {
         _pendingGoalCell = cell;
 
         // 清掉「已接管」标记，让下一次规划结果被当作新结果接管。
@@ -579,9 +630,8 @@ public sealed class MainForm : Form
         _suppressPendingPlan = false;
 
         _engine.Enqueue(new SimulationCommand.NavigateTo(cell));
-        _eventLog.Append("任务", $"设置目的地 {cell}，开始规划");
+        _eventLog.Append("任务", $"{sourceLabel} {cell}，开始规划");
         UpdateRunStateControls(_isRunning);
-        _canvas.Focus();
     }
 
     /// <summary>
@@ -650,15 +700,25 @@ public sealed class MainForm : Form
     private void UpdateRunStateControls(bool isRunning)
     {
         bool canStop = isRunning || _pendingGoalCell is not null;
+        bool showcaseActive = _showcaseStage != (int)ShowcaseStage.None;
 
-        _demoRouteButton.Enabled = !isRunning;
-        _stopButton.Enabled = canStop;
+        // 演示进行中禁用「自动演示」：两条自动路径同时驱动会让状态归属含混，
+        // 演示的到达判据也就失去意义。
+        _demoRouteButton.Enabled = !isRunning && !showcaseActive;
+        _stopButton.Enabled = canStop || showcaseActive;
+
+        // 演示进行中把按钮文案换成「中止演示」，并允许它作为停止入口：
+        // 演示是自动推进的，操作者唯一的干预手段就是让它停下来。
+        _showcaseButton.Text = showcaseActive ? "中止演示" : "验收演示";
+        _showcaseButton.Enabled = showcaseActive || (!isRunning && _pendingGoalCell is null);
 
         _demoRouteButton.BackColor = isRunning
             ? UiTheme.Mix(UiTheme.Accent, UiTheme.Card, 0.62)
             : UiTheme.Accent;
         _stopButton.BackColor = isRunning ? UiTheme.StateWarn : UiTheme.Card;
         _stopButton.ForeColor = isRunning ? Color.White : UiTheme.TextMuted;
+        _showcaseButton.ForeColor = showcaseActive ? Color.White : UiTheme.TextPrimary;
+        _showcaseButton.BackColor = showcaseActive ? UiTheme.StateWarn : UiTheme.Card;
     }
 
     private void ApplyMotionConfiguration()
@@ -688,6 +748,162 @@ public sealed class MainForm : Form
         _canvas.Focus();
     }
 
+    // ---------------------------------------------------------------- 验收演示
+
+    /// <summary>验收演示的阶段。0 表示未在演示。</summary>
+    private enum ShowcaseStage
+    {
+        None = 0,
+
+        /// <summary>M0/M1：视图复位 + 算法对比已完成，等待 M3 导航到达。</summary>
+        Navigate = 1,
+
+        /// <summary>M1 课题 2/3：改参数 + 键控转向与前进。</summary>
+        Manual = 2,
+    }
+
+    /// <summary>单个演示阶段的最长等待时间，超时直接收尾，不让演示卡死。</summary>
+    private const int ShowcaseStageTimeoutMs = 90_000;
+
+    /// <summary>
+    /// 一键跑完已经完成的三个课题。再按一次或按「停止」立即结束。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 演示必须**由代码串起来**而不是靠人按顺序操作：验收时最怕「这次跑出来了，
+    /// 下次忘了先点哪里」。因此每一阶段都有明确的完成判据，由
+    /// <see cref="PollShowcase"/> 在 UI 循环里推进。
+    /// </para>
+    /// <para>
+    /// 全程只投递既有命令，不绕过引擎直接改状态。演示与手工操作走同一条路径，
+    /// 演示能跑通就等于手工路径能跑通，不会出现「只有演示能用」的第二套逻辑。
+    /// </para>
+    /// </remarks>
+    private void RunShowcaseDemo()
+    {
+        if (_showcaseStage != (int)ShowcaseStage.None)
+        {
+            EndShowcase("演示已中止");
+            return;
+        }
+
+        _eventLog.Append("系统", "验收演示开始 · M0 视口 → M1 键控 → M3 导航");
+
+        _canvas.ResetView();
+        _eventLog.Append("演示", "① 视图复位 · 整图居中");
+
+        SimulationSnapshot snapshot = _engine.GetSnapshot();
+        GridPosition from = snapshot.Robot.Cell;
+
+        GridPosition? goal = DemoScenarios.PickFarthestCornerGoal(_canvas.Map, from);
+        if (goal is null)
+        {
+            _eventLog.Append("警示", "演示终止 · 当前地图找不到可达的演示目的地");
+            EndShowcase(null);
+            return;
+        }
+
+        // 课题 5 的两算法对照就放在这里：同一张图、同一起终点各跑一次，
+        // 代价必须一致，扩展节点数只作观察指标（空旷图上 A* 未必更少）。
+        PathComparison comparison = Pathfinder.Compare(_canvas.Map, from, goal.Value);
+        _eventLog.Append(
+            "算法",
+            $"② A*/Dijkstra 对照 · 起点 {from} → {goal.Value} · 代价 {comparison.Dijkstra.Cost:0.##}/{comparison.AStar.Cost:0.##} · " +
+            $"扩展节点 {comparison.Dijkstra.ExpandedNodes}/{comparison.AStar.ExpandedNodes} · 代价一致 {(comparison.CostMatches ? "是" : "否")}");
+
+        if (!comparison.CostMatches)
+        {
+            // 代价不一致意味着某个算法错了，此时继续演示只会把错误演给人看。
+            _eventLog.Append("警示", "演示终止 · 两算法代价不一致，需先修寻路");
+            EndShowcase(null);
+            return;
+        }
+
+        RequestDestination(goal.Value, "演示目的地");
+        EnterShowcaseStage(ShowcaseStage.Navigate);
+        _canvas.Focus();
+    }
+
+    private void EnterShowcaseStage(ShowcaseStage stage)
+    {
+        _showcaseStage = (int)stage;
+        _showcaseDeadline = Stopwatch.GetTimestamp() +
+                            (long)(ShowcaseStageTimeoutMs / 1000.0 * Stopwatch.Frequency);
+        UpdateRunStateControls(_isRunning);
+    }
+
+    /// <summary>结束演示：复位阶段标记并刷新按钮状态。<paramref name="message"/> 为 null 时不写事件流。</summary>
+    private void EndShowcase(string? message)
+    {
+        _showcaseStage = (int)ShowcaseStage.None;
+        _showcaseDeadline = 0;
+
+        if (message is not null)
+        {
+            _eventLog.Append("系统", message);
+        }
+
+        UpdateRunStateControls(_isRunning);
+    }
+
+    /// <summary>
+    /// 每隔一帧检查当前演示阶段是否满足完成条件。
+    /// </summary>
+    /// <remarks>
+    /// 用「轮询状态」而不是「等事件回调」：机器人到达、路线失败、参数生效
+    /// 分散在不同路径上，逐个挂回调容易漏掉失败分支，轮询只有一个出口。
+    /// </remarks>
+    private void PollShowcase(RobotSnapshot robot)
+    {
+        if (_showcaseStage == (int)ShowcaseStage.None)
+        {
+            return;
+        }
+
+        if (Stopwatch.GetTimestamp() > _showcaseDeadline)
+        {
+            EndShowcase("演示超时 · 已终止，位姿保留");
+            return;
+        }
+
+        switch ((ShowcaseStage)_showcaseStage)
+        {
+            case ShowcaseStage.Navigate:
+                // 到达判据：回到空闲 + 手动模式（路线走完后引擎会退回 Manual）+ 目的地标记已清。
+                if (robot.State == RobotState.Idle &&
+                    robot.OperationMode == RobotOperationMode.Manual &&
+                    _pendingGoalCell is null)
+                {
+                    _eventLog.Append("演示", $"③ 导航到达 {robot.Cell} · 已沿路径绕过障碍");
+
+                    // 课题 3 的键控：右转后前进一格。走引擎命令队列，
+                    // 与真实按键是同一条路径，只是不需要人工按键。
+                    _engine.Enqueue(new SimulationCommand.TurnRight());
+                    _engine.Enqueue(new SimulationCommand.ConfigureMotion(2.0, 4.0));
+                    _engine.Enqueue(new SimulationCommand.MoveForward());
+                    _eventLog.Append("演示", "④ 右转 90° · 参数改为 2.0 m/s / 4.0 m/s² · 前进一格");
+                    EnterShowcaseStage(ShowcaseStage.Manual);
+                }
+
+                break;
+
+            case ShowcaseStage.Manual:
+                // 阻挡也算结束：MoveForward 被障碍拒绝时状态是 Blocked 而不是 Idle，
+                // 只等 Idle 会让这一步一直挂到超时，演示看起来像卡死。
+                if (robot.State == RobotState.Blocked)
+                {
+                    EndShowcase("验收演示结束 · 键控被障碍拒绝（已按预期给出反馈）");
+                }
+                else if (robot.State == RobotState.Idle)
+                {
+                    _eventLog.Append("系统", "验收演示完成 · M0/M1/M3 全部能力已演示");
+                    EndShowcase(null);
+                }
+
+                break;
+        }
+    }
+
     private void AdvanceSimulation()
     {
         if (IsDisposed)
@@ -695,13 +911,17 @@ public sealed class MainForm : Form
             return;
         }
 
-        // 定时器只保证「至少间隔 33ms」，不保证准时。按固定步长补算，但设上限，
-        // 防止系统卡顿后一次补几千 tick 把 UI 冻住。
-        int ticks = Math.Clamp(
-            (int)Math.Round(RenderIntervalMs / 1000.0 / _engine.StepSeconds),
-            1,
-            MaxCatchUpTicksPerLoop);
+        // 定时器只保证「至少间隔 33ms」，不保证准时。按**实测经过时间**补算步数，
+        // 而不是按常量 33ms 推算：后者会让仿真时间与真实时间不等速，
+        // 所有「速度」验收都变成在不准的尺子上测量（设计方案 9.4.1）。
+        // 单轮步数仍设上限，防止系统卡顿后一次补几千步把 UI 冻住。
+        long now = Stopwatch.GetTimestamp();
+        double elapsedSeconds = _lastTickTimestamp == 0
+            ? RenderIntervalMs / 1000.0
+            : (now - _lastTickTimestamp) / (double)Stopwatch.Frequency;
+        _lastTickTimestamp = now;
 
+        int ticks = _clock.Advance(elapsedSeconds);
         _engine.StepMany(ticks);
 
         SimulationSnapshot snapshot = _engine.GetSnapshot();
@@ -709,6 +929,7 @@ public sealed class MainForm : Form
         RefreshDetail(snapshot.Robot);
         RefreshMetrics(snapshot.Robot);
         RefreshPathOverlay(snapshot.Robot);
+        PollShowcase(snapshot.Robot);
 
         bool isRunning = snapshot.Robot.State == RobotState.Moving;
         if (isRunning != _isRunning)

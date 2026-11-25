@@ -1,5 +1,78 @@
 # 测试报告（TEST_REPORT）
 
+## 测试批次 #8 — M3 收尾：取消目的地、验收演示入口、时间基准
+
+| 项目 | 内容 |
+|---|---|
+| 测试日期 | 2026-11-25 |
+| 测试目标 | ① 修设计方案 9.4.1 的时间基准缺陷；② 提供「随时可演示」的一键入口；③ 取消目的地功能收尾 |
+| 结论 | **全部通过。** 单元测试 **180/180**；窗口级脚本 **9/9 全 PASS**（含 2 个新增脚本） |
+| 执行命令 | `dotnet test`、`verify-m0.ps1`、`verify-m0-interaction.ps1`、`verify-m0-zoom-limits.ps1`、`verify-m1.ps1`、`verify-m1-ui.ps1`、`verify-m2-skia.ps1`、`verify-m3-navigation.ps1`、`verify-m3-showcase.ps1`、`verify-m3-clock.ps1`、`verify-text-clipping.ps1` |
+
+### 本轮改动
+
+| 项 | 说明 |
+|---|---|
+| `SimulationClock` | 按 `Stopwatch` 实测经过时间换算仿真步数；不足一步的余量保留，超出单轮上限的部分丢弃并同步从待补时间扣除 |
+| `DemoScenarios` | 从当前格挑选「最远的可达角点」，避免固定目标在机器人已在该格时退化成零长度路径 |
+| 「验收演示」入口 | 顶部控制条新增按钮，串演 M0 视口 → 算法对比 → M3 导航 → M1 键控；再按一次中止；90 秒单阶段超时保护 |
+| 取消目的地 | `SkiaCanvasControl.CancelRequested`，右键与 Esc 双入口；取消时同时投递 `Stop` |
+| `_suppressPendingPlan` | 丢弃取消前已排队的规划结果，防止取消后浮出绿线 |
+
+### 新增测试明细
+
+| 文件 | 项数 | 覆盖 |
+|---|---:|---|
+| `SimulationClockTests` | 10 | 不足一步不推进、整步推进、浮点累加不丢步、超限丢弃且不追赶、抖动定时器长期速率一致、非法参数 |
+| `DemoScenariosTests` | 7 | 角点可达、确为最远、跳过当前格、地图过小返回 null、全阻塞返回 null、起点可走、null 参数 |
+
+### 窗口级验证结果
+
+| 脚本 | 项数 | 结果 |
+|---|---:|---|
+| `verify-m0.ps1` | — | PASS（31/31 网格线，pitch 与理论值一致） |
+| `verify-m0-interaction.ps1` | 6 | ALL PASS（锚点漂移 0 px） |
+| `verify-m0-zoom-limits.ps1` | 3 | ALL PASS（20× / 0.10×） |
+| `verify-m1.ps1` | 7 | ALL PASS（W/A/D 键控、格坐标、朝向） |
+| `verify-m1-ui.ps1` | 6 | ALL PASS（含新增按钮后 UIA 仍能定位全部控件） |
+| `verify-m2-skia.ps1` | 5 | PASS（机身 14631 蓝像素、箭头 373 黄像素） |
+| `verify-m3-navigation.ps1` | 15 | ALL PASS（含右键/Esc 取消 4 项） |
+| `verify-m3-showcase.ps1` | 6 | ALL PASS（起点 20,15 → 到达 3,27，进程存活） |
+| `verify-m3-clock.ps1` | 4 | ALL PASS（均值 0.787 s，理论 0.742 s，比值 1.06） |
+| `verify-text-clipping.ps1` | 47 检测 | 无裁切（suspicious=0） |
+
+### 反向实验（重要，本轮最有价值的结论）
+
+`verify-m3-clock.ps1` 写完后做了反向实验：把 UI 循环改回旧的常量推算实现，重新编译并重跑该脚本。
+
+**结果：仍然 ALL PASS。** 实测均值 0.723 s（新实现 0.787 s），相对理论值 0.742 s 只差约 3%。
+
+反推原因：
+
+- WinForms `Timer` 走 `SetTimer`，分辨率受系统时钟 **15.6 ms** 限制；
+- 请求 33 ms 被向上取整到 3 × 15.6 ≈ **46.8 ms**，与实测反推的 48.7 ms 吻合；
+- 旧实现每轮固定推进 1 tick = 50 ms，与 46.8 ms 只差约 **6.8%**。
+
+**结论**：在本机，旧的常量推算恰好接近正确，时间基准缺陷被定时器分辨率掩盖。
+因此：
+
+- 该修复**只有单元测试证据**（`SimulationClockTests`），**窗口级无法证伪**；
+- 不得表述为「已通过运行验证证明修复生效」；
+- 缺陷真正发作的场景是「UI 线程被拖慢」，该场景**仅由单元测试覆盖**，窗口级验证**未做**，列为未验证项；
+- `verify-m3-clock.ps1` 的定位随之修正为**运动学一致性回归守卫**（守卫量纲、步长、加速度是否生效）。
+
+这一条记录的价值高于脚本本身：如果不做反向实验，就会把「脚本 ALL PASS」误当成「修复已验证」。
+
+### 未验证项
+
+| 项 | 原因 |
+|---|---|
+| 时间基准修复的窗口级证据 | 本机定时器分辨率巧合使旧实现也接近正确，窗口级脚本不可区分 |
+| 「UI 线程被拖慢时新实现按实测补算」 | 该场景需人为制造 200 ms 级阻塞，**未构造**；仅 `SimulationClockTests.Advance_LongTick_ClampsToMaxSteps` 覆盖 |
+| 拆除 UI 定时器 → 独立仿真线程 | 未开始，M4 前置 |
+
+---
+
 ## 测试批次 #7 — UI 完善：顶栏布局、状态栏降级、按钮联动
 
 | 项目 | 内容 |
