@@ -32,6 +32,7 @@ public enum DispatchState
 /// <param name="SpeedMps">当前速度。</param>
 /// <param name="GoalCell">当前目标格，无目标时为 null。</param>
 /// <param name="WaitingForRobotId">若在等待，阻塞方编号。</param>
+/// <param name="RemainingPath">本任务的**既定**完整路径，已走过的格不含在内；无目标时为空。</param>
 public readonly record struct AgvSnapshot(
     string RobotId,
     Pose2D Pose,
@@ -39,7 +40,8 @@ public readonly record struct AgvSnapshot(
     GridPosition Cell,
     double SpeedMps,
     GridPosition? GoalCell,
-    string? WaitingForRobotId);
+    string? WaitingForRobotId,
+    IReadOnlyList<GridPosition> RemainingPath);
 
 /// <summary>多机仿真快照。</summary>
 /// <param name="Robots">全部机器人快照，按编号升序。</param>
@@ -425,10 +427,42 @@ public sealed class FleetSimulation
                 CellOf(robot.Pose) ?? default,
                 robot.SpeedMps,
                 plan.Goal,
-                plan.WaitingFor));
+                plan.WaitingFor,
+                BuildRemainingPath(plan)));
         }
 
         return new FleetSnapshot(snapshots, _tickCount, _simulatedSeconds, _traffic.FindDeadlockCycle());
+    }
+
+    /// <summary>
+    /// 截取「尚未走过」的那部分既定路径，供界面绘制。
+    /// </summary>
+    /// <remarks>
+    /// 必须返回**引擎自己规划的那份**路径，不能让界面每次拿当前格重算：
+    /// 机器人位置是连续的，每帧反算出的所在格会在两格之间来回跳，
+    /// 重算出的路径于是每帧换一条，画面上就是「路线一直在变」。
+    /// 真机也只有一条既定路径，不存在边走边重新规划的行为。
+    /// </remarks>
+    private static IReadOnlyList<GridPosition> BuildRemainingPath(RobotPlan plan)
+    {
+        if (plan.Path is not { Count: > 0 } route)
+        {
+            return Array.Empty<GridPosition>();
+        }
+
+        int start = Math.Clamp(plan.PathIndex, 0, route.Count - 1);
+        if (start == route.Count - 1)
+        {
+            return Array.Empty<GridPosition>();
+        }
+
+        var remaining = new List<GridPosition>(route.Count - start);
+        for (int i = start; i < route.Count; i++)
+        {
+            remaining.Add(route[i]);
+        }
+
+        return remaining;
     }
 
     /// <summary>把世界坐标换算成网格坐标，越界返回 null。</summary>

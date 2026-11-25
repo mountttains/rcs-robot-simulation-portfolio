@@ -1025,12 +1025,18 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 把当前目标格的规划结果刷到画布上。
+    /// 把引擎里的既定路径刷到画布上。**不重新规划**。
     /// </summary>
     /// <remarks>
-    /// 路径直接从引擎按需规划一次用于显示，而不是每帧读引擎内部字段：
-    /// v3 引擎里路径属于调度内部状态，没有对外暴露的 LastPath，
-    /// 界面要画路径就自己算一次，避免为了显示而在引擎上开一个只为 UI 服务的口子。
+    /// <para>
+    /// 早前这里每帧用「机器人当前所在格」重算一次 A*，结果路径每帧都在变：
+    /// 机器人位置是连续的，两格之间反算出的所在格会来回跳，
+    /// 重算的起点跟着跳，路径自然每帧换一条，画面上看就是路线在抖动。
+    /// </para>
+    /// <para>
+    /// 真机也只有一条既定路径，不存在边走边重新规划。因此改为直接画引擎
+    /// 已经算好的那份（<see cref="AgvSnapshot.RemainingPath"/>）。
+    /// </para>
     /// </remarks>
     private void RefreshPathOverlay(AgvSnapshot robot)
     {
@@ -1040,30 +1046,24 @@ public sealed class MainForm : Form
             return;
         }
 
-        PathResult path = Pathfinder.FindPath(_canvas.Map, robot.Cell, goal);
-        if (!path.Success)
-        {
-            if (_reportedFailure != path.FailureReason)
-            {
-                _reportedFailure = path.FailureReason;
-                _eventLog.Append("警示", $"规划失败 · {DescribeFailure(path.FailureReason)}");
-            }
-
-            _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), goal);
-            return;
-        }
-
-        _reportedFailure = PathFailureReason.None;
-
         // 到达后路径要从画面上消失，否则会永久留着一条已走完的绿线。
-        if (robot.Cell == goal && robot.State == DispatchState.Arrived)
+        if (robot.State == DispatchState.Arrived && robot.Cell == goal)
         {
             _pendingGoalCell = null;
             _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), null);
             return;
         }
 
-        _canvas.UpdatePathOverlay(path.Cells, goal);
+        // 规划失败由引擎判定并清空目标，这里只需要在目标消失时收尾。
+        if (robot.GoalCell is null && robot.RemainingPath.Count == 0)
+        {
+            _pendingGoalCell = null;
+            _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), null);
+            return;
+        }
+
+        _reportedFailure = PathFailureReason.None;
+        _canvas.UpdatePathOverlay(robot.RemainingPath, goal);
     }
 
     private static string DescribeFailure(PathFailureReason reason) => reason switch

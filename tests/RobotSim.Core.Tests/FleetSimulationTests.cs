@@ -327,6 +327,86 @@ public class FleetSimulationTests
     }
 
     [Fact]
+    public void RemainingPath_StaysStableWhileMoving()
+    {
+        // 核心判据：搜索期间的既定路径必须**逐 tick 保持同一份**，不能每帧换一条。
+        //
+        // 这是「路线一直在变化」的直接验收点。旧界面每帧用机器人当前所在格重算 A*，
+        // 而连续位姿下两格之间反算出的所在格会来回跳，重算的起点跟着跳，
+        // 路径于是每帧不同。真机只有一条既定路径，不存在边走边重新规划。
+        GridMap map = CreateMap();
+        var start = new GridPosition(10, 5);
+        var goal = new GridPosition(10, 20);
+
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+        fleet.SetGoal("R01", goal);
+
+        // 先跑几步让路径规划出来。
+        for (int i = 0; i < 5; i++)
+        {
+            fleet.Step();
+        }
+
+        IReadOnlyList<GridPosition> baseline = fleet.GetSnapshot().Robots[0].RemainingPath;
+        Assert.NotEmpty(baseline);
+        Assert.Equal(goal, baseline[^1]);
+
+        // 继续推进，剩余路径只允许**变短**（前缀向后收缩），绝不允许内容变化。
+        for (int i = 0; i < 200; i++)
+        {
+            fleet.Step();
+            AgvSnapshot robot = fleet.GetSnapshot().Robots[0];
+            if (robot.State == DispatchState.Arrived)
+            {
+                break;
+            }
+
+            IReadOnlyList<GridPosition> current = robot.RemainingPath;
+
+            // 每一种长度下，剩余路径都必须是 baseline 的后缀。
+            int offset = baseline.Count - current.Count;
+            Assert.True(offset >= 0, $"剩余路径长度从 {baseline.Count} 增长到 {current.Count}，说明被重新规划了。");
+
+            for (int k = 0; k < current.Count; k++)
+            {
+                Assert.Equal(baseline[offset + k], current[k]);
+            }
+        }
+    }
+
+    [Fact]
+    public void RemainingPath_ShrinksMonotonically()
+    {
+        // 剩余路径长度必须单调不增。任何一次增长都意味着中途重新规划了。
+        GridMap map = CreateMap();
+        var start = new GridPosition(8, 5);
+        var goal = new GridPosition(8, 18);
+
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+        fleet.SetGoal("R01", goal);
+
+        int lastLength = int.MaxValue;
+        for (int i = 0; i < 2000; i++)
+        {
+            fleet.Step();
+            AgvSnapshot robot = fleet.GetSnapshot().Robots[0];
+
+            Assert.True(
+                robot.RemainingPath.Count <= lastLength,
+                $"第 {i} tick 剩余路径从 {lastLength} 增长到 {robot.RemainingPath.Count}，说明中途重新规划了。");
+
+            lastLength = robot.RemainingPath.Count;
+
+            if (robot.State == DispatchState.Arrived)
+            {
+                break;
+            }
+        }
+
+        Assert.Equal(DispatchState.Arrived, fleet.GetSnapshot().Robots[0].State);
+    }
+
+    [Fact]
     public void GetSnapshot_ReturnsSortedByRobotId()
     {
         GridMap map = CreateMap();
