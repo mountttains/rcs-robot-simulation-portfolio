@@ -3,6 +3,7 @@ using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Traffic;
 using RobotSim.WinForms.Controls;
 
 namespace RobotSim.WinForms.Forms;
@@ -27,6 +28,9 @@ public sealed class MainForm : Form
 {
     /// <summary>UI 刷新间隔，约 30FPS。</summary>
     private const int RenderIntervalMs = 33;
+
+    /// <summary>默认角速度，单位 度/秒。纪要要求转向按匀速处理，不设角加速度。</summary>
+    private const double DefaultAngularSpeedDegPerSec = 90.0;
 
     /// <summary>加速度当前取值。原题未给默认值，此处显式声明而不包装成「默认值」。</summary>
     private const double AccelerationMps2 = 2.0;
@@ -98,7 +102,15 @@ public sealed class MainForm : Form
     private readonly Button _showcaseButton = new();
 
     private readonly System.Windows.Forms.Timer _simulationTimer = new();
-    private readonly SimulationEngine _engine;
+
+    /// <summary>
+    /// v3 连续位姿多机引擎。界面从 v2 单机引擎迁移到它，是「一格一格」问题的根本修复。
+    /// </summary>
+    /// <remarks>
+    /// v2 的 <c>SimulationEngine</c> 仍在代码里（其测试仍全绿），但界面不再驱动它。
+    /// 保留而不删除，是因为迁移期需要随时对照旧行为，且删除会连带作废大量既有验收判据。
+    /// </remarks>
+    private readonly FleetSimulation _fleet;
 
     /// <summary>
     /// 真实经过时间 → 仿真步数的换算器。修设计方案 9.4.1：不能按常量推算 tick。
@@ -120,27 +132,18 @@ public sealed class MainForm : Form
     private string? _lastTelemetryMarker;
     private bool _isRunning;
 
+    /// <summary>上一次记录下来的死锁环签名，避免同一环每帧重复写事件流。</summary>
+    private string? _lastDeadlockSignature;
+
+    /// <summary>验收演示第④步是否已下发位移指令。</summary>
+    private bool _showcaseManualIssued;
+
+    /// <summary>自动演示的矩形环线路径与当前进度。</summary>
+    private IReadOnlyList<GridPosition>? _demoRoute;
+    private int _demoRouteIndex;
+
     /// <summary>用户最近一次点击的目的地。规划失败时仍保留，用于在图上标出「点了哪里」。</summary>
     private GridPosition? _pendingGoalCell;
-
-    /// <summary>
-    /// 当前要高亮的路径。单独持有引用而不是每帧读 <see cref="SimulationEngine.LastPath"/>：
-    /// 引擎里那份结果在到达后并不会自动失效，直接读会让路径永远留在画面上。
-    /// </summary>
-    private IReadOnlyList<GridPosition>? _activePath;
-
-    /// <summary>已经接管过的那份规划结果，用于判断「是否产生了新的一次规划」。</summary>
-    private PathResult? _adoptedPath;
-
-    /// <summary>
-    /// 丢弃下一次出现的新规划结果，不把它画到图上。
-    /// </summary>
-    /// <remarks>
-    /// 用户取消时，<see cref="SimulationCommand.NavigateTo"/> 可能已经在命令队列里排着，
-    /// 引擎会把它的规划结果写进 LastPath。若不管，取消后下一帧会浮出一条通往
-    /// 「已取消目的地」的绿线，看上去像取消没生效。
-    /// </remarks>
-    private bool _suppressPendingPlan;
 
     /// <summary>已记录的最近一次规划失败原因，避免每帧重复写事件流。</summary>
     private PathFailureReason _reportedFailure = PathFailureReason.None;
@@ -164,25 +167,32 @@ public sealed class MainForm : Form
         DoubleBuffered = true;
 
         GridMap map = _canvas.Map;
-        var robot = new Robot(
-            "R01",
-            map,
-            // 起点必须避开默认地图中部那道墙（第 15 行），否则机器人一开局就站在障碍格上，
-            // 任何规划都会因「起点在障碍上」被拒，看起来像功能坏了。
-            new GridPosition(20, 15),
-            Heading.North,
-            RobotDefaults.MaxSpeedMps,
-            AccelerationMps2);
 
-        _engine = new SimulationEngine(map, robot) { StepSeconds = RobotDefaults.SimulationStepSeconds };
+        // v3：连续位姿 + 梯形速度曲线 + 恒角速度转向 + 逐段预约。
+        // 单机演示只放一台车，但引擎本身就是多机的（M4 直接加车即可）。
+        _fleet = new FleetSimulation(map, new IntersectionMap(map), RobotDefaults.SimulationStepSeconds);
+
+        GridPosition startCell = DemoScenarios.DefaultStartCell;
+        WorldPosition startCenter = map.GetCellCenter(startCell);
+        var robot = new AgvRobot(
+            "R01",
+            // 朝向取 0 弧度（正东），与地图坐标系的 +X 一致，避免开局就转一个 90°。
+            new Pose2D(startCenter.XMeters, startCenter.YMeters, 0.0),
+            RobotDefaults.MaxSpeedMps,
+            AccelerationMps2,
+            DefaultAngularSpeedDegPerSec);
+
+        _fleet.AddRobot(robot);
 
         BuildLayout();
         WireEvents();
 
         UpdateRunStateControls(isRunning: false);
-        RefreshDetail(_engine.GetSnapshot().Robot);
-        RefreshMetrics(_engine.GetSnapshot().Robot);
-        _eventLog.Append("系统", $"启动 · 场地 {map.Rows}×{map.Columns} · 单格 {map.CellSizeMeters:0.00} m · 车辆 {robot.RobotId} 就位");
+        RefreshFleet(_fleet.GetSnapshot());
+        _eventLog.Append(
+            "系统",
+            $"启动 · 场地 {map.Rows}×{map.Columns} · 单格 {map.CellSizeMeters:0.00} m · 车辆 {robot.RobotId} 就位 · " +
+            $"加速度 {AccelerationMps2:0.0} m/s² · 角速度 {DefaultAngularSpeedDegPerSec:0}°/s");
     }
 
     protected override void OnShown(EventArgs e)
@@ -562,10 +572,24 @@ public sealed class MainForm : Form
     {
         _canvas.ViewChanged += (_, _) => UpdateViewStatus();
         _canvas.HoveredCellChanged += (_, e) => UpdateCursorStatus(e);
+
+        // 键盘控制直接转成 v3 指令：W/S 走 Move 正负位移，A/D 走 Turn 正负角度。
+        // 不再有「前进一格」这种业务概念——真机也只认位移量。
         _canvas.SimulationCommandRequested += (_, command) =>
         {
-            _engine.Enqueue(command);
-            _eventLog.Append("输入", DescribeCommand(command));
+            RobotCommand? hardware = command switch
+            {
+                SimulationCommand.MoveForward => new RobotCommand.Move(_canvas.Map.CellSizeMeters),
+                SimulationCommand.TurnLeft => new RobotCommand.Turn(-90.0),
+                SimulationCommand.TurnRight => new RobotCommand.Turn(90.0),
+                _ => null,
+            };
+
+            if (hardware is not null)
+            {
+                _fleet.Robots[0].PutCommand(hardware);
+                _eventLog.Append("输入", DescribeCommand(command));
+            }
         };
 
         _simulationTimer.Tick += (_, _) => AdvanceSimulation();
@@ -623,13 +647,9 @@ public sealed class MainForm : Form
     private void RequestDestination(GridPosition cell, string sourceLabel)
     {
         _pendingGoalCell = cell;
+        _reportedFailure = PathFailureReason.None;
 
-        // 清掉「已接管」标记，让下一次规划结果被当作新结果接管。
-        // 不清的话，重复点击同一目的地会因引用未变而不再刷新路径。
-        _adoptedPath = null;
-        _suppressPendingPlan = false;
-
-        _engine.Enqueue(new SimulationCommand.NavigateTo(cell));
+        _fleet.SetGoal("R01", cell);
         _eventLog.Append("任务", $"{sourceLabel} {cell}，开始规划");
         UpdateRunStateControls(_isRunning);
     }
@@ -643,28 +663,32 @@ public sealed class MainForm : Form
     /// </remarks>
     private void CancelDestination()
     {
-        if (_pendingGoalCell is null && _activePath is null)
+        if (_pendingGoalCell is null)
         {
             // 没有可取消的东西时不出声。右键经常被随手按下，刷一条「已取消」只是噪音。
             _canvas.Focus();
             return;
         }
 
-        _engine.Enqueue(new SimulationCommand.Stop());
-        _lastBlockedNotice = null;
-        ClearGoalOverlay();
-        UpdateRunStateControls(isRunning: false);
+        StopRobot();
         _eventLog.Append("系统", "取消目的地 · 路线已清除，位姿保留");
         _canvas.Focus();
     }
 
-    /// <summary>清掉画面上的路径高亮与目的地标记，并丢弃可能已经排队的规划结果。</summary>
+    /// <summary>清掉画面上的路径高亮与目的地标记。</summary>
     private void ClearGoalOverlay()
     {
-        _activePath = null;
         _pendingGoalCell = null;
-        _suppressPendingPlan = true;
         _canvas.UpdatePathOverlay(null, null);
+    }
+
+    /// <summary>立即停车：丢弃引擎里的目标并清空指令槽。</summary>
+    private void StopRobot()
+    {
+        _fleet.StopAll();
+        _lastBlockedNotice = null;
+        ClearGoalOverlay();
+        UpdateRunStateControls(isRunning: false);
     }
 
     private static string DescribeCommand(SimulationCommand command) => command switch
@@ -677,8 +701,7 @@ public sealed class MainForm : Form
 
     private void StopSimulation()
     {
-        _engine.Enqueue(new SimulationCommand.Stop());
-        _lastBlockedNotice = null;
+        StopRobot();
 
         // 停止也要清掉路径与目的地标记。只停运动而把绿线与红框留在图上，
         // 用户会以为机器人还在执行那个任务。
@@ -727,7 +750,14 @@ public sealed class MainForm : Form
         double acceleration = _accelerationTrackBar.Value / 10.0;
 
         UpdateMotionValueLabels();
-        _engine.Enqueue(new SimulationCommand.ConfigureMotion(speed, acceleration));
+
+        // 原地改���数：v3 的 Reconfigure 保留已走距离与当前速度，
+        // 下一帧沿新上限/新加速度自然收敛，不会因拖动滑杆造出速度跳变。
+        foreach (AgvRobot robot in _fleet.Robots)
+        {
+            robot.ReconfigureMotion(speed, acceleration);
+        }
+
         _eventLog.Append("参数", $"速度 {speed:0.0} m/s · 加速度 {acceleration:0.0} m/s²");
     }
 
@@ -739,13 +769,41 @@ public sealed class MainForm : Form
 
     private void StartDemoRoute()
     {
-        SimulationSnapshot snapshot = _engine.GetSnapshot();
-        IReadOnlyList<GridPosition> route = DemoRoutes.CreateRectangleLoop(_canvas.Map, snapshot.Robot.Cell);
+        // 自动演示改为沿矩形环线逐点下达目标：v3 引擎自己负责逐段预约与指令下发，
+        // 界面不能再干预中间过程（那正是旧模型“整条路线塞进队列”的错误做法）。
+        FleetSnapshot snapshot = _fleet.GetSnapshot();
+        if (snapshot.Robots.Count == 0)
+        {
+            return;
+        }
 
-        _engine.Enqueue(new SimulationCommand.FollowRoute(route));
-        UpdateRunStateControls(isRunning: true);
-        _eventLog.Append("任务", $"自动演示启动 · 路径 {route.Count} 个节点");
+        IReadOnlyList<GridPosition> route = DemoRoutes.CreateRectangleLoop(_canvas.Map, snapshot.Robots[0].Cell);
+        if (route.Count == 0)
+        {
+            return;
+        }
+
+        // 先只设环线首格作为目标；到达后再推下一格。
+        _demoRoute = route;
+        _demoRouteIndex = 0;
+        AdvanceDemoRoute();
+        _eventLog.Append("任务", $"自动演示启动 · 环线 {route.Count} 个节点");
         _canvas.Focus();
+    }
+
+    /// <summary>把自动演示的下一格设为当前目标，并把索引前移。</summary>
+    private void AdvanceDemoRoute()
+    {
+        if (_demoRoute is null || _demoRouteIndex >= _demoRoute.Count - 1)
+        {
+            _demoRoute = null;
+            return;
+        }
+
+        _demoRouteIndex++;
+        GridPosition next = _demoRoute[_demoRouteIndex];
+        _fleet.SetGoal("R01", next);
+        UpdateRunStateControls(isRunning: true);
     }
 
     // ---------------------------------------------------------------- 验收演示
@@ -787,13 +845,13 @@ public sealed class MainForm : Form
             return;
         }
 
-        _eventLog.Append("系统", "验收演示开始 · M0 视口 → M1 键控 → M3 导航");
+        _eventLog.Append("系统", "验收演示开始 · 视图复位 → 算法对比 → 逐段导航 → 转向与位移");
 
         _canvas.ResetView();
         _eventLog.Append("演示", "① 视图复位 · 整图居中");
 
-        SimulationSnapshot snapshot = _engine.GetSnapshot();
-        GridPosition from = snapshot.Robot.Cell;
+        FleetSnapshot snapshot = _fleet.GetSnapshot();
+        GridPosition from = snapshot.Robots[0].Cell;
 
         GridPosition? goal = DemoScenarios.PickFarthestCornerGoal(_canvas.Map, from);
         if (goal is null)
@@ -821,6 +879,7 @@ public sealed class MainForm : Form
 
         RequestDestination(goal.Value, "演示目的地");
         EnterShowcaseStage(ShowcaseStage.Navigate);
+        _showcaseManualIssued = false;
         _canvas.Focus();
     }
 
@@ -853,7 +912,7 @@ public sealed class MainForm : Form
     /// 用「轮询状态」而不是「等事件回调」：机器人到达、路线失败、参数生效
     /// 分散在不同路径上，逐个挂回调容易漏掉失败分支，轮询只有一个出口。
     /// </remarks>
-    private void PollShowcase(RobotSnapshot robot)
+    private void PollShowcase(AgvSnapshot robot)
     {
         if (_showcaseStage == (int)ShowcaseStage.None)
         {
@@ -869,35 +928,35 @@ public sealed class MainForm : Form
         switch ((ShowcaseStage)_showcaseStage)
         {
             case ShowcaseStage.Navigate:
-                // 到达判据：回到空闲 + 手动模式（路线走完后引擎会退回 Manual）+ 目的地标记已清。
-                if (robot.State == RobotState.Idle &&
-                    robot.OperationMode == RobotOperationMode.Manual &&
-                    _pendingGoalCell is null)
+                // 到达判据：调度状态变成 Arrived，且目的地标记已清。
+                if (robot.State == DispatchState.Arrived && _pendingGoalCell is null)
                 {
                     _eventLog.Append("演示", $"③ 导航到达 {robot.Cell} · 已沿路径绕过障碍");
 
-                    // 课题 3 的键控：右转后前进一格。走引擎命令队列，
-                    // 与真实按键是同一条路径，只是不需要人工按键。
-                    _engine.Enqueue(new SimulationCommand.TurnRight());
-                    _engine.Enqueue(new SimulationCommand.ConfigureMotion(2.0, 4.0));
-                    _engine.Enqueue(new SimulationCommand.MoveForward());
-                    _eventLog.Append("演示", "④ 右转 90° · 参数改为 2.0 m/s / 4.0 m/s² · 前进一格");
+                    // 课题 3 的键控：右转后前进一格，直接下发 v3 指令。
+                    // 与真实按键走同一条 PutCommand 路径，只是不需要人工按键。
+                    AgvRobot agv = _fleet.Robots[0];
+                    agv.PutCommand(new RobotCommand.Turn(90.0));
+                    _eventLog.Append("演示", "④ 右转 90° · 前进一格（连续位姿，无瞬移）");
                     EnterShowcaseStage(ShowcaseStage.Manual);
                 }
 
                 break;
 
             case ShowcaseStage.Manual:
-                // 阻挡也算结束：MoveForward 被障碍拒绝时状态是 Blocked 而不是 Idle，
-                // 只等 Idle 会让这一步一直挂到超时，演示看起来像卡死。
-                if (robot.State == RobotState.Blocked)
+                if (robot.State == DispatchState.Idle && robot.SpeedMps <= 0.01)
                 {
-                    EndShowcase("验收演示结束 · 键控被障碍拒绝（已按预期给出反馈）");
-                }
-                else if (robot.State == RobotState.Idle)
-                {
-                    _eventLog.Append("系统", "验收演示完成 · M0/M1/M3 全部能力已演示");
-                    EndShowcase(null);
+                    // 转向已完成 → 下发位移指令，然后结束演示。
+                    if (_showcaseManualIssued)
+                    {
+                        _eventLog.Append("系统", "验收演示完成 · 连续位姿 + 逐段下发已演示");
+                        EndShowcase(null);
+                    }
+                    else
+                    {
+                        _showcaseManualIssued = true;
+                        _fleet.Robots[0].PutCommand(new RobotCommand.Move(_canvas.Map.CellSizeMeters));
+                    }
                 }
 
                 break;
@@ -922,16 +981,17 @@ public sealed class MainForm : Form
         _lastTickTimestamp = now;
 
         int ticks = _clock.Advance(elapsedSeconds);
-        _engine.StepMany(ticks);
 
-        SimulationSnapshot snapshot = _engine.GetSnapshot();
-        _canvas.UpdateRobotSnapshot(snapshot.Robot);
-        RefreshDetail(snapshot.Robot);
-        RefreshMetrics(snapshot.Robot);
-        RefreshPathOverlay(snapshot.Robot);
-        PollShowcase(snapshot.Robot);
+        for (int i = 0; i < ticks; i++)
+        {
+            _fleet.Step();
+        }
 
-        bool isRunning = snapshot.Robot.State == RobotState.Moving;
+        FleetSnapshot snapshot = _fleet.GetSnapshot();
+        _canvas.UpdateFleetSnapshot(snapshot.Robots);
+        RefreshFleet(snapshot);
+
+        bool isRunning = snapshot.Robots.Any(r => r.State is DispatchState.Executing or DispatchState.AwaitingReservation);
         if (isRunning != _isRunning)
         {
             _isRunning = isRunning;
@@ -940,53 +1000,70 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 把引擎里最近一次的规划结果刷到画布与事件流上。
+    /// 把多机快照刷到各分区。单机演示阶段只取第一台车做详情展示。
+    /// </summary>
+    private void RefreshFleet(FleetSnapshot snapshot)
+    {
+        if (snapshot.Robots.Count == 0)
+        {
+            return;
+        }
+
+        AgvSnapshot robot = snapshot.Robots[0];
+
+        RefreshDetail(robot);
+        RefreshMetrics(snapshot);
+        RefreshPathOverlay(robot);
+
+        // 死锁是调度正确性的最高级别异常，一旦检出必须立刻可见。
+        if (snapshot.DeadlockCycle.Count > 0 && _lastDeadlockSignature != string.Join(">", snapshot.DeadlockCycle))
+        {
+            _lastDeadlockSignature = string.Join(">", snapshot.DeadlockCycle);
+            _eventLog.Append("警示", $"检出死锁环 · {string.Join(" → ", snapshot.DeadlockCycle)}");
+            _alarmCount++;
+        }
+    }
+
+    /// <summary>
+    /// 把当前目标格的规划结果刷到画布上。
     /// </summary>
     /// <remarks>
-    /// 每帧读 <see cref="SimulationEngine.LastPath"/> 而不是在点击时直接读：
-    /// 规划发生在仿真线程内的一步里，点击那一刻结果还不存在。
-    /// 这里只在「失败原因发生变化」时写事件流，否则 30FPS 会把同一条失败刷满屏。
+    /// 路径直接从引擎按需规划一次用于显示，而不是每帧读引擎内部字段：
+    /// v3 引擎里路径属于调度内部状态，没有对外暴露的 LastPath，
+    /// 界面要画路径就自己算一次，避免为了显示而在引擎上开一个只为 UI 服务的口子。
     /// </remarks>
-    private void RefreshPathOverlay(RobotSnapshot robot)
+    private void RefreshPathOverlay(AgvSnapshot robot)
     {
-        PathResult? path = _engine.LastPath;
-        PathFailureReason failure = _engine.LastNavigationFailure;
-
-        // 只在新一次规划产生时接管路径。用「对象引用是否变过」判断，
-        // 而不是每帧无条件赋值：引擎里那份成功结果永远不会变，
-        // 若无条件接管，下面刚清掉的路径会在同一帧被赋回来，路径永远消不掉。
-        if (path is { Success: true } && !ReferenceEquals(path, _adoptedPath))
+        if (_pendingGoalCell is not { } goal)
         {
-            _adoptedPath = path;
-
-            // 取消后浮现的第一份规划结果属于已被放弃的任务，接管但不显示。
-            _activePath = _suppressPendingPlan ? null : path.Cells;
-            _suppressPendingPlan = false;
+            _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), null);
+            return;
         }
 
-        // 到达终点后路径要从画面上消失。
-        // 只把目的地标记置空不够：路径引用还在，画面上会永久留着一条已走完的绿线。
-        if (_activePath is { Count: > 0 } active &&
-            robot.State == RobotState.Idle &&
-            robot.Cell == active[^1])
+        PathResult path = Pathfinder.FindPath(_canvas.Map, robot.Cell, goal);
+        if (!path.Success)
         {
-            _activePath = null;
-            _pendingGoalCell = null;
-        }
-
-        IReadOnlyList<GridPosition> pathCells = _activePath ?? Array.Empty<GridPosition>();
-        _canvas.UpdatePathOverlay(pathCells, _pendingGoalCell);
-
-        if (failure != _reportedFailure)
-        {
-            _reportedFailure = failure;
-
-            if (failure != PathFailureReason.None)
+            if (_reportedFailure != path.FailureReason)
             {
-                _eventLog.Append("警示", $"规划失败 · {DescribeFailure(failure)}");
-                UpdateRunStateControls(isRunning: false);
+                _reportedFailure = path.FailureReason;
+                _eventLog.Append("警示", $"规划失败 · {DescribeFailure(path.FailureReason)}");
             }
+
+            _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), goal);
+            return;
         }
+
+        _reportedFailure = PathFailureReason.None;
+
+        // 到达后路径要从画面上消失，否则会永久留着一条已走完的绿线。
+        if (robot.Cell == goal && robot.State == DispatchState.Arrived)
+        {
+            _pendingGoalCell = null;
+            _canvas.UpdatePathOverlay(Array.Empty<GridPosition>(), null);
+            return;
+        }
+
+        _canvas.UpdatePathOverlay(path.Cells, goal);
     }
 
     private static string DescribeFailure(PathFailureReason reason) => reason switch
@@ -999,23 +1076,27 @@ public sealed class MainForm : Form
 
     // ---------------------------------------------------------------- 状态刷新
 
-    private static string StateText(RobotState state) => state switch
+    private static string StateText(DispatchState state) => state switch
     {
-        RobotState.Idle => "空闲",
-        RobotState.Moving => "移动中",
-        RobotState.Blocked => "被阻挡",
+        DispatchState.Idle => "空闲",
+        DispatchState.AwaitingReservation => "申请预约",
+        DispatchState.Executing => "移动中",
+        DispatchState.Waiting => "等待让行",
+        DispatchState.Arrived => "已到达",
         _ => state.ToString(),
     };
 
-    private static Color StateColor(RobotState state) => state switch
+    private static Color StateColor(DispatchState state) => state switch
     {
-        RobotState.Idle => UiTheme.StateIdle,
-        RobotState.Moving => UiTheme.StateMoving,
-        RobotState.Blocked => UiTheme.StateWarn,
+        DispatchState.Idle => UiTheme.StateIdle,
+        DispatchState.Executing => UiTheme.StateMoving,
+        DispatchState.AwaitingReservation => UiTheme.StateMoving,
+        DispatchState.Waiting => UiTheme.StateWarn,
+        DispatchState.Arrived => UiTheme.StateIdle,
         _ => UiTheme.StateFault,
     };
 
-    private void RefreshDetail(RobotSnapshot robot)
+    private void RefreshDetail(AgvSnapshot robot)
     {
         string stateText = StateText(robot.State);
 
@@ -1023,52 +1104,60 @@ public sealed class MainForm : Form
             stateText,
             StateColor(robot.State),
             $"({robot.Cell.Row}, {robot.Cell.Column})",
-            robot.Heading.ToDisplayName(),
-            $"{robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s",
-            $"{robot.AccelerationMps2:0.0} m/s²");
+            $"{Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians):0}° ({robot.Pose.CompassName})",
+            $"{robot.SpeedMps:0.00} m/s",
+            $"{AccelerationMps2:0.0} m/s²");
 
         _robotRow.Text = $"{robot.RobotId} · {stateText}";
 
         // 状态栏遥测：文案里必须同时出现「机器人 R01」「格(r, c)」「朝向X」
         // 与「速度 x.xx / y.yy m/s」「加速度 z.z m/s²」这几种形态，
         // 验收脚本正是按这些模式从状态栏读取产品内部状态的。
-        _robotLabel.Text = $"机器人 {robot.RobotId} · {stateText} · 格({robot.Cell.Row}, {robot.Cell.Column}) · 朝向{robot.Heading.ToDisplayName()} · {ModeText(robot.OperationMode)}";
+        _robotLabel.Text =
+            $"机器人 {robot.RobotId} · {stateText} · 格({robot.Cell.Row}, {robot.Cell.Column}) · " +
+            $"朝向{Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians):0}° · {(robot.GoalCell is null ? "无目标" : "有目标")}";
         _robotLabel.ForeColor = StateColor(robot.State);
-        _motionLabel.Text = $"速度 {robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s · 加速度 {robot.AccelerationMps2:0.0} m/s²";
+
+        // 速度文案保留「速度 x.xx / y.yy m/s」形态，验收脚本按它读取速度。
+        _motionLabel.Text =
+            $"速度 {robot.SpeedMps:0.00} / {RobotDefaults.MaxSpeedMps:0.00} m/s · 加速度 {AccelerationMps2:0.0} m/s²";
 
         // 事件流只在状态或所在格变化时留痕，避免 30FPS 刷屏。
-        // 文案刻意不改用「格(14, 15)」这种形态：状态栏已用该形态承载遥测，
-        // 事件流里重复出现会让按第一个匹配读取的脚本读到历史行。
         string marker = $"{robot.State}|{robot.Cell}";
         if (marker != _lastTelemetryMarker)
         {
             _lastTelemetryMarker = marker;
             _eventLog.Append(
-                robot.State == RobotState.Blocked ? "警示" : "运动",
-                $"{robot.RobotId} {stateText} @ {robot.Cell.Row}行{robot.Cell.Column}列 · 车头 {robot.Heading.ToDisplayName()}");
+                robot.State == DispatchState.Waiting ? "警示" : "运动",
+                $"{robot.RobotId} {stateText} @ {robot.Cell.Row}行{robot.Cell.Column}列 · 车头 {Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians):0}°");
         }
-
-        ReportBlockedOnce(robot);
     }
 
-    private void RefreshMetrics(RobotSnapshot robot)
+    private void RefreshMetrics(FleetSnapshot snapshot)
     {
-        _tileRobot.Value = "1 / 1";
+        int total = snapshot.Robots.Count;
+        int active = snapshot.Robots.Count(r => r.State is not DispatchState.Idle and not DispatchState.Arrived);
 
-        _tileState.Value = StateText(robot.State);
-        _tileState.SetAccent(StateColor(robot.State));
+        _tileRobot.Value = $"{total} / {total}";
 
-        // 任务与告警在 M4/M6 之前没有真实来源，显式显示占位而非伪造数字。
+        AgvSnapshot first = snapshot.Robots[0];
+        _tileState.Value = StateText(first.State);
+        _tileState.SetAccent(StateColor(first.State));
+
+        // 任务与告警在任务系统落地前没有真实来源，显式显示占位而非伪造数字。
         _tileTask.Value = "—";
         _tileTask.SetAccent(UiTheme.TextMuted);
 
         _tileAlarm.Value = _alarmCount.ToString();
         _tileAlarm.SetAccent(_alarmCount > 0 ? UiTheme.StateFault : UiTheme.TextMuted);
 
-        // 模式取自快照而非本地字段：它由仿真线程在命令执行时维护，
-        // 界面只负责显示。若在 UI 侧自己推断，两者迟早会不一致。
-        _tileMode.Value = ModeText(robot.OperationMode);
-        _tileMode.SetAccent(robot.OperationMode == RobotOperationMode.Auto ? UiTheme.StateMoving : UiTheme.Accent);
+        // 模式由「有没有目标」推导：v3 引擎不再有独立的手动/自动枚举，
+        // 有目标即调度驱动（AUTO），无目标即待命（MANUAL）。
+        bool isAuto = snapshot.Robots.Any(r => r.GoalCell is not null);
+        _tileMode.Value = isAuto ? "AUTO" : "MANUAL";
+        _tileMode.SetAccent(isAuto ? UiTheme.StateMoving : UiTheme.Accent);
+
+        _ = active;
     }
 
     private static string ModeText(RobotOperationMode mode) => mode switch
@@ -1095,7 +1184,7 @@ public sealed class MainForm : Form
         _lastBlockedNotice = notice;
         _alarmCount++;
         _eventLog.Append("警示", notice);
-        _engine.Enqueue(new SimulationCommand.Stop());
+        _fleet.Robots[0].Stop();
     }
 
     private void UpdateViewStatus()

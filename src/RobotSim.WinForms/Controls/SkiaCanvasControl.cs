@@ -39,6 +39,7 @@ public sealed class SkiaCanvasControl : SKControl
     private bool _isPanModifierDown;
     private bool _hasUserAdjustedView;
     private RobotSnapshot? _robotSnapshot;
+    private IReadOnlyList<AgvSnapshot> _fleetRobots = Array.Empty<AgvSnapshot>();
     private IReadOnlyList<GridPosition> _pathCells = Array.Empty<GridPosition>();
     private GridPosition? _goalCell;
 
@@ -80,7 +81,6 @@ public sealed class SkiaCanvasControl : SKControl
 
     /// <summary>当前显示的地图。</summary>
     public GridMap Map { get; }
-
     /// <summary>当前缩放倍数。</summary>
     public double Zoom => _view.Zoom;
 
@@ -91,6 +91,19 @@ public sealed class SkiaCanvasControl : SKControl
     public void UpdateRobotSnapshot(RobotSnapshot? snapshot)
     {
         _robotSnapshot = snapshot;
+        Invalidate();
+    }
+
+    /// <summary>
+    /// 推入多机快照（v3 连续位姿引擎）。传空序列表示不画任何机器人。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="UpdateRobotSnapshot"/> 并存而不是替换：v2 单机引擎仍在运行，
+    /// 两条通道各自负责自己的快照类型，迁移期不会互相干扰。
+    /// </remarks>
+    public void UpdateFleetSnapshot(IReadOnlyList<AgvSnapshot>? robots)
+    {
+        _fleetRobots = robots ?? Array.Empty<AgvSnapshot>();
         Invalidate();
     }
 
@@ -156,6 +169,12 @@ public sealed class SkiaCanvasControl : SKControl
         {
             // 机器人画在网格之上，保证机身覆盖网格线，视觉上「站在格子里」。
             _robotRenderer.Draw(canvas, robot, Map, _view);
+        }
+
+        foreach (AgvSnapshot agv in _fleetRobots)
+        {
+            // 连续位姿机器人：任意角度朝向，机身沿朝向旋转。
+            _robotRenderer.DrawAgv(canvas, agv, Map, _view);
         }
     }
 

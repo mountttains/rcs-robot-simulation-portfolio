@@ -112,6 +112,71 @@ internal sealed class SkiaRobotRenderer : IDisposable
         }
     }
 
+    /// <summary>
+    /// 绘制连续位姿机器人（v3 引擎）。机身随朝向旋转，支持任意角度。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="Draw"/> 的区别只有两处：位置取 <see cref="Pose2D"/>（连续坐标而非
+    /// 格内插值），朝向取弧度（任意角度而非四值枚举）。这两处正是「运动逻辑脱离实际」
+    /// 的直接修复——旧渲染只能画 0/90/180/270 四个方向，转向看起来是瞬间跳变。
+    /// </remarks>
+    public void DrawAgv(SKCanvas canvas, AgvSnapshot robot, GridMap map, ViewTransform view)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        float cellPixels = (float)(map.CellSizeMeters * view.MetersToPixelsScale);
+        if (cellPixels < 3f)
+        {
+            return;
+        }
+
+        ScreenPoint screen = view.WorldToScreen(new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters));
+        float centerX = (float)screen.X;
+        float centerY = (float)screen.Y;
+
+        float bodyPixels = cellPixels * BodyScale;
+        float half = bodyPixels / 2f;
+        var body = new SKRect(centerX - half, centerY - half, centerX + half, centerY + half);
+
+        canvas.DrawOval(body, _bodyPaint);
+        canvas.DrawOval(body, _outlinePaint);
+
+        // 朝向箭头按弧度算方向，因此 37.5° 这类角度也能正确显示。
+        float directionX = (float)Math.Cos(robot.Pose.ThetaRadians);
+        float directionY = (float)Math.Sin(robot.Pose.ThetaRadians);
+        float arrowLength = bodyPixels * ArrowLengthScale;
+        float arrowEndX = centerX + (directionX * (half + arrowLength));
+        float arrowEndY = centerY + (directionY * (half + arrowLength));
+        canvas.DrawLine(centerX, centerY, arrowEndX, arrowEndY, _headingStrokePaint);
+
+        // 箭头三角改成按朝向动态旋转，不再受四个预建路径限制。
+        float arrowHeadSize = arrowLength * 0.6f;
+        canvas.Save();
+        canvas.Translate(arrowEndX, arrowEndY);
+        canvas.RotateDegrees((float)Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians));
+        canvas.Scale(arrowHeadSize, arrowHeadSize);
+        canvas.DrawPath(_arrowHeadPaths[0], _headingFillPaint);
+        canvas.Restore();
+
+        if (robot.State == DispatchState.Waiting)
+        {
+            // 等待预约时用红圈标出，让「被谁挡住了」在画面上可观察。
+            var waitingBody = new SKRect(
+                centerX - half - 2f,
+                centerY - half - 2f,
+                centerX + half + 2f,
+                centerY + half + 2f);
+            canvas.DrawOval(waitingBody, _blockedPaint);
+        }
+
+        if (bodyPixels >= 18f)
+        {
+            DrawBadge(canvas, robot.RobotId, centerX, centerY, half);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
