@@ -19,6 +19,7 @@ public class M1UiNative {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
@@ -48,7 +49,9 @@ $h = $proc.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Write-Host '[FAIL] 无主窗口句柄'; exit 1 }
 
 [void][M1UiNative]::ShowWindow($h, 9)
-[void][M1UiNative]::MoveWindow($h, 40, 40, 1400, 980, $true)
+# 尺寸按 DPI 换算，理由同 verify-m1.ps1：程序内尺寸是设计像素，会随 DPI 放大。
+$scale = [M1UiNative]::GetDpiForWindow($h) / 96.0
+[void][M1UiNative]::MoveWindow($h, 40, 40, [int](1400 * $scale), [int](980 * $scale), $true)
 [void][M1UiNative]::SetForegroundWindow($h)
 Start-Sleep -Milliseconds 1500
 

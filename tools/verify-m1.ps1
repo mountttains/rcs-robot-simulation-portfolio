@@ -21,6 +21,7 @@ public class M1NativeV2 {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
     [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int max);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP = 0x0101;
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
@@ -48,7 +49,12 @@ if ($h -eq [IntPtr]::Zero) { Write-Host '[FAIL] 无主窗口句柄'; exit 1 }
 Write-Host "PID=$($proc.Id) title='$($proc.MainWindowTitle)'"
 
 [void][M1NativeV2]::ShowWindow($h, 9)
-[void][M1NativeV2]::MoveWindow($h, 60, 60, 1400, 950, $true)
+# 窗口尺寸必须按 DPI 换算：程序内部尺寸是设计像素，在高 DPI 下会被放大，
+# 且 MinimumSize 也按同比例放大（144 DPI 下 1040x700 设计尺寸钳制到 1560x1050）。
+# 若此处仍按 96 DPI 的物理像素请求，实际窗口会被钳制到更大的最小值，
+# 而侧栏、指标条等已按 1.5 倍变宽，画布反而比设计意图更窄，机器人像素数会跌到阈值以下。
+$scale = [M1NativeV2]::GetDpiForWindow($h) / 96.0
+[void][M1NativeV2]::MoveWindow($h, 60, 60, [int](1400 * $scale), [int](950 * $scale), $true)
 [void][M1NativeV2]::SetForegroundWindow($h)
 Start-Sleep -Milliseconds 1500
 
@@ -167,11 +173,15 @@ Write-Host "[forward] status: $statusAfterForward"
 # 用「上移超过 10px」作为判据，既排除抗锯齿抖动，也不依赖精确格距。
 $movedUp = ($robot2.Y -lt $robot.Y - 10)
 Write-Host "[forward] centroid shift: dY=$($robot2.Y - $robot.Y) px (expect about -27)"
+# 初始朝北，前进后行号应减 1、列号不变。基准从状态栏实测的初始格取，
+# 不写死具体坐标：机器人起点会随默认地图（是否带障碍）调整，
+# 把期望值写成 (14,15) 会让脚本在地图一改就误报，掩盖真实回归。
+$cellInitial = [regex]::Match($statusInitial, '格\((\d+),\s*(\d+)\)')
 $results['W 键前进（位置改变）'] = ($robot2.Count -gt 50) -and $movedUp
 $cellAfterForward = [regex]::Match($statusAfterForward, '格\((\d+),\s*(\d+)\)')
-$results['前进后格坐标正确'] = $cellAfterForward.Success -and
-    ([int]$cellAfterForward.Groups[1].Value -eq 14) -and
-    ([int]$cellAfterForward.Groups[2].Value -eq 15)
+$results['前进后格坐标正确'] = $cellInitial.Success -and $cellAfterForward.Success -and
+    ([int]$cellAfterForward.Groups[1].Value -eq ([int]$cellInitial.Groups[1].Value - 1)) -and
+    ([int]$cellAfterForward.Groups[2].Value -eq [int]$cellInitial.Groups[2].Value)
 $bmp2.Dispose()
 
 # ---------- 3. 按 D 右转 ----------

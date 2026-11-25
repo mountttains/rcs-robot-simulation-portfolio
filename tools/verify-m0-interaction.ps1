@@ -68,15 +68,16 @@ $winW = $winRect.Right - $winRect.Left
 $winH = $winRect.Bottom - $winRect.Top
 $clientOffsetX = $clientOrigin.X - $winRect.Left
 $clientOffsetY = $clientOrigin.Y - $winRect.Top
-$clientW = $clientRect.Right
-$clientH = $clientRect.Bottom
-# 客户区由上到下依次是：顶部参数面板（速度/加速度滑杆、按钮）、画布、底部状态栏。
-# 参数面板的 TrackBar 刻度线与按钮边缘、状态栏的文字与分隔线，都会被当成伪网格线，
-# 因此扫描区必须同时挖掉这两条。高度从子窗口类名实测取得，不写死：
-# 参数面板与状态栏都是「宽度接近整个客户区的薄横条」，用类名区分不现实，
-# 改用位置区分——取贴近客户区顶部的那条作为参数面板，贴近底部的那条作为状态栏。
-$topBandH = 0
-$bottomBandH = 0
+$rawClientW = $clientRect.Right
+$rawClientH = $clientRect.Bottom
+# 绘图区定位：直接取「面积最大的非状态栏子窗口」，即画布本身。
+#
+# 早期版本靠「顶部整宽薄横条 + 底部整宽薄横条」反推绘图区，前提是画布上下各只有
+# 一条贴边横条、左右无遮挡。五区布局引入顶部指标条(62)+控制条(44)+地图标题(24)、
+# 底部事件流(124)+状态栏(35)、以及左右各 208px 侧栏之后，这个前提不再成立：
+# 反推得到 drawing area 高度为 0，基线必然失败。
+# 改为不再反推——画布的实际矩形就是绘图区，后续网格扫描直接落在画布内，
+# 天然排除指标条、事件流、侧栏与状态栏上的文字和描边。
 $enumHandles = New-Object System.Collections.ArrayList
 $chiEnumCallback = [Win32Input+EnumProc]{
     param($hWnd, $lParam)
@@ -94,46 +95,28 @@ $chiEnumCallback = [Win32Input+EnumProc]{
 }
 [void][Win32Input]::EnumChildWindows($h, $chiEnumCallback, [IntPtr]::Zero)
 
-$clientTopScreen = $winRect.Top + $clientOffsetY
-$clientBottomScreen = $clientTopScreen + $clientH
+$canvasRect = $null
+$canvasArea = 0
 foreach ($item in $enumHandles) {
-    $bandH = $item.Rect.Bottom - $item.Rect.Top
-    $bandW = $item.Rect.Right - $item.Rect.Left
-    # 只看接近整宽的薄横条
-    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 90) { continue }
-    if (($item.Rect.Top - $clientTopScreen) -le 8 -and $bandH -gt $topBandH) { $topBandH = $bandH }
+    # 状态栏类名含 statusbar，明确排除：它可能覆盖整宽，面积未必小。
+    if ($item.ClassName -match 'statusbar') { continue }
+    $area = ($item.Rect.Right - $item.Rect.Left) * ($item.Rect.Bottom - $item.Rect.Top)
+    # 画布是唯一铺满「两侧栏与上下横条之间剩余区域」的控件，面积必然最大。
+    if ($area -gt $canvasArea) { $canvasArea = $area; $canvasRect = $item.Rect }
 }
+if ($null -eq $canvasRect) { Write-Host 'FAIL: 未找到画布子窗口'; $proc.Kill(); exit 1 }
 
-# 底部可能有多条堆叠的横条（例如底部事件流 + 状态栏），必须把它们的高度累加。
-# 早期版本只取「最靠底的一条」，当界面新增底部面板后，绘图区高度会被高估，
-# 后续像素探针就会扫进面板区域并误判为「平移后仍有内容」。
-$bottomBands = @()
-foreach ($item in $enumHandles) {
-    $bandH = $item.Rect.Bottom - $item.Rect.Top
-    $bandW = $item.Rect.Right - $item.Rect.Left
-    if ($bandW -lt ($clientW * 0.8) -or $bandH -lt 20 -or $bandH -gt 90) { continue }
-    if ($item.Rect.Top -gt ($clientTopScreen + 8)) {
-        $bottomBands += [pscustomobject]@{ Top = $item.Rect.Top; Height = $bandH }
-    }
-}
-if ($bottomBands.Count -gt 0) {
-    # 取所有底部横条中最靠上的 Top 作为绘图区下边界。
-    $lowestTop = ($bottomBands | Measure-Object -Property Top -Minimum).Minimum
-    $bottomBandH = $clientBottomScreen - $lowestTop
-}
-if ($topBandH -eq 0) { $topBandH = 44 }      # 兜底：实测参数面板 44px
-if ($bottomBandH -eq 0) { $bottomBandH = 40 } # 兜底：实测状态栏约 35~40px
-
-$drawTop = $topBandH
-$drawH = $clientH - $topBandH - $bottomBandH
-# 下游所有屏幕坐标都按 ($clientOrigin.X + x, $clientOrigin.Y + y) 换算，
-# 而 $lum 的行 y 是相对绘图区顶部的。把 drawTop 并入 clientOrigin.Y，
-# 使「绘图区坐标」与「屏幕坐标」之间的换算保持单一入口，避免每处都加偏移出错。
-$clientOrigin.Y = $clientOrigin.Y + $drawTop
-# 截图内的绘图区起点也要下移 drawTop（$clientOffsetY 是「相对窗口左上角」，语义不变，
-# 因此这里单独维护一个用于截图取样的绝对起点）。
-$drawOffsetY = $clientOffsetY + $drawTop
-Write-Host "window ${winW}x${winH}; client ${clientW}x${clientH} at window-relative ($clientOffsetX,$clientOffsetY); bands top=${topBandH} bottom=${bottomBandH}; drawing area y=${drawTop}..$($drawTop + $drawH) (${clientW}x${drawH})"
+# 以下变量语义重定义为「画布」而非「客户区」，下游坐标换算与扫描逻辑因此无需改动。
+$clientOffsetX = $canvasRect.Left - $winRect.Left
+$clientOffsetY = $canvasRect.Top - $winRect.Top
+$clientW = $canvasRect.Right - $canvasRect.Left
+$clientH = $canvasRect.Bottom - $canvasRect.Top
+$clientOrigin.X = $canvasRect.Left
+$clientOrigin.Y = $canvasRect.Top
+$drawTop = 0
+$drawH = $clientH
+$drawOffsetY = $clientOffsetY
+Write-Host "window ${winW}x${winH}; raw client ${rawClientW}x${rawClientH}; canvas ${clientW}x${clientH} at window-relative ($clientOffsetX,$clientOffsetY)"
 
 $lineThreshold = 238.0
 
