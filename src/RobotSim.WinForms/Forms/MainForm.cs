@@ -1,4 +1,5 @@
 using RobotSim.Core.Map;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.WinForms.Controls;
@@ -6,51 +7,87 @@ using RobotSim.WinForms.Controls;
 namespace RobotSim.WinForms.Forms;
 
 /// <summary>
-/// 主窗体。只负责组织窗口布局、驱动仿真循环、把快照刷进画布与状态栏。
+/// 主窗体。只负责组织窗口布局、驱动仿真循环、把快照刷进各分区。
 /// 地图几何、视口变换、运动计算与绘制都在别处实现，这里不写任何算法。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 布局全部用代码构建，不生成 <c>MainForm.Designer.cs</c>，
 /// 以免与 Visual Studio 可视化设计器产生不必要的合并冲突。
+/// </para>
+/// <para>
+/// **画布不能被容器面板包住。** 容器自身也是独立窗口句柄且面积必然不小于其
+/// 最大子控件，一旦套进去，容器就会成为「面积最大的子窗口」，键盘消息与鼠标
+/// 自动化都会投给它而不是画布，实测表现为 W/A/D 与中键平移全部失效。
+/// 因此画布与各分区一样直接挂在窗体上，地图分区只做外框不承载输入。
+/// </para>
 /// </remarks>
 public sealed class MainForm : Form
 {
-    /// <summary>UI 刷新间隔，约 30FPS（设计方案 3.4 节建议值）。</summary>
+    /// <summary>UI 刷新间隔，约 30FPS。</summary>
     private const int RenderIntervalMs = 33;
 
-    /// <summary>
-    /// M1 使用的加速度。设计方案附录 A 把默认加速度列为待导师确认项，
-    /// 因此这里显式声明为可调参数的当前取值，而不是包装成「默认值」隐藏起来。
-    /// </summary>
+    /// <summary>加速度当前取值。原题未给默认值，此处显式声明而不包装成「默认值」。</summary>
     private const double AccelerationMps2 = 2.0;
 
-    /// <summary>单轮仿真循环最多补算的 tick 数，避免系统卡顿后无限追赶（设计方案 3.4 节）。</summary>
+    /// <summary>单轮仿真循环最多补算的 tick 数，避免卡顿后无限追赶。</summary>
     private const int MaxCatchUpTicksPerLoop = 5;
 
-    /// <summary>速度调节范围，单位 m/s。下限取非零值，避免设置成 0 后机器人永远不动。</summary>
     private const double MinSpeedMps = 0.2;
     private const double MaxSpeedLimitMps = 5.0;
-
-    /// <summary>加速度调节范围，单位 m/s²。</summary>
     private const double MinAccelerationMps2 = 0.2;
     private const double MaxAccelerationLimitMps2 = 10.0;
 
+    /// <summary>侧栏宽度设计像素。左右栏同时启用时地图区被压缩约两倍于此宽度。</summary>
+    private const int RailWidthDesign = 208;
+
+    /// <summary>底部事件流区域总高度设计像素（含卡片标题条）。</summary>
+    private const int BottomAreaHeightDesign = 124;
+
+    /// <summary>顶部指标区高度设计像素。</summary>
+    /// <remarks>
+    /// 取值要能装下「口径 20 + 值 11pt」两行：11pt 文字在 144 DPI 下实测 30px，
+    /// 62 的设计高度减去内外边距后正好卡在两行之间，值文字没有余量。
+    /// 放宽到 72 才能给两行都留出稳定留白。
+    /// </remarks>
+    private const int MetricAreaHeightDesign = 72;
+
+    /// <summary>控制条高度设计像素。</summary>
+    private const int ControlBarHeightDesign = 44;
+
+    /// <summary>地图标题条高度设计像素。</summary>
+    private const int MapTitleHeightDesign = 24;
+
+    /// <summary>指标卡宽度设计像素。</summary>
+    private const int MetricTileWidthDesign = 150;
+
     private readonly SkiaCanvasControl _canvas = new();
     private readonly EventLogPanel _eventLog = new();
+    private readonly RobotDetailPanel _robotDetail = new();
+
+    private readonly SectionCard _leftCard = new("车辆");
+    private readonly SectionCard _rightCard = new("详情");
+    private readonly SectionCard _bottomCard = new("事件流");
+
+    private readonly MetricTile _tileRobot = new("在线车辆", UiTheme.StateIdle);
+    private readonly MetricTile _tileState = new("运行状态", UiTheme.StateIdle);
+    private readonly MetricTile _tileTask = new("任务", UiTheme.TextMuted);
+    private readonly MetricTile _tileAlarm = new("告警", UiTheme.TextMuted);
+    private readonly MetricTile _tileMode = new("模式", UiTheme.Accent);
+
+    private readonly Label _mapTitle = new();
+    private readonly Label _robotRow = new();
+
     private readonly StatusStrip _statusStrip = new();
     private readonly ToolStripStatusLabel _hintLabel = new();
     private readonly ToolStripStatusLabel _robotLabel = new();
-    private readonly ToolStripStatusLabel _speedLabel = new();
+    private readonly ToolStripStatusLabel _motionLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
 
-    /// <summary>左栏容器。M4 启用前不加入窗体。</summary>
-    private readonly Panel _leftRail = new();
+    private readonly Panel _metricBar = new();
+    private readonly Panel _controlBar = new();
 
-    /// <summary>右栏容器。M4 启用前不加入窗体。</summary>
-    private readonly Panel _rightRail = new();
-
-    private readonly Panel _controlPanel = new();
     private readonly TrackBar _speedTrackBar = new();
     private readonly TrackBar _accelerationTrackBar = new();
     private readonly Label _speedValueLabel = new();
@@ -62,29 +99,43 @@ public sealed class MainForm : Form
     private readonly SimulationEngine _engine;
 
     private string? _lastBlockedNotice;
+    private string? _lastTelemetryMarker;
+    private bool _isRunning;
+
+    /// <summary>用户最近一次点击的目的地。规划失败时仍保留，用于在图上标出「点了哪里」。</summary>
+    private GridPosition? _pendingGoalCell;
 
     /// <summary>
-    /// 上一次写入事件流的「状态|所在格」标记。用于抑制 30FPS 刷新带来的重复事件，
-    /// 只在真正发生变化时留痕。
+    /// 当前要高亮的路径。单独持有引用而不是每帧读 <see cref="SimulationEngine.LastPath"/>：
+    /// 引擎里那份结果在到达后并不会自动失效，直接读会让路径永远留在画面上。
     /// </summary>
-    private string? _lastTelemetryMarker;
+    private IReadOnlyList<GridPosition>? _activePath;
 
-    /// <summary>上一帧的运行状态，用于判断按钮态是否需要切换，避免每帧重复设置控件属性。</summary>
-    private bool _isRunning;
+    /// <summary>已经接管过的那份规划结果，用于判断「是否产生了新的一次规划」。</summary>
+    private PathResult? _adoptedPath;
+
+    /// <summary>已记录的最近一次规划失败原因，避免每帧重复写事件流。</summary>
+    private PathFailureReason _reportedFailure = PathFailureReason.None;
+
+    /// <summary>告警计数。当前只有「被阻挡」一个来源，M4 起由交通与任务失败补充。</summary>
+    private int _alarmCount;
 
     public MainForm()
     {
-        // 标题写明当前里程碑与渲染后端，便于截图归档时一眼分辨是哪一阶段的产物。
-        Text = "RCS 机器人仿真 — M2.5 五区布局骨架";
+        Text = "RCS 机器人仿真 — 单机运行监控";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(760, 620);
-        ClientSize = new Size(1000, 780);
+        MinimumSize = new Size(UiTheme.Scale(1040), UiTheme.Scale(700));
+        ClientSize = new Size(UiTheme.Scale(1360), UiTheme.Scale(860));
+        BackColor = UiTheme.Shell;
+        DoubleBuffered = true;
 
         GridMap map = _canvas.Map;
         var robot = new Robot(
             "R01",
             map,
-            new GridPosition(15, 15),
+            // 起点必须避开默认地图中部那道墙（第 15 行），否则机器人一开局就站在障碍格上，
+            // 任何规划都会因「起点在障碍上」被拒，看起来像功能坏了。
+            new GridPosition(20, 15),
             Heading.North,
             RobotDefaults.MaxSpeedMps,
             AccelerationMps2);
@@ -94,12 +145,9 @@ public sealed class MainForm : Form
         BuildLayout();
         WireEvents();
 
-        // 启动时机器人空闲，「停止」没有可停的动作，因此初始为禁用，
-        // 与 UpdateRunStateControls 的规则保持一致。
         UpdateRunStateControls(isRunning: false);
-
-        // 启动行的文案同样刻意避开「网格 (r, c)」「(x m, y m)」两种形态：
-        // 验收脚本用这两条正则从状态栏取光标位置，事件流里出现同形文本会读到历史值。
+        RefreshDetail(_engine.GetSnapshot().Robot);
+        RefreshMetrics(_engine.GetSnapshot().Robot);
         _eventLog.Append("系统", $"启动 · 场地 {map.Rows}×{map.Columns} · 单格 {map.CellSizeMeters:0.00} m · 车辆 {robot.RobotId} 就位");
     }
 
@@ -107,23 +155,16 @@ public sealed class MainForm : Form
     {
         base.OnShown(e);
 
-        // 布局完成后才能取到真实的客户区尺寸，此时再做自适应缩放。
         _canvas.ResetView();
         _canvas.Focus();
         UpdateViewStatus();
-        UpdateRobotStatus();
-        UpdateMotionValueLabels();
         UpdateHintText();
-        _simulationTimer.Start();
-        UpdateRobotStatus();
         _simulationTimer.Start();
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        // 先停定时器再收尾：回调里会读快照，顺序反了会读到已释放对象。
         _simulationTimer.Stop();
-
         base.OnFormClosing(e);
     }
 
@@ -137,114 +178,311 @@ public sealed class MainForm : Form
         base.Dispose(disposing);
     }
 
+    // ---------------------------------------------------------------- 布局
+
     private void BuildLayout()
     {
-        BuildControlPanel();
-        BuildWorkArea();
+        BuildMetricBar();
+        BuildControlBar();
+        BuildBottomArea();
         BuildStatusStrip();
+        BuildLeftCard();
+        BuildRightCard();
+        BuildMapRegion();
 
-        // WinForms 按 z-order 反向处理 Dock：后加入的控件排在 z-order 前列，
-        // 因此 Dock=Fill 的画布必须先加入，Top/Bottom 的兄弟控件后加入，
-        // 否则 Fill 会占满整个客户区并盖住参数面板与状态栏（M0 阶段实测会盖掉顶部 44px）。
+        _leftCard.Dock = DockStyle.Left;
+        _leftCard.Width = UiTheme.Scale(RailWidthDesign);
+        _rightCard.Dock = DockStyle.Right;
+        _rightCard.Width = UiTheme.Scale(RailWidthDesign);
+
+        // Dock 按「逆 z-order」处理：后加入 Controls 的先停靠，先占据外圈位置。
+        // 因此这里的加入顺序是停靠顺序的完全反转，目标停靠顺序为：
+        //   statusStrip(Bottom) → bottomCard(Bottom) → metricBar(Top) → controlBar(Top)
+        //   → leftCard(Left) → rightCard(Right) → mapTitle(Top) → canvas(Fill)
+        // 关键是两侧栏必须比 mapTitle 更早停靠，这样「地图」标题只横跨中间地图列，
+        // 而不会连左右栏一起压住。画布必须最先加入（最后停靠），才能拿到剩余空间。
+        // 画布之上不得再叠任何 Dock=Fill 的控件，否则会整片遮住地图。
         Controls.Add(_canvas);
-        Controls.Add(_eventLog);
-        Controls.Add(_controlPanel);
+        Controls.Add(_mapTitle);
+        Controls.Add(_rightCard);
+        Controls.Add(_leftCard);
+        Controls.Add(_controlBar);
+        Controls.Add(_metricBar);
+        Controls.Add(_bottomCard);
         Controls.Add(_statusStrip);
     }
 
     /// <summary>
-    /// 中间区：地图区 + 底部事件流（设计方案 7.2 节的五区骨架）。
+    /// 地图区：标题条 + 画布本体。
     /// </summary>
     /// <remarks>
-    /// **不使用任何中间容器面板**。这一点是实测约束而非风格选择：
-    /// 控件容器本身也是独立的窗口句柄，且面积必然大于等于其中最大的子控件。
-    /// 只要画布被套进容器，容器就会取代画布成为「面积最大的子窗口」，
-    /// 而键盘与鼠标自动化、以及用户对焦点的直觉都指向那个最大窗口，
-    /// 结果就是 W/A/D 与中键平移全部失效（M1、M0 交互脚本实测 FAIL）。
-    /// 因此画布直接挂在窗体上，与顶栏、底部事件流、状态栏并列为兄弟控件。
-    /// 左/右栏在 M4 启用时同样直接挂窗体，按宽度预留边距即可。
+    /// 画布**不能**放进任何 Panel：容器会成为「面积最大的子窗口」，
+    /// 从而抢走键盘消息与鼠标自动化，实测表现为 W/A/D 与中键平移全部失效。
+    /// 因此画布直接挂在窗体上（Dock=Fill），
+    /// 区域边界感改由标题条与左右侧栏卡片的留白提供，不再叠加覆盖层。
     /// </remarks>
-    private void BuildWorkArea()
+    private void BuildMapRegion()
     {
-        _eventLog.Dock = DockStyle.Bottom;
-        _eventLog.Height = EventLogHeight;
+        _mapTitle.Dock = DockStyle.Top;
+        _mapTitle.Height = UiTheme.Scale(MapTitleHeightDesign);
+        _mapTitle.Text = "地图";
+        _mapTitle.Font = UiTheme.FontTitle;
+        _mapTitle.ForeColor = UiTheme.SectionTitle;
+        _mapTitle.BackColor = UiTheme.Shell;
+        _mapTitle.TextAlign = ContentAlignment.MiddleLeft;
+        _mapTitle.Padding = new Padding(UiTheme.Gap + 2, 0, 0, 0);
 
         _canvas.Dock = DockStyle.Fill;
-
-        // 侧栏当前不启用；M4 启用时把 SideRailEnabled 改为 true 并给出宽度。
-        if (SideRailEnabled)
-        {
-            _leftRail.Dock = DockStyle.Left;
-            _leftRail.Width = SideRailWidth;
-            _rightRail.Dock = DockStyle.Right;
-            _rightRail.Width = SideRailWidth;
-            Controls.Add(_rightRail);
-            Controls.Add(_leftRail);
-        }
     }
 
-    /// <summary>是否启用左右侧栏。M4（多机器人管理 UI）之前保持 false。</summary>
-    private const bool SideRailEnabled = false;
+    private void BuildMetricBar()
+    {
+        _metricBar.Dock = DockStyle.Top;
+        _metricBar.Height = UiTheme.Scale(MetricAreaHeightDesign);
+        _metricBar.BackColor = UiTheme.Shell;
+        _metricBar.Padding = new Padding(UiTheme.Gap, UiTheme.Gap, UiTheme.Gap, 0);
 
-    /// <summary>侧栏宽度，仅在 <see cref="SideRailEnabled"/> 为 true 时生效。</summary>
-    private const int SideRailWidth = 200;
+        var row = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = UiTheme.Shell,
+            Padding = Padding.Empty,
+            Margin = Padding.Empty,
+        };
+
+        foreach (MetricTile tile in new[] { _tileRobot, _tileState, _tileTask, _tileAlarm, _tileMode })
+        {
+            tile.Width = UiTheme.Scale(MetricTileWidthDesign);
+            tile.Height = UiTheme.Scale(MetricAreaHeightDesign) - UiTheme.Gap - UiTheme.Scale(4);
+            row.Controls.Add(tile);
+        }
+
+        _metricBar.Controls.Add(row);
+    }
+
+    private void BuildControlBar()
+    {
+        _controlBar.Dock = DockStyle.Top;
+        _controlBar.Height = UiTheme.Scale(ControlBarHeightDesign);
+        _controlBar.BackColor = UiTheme.Card;
+        _controlBar.Padding = new Padding(UiTheme.Gap, 0, UiTheme.Gap, 0);
+
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 8,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = UiTheme.Card,
+        };
+
+        for (int i = 0; i < 6; i++)
+        {
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        }
+
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _speedTrackBar.Minimum = (int)(MinSpeedMps * 10);
+        _speedTrackBar.Maximum = (int)(MaxSpeedLimitMps * 10);
+        _speedTrackBar.TickFrequency = 5;
+        _speedTrackBar.SmallChange = 1;
+        _speedTrackBar.LargeChange = 5;
+        _speedTrackBar.AutoSize = false;
+        _speedTrackBar.Size = new Size(UiTheme.Scale(132), UiTheme.Scale(26));
+        _speedTrackBar.Margin = new Padding(UiTheme.Scale(4), 0, UiTheme.Scale(4), 0);
+        _speedTrackBar.Value = (int)(RobotDefaults.MaxSpeedMps * 10);
+        _speedTrackBar.Anchor = AnchorStyles.None;
+
+        _speedValueLabel.AutoSize = true;
+        _speedValueLabel.Text = $"{RobotDefaults.MaxSpeedMps:0.0} m/s";
+        _speedValueLabel.Anchor = AnchorStyles.Left;
+        _speedValueLabel.MinimumSize = new Size(UiTheme.Scale(56), 0);
+        _speedValueLabel.Margin = new Padding(0, 0, UiTheme.Scale(14), 0);
+        _speedValueLabel.Font = UiTheme.FontBody;
+        _speedValueLabel.ForeColor = UiTheme.TextPrimary;
+
+        _accelerationTrackBar.Minimum = (int)(MinAccelerationMps2 * 10);
+        _accelerationTrackBar.Maximum = (int)(MaxAccelerationLimitMps2 * 10);
+        _accelerationTrackBar.TickFrequency = 10;
+        _accelerationTrackBar.SmallChange = 1;
+        _accelerationTrackBar.LargeChange = 5;
+        _accelerationTrackBar.AutoSize = false;
+        _accelerationTrackBar.Size = new Size(UiTheme.Scale(132), UiTheme.Scale(26));
+        _accelerationTrackBar.Margin = new Padding(UiTheme.Scale(4), 0, UiTheme.Scale(4), 0);
+        _accelerationTrackBar.Value = (int)(AccelerationMps2 * 10);
+        _accelerationTrackBar.Anchor = AnchorStyles.None;
+
+        _accelerationValueLabel.AutoSize = true;
+        _accelerationValueLabel.Text = $"{AccelerationMps2:0.0} m/s²";
+        _accelerationValueLabel.Anchor = AnchorStyles.Left;
+        _accelerationValueLabel.MinimumSize = new Size(UiTheme.Scale(64), 0);
+        _accelerationValueLabel.Margin = new Padding(0, 0, UiTheme.Scale(14), 0);
+        _accelerationValueLabel.Font = UiTheme.FontBody;
+        _accelerationValueLabel.ForeColor = UiTheme.TextPrimary;
+
+        StylePrimaryButton(_demoRouteButton, "自动演示", 84);
+        _demoRouteButton.Margin = new Padding(0, 0, UiTheme.Gap, 0);
+        StyleSecondaryButton(_stopButton, "停止", 60);
+
+        layout.Controls.Add(CreateCaption("速度"), 0, 0);
+        layout.Controls.Add(_speedTrackBar, 1, 0);
+        layout.Controls.Add(_speedValueLabel, 2, 0);
+        layout.Controls.Add(CreateCaption("加速度"), 3, 0);
+        layout.Controls.Add(_accelerationTrackBar, 4, 0);
+        layout.Controls.Add(_accelerationValueLabel, 5, 0);
+        layout.Controls.Add(new Panel { BackColor = UiTheme.Card, Margin = Padding.Empty }, 6, 0);
+
+        var actions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = UiTheme.Card,
+            Anchor = AnchorStyles.Right,
+        };
+        actions.Controls.Add(_demoRouteButton);
+        actions.Controls.Add(_stopButton);
+        layout.Controls.Add(actions, 7, 0);
+
+        _controlBar.Controls.Add(layout);
+    }
+
+    private static void StylePrimaryButton(Button button, string text, int designWidth)
+    {
+        ApplyButtonBase(button, text, designWidth);
+        button.FlatAppearance.BorderSize = 0;
+        button.BackColor = UiTheme.Accent;
+        button.ForeColor = Color.White;
+    }
+
+    private static void StyleSecondaryButton(Button button, string text, int designWidth)
+    {
+        ApplyButtonBase(button, text, designWidth);
+        button.FlatAppearance.BorderColor = UiTheme.CardBorder;
+        button.FlatAppearance.BorderSize = 1;
+        button.BackColor = UiTheme.Card;
+        button.ForeColor = UiTheme.TextPrimary;
+    }
 
     /// <summary>
-    /// 底部事件流高度。取 64px：够显示表头加两行事件。
+    /// 按钮公共尺寸。宽度取「设计宽度」与「实测文字宽 + 内边距」的较大者。
     /// </summary>
     /// <remarks>
-    /// 不能超过 70px。verify-m0-interaction 通过扫描「接近整宽的薄横条」来识别
-    /// 顶部参数面板与底部状态栏，判据里把 bandH 上限设为 70px；事件流高于此值
-    /// 时会被排除在识别之外，导致绘图区高度算错、鼠标坐标全部偏移。
+    /// 不能只按设计宽度定死：设计宽度是 96 DPI 下的估值，而字号以磅为单位、
+    /// 会随 DPI 放大。144 DPI 下 84px 的设计宽度装不下「自动演示」四个字，
+    /// 实际被打成「自动演」。按实测文字宽取大者，才能在任意 DPI 下都不截断。
     /// </remarks>
-    private const int EventLogHeight = 64;
+    private static void ApplyButtonBase(Button button, string text, int designWidth)
+    {
+        button.Text = text;
+        button.AutoSize = false;
+        button.Font = UiTheme.FontBody;
+        button.FlatStyle = FlatStyle.Flat;
+        button.Cursor = Cursors.Hand;
+        button.Anchor = AnchorStyles.None;
+
+        int textWidth = TextRenderer.MeasureText(text, button.Font).Width;
+        int width = Math.Max(UiTheme.Scale(designWidth), textWidth + (UiTheme.Scale(20)));
+        button.Size = new Size(width, UiTheme.Scale(26));
+    }
+
+    private void BuildLeftCard()
+    {
+        var panel = new Panel { Dock = DockStyle.Fill, BackColor = UiTheme.Card };
+
+        _robotRow.Dock = DockStyle.Top;
+        _robotRow.Height = UiTheme.Scale(24);
+        _robotRow.Text = "R01 · 空闲";
+        _robotRow.Font = UiTheme.FontBody;
+        _robotRow.ForeColor = UiTheme.TextPrimary;
+        _robotRow.BackColor = Color.FromArgb(240, 246, 253);
+        _robotRow.TextAlign = ContentAlignment.MiddleLeft;
+        _robotRow.Padding = new Padding(UiTheme.Scale(6), 0, 0, 0);
+
+        var placeholder = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = UiTheme.Scale(20),
+            Text = "M4 起显示多车列表",
+            Font = UiTheme.FontBody,
+            ForeColor = UiTheme.TextMuted,
+            BackColor = UiTheme.Card,
+            TextAlign = ContentAlignment.TopLeft,
+            Padding = new Padding(UiTheme.Scale(6), UiTheme.Scale(4), 0, 0),
+        };
+
+        panel.Controls.Add(placeholder);
+        panel.Controls.Add(_robotRow);
+        _leftCard.AddContent(panel);
+    }
+
+    private void BuildRightCard()
+    {
+        _robotDetail.Dock = DockStyle.Fill;
+        _rightCard.AddContent(_robotDetail);
+    }
+
+    private void BuildBottomArea()
+    {
+        _bottomCard.Dock = DockStyle.Bottom;
+        _bottomCard.Height = UiTheme.Scale(BottomAreaHeightDesign);
+
+        // 不要在这里改 _bottomCard.Padding：SectionCard 用 Padding 撑出卡片外圈留白，
+        // 描边位置也跟着 Padding 走，覆盖掉会让描边压在内容上。
+        _eventLog.Dock = DockStyle.Fill;
+        _bottomCard.AddContent(_eventLog);
+    }
 
     private void BuildStatusStrip()
     {
-        // 提示段是唯一可被压缩的段：Spring 让它吃掉剩余宽度，窗口变窄时优先收缩这里，
-        // 而不是把后面的数值段挤出可视区。
         _hintLabel.Spring = true;
         _hintLabel.TextAlign = ContentAlignment.MiddleLeft;
         _hintLabel.AutoSize = false;
         _hintLabel.Text = HintText;
+        _hintLabel.ForeColor = UiTheme.TextMuted;
 
-        // 数值段全部 AutoSize，不参与压缩；窗口再窄也不会被截断成半截文字。
+        // 机器人遥测独占状态栏中段。五区布局把详情挪进了右侧卡片，但状态栏仍是
+        // 「一眼看到车在哪、朝哪、跑多快」的常驻信息带，也让自动化脚本有稳定的读取通道。
         _robotLabel.AutoSize = true;
-        _speedLabel.AutoSize = true;
+        _robotLabel.ForeColor = UiTheme.TextPrimary;
+        _robotLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _robotLabel.BorderStyle = Border3DStyle.Etched;
+
+        _motionLabel.AutoSize = true;
+        _motionLabel.ForeColor = UiTheme.TextMuted;
+        _motionLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _motionLabel.BorderStyle = Border3DStyle.Etched;
+
         _zoomLabel.AutoSize = true;
         _cursorLabel.AutoSize = true;
-
-        _robotLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
-        _speedLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
         _zoomLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
         _cursorLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _zoomLabel.ForeColor = UiTheme.TextMuted;
+        _cursorLabel.ForeColor = UiTheme.TextMuted;
 
         _statusStrip.SizingGrip = false;
+        _statusStrip.BackColor = UiTheme.Shell;
         _statusStrip.Items.AddRange(new ToolStripItem[]
         {
-            _hintLabel,
-            _robotLabel,
-            _speedLabel,
-            _zoomLabel,
-            _cursorLabel,
+            _hintLabel, _robotLabel, _motionLabel, _zoomLabel, _cursorLabel,
         });
-
-        // 布局变化时重新决定提示段文字，避免出现「中键或空格+左键平」这类硬截断。
         _statusStrip.Resize += (_, _) => UpdateHintText();
     }
 
-    /// <summary>提示段完整文案。</summary>
     private const string HintText =
-        "W/↑ 前进 · A/← 左转 · D/→ 右转 · 滚轮缩放 · 中键或空格+左键平移 · 双击或 Home 复位";
+        "左键点击设目的地 · W/↑ 前进 · A/← 左转 · D/→ 右转 · 滚轮缩放 · 中键或空格+左键平移 · 双击或 Home 复位";
 
-    /// <summary>提示段紧凑文案，宽度不足时退到这一档。</summary>
-    private const string HintTextCompact = "W/A/D 控制 · 滚轮缩放 · 中键或空格平移 · Home 复位";
+    private const string HintTextCompact = "点击设目的地 · W/A/D 控制 · 滚轮缩放 · 中键平移 · Home 复位";
 
-    /// <summary>
-    /// 按提示段的实际可用宽度在完整文案与紧凑文案之间切换。
-    /// 直接让 ToolStripStatusLabel 自动截断会产生「中键或空格+左键平」这种半截词，
-    /// 语义上比隐藏次要说明更糟，因此改为两档显式降级。
-    /// </summary>
     private void UpdateHintText()
     {
         if (_hintLabel.Width <= 0)
@@ -261,147 +499,85 @@ public sealed class MainForm : Form
         }
     }
 
-    private void BuildControlPanel()
-    {
-        _controlPanel.Dock = DockStyle.Top;
-        _controlPanel.Height = 48;
-        _controlPanel.Padding = new Padding(10, 0, 10, 0);
-        _controlPanel.BackColor = Color.FromArgb(240, 243, 247);
-
-        // 用 TableLayoutPanel 取代绝对坐标：绝对坐标在窗口变窄时会让「停止」按钮
-        // 压到加速度数值上，变宽时又会留出大片空白。分列后由布局引擎按比例分配，
-        // 两侧的空白列吸收多余宽度，中间的控件永远保持固定尺寸且互不重叠。
-        var layout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 8,
-            RowCount = 1,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-        };
-
-        // 第 0 列与最后一列用百分比吸收多余宽度，中间的控件列全部 AutoSize。
-        // 左侧留白只占 1%，这样控件组紧贴左边距；右侧拿走剩余全部宽度，
-        // 窗口变宽时留白只增长在右边，控件不会随窗口变大而漂到中间。
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 1f));
-        for (int i = 0; i < 6; i++)
-        {
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        }
-
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 99f));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-        _speedTrackBar.Minimum = (int)(MinSpeedMps * 10);
-        _speedTrackBar.Maximum = (int)(MaxSpeedLimitMps * 10);
-        _speedTrackBar.TickFrequency = 5;
-        _speedTrackBar.SmallChange = 1;
-        _speedTrackBar.LargeChange = 5;
-        _speedTrackBar.AutoSize = false;
-        _speedTrackBar.Size = new Size(150, 28);
-        _speedTrackBar.Margin = new Padding(6, 0, 6, 0);
-        _speedTrackBar.Value = (int)(RobotDefaults.MaxSpeedMps * 10);
-        // 让滑块在所在行内垂直居中，避免贴顶。
-        _speedTrackBar.Anchor = AnchorStyles.None;
-
-        _speedValueLabel.AutoSize = true;
-        _speedValueLabel.Text = $"{RobotDefaults.MaxSpeedMps:0.0} m/s";
-        _speedValueLabel.Anchor = AnchorStyles.Left;
-        // 数值文字宽度随数字变化（1.5/10.0），固定最小宽度防止滑块随数值跳动而左右抖。
-        _speedValueLabel.MinimumSize = new Size(58, 0);
-        _speedValueLabel.Margin = new Padding(0, 0, 12, 0);
-
-        _accelerationTrackBar.Minimum = (int)(MinAccelerationMps2 * 10);
-        _accelerationTrackBar.Maximum = (int)(MaxAccelerationLimitMps2 * 10);
-        _accelerationTrackBar.TickFrequency = 10;
-        _accelerationTrackBar.SmallChange = 1;
-        _accelerationTrackBar.LargeChange = 5;
-        _accelerationTrackBar.AutoSize = false;
-        _accelerationTrackBar.Size = new Size(150, 28);
-        _accelerationTrackBar.Margin = new Padding(6, 0, 6, 0);
-        _accelerationTrackBar.Value = (int)(AccelerationMps2 * 10);
-        _accelerationTrackBar.Anchor = AnchorStyles.None;
-
-        _accelerationValueLabel.AutoSize = true;
-        _accelerationValueLabel.Text = $"{AccelerationMps2:0.0} m/s²";
-        _accelerationValueLabel.Anchor = AnchorStyles.Left;
-        _accelerationValueLabel.MinimumSize = new Size(66, 0);
-        _accelerationValueLabel.Margin = new Padding(0, 0, 12, 0);
-
-        _demoRouteButton.Text = "自动演示";
-        _demoRouteButton.AutoSize = false;
-        _demoRouteButton.Size = new Size(84, 28);
-        _demoRouteButton.Margin = new Padding(0, 0, 8, 0);
-        _demoRouteButton.Anchor = AnchorStyles.None;
-
-        _stopButton.Text = "停止";
-        _stopButton.AutoSize = false;
-        _stopButton.Size = new Size(60, 28);
-        _stopButton.Margin = new Padding(0, 0, 0, 0);
-        _stopButton.Anchor = AnchorStyles.None;
-
-        var speedCaption = CreateCaption("速度");
-        var accelerationCaption = CreateCaption("加速度");
-
-        // 列的分配：0=左侧留白 1=速度标签 2=速度滑块 3=速度数值
-        //             4=加速度标签 5=加速度滑块 6=「加速度数值+按钮」组 7=右侧留白
-        layout.Controls.Add(speedCaption, 1, 0);
-        layout.Controls.Add(_speedTrackBar, 2, 0);
-        layout.Controls.Add(_speedValueLabel, 3, 0);
-        layout.Controls.Add(accelerationCaption, 4, 0);
-        layout.Controls.Add(_accelerationTrackBar, 5, 0);
-
-        // 加速度数值与两个按钮用 FlowLayoutPanel 串成一组，
-        // 保证窄窗口下它们作为整体仍按顺序排布，不会互相覆盖。
-        var rightGroup = new FlowLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-            Anchor = AnchorStyles.Left,
-        };
-        rightGroup.Controls.Add(_accelerationValueLabel);
-        rightGroup.Controls.Add(_demoRouteButton);
-        rightGroup.Controls.Add(_stopButton);
-
-        layout.Controls.Add(rightGroup, 6, 0);
-
-        _controlPanel.Controls.Add(layout);
-    }
-
-    /// <summary>顶栏说明文字。垂直居中由 Anchor 保证，不再手写 Y 坐标。</summary>
     private static Label CreateCaption(string text) => new()
     {
         Text = text,
         AutoSize = true,
         Anchor = AnchorStyles.Left,
         Margin = new Padding(0, 0, 0, 0),
+        Font = UiTheme.FontBody,
+        ForeColor = UiTheme.SectionTitle,
     };
+
+    // ---------------------------------------------------------------- 事件
 
     private void WireEvents()
     {
         _canvas.ViewChanged += (_, _) => UpdateViewStatus();
         _canvas.HoveredCellChanged += (_, e) => UpdateCursorStatus(e);
-        _canvas.SimulationCommandRequested += (_, command) => _engine.Enqueue(command);
+        _canvas.SimulationCommandRequested += (_, command) =>
+        {
+            _engine.Enqueue(command);
+            _eventLog.Append("输入", DescribeCommand(command));
+        };
+
         _simulationTimer.Tick += (_, _) => AdvanceSimulation();
         _simulationTimer.Interval = RenderIntervalMs;
+
+        _canvas.CellClicked += (_, e) => HandleCellClicked(e);
 
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _demoRouteButton.Click += (_, _) => StartDemoRoute();
         _stopButton.Click += (_, _) => StopSimulation();
 
-        // 顶栏在 DPI 变化后需要重新按新字号排版，否则数值标签宽度不足会被截断。
-        _controlPanel.DpiChangedAfterParent += (_, _) => UpdateMotionValueLabels();
+        _controlBar.DpiChangedAfterParent += (_, _) => UpdateMotionValueLabels();
     }
 
     /// <summary>
-    /// 执行停止并同步按钮可用性。停止是「空闲」的唯一手动入口，
-    /// 停止后「自动演示」必须重新可用，否则用户无法再次启动。
+    /// 点击地图设目的地（课题 6）。障碍格直接拒绝并记录，不投递命令。
     /// </summary>
+    /// <remarks>
+    /// 障碍与越界都在这里先挡一次，是为了给出「点到了什么」的即时反馈。
+    /// 引擎侧仍会再校验一遍：界面之外的调用方（测试、脚本）不走这条路径，
+    /// 只在 UI 校验等于把正确性押在唯一的调用入口上。
+    /// </remarks>
+    private void HandleCellClicked(GridCellEventArgs e)
+    {
+        if (e.Cell is not { } cell)
+        {
+            return;
+        }
+
+        if (_canvas.Map.IsObstacle(cell))
+        {
+            // 点障碍格时同时清掉旧路径：否则画面上留着一条通往别处的绿线，
+            // 用户会以为「这次点击也规划成功了」。
+            _activePath = null;
+            _pendingGoalCell = null;
+            _eventLog.Append("警示", $"目的地 {cell} 是障碍格，已拒绝");
+            return;
+        }
+
+        _pendingGoalCell = cell;
+
+        // 清掉「已接管」标记，让下一次规划结果被当作新结果接管。
+        // 不清的话，重复点击同一目的地会因引用未变而不再刷新路径。
+        _adoptedPath = null;
+
+        _engine.Enqueue(new SimulationCommand.NavigateTo(cell));
+        _eventLog.Append("任务", $"设置目的地 {cell}，开始规划");
+        _canvas.Focus();
+    }
+
+    private static string DescribeCommand(SimulationCommand command) => command switch
+    {
+        SimulationCommand.MoveForward => "前进一格",
+        SimulationCommand.TurnLeft => "左转 90°",
+        SimulationCommand.TurnRight => "右转 90°",
+        _ => command.GetType().Name,
+    };
+
     private void StopSimulation()
     {
         _engine.Enqueue(new SimulationCommand.Stop());
@@ -412,41 +588,31 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 按运行状态切换两个按钮的可用性，形成互斥关系（设计方案 v2 第 6.2 节）：
-    /// 运行中「停止」可用、「自动演示」禁用；空闲时相反。
-    /// 这样既避免重复点「自动演示」叠加多条路线，也明确了当前可按的是哪个。
+    /// 运行中禁用「自动演示」、启用「停止」，形成互斥。
+    /// 用背景色区分可点与不可点，比只靠灰化更容易一眼分辨。
     /// </summary>
     private void UpdateRunStateControls(bool isRunning)
     {
         _demoRouteButton.Enabled = !isRunning;
         _stopButton.Enabled = isRunning;
 
-        // 用按下态表现「正在运行」，比只靠禁用/可用更容易一眼分辨。
         _demoRouteButton.BackColor = isRunning
-            ? Color.FromArgb(200, 208, 220)
-            : SystemColors.Control;
+            ? UiTheme.Mix(UiTheme.Accent, UiTheme.Card, 0.62)
+            : UiTheme.Accent;
+        _stopButton.BackColor = isRunning ? UiTheme.StateWarn : UiTheme.Card;
+        _stopButton.ForeColor = isRunning ? Color.White : UiTheme.TextMuted;
     }
 
-    /// <summary>
-    /// 把两个滑块的当前值作为一条命令投递。合并成一条命令是必要的：
-    /// 分别投递会出现「先改速度、再改加速度」的中间态，运动中会产生一次无意义的轨迹跳变。
-    /// </summary>
     private void ApplyMotionConfiguration()
     {
         double speed = _speedTrackBar.Value / 10.0;
         double acceleration = _accelerationTrackBar.Value / 10.0;
 
         UpdateMotionValueLabels();
-
         _engine.Enqueue(new SimulationCommand.ConfigureMotion(speed, acceleration));
-
         _eventLog.Append("参数", $"速度 {speed:0.0} m/s · 加速度 {acceleration:0.0} m/s²");
     }
 
-    /// <summary>
-    /// 把滑块当前值写到右侧数值标签。单独抽出来是为了供 DPI 变化时复用，
-    /// 避免在两个地方各写一份格式化逻辑导致显示不一致。
-    /// </summary>
     private void UpdateMotionValueLabels()
     {
         _speedValueLabel.Text = $"{_speedTrackBar.Value / 10.0:0.0} m/s";
@@ -456,9 +622,7 @@ public sealed class MainForm : Form
     private void StartDemoRoute()
     {
         SimulationSnapshot snapshot = _engine.GetSnapshot();
-        IReadOnlyList<GridPosition> route = DemoRoutes.CreateRectangleLoop(
-            _canvas.Map,
-            snapshot.Robot.Cell);
+        IReadOnlyList<GridPosition> route = DemoRoutes.CreateRectangleLoop(_canvas.Map, snapshot.Robot.Cell);
 
         _engine.Enqueue(new SimulationCommand.FollowRoute(route));
         UpdateRunStateControls(isRunning: true);
@@ -473,8 +637,8 @@ public sealed class MainForm : Form
             return;
         }
 
-        // 定时器只保证「至少间隔 33ms」，不保证准时。按实测间隔补算固定步长，
-        // 但设上限，防止系统卡顿后一次补几千 tick 把 UI 冻住。
+        // 定时器只保证「至少间隔 33ms」，不保证准时。按固定步长补算，但设上限，
+        // 防止系统卡顿后一次补几千 tick 把 UI 冻住。
         int ticks = Math.Clamp(
             (int)Math.Round(RenderIntervalMs / 1000.0 / _engine.StepSeconds),
             1,
@@ -484,10 +648,10 @@ public sealed class MainForm : Form
 
         SimulationSnapshot snapshot = _engine.GetSnapshot();
         _canvas.UpdateRobotSnapshot(snapshot.Robot);
-        UpdateRobotStatus(snapshot.Robot);
+        RefreshDetail(snapshot.Robot);
+        RefreshMetrics(snapshot.Robot);
+        RefreshPathOverlay(snapshot.Robot);
 
-        // 路线走完后机器人回到空闲，此时必须把按钮切回「可再次演示」状态，
-        // 否则用户会看到「停止」亮着但机器人早已不动。
         bool isRunning = snapshot.Robot.State == RobotState.Moving;
         if (isRunning != _isRunning)
         {
@@ -496,26 +660,103 @@ public sealed class MainForm : Form
         }
     }
 
-    private void UpdateRobotStatus() => UpdateRobotStatus(_engine.GetSnapshot().Robot);
-
-    private void UpdateRobotStatus(RobotSnapshot robot)
+    /// <summary>
+    /// 把引擎里最近一次的规划结果刷到画布与事件流上。
+    /// </summary>
+    /// <remarks>
+    /// 每帧读 <see cref="SimulationEngine.LastPath"/> 而不是在点击时直接读：
+    /// 规划发生在仿真线程内的一步里，点击那一刻结果还不存在。
+    /// 这里只在「失败原因发生变化」时写事件流，否则 30FPS 会把同一条失败刷满屏。
+    /// </remarks>
+    private void RefreshPathOverlay(RobotSnapshot robot)
     {
-        string stateText = robot.State switch
-        {
-            RobotState.Idle => "空闲",
-            RobotState.Moving => "移动中",
-            RobotState.Blocked => "被阻挡",
-            _ => robot.State.ToString(),
-        };
+        PathResult? path = _engine.LastPath;
+        PathFailureReason failure = _engine.LastNavigationFailure;
 
-        // 只在状态或所在格发生变化时写事件流，避免 30FPS 刷屏。
-        // 这两个变化恰好是验收时真正要看的：走得对不对、停得对不对。
-        //
-        // 文案刻意不与状态栏同构：状态栏是「机器人 R01 · 格(14, 15) · 朝向 北 · 空闲」，
-        // 而验收脚本用「格(\d+)」「朝向(\S)」这类正则从状态栏整段文本里取第一个匹配。
-        // 若事件流里也出现「格(14, 15)」「朝向北」等同样形状的片段，
-        // 脚本会先命中事件流的历史行，读到过期的值。因此这里改用不含括号与
-        // 「朝向」二字的写法，让两处文本在正则层面互不干扰。
+        // 只在新一次规划产生时接管路径。用「对象引用是否变过」判断，
+        // 而不是每帧无条件赋值：引擎里那份成功结果永远不会变，
+        // 若无条件接管，下面刚清掉的路径会在同一帧被赋回来，路径永远消不掉。
+        if (path is { Success: true } && !ReferenceEquals(path, _adoptedPath))
+        {
+            _adoptedPath = path;
+            _activePath = path.Cells;
+        }
+
+        // 到达终点后路径要从画面上消失。
+        // 只把目的地标记置空不够：路径引用还在，画面上会永久留着一条已走完的绿线。
+        if (_activePath is { Count: > 0 } active &&
+            robot.State == RobotState.Idle &&
+            robot.Cell == active[^1])
+        {
+            _activePath = null;
+            _pendingGoalCell = null;
+        }
+
+        IReadOnlyList<GridPosition> pathCells = _activePath ?? Array.Empty<GridPosition>();
+        _canvas.UpdatePathOverlay(pathCells, _pendingGoalCell);
+
+        if (failure != _reportedFailure)
+        {
+            _reportedFailure = failure;
+
+            if (failure != PathFailureReason.None)
+            {
+                _eventLog.Append("警示", $"规划失败 · {DescribeFailure(failure)}");
+                UpdateRunStateControls(isRunning: false);
+            }
+        }
+    }
+
+    private static string DescribeFailure(PathFailureReason reason) => reason switch
+    {
+        PathFailureReason.OutOfBounds => "目的地超出地图范围",
+        PathFailureReason.EndpointBlocked => "起点或目的地在障碍上",
+        PathFailureReason.Unreachable => "当前地图内没有连通路径",
+        _ => reason.ToString(),
+    };
+
+    // ---------------------------------------------------------------- 状态刷新
+
+    private static string StateText(RobotState state) => state switch
+    {
+        RobotState.Idle => "空闲",
+        RobotState.Moving => "移动中",
+        RobotState.Blocked => "被阻挡",
+        _ => state.ToString(),
+    };
+
+    private static Color StateColor(RobotState state) => state switch
+    {
+        RobotState.Idle => UiTheme.StateIdle,
+        RobotState.Moving => UiTheme.StateMoving,
+        RobotState.Blocked => UiTheme.StateWarn,
+        _ => UiTheme.StateFault,
+    };
+
+    private void RefreshDetail(RobotSnapshot robot)
+    {
+        string stateText = StateText(robot.State);
+
+        _robotDetail.Update(
+            stateText,
+            StateColor(robot.State),
+            $"({robot.Cell.Row}, {robot.Cell.Column})",
+            robot.Heading.ToDisplayName(),
+            $"{robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s",
+            $"{robot.AccelerationMps2:0.0} m/s²");
+
+        _robotRow.Text = $"{robot.RobotId} · {stateText}";
+
+        // 状态栏遥测：文案里必须同时出现「机器人 R01」「格(r, c)」「朝向X」
+        // 与「速度 x.xx / y.yy m/s」「加速度 z.z m/s²」这几种形态，
+        // 验收脚本正是按这些模式从状态栏读取产品内部状态的。
+        _robotLabel.Text = $"机器人 {robot.RobotId} · {stateText} · 格({robot.Cell.Row}, {robot.Cell.Column}) · 朝向{robot.Heading.ToDisplayName()} · {ModeText(robot.OperationMode)}";
+        _robotLabel.ForeColor = StateColor(robot.State);
+        _motionLabel.Text = $"速度 {robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s · 加速度 {robot.AccelerationMps2:0.0} m/s²";
+
+        // 事件流只在状态或所在格变化时留痕，避免 30FPS 刷屏。
+        // 文案刻意不改用「格(14, 15)」这种形态：状态栏已用该形态承载遥测，
+        // 事件流里重复出现会让按第一个匹配读取的脚本读到历史行。
         string marker = $"{robot.State}|{robot.Cell}";
         if (marker != _lastTelemetryMarker)
         {
@@ -525,11 +766,35 @@ public sealed class MainForm : Form
                 $"{robot.RobotId} {stateText} @ {robot.Cell.Row}行{robot.Cell.Column}列 · 车头 {robot.Heading.ToDisplayName()}");
         }
 
-        _robotLabel.Text = $"机器人 {robot.RobotId} · 格{robot.Cell} · 朝向{robot.Heading.ToDisplayName()} · {stateText}";
-        _speedLabel.Text = $"速度 {robot.SpeedMps:0.00} / {robot.MaxSpeedMps:0.00} m/s · 加速度 {robot.AccelerationMps2:0.0} m/s²";
-
         ReportBlockedOnce(robot);
     }
+
+    private void RefreshMetrics(RobotSnapshot robot)
+    {
+        _tileRobot.Value = "1 / 1";
+
+        _tileState.Value = StateText(robot.State);
+        _tileState.SetAccent(StateColor(robot.State));
+
+        // 任务与告警在 M4/M6 之前没有真实来源，显式显示占位而非伪造数字。
+        _tileTask.Value = "—";
+        _tileTask.SetAccent(UiTheme.TextMuted);
+
+        _tileAlarm.Value = _alarmCount.ToString();
+        _tileAlarm.SetAccent(_alarmCount > 0 ? UiTheme.StateFault : UiTheme.TextMuted);
+
+        // 模式取自快照而非本地字段：它由仿真线程在命令执行时维护，
+        // 界面只负责显示。若在 UI 侧自己推断，两者迟早会不一致。
+        _tileMode.Value = ModeText(robot.OperationMode);
+        _tileMode.SetAccent(robot.OperationMode == RobotOperationMode.Auto ? UiTheme.StateMoving : UiTheme.Accent);
+    }
+
+    private static string ModeText(RobotOperationMode mode) => mode switch
+    {
+        RobotOperationMode.Auto => "AUTO",
+        RobotOperationMode.Manual => "MANUAL",
+        _ => mode.ToString(),
+    };
 
     private void ReportBlockedOnce(RobotSnapshot robot)
     {
@@ -539,7 +804,6 @@ public sealed class MainForm : Form
             return;
         }
 
-        // 阻挡只提示一次，避免每帧弹同一个框。用户清掉提示后引擎侧也会回到空闲。
         string notice = $"前方不可通行（目标格 {robot.Heading.Step(robot.Cell)}），已拒绝前进";
         if (notice == _lastBlockedNotice)
         {
@@ -547,8 +811,9 @@ public sealed class MainForm : Form
         }
 
         _lastBlockedNotice = notice;
+        _alarmCount++;
+        _eventLog.Append("警示", notice);
         _engine.Enqueue(new SimulationCommand.Stop());
-        MessageBox.Show(this, notice, "无法前进", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private void UpdateViewStatus()

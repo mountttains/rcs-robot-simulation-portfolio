@@ -1,56 +1,60 @@
 namespace RobotSim.WinForms.Controls;
 
 /// <summary>
-/// 底部事件流。按设计方案第 7.2 节，底部区回答「刚才发生过什么」。
+/// 底部事件流。承载「刚才发生过什么」，是后续所有里程碑验收的凭证。
 /// </summary>
 /// <remarks>
-/// 这是后续所有里程碑验收的唯一凭证：任务状态流转、协议收发、模式切换
-/// 都在这里留痕，因此必须有时间戳、可区分等级、且容量有上限。
-/// 用 <see cref="ListView"/> 的虚拟模式以外的最简方式实现，避免在只有
-/// 一台车的阶段引入过多控件复杂度。
+/// <para>
+/// 用自绘列表而不是 <see cref="ListView"/>：ListView 的行高、悬停态、分隔线
+/// 都受系统主题控制，无法做出扁平紧凑的运维流水观感。
+/// </para>
+/// <para>
+/// 自绘还带来一个必要的性能修正：<c>ListView.EnsureVisible</c> 每次调用都会触发
+/// 滚动重绘，在高频刷新路径里会拖住 UI 定时器。改为自绘后只改数据与滚动偏移，
+/// 不再调用任何会同步重排的 API。
+/// </para>
 /// </remarks>
-public sealed class EventLogPanel : Panel
+internal sealed class EventLogPanel : Panel
 {
     /// <summary>保留的最大事件条数，超出后丢弃最早的。防止长时间运行耗尽内存。</summary>
     private const int MaxEntries = 500;
 
-    /// <summary>一屏大约能看到的事件行数，用于判断是否需要滚动到最新。</summary>
-    private const int VisibleRowCapacity = 2;
+    // 以下尺寸以 96 DPI 为基准，按当前 DPI 换算。
+    // 不能写成 const：144 DPI 下行高 18px 装不下 8.5pt 文字，会裁掉下半截。
+    private static readonly int RowHeight = UiTheme.Scale(18);
 
-    private readonly ListView _list = new();
+    private static readonly int TimeColumnWidth = UiTheme.Scale(62);
+    private static readonly int CategoryColumnWidth = UiTheme.Scale(44);
+    private static readonly int LeftPadding = UiTheme.Scale(6);
+    private static readonly int ScrollBarWidth = UiTheme.Scale(12);
+    private static readonly int SwatchWidth = UiTheme.Scale(3);
+    private static readonly int GapPx = UiTheme.Scale(6);
+    private static readonly int TextInset = UiTheme.Scale(8);
+
+    private readonly List<Entry> _entries = new();
+    private readonly VScrollBar _scrollBar = new();
+    private int _scrollOffset;
 
     public EventLogPanel()
     {
-        BackColor = Color.FromArgb(248, 249, 251);
-        Padding = new Padding(1, 0, 1, 1);
+        BackColor = UiTheme.Card;
+        DoubleBuffered = true;
+        Padding = new Padding(0);
 
-        var header = new Label
+        _scrollBar.Dock = DockStyle.Right;
+        _scrollBar.Width = ScrollBarWidth;
+        _scrollBar.Visible = false;
+        _scrollBar.SmallChange = RowHeight;
+        _scrollBar.Scroll += (_, _) =>
         {
-            Text = "事件流",
-            Dock = DockStyle.Top,
-            Height = 22,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(6, 0, 0, 0),
-            ForeColor = Color.FromArgb(90, 98, 110),
-            BackColor = Color.FromArgb(236, 239, 243),
+            _scrollOffset = _scrollBar.Value;
+            Invalidate();
         };
-
-        _list.Dock = DockStyle.Fill;
-        _list.View = View.Details;
-        _list.FullRowSelect = true;
-        _list.GridLines = false;
-        _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _list.MultiSelect = false;
-        _list.HideSelection = false;
-        _list.BorderStyle = BorderStyle.None;
-        _list.Columns.Add("时间", 72, HorizontalAlignment.Left);
-        _list.Columns.Add("类型", 56, HorizontalAlignment.Left);
-        _list.Columns.Add("事件", 600, HorizontalAlignment.Left);
-
-        // Dock 顺序同样是反的：先加 Fill，再加 Top，否则列表会盖住表头。
-        Controls.Add(_list);
-        Controls.Add(header);
+        Controls.Add(_scrollBar);
     }
+
+    /// <summary>当前保留的事件条数，供外部核对（不参与布局）。</summary>
+    public int EntryCount => _entries.Count;
 
     /// <summary>
     /// 追加一条事件。只允许 UI 线程调用——事件流是表现层的一部分，
@@ -58,32 +62,166 @@ public sealed class EventLogPanel : Panel
     /// </summary>
     public void Append(string category, string message)
     {
-        var item = new ListViewItem(DateTime.Now.ToString("HH:mm:ss"));
-        item.SubItems.Add(category);
-        item.SubItems.Add(message);
-        item.ForeColor = ColorFor(category);
+        _entries.Add(new Entry(DateTime.Now, category, message));
 
-        _list.Items.Add(item);
-        // EnsureVisible 会触发滚动与重绘，在高频调用时（每帧刷新）可能长时间占用 UI 线程。
-        // 这里改为仅在列表未满一屏时才滚动，避免每帧都发起滚动请求。
-        if (_list.Items.Count <= VisibleRowCapacity)
+        while (_entries.Count > MaxEntries)
         {
-            item.EnsureVisible();
+            _entries.RemoveAt(0);
         }
 
-        while (_list.Items.Count > MaxEntries)
+        // 跟随最新：只有用户本来就在底部时才自动滚到底，
+        // 否则用户在往回翻的时候会被新事件强行拉走。
+        int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
+        bool atBottom = _scrollOffset >= Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        if (atBottom)
         {
-            _list.Items.RemoveAt(0);
+            _scrollOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        }
+
+        SyncScrollBar(visibleRows);
+        Invalidate();
+    }
+
+    /// <summary>清空。切换地图或重置仿真时使用。</summary>
+    public void Clear()
+    {
+        _entries.Clear();
+        _scrollOffset = 0;
+        _scrollBar.Value = 0;
+        _scrollBar.Visible = false;
+        Invalidate();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        SyncScrollBar(Math.Max(ClientSize.Height / RowHeight, 1));
+        Invalidate();
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+
+        int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
+        int maxOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        _scrollOffset = Math.Clamp(_scrollOffset - (e.Delta / 120 * RowHeight * 3), 0, maxOffset);
+
+        SyncScrollBar(visibleRows);
+        Invalidate();
+    }
+
+    private void SyncScrollBar(int visibleRows)
+    {
+        int maxOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        bool needed = maxOffset > 0;
+
+        if (_scrollBar.Visible != needed)
+        {
+            _scrollBar.Visible = needed;
+        }
+
+        if (!needed)
+        {
+            return;
+        }
+
+        _scrollOffset = Math.Clamp(_scrollOffset, 0, maxOffset);
+        _scrollBar.Minimum = 0;
+        _scrollBar.Maximum = maxOffset;
+        _scrollBar.LargeChange = Math.Max(RowHeight * visibleRows, RowHeight);
+
+        // Value 的赋值必须先夹到 [Minimum, Maximum - LargeChange + 1]，否则会被静默改写。
+        int safeMax = Math.Max(_scrollBar.Maximum - _scrollBar.LargeChange + 1, _scrollBar.Minimum);
+        _scrollBar.Value = Math.Clamp(_scrollOffset, _scrollBar.Minimum, safeMax);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+
+        Graphics g = e.Graphics;
+        g.Clear(BackColor);
+
+        if (_entries.Count == 0)
+        {
+            TextRenderer.DrawText(
+                g,
+                "暂无事件",
+                UiTheme.FontBody,
+                new Rectangle(LeftPadding, 0, ClientSize.Width, RowHeight * 2),
+                UiTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+            return;
+        }
+
+        int firstRow = _scrollOffset / RowHeight;
+        int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
+
+        for (int i = 0; i < visibleRows; i++)
+        {
+            int index = firstRow + i;
+            if (index >= _entries.Count)
+            {
+                break;
+            }
+
+            Entry entry = _entries[index];
+            int y = (index * RowHeight) - _scrollOffset;
+
+            // 交替行底色，让长流水也能顺着看下去而不串行。
+            if (index % 2 == 1)
+            {
+                using var alt = new SolidBrush(Color.FromArgb(247, 249, 252));
+                g.FillRectangle(alt, 0, y, ClientSize.Width - (_scrollBar.Visible ? _scrollBar.Width : 0), RowHeight);
+            }
+
+            Color categoryColor = ColorFor(entry.Category);
+
+            // 类型色块：比整行染色更克制，也不影响文字可读性。
+            using (var swatch = new SolidBrush(categoryColor))
+            {
+                g.FillRectangle(swatch, LeftPadding, y + GapPx, SwatchWidth, RowHeight - (GapPx * 2));
+            }
+
+            TextRenderer.DrawText(
+                g,
+                entry.Time.ToString("HH:mm:ss"),
+                UiTheme.FontMono,
+                new Rectangle(LeftPadding + TextInset, y, TimeColumnWidth, RowHeight),
+                UiTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+
+            TextRenderer.DrawText(
+                g,
+                entry.Category,
+                UiTheme.FontBody,
+                new Rectangle(LeftPadding + TextInset + TimeColumnWidth, y, CategoryColumnWidth, RowHeight),
+                categoryColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+
+            int messageLeft = LeftPadding + TextInset + TimeColumnWidth + CategoryColumnWidth;
+            int messageWidth = Math.Max(ClientSize.Width - messageLeft - (_scrollBar.Visible ? _scrollBar.Width : 0) - GapPx, 10);
+            TextRenderer.DrawText(
+                g,
+                entry.Message,
+                UiTheme.FontBody,
+                new Rectangle(messageLeft, y, messageWidth, RowHeight),
+                UiTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
     }
 
-    /// <summary>事件类型对应的颜色。与状态色保持一致的语义：等待/故障要能一眼看出。</summary>
+    /// <summary>事件类型对应的颜色，与机器人状态色共用同一套语义。</summary>
     private static Color ColorFor(string category) => category switch
     {
-        "故障" => Color.FromArgb(176, 58, 58),
-        "警示" => Color.FromArgb(166, 116, 28),
-        "任务" => Color.FromArgb(38, 90, 168),
-        "协议" => Color.FromArgb(96, 72, 152),
-        _ => Color.FromArgb(70, 76, 86),
+        "故障" => UiTheme.StateFault,
+        "警示" => UiTheme.StateWarn,
+        "任务" => UiTheme.Accent,
+        "协议" => Color.FromArgb(110, 82, 168),
+        "运动" => UiTheme.StateMoving,
+        _ => UiTheme.TextMuted,
     };
+
+    private readonly record struct Entry(DateTime Time, string Category, string Message);
 }

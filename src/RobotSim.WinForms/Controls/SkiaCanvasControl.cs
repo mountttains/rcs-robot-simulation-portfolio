@@ -1,5 +1,6 @@
 ﻿using System.Windows.Forms;
 using RobotSim.Core.Map;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Viewport;
 using RobotSim.WinForms.Rendering;
@@ -29,6 +30,7 @@ public sealed class SkiaCanvasControl : SKControl
 
     private readonly SkiaGridRenderer _renderer = new();
     private readonly SkiaRobotRenderer _robotRenderer = new();
+    private readonly SkiaOverlayRenderer _overlayRenderer = new();
     private readonly ViewTransform _view = new();
 
     private GridPosition? _hoveredCell;
@@ -37,6 +39,8 @@ public sealed class SkiaCanvasControl : SKControl
     private bool _isPanModifierDown;
     private bool _hasUserAdjustedView;
     private RobotSnapshot? _robotSnapshot;
+    private IReadOnlyList<GridPosition> _pathCells = Array.Empty<GridPosition>();
+    private GridPosition? _goalCell;
 
     public SkiaCanvasControl()
     {
@@ -45,8 +49,19 @@ public sealed class SkiaCanvasControl : SKControl
         SetStyle(ControlStyles.Selectable, true);
         TabStop = true;
 
-        Map = new GridMap(GridMapDefaults.Rows, GridMapDefaults.Columns, GridMapDefaults.CellSizeMeters);
+        Map = CreateDefaultMap();
     }
+
+    /// <summary>
+    /// 默认地图：30×30，并在中部放一段带缺口的墙。
+    /// </summary>
+    /// <remarks>
+    /// 默认就带障碍而不是空旷地图，是为了让课题 5/6 的能力「开箱可见」：
+    /// 空旷地图上 A* 与 Dijkstra 的差别、绕行行为都无从观察。
+    /// 缺口留在一侧，保证任意两格之间仍然连通，不会出现开局就不可达的演示。
+    /// </remarks>
+    private static GridMap CreateDefaultMap() =>
+        PathfindingTestMaps.CreateWallWithGap();
 
     /// <summary>视口/光标/点击相关状态变化时触发，供状态栏刷新显示。</summary>
     public event EventHandler? ViewChanged;
@@ -73,6 +88,20 @@ public sealed class SkiaCanvasControl : SKControl
     public void UpdateRobotSnapshot(RobotSnapshot? snapshot)
     {
         _robotSnapshot = snapshot;
+        Invalidate();
+    }
+
+    /// <summary>
+    /// 设置要高亮的规划路径与目的地标记。传空序列 / null 表示清除。
+    /// </summary>
+    /// <remarks>
+    /// 路径与目的地分开传而不是打包成一个对象：规划失败时路径为空但目的地仍然要显示，
+    /// 让用户看到「我点的就是这个格子，但走不过去」。打包后会一并被清掉，反而丢失信息。
+    /// </remarks>
+    public void UpdatePathOverlay(IReadOnlyList<GridPosition>? pathCells, GridPosition? goalCell)
+    {
+        _pathCells = pathCells ?? Array.Empty<GridPosition>();
+        _goalCell = goalCell;
         Invalidate();
     }
 
@@ -112,6 +141,11 @@ public sealed class SkiaCanvasControl : SKControl
         canvas.Clear(BackgroundColor);
 
         _renderer.Draw(canvas, Map, _view, new SKSize(e.Info.Width, e.Info.Height));
+
+        // 覆盖层夹在网格与机器人之间：障碍属于地图本身，必须盖住网格线；
+        // 路径与目的地属于「计划」，要能被机器人本体的绘制压住，
+        // 否则机器人走到目的地时会被红色标记盖掉，看不出它已经到位。
+        _overlayRenderer.Draw(canvas, Map, _view, _pathCells, _goalCell);
 
         if (_robotSnapshot is { } robot)
         {
@@ -286,6 +320,7 @@ public sealed class SkiaCanvasControl : SKControl
         {
             _renderer.Dispose();
             _robotRenderer.Dispose();
+            _overlayRenderer.Dispose();
         }
 
         base.Dispose(disposing);
