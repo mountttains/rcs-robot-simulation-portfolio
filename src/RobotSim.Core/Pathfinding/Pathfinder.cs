@@ -1,0 +1,66 @@
+using RobotSim.Core.Map;
+
+namespace RobotSim.Core.Pathfinding;
+
+/// <summary>可选的最短路径算法。</summary>
+public enum PathfindingAlgorithm
+{
+    /// <summary>按 g 排序，作为基准与裁判。</summary>
+    Dijkstra = 0,
+
+    /// <summary>按 g+h 排序，本项目的主算法。</summary>
+    AStar = 1,
+}
+
+/// <summary>同一起终点下两种算法的结果对照。课题 5 的验证实验直接消费这个记录。</summary>
+public sealed record PathComparison(
+    PathResult Dijkstra,
+    PathResult AStar)
+{
+    /// <summary>两者路径代价是否一致。判据要求必须为 true。</summary>
+    /// <remarks>
+    /// 只比代价、不比路径本身：同一代价的最短路可能有多条，
+    /// 两条不同路径长度相同是完全正确的，据此判错会把正确实现判成失败。
+    /// </remarks>
+    public bool CostMatches => Dijkstra.Success == AStar.Success && Dijkstra.Cost == AStar.Cost;
+
+    /// <summary>A* 是否比 Dijkstra 扩展了更少的节点。仅作观察指标，不作为判据。</summary>
+    /// <remarks>
+    /// 不承诺每张图都更少：空旷地图上 h 几乎线性引导，但小图里常数开销可能抵消收益；
+    /// 障碍特别少而起点终点靠近时也可能持平。把它当判据会让正确实现随机失败。
+    /// </remarks>
+    public bool AStarExpandedFewer => AStar.ExpandedNodes < Dijkstra.ExpandedNodes;
+}
+
+/// <summary>
+/// 寻路统一入口。按 <see cref="PathfindingAlgorithm"/> 分派到两套独立实现。
+/// </summary>
+public static class Pathfinder
+{
+    /// <summary>按指定算法规划路径。</summary>
+    public static PathResult FindPath(
+        GridMap map,
+        GridPosition start,
+        GridPosition goal,
+        PathfindingAlgorithm algorithm = PathfindingAlgorithm.AStar) =>
+        algorithm switch
+        {
+            PathfindingAlgorithm.Dijkstra => DijkstraPathfinder.FindPath(map, start, goal),
+            PathfindingAlgorithm.AStar => AStarPathfinder.FindPath(map, start, goal),
+            _ => throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。"),
+        };
+
+    /// <summary>同一张图、同一起终点跑两种算法并对照。</summary>
+    public static PathComparison Compare(GridMap map, GridPosition start, GridPosition goal) =>
+        new(
+            DijkstraPathfinder.FindPath(map, start, goal),
+            AStarPathfinder.FindPath(map, start, goal));
+
+    /// <summary>算法显示名，用于日志与界面。</summary>
+    public static string GetDisplayName(PathfindingAlgorithm algorithm) => algorithm switch
+    {
+        PathfindingAlgorithm.Dijkstra => DijkstraPathfinder.AlgorithmName,
+        PathfindingAlgorithm.AStar => AStarPathfinder.AlgorithmName,
+        _ => algorithm.ToString(),
+    };
+}

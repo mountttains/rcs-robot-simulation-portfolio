@@ -1,0 +1,97 @@
+using RobotSim.Core.Map;
+
+namespace RobotSim.Core.Pathfinding;
+
+/// <summary>规划失败的原因。区分失败类型是为了让 UI 能给出不同的提示，而不是笼统说「不可达」。</summary>
+public enum PathFailureReason
+{
+    /// <summary>没有失败。</summary>
+    None = 0,
+
+    /// <summary>起点或终点在地图外。</summary>
+    OutOfBounds,
+
+    /// <summary>起点或终点落在障碍格上。</summary>
+    EndpointBlocked,
+
+    /// <summary>地图内确实没有连通路径。</summary>
+    Unreachable,
+}
+
+/// <summary>
+/// 一次规划的结果。包含路径本身与搜索过程的统计量（课题 5 要用它对比两种算法）。
+/// </summary>
+/// <remarks>
+/// 用不可变记录而不是「返回 List + 一堆 out 参数」：
+/// 统计量与路径必须成对出现才有意义，分开返回很容易出现「换了算法但忘了换统计量」。
+/// </remarks>
+public sealed record PathResult
+{
+    private PathResult(
+        bool success,
+        IReadOnlyList<GridPosition> cells,
+        double cost,
+        int expandedNodes,
+        double elapsedMs,
+        PathFailureReason failureReason)
+    {
+        Success = success;
+        Cells = cells;
+        Cost = cost;
+        ExpandedNodes = expandedNodes;
+        ElapsedMs = elapsedMs;
+        FailureReason = failureReason;
+    }
+
+    /// <summary>是否规划成功。</summary>
+    public bool Success { get; }
+
+    /// <summary>
+    /// 路径格序列，含起点与终点。失败时为空序列。
+    /// 相邻两格的曼哈顿距离恒为 1，可直接交给机器人的路线执行逻辑。
+    /// </summary>
+    public IReadOnlyList<GridPosition> Cells { get; }
+
+    /// <summary>路径总代价。四邻接下每步代价 1，因此等于「相邻对数」。</summary>
+    public double Cost { get; }
+
+    /// <summary>被弹出并展开的节点数，用于对比 Dijkstra 与 A* 的搜索效率。</summary>
+    public int ExpandedNodes { get; }
+
+    /// <summary>规划耗时，单位毫秒。</summary>
+    public double ElapsedMs { get; }
+
+    /// <summary>失败原因。成功时为 <see cref="PathFailureReason.None"/>。</summary>
+    public PathFailureReason FailureReason { get; }
+
+    /// <summary>路径包含的格数。失败时为 0。</summary>
+    public int StepCount => Cells.Count;
+
+    internal static PathResult Succeeded(
+        IReadOnlyList<GridPosition> cells,
+        int expandedNodes,
+        double elapsedMs) =>
+        new(
+            success: true,
+            cells,
+            // 代价按路径段数算：n 个格之间有 n-1 段，每段代价 1。
+            cost: Math.Max(cells.Count - 1, 0),
+            expandedNodes,
+            elapsedMs,
+            PathFailureReason.None);
+
+    internal static PathResult Failed(PathFailureReason reason, int expandedNodes, double elapsedMs) =>
+        new(
+            success: false,
+            Array.Empty<GridPosition>(),
+            cost: 0.0,
+            expandedNodes,
+            elapsedMs,
+            reason);
+
+    /// <summary>供断言与日志使用的单行描述。</summary>
+    public override string ToString() =>
+        Success
+            ? $"成功 {StepCount} 格 · 代价 {Cost:0} · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms"
+            : $"失败({FailureReason}) · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms";
+}
