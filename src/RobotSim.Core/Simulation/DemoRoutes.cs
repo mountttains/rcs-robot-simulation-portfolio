@@ -17,6 +17,11 @@ public static class DemoRoutes
     /// 因此这里先生成「横移到左边界、再纵移到上边界」的接近段，再顺时针绕矩形一圈。
     ///
     /// 行数不足时自动缩小尺寸，保证任何合法起点都能得到可执行路线。
+    ///
+    /// 障碍处理：矩形必须整体落在一块**不含障碍**的区域里，否则路线会出现
+    /// 「相邻两格有效但不连通」或直接穿过障碍的情况——事后删除障碍格会把路线打断，
+    /// 不再是合法的四邻接序列。因此这里逐圈尝试，取第一个完全无碰撞的矩形。
+    /// 找不到时返回只含起点的路线，让机器人原地不动，而不是抛异常中断演示。
     /// </remarks>
     public static IReadOnlyList<GridPosition> CreateRectangleLoop(
         GridMap map,
@@ -37,11 +42,35 @@ public static class DemoRoutes
 
         // 收缩到地图边界内，避免为了演示而越界。
         int size = Math.Min(halfWidth, Math.Min(halfHeight, 10));
-        int left = Math.Max(start.Column - size, 0);
-        int right = Math.Min(start.Column + size, map.Columns - 1);
-        int top = Math.Max(start.Row - size, 0);
-        int bottom = Math.Min(start.Row + size, map.Rows - 1);
 
+        // 由大到小逐圈尝试：先要完整矩形，退而求其次取更小的。
+        for (int current = size; current >= 1; current--)
+        {
+            int left = Math.Max(start.Column - current, 0);
+            int right = Math.Min(start.Column + current, map.Columns - 1);
+            int top = Math.Max(start.Row - current, 0);
+            int bottom = Math.Min(start.Row + current, map.Rows - 1);
+
+            List<GridPosition> candidate = BuildRectangleLoop(start, left, right, top, bottom);
+
+            if (IsFreeOfObstacles(map, candidate))
+            {
+                return candidate;
+            }
+        }
+
+        // 四周都是障碍的极端情况：只返回起点，让调用方观察到「没有移动」而不是崩溃。
+        return new[] { start };
+    }
+
+    /// <summary>按给定的矩形边界生成「接近段 + 顺时针绕行」的完整四邻接路线。</summary>
+    private static List<GridPosition> BuildRectangleLoop(
+        GridPosition start,
+        int left,
+        int right,
+        int top,
+        int bottom)
+    {
         var cells = new List<GridPosition> { start };
 
         // 接近段：先横移到左边界所在列，再纵移到上边界。两步都是单轴移动，天然四邻接。
@@ -77,5 +106,18 @@ public static class DemoRoutes
         }
 
         return cells;
+    }
+
+    private static bool IsFreeOfObstacles(GridMap map, List<GridPosition> cells)
+    {
+        foreach (GridPosition cell in cells)
+        {
+            if (map.IsObstacle(cell))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

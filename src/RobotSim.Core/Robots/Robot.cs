@@ -80,6 +80,17 @@ public sealed class Robot
 
     public RobotState State { get; private set; }
 
+    /// <summary>
+    /// 运行模式：命令来源是键盘（<see cref="RobotOperationMode.Manual"/>）
+    /// 还是规划路径（<see cref="RobotOperationMode.Auto"/>）。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="State"/> 正交：State 说「在不在动」，本属性说「谁让它动的」。
+    /// 进入自动模式的唯一入口是 <see cref="StartRoute"/>，
+    /// 退回手动模式的时机是路线走完、被 <see cref="Stop"/> 取消，或被键盘命令接管。
+    /// </remarks>
+    public RobotOperationMode OperationMode { get; private set; } = RobotOperationMode.Manual;
+
     /// <summary>当前正在前往的格中心；空闲时为 null。</summary>
     public GridPosition? TargetCell { get; private set; }
 
@@ -117,11 +128,16 @@ public sealed class Robot
     }
 
     /// <summary>
-    /// 按设计方案课题 3 左转 90°。仅在空闲状态接受，移动中返回 false 表示命令未生效。
+    /// 按设计方案课题 3 左转 90°。移动中拒绝，返回 false 表示命令未生效。
     /// </summary>
+    /// <remarks>
+    /// 自动模式下的转向会先强制停下再执行。原因：操作员按方向键的意图就是「我要接管」，
+    /// 若因正在自动行驶而静默拒绝，界面没有任何反馈，用户只会认为按键失灵。
+    /// 停下之后转与手动模式完全一致，不引入第二种行为。
+    /// </remarks>
     public bool TryTurnLeft()
     {
-        if (State != RobotState.Idle)
+        if (!TryTakeOverForManualCommand())
         {
             return false;
         }
@@ -130,10 +146,10 @@ public sealed class Robot
         return true;
     }
 
-    /// <summary>按设计方案课题 3 右转 90°。仅在空闲状态接受。</summary>
+    /// <summary>按设计方案课题 3 右转 90°。移动中拒绝；自动模式下先接管再执行。</summary>
     public bool TryTurnRight()
     {
-        if (State != RobotState.Idle)
+        if (!TryTakeOverForManualCommand())
         {
             return false;
         }
@@ -148,27 +164,97 @@ public sealed class Robot
     /// </summary>
     public bool TryMoveForward()
     {
+        // 手动前进必须从格中心的静止状态起步，否则会脱出「格心到格心」的单轴轨迹。
+        // 自动模式下先接管（停下、清路径），再按手动规则执行。
         if (State != RobotState.Idle)
         {
-            return false;
+            if (OperationMode != RobotOperationMode.Auto)
+            {
+                return false;
+            }
+
+            // 在途：先停下。停下的位置可能不在格心，需先吸附，否则下一腿会斜穿。
+            SnapToNearestCellCenter();
         }
 
         GridPosition target = Heading.Step(Cell);
-        if (!_map.IsWithinBounds(target))
+
+        // 判可通行而不是只判越界：若只判越界，机器人会直接开进障碍格，
+        // 寻路算出的绕行也就形同虚设。
+        if (!_map.IsWalkable(target))
         {
+            CancelRouteForManualControl();
+            OperationMode = RobotOperationMode.Manual;
             State = RobotState.Blocked;
             return false;
         }
 
+        CancelRouteForManualControl();
+        OperationMode = RobotOperationMode.Manual;
         StartLegTo(target);
         return true;
+    }
+
+    /// <summary>
+    /// 让手动命令接管：自动模式下先停下并清掉剩余路线，返回 true 表示可以继续执行命令。
+    /// </summary>
+    /// <remarks>
+    /// 手动模式下若正在移动（刚按过前进），仍按既有规则拒绝——那是「一次一个格」的限流，
+    /// 不是模式问题。只有自动模式才允许「强行接管」。
+    /// </remarks>
+    private bool TryTakeOverForManualCommand()
+    {
+        if (State == RobotState.Idle)
+        {
+            CancelRouteForManualControl();
+            OperationMode = RobotOperationMode.Manual;
+            return true;
+        }
+
+        if (OperationMode != RobotOperationMode.Auto)
+        {
+            return false;
+        }
+
+        // 自动行驶中按下方向键：视为操作员要接管。停下并吸附到最近格心，
+        // 保证后续手动单步仍沿单轴运动。
+        SnapToNearestCellCenter();
+        CancelRouteForManualControl();
+        OperationMode = RobotOperationMode.Manual;
+        return true;
+    }
+
+    /// <summary>
+    /// 把处于两格之间的机器人吸附到最近的格中心，速度归零、状态置空闲。
+    /// </summary>
+    /// <remarks>
+    /// 手动接管时必需：手动单步的前提是「从格心走到相邻格心」。
+    /// 若允许从半路起步，新腿起点与格心有偏差，运动就会斜穿格子。
+    /// 已经落在格心上时不改变位置，因此静止调用是幂等的。
+    /// </remarks>
+    private void SnapToNearestCellCenter()
+    {
+        GridPosition nearest = Cell;
+        Position = _map.GetCellCenter(nearest);
+        _legOriginCell = nearest;
+        TargetCell = null;
+        SpeedMps = 0.0;
+        State = RobotState.Idle;
     }
 
     /// <summary>
     /// 按设计方案课题 2 让机器人沿预设测试路线依次经过各格中心。
     /// 路线中的起点若等于当前格会被跳过；其余格子必须四邻接且在地图内。
     /// </summary>
-    public void StartRoute(IEnumerable<GridPosition> routeCells)
+    /// <returns>
+    /// 路线被接受并开始执行返回 true；包含障碍格返回 false 且**保持原有路线不变**。
+    /// </returns>
+    /// <remarks>
+    /// 障碍格不抛异常而是返回 false：这条路线通常来自规划器的输出或用户点击，
+    /// 属于运行期可预期的输入。抛异常会让 UI 线程崩掉，
+    /// 而设计方案 6.3 节明确要求「障碍 → 有明确提示」，因此失败应当可被上层读到。
+    /// </remarks>
+    public bool StartRoute(IEnumerable<GridPosition> routeCells)
     {
         ArgumentNullException.ThrowIfNull(routeCells);
 
@@ -184,26 +270,77 @@ public sealed class Robot
             {
                 throw new ArgumentOutOfRangeException(nameof(routeCells), cell, "路线包含越界格。");
             }
+
+            // 路线不得穿过障碍。若不在这里拦，机器人会按路线直接开进障碍格里，
+            // 表现为「规划绕行了但执行时仍然穿墙」，反而比不规划更难排查。
+            if (_map.IsObstacle(cell))
+            {
+                return false;
+            }
+        }
+
+        // 把当前这一腿的目标格也当作必须路过的节点。
+        //
+        // 机器人停在两格之间时，它真正的位置不在任何格中心上。
+        // 若直接从「当前格中心」起新腿，实际起点与格中心有偏差，
+        // 新腿方向一旦与旧腿不同，运动就会斜穿格子——实测 offAxis 采样点从 0 变成 12。
+        // 四邻接的前提是「先走完正在走的这一腿、落到格中心，再转向」。
+        var routeFromCurrentPosition = new List<GridPosition>();
+        if (TargetCell is { } inFlight)
+        {
+            routeFromCurrentPosition.Add(inFlight);
+        }
+
+        foreach (GridPosition cell in cells)
+        {
+            // 去重：在途目标可能与新路线首格相同。
+            if (routeFromCurrentPosition.Count > 0 && routeFromCurrentPosition[^1] == cell)
+            {
+                continue;
+            }
+
+            routeFromCurrentPosition.Add(cell);
         }
 
         _pendingRouteCells.Clear();
 
-        // 起点可能就是机器人当前所在格，跳过它，避免生成零长度腿。
-        int startIndex = IsSameCell(cells[0], Cell) ? 1 : 0;
-        if (startIndex >= cells.Count)
+        // 首节点若已在机器人所在格，跳过它，避免生成零长度腿。
+        // 这里要覆盖两种情形：
+        //   ① 静止在格心：Cell 就是首节点；
+        //   ② 已越过旧腿半程：Cell 已变成在途目标格，同样不能重复入队。
+        int startIndex = routeFromCurrentPosition.Count > 0 && IsSameCell(routeFromCurrentPosition[0], Cell) ? 1 : 0;
+
+        if (startIndex >= routeFromCurrentPosition.Count)
         {
-            return;
+            // 路线只包含当前格：已到达，视为成功但不产生运动。
+            // 在途情形下不能停：TargetCell 仍在，Advance 会自己走到格心再结束。
+            if (TargetCell is null)
+            {
+                State = RobotState.Idle;
+            }
+
+            return true;
         }
 
-        ValidateRouteIsContiguous(cells, startIndex);
+        ValidateRouteIsContiguous(routeFromCurrentPosition, startIndex);
 
-        for (int i = startIndex; i < cells.Count; i++)
+        for (int i = startIndex; i < routeFromCurrentPosition.Count; i++)
         {
-            _pendingRouteCells.Enqueue(cells[i]);
+            _pendingRouteCells.Enqueue(routeFromCurrentPosition[i]);
         }
 
-        State = RobotState.Idle;
-        TryBeginNextLegFromRoute();
+        // 进入自动模式的唯一入口：路线被接受，运动由规划结果驱动。
+        OperationMode = RobotOperationMode.Auto;
+
+        // 在途改目的地时不要重置为 Idle：会闪一帧空闲，界面状态跳变。
+        // 也不能重启当前腿（会重置 _legOriginCell 与速度），由 Advance 自然衔接。
+        if (TargetCell is null)
+        {
+            State = RobotState.Idle;
+            TryBeginNextLegFromRoute();
+        }
+
+        return true;
     }
 
     /// <summary>取消当前路线与运动，速度归零。位置保持在当前位置。</summary>
@@ -213,6 +350,9 @@ public sealed class Robot
         TargetCell = null;
         SpeedMps = 0.0;
         State = RobotState.Idle;
+
+        // 路线被取消，运动不再由规划驱动，退回手动模式。
+        OperationMode = RobotOperationMode.Manual;
     }
 
     /// <summary>
@@ -245,11 +385,17 @@ public sealed class Robot
             Position = targetCenter;
             TargetCell = null;
             SpeedMps = 0.0;
-            UpdateHeadingTowards(target);
 
+            // 朝向不在这里更新。若在到达时才按「这一段腿」反推朝向，
+            // 紧接着开始的下一段腿可能换了方向，箭头会在整段新腿内指向旧方向
+            // （实测表现为走折线时箭头方向明显滞后）。朝向统一由 StartLegTo
+            // 在起腿那一刻按「起点 → 目标」确定，见 StartLegTo。
             if (!TryBeginNextLegFromRoute())
             {
                 State = RobotState.Idle;
+
+                // 路线已走完，没有后续规划驱动力，退回手动模式。
+                OperationMode = RobotOperationMode.Manual;
             }
 
             return true;
@@ -272,8 +418,19 @@ public sealed class Robot
     {
         _legOriginCell = Cell;
         TargetCell = target;
+
+        // 朝向在起腿时按「起点 → 目标」一次定死，而不是等到达后再反推。
+        // 原因：到达后立即开始下一段腿，下一段方向可能与刚走完的这段不同，
+        // 若朝向滞后到下一段中途才更新，画面上箭头会在整段路里指着旧方向。
+        UpdateHeadingTowards(target);
+
         State = RobotState.Moving;
     }
+
+    /// <summary>
+    /// 键盘命令接管时清掉待走路线，避免「按一下前进却接着自动跑完剩余路径」。
+    /// </summary>
+    private void CancelRouteForManualControl() => _pendingRouteCells.Clear();
 
     private bool TryBeginNextLegFromRoute()
     {
