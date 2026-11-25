@@ -7,6 +7,13 @@ namespace RobotSim.Core.Map;
 public sealed class GridMap
 {
     public GridMap(int rows, int columns, double cellSizeMeters)
+        : this(rows, columns, cellSizeMeters, Array.Empty<GridPosition>())
+    {
+    }
+
+    /// <summary>构造地图并一次性指定障碍格。</summary>
+    /// <param name="obstacles">障碍格。重复项自动去重；任一格越界即抛异常。</param>
+    public GridMap(int rows, int columns, double cellSizeMeters, IEnumerable<GridPosition> obstacles)
     {
         if (rows <= 0)
         {
@@ -23,9 +30,27 @@ public sealed class GridMap
             throw new ArgumentOutOfRangeException(nameof(cellSizeMeters), cellSizeMeters, "单格物理尺寸必须是有限正数。");
         }
 
+        ArgumentNullException.ThrowIfNull(obstacles);
+
         Rows = rows;
         Columns = columns;
         CellSizeMeters = cellSizeMeters;
+
+        // 构造期就校验越界，不让「障碍在地图外」这种数据活到运行期。
+        // 否则寻路会把它当作永远无法进入的格子，表现为莫名其妙的不可达。
+        _obstacles = new HashSet<GridPosition>();
+        foreach (GridPosition obstacle in obstacles)
+        {
+            if (obstacle.Row < 0 || obstacle.Row >= rows || obstacle.Column < 0 || obstacle.Column >= columns)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(obstacles),
+                    obstacle,
+                    $"障碍格 {obstacle} 超出地图范围（{rows} 行 × {columns} 列）。");
+            }
+
+            _obstacles.Add(obstacle);
+        }
     }
 
     public int Rows { get; }
@@ -33,6 +58,32 @@ public sealed class GridMap
     public int Columns { get; }
 
     public double CellSizeMeters { get; }
+
+    /// <summary>障碍格集合。构造后不可增删，保证寻路与渲染读到的是同一份事实。</summary>
+    /// <remarks>
+    /// 用 <see cref="HashSet{T}"/> 而不是二维布尔数组：障碍通常只占地图的少部分，
+    /// 稀疏存储让「地图绝大多数格可通行」时判断成本与内存都更低，
+    /// 也让 <c>Blocked[,]</c> 那种「行列转置写反了也照样跑」的错误无法发生。
+    /// </remarks>
+    private readonly HashSet<GridPosition> _obstacles;
+
+    /// <summary>障碍格数量。</summary>
+    public int ObstacleCount => _obstacles.Count;
+
+    /// <summary>全部障碍格。返回只读视图，避免调用方改到内部集合。</summary>
+    public IReadOnlyCollection<GridPosition> Obstacles => _obstacles;
+
+    /// <summary>
+    /// 综合判断某格能否通行：在界内且不是障碍。
+    /// 寻路、前进、点击校验都必须走这一个入口，避免各自写一套判断而分叉。
+    /// </summary>
+    public bool IsWalkable(int row, int column) =>
+        IsWithinBounds(row, column) && !_obstacles.Contains(new GridPosition(row, column));
+
+    public bool IsWalkable(GridPosition cell) => IsWalkable(cell.Row, cell.Column);
+
+    /// <summary>是否为障碍格。越界返回 false，越界判断请用 <see cref="IsWithinBounds(GridPosition)"/>。</summary>
+    public bool IsObstacle(GridPosition cell) => _obstacles.Contains(cell);
 
     /// <summary>地图物理宽度，单位米。</summary>
     public double WidthMeters => Columns * CellSizeMeters;
