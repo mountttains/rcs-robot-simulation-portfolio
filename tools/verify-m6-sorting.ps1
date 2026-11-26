@@ -1,0 +1,330 @@
+param(
+    [Parameter(Mandatory = $true)][string]$ExePath,
+    [Parameter(Mandatory = $true)][string]$OutDir
+)
+
+# M6 分拣任务 UI 闭环的窗口级验收。
+#
+# 单元测试能验证 SortingDispatcher 的状态机，但验证不了：
+#   - 界面按钮是否真的把任务投递进了仿真线程；
+#   - 任务列表是否跟着真实快照推进（而不是 UI 自己编状态）；
+#   - 产能数字是否来自 ThroughputMetrics（而不是界面自己累加）。
+# 因此这里走真实窗口：调 UIAutomation 点按钮、读文本，观察状态序列。
+#
+# 判据：
+#   ① 点「创建任务」后任务出现在列表里
+#   ② 任务状态随机器人实际移动推进（不是停在「去上货」，且机器人行出现「移动中」）
+#   ③ 一个任务完整走完 → 已完成，产能完成数 +1
+#   ④ 取消任务后状态变「已取消」，产能完成数不变、取消数 +1
+#   ⑤ 产能看板的完成数 == 列表里「已完成」行数（去重判据，反向实验的靶子）
+#   ⑥ 全程进程存活
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Drawing
+
+if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
+
+Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 400
+
+$proc = Start-Process -FilePath $ExePath -PassThru
+[void]$proc.WaitForInputIdle(10000)
+Start-Sleep -Milliseconds 2500
+$proc.Refresh()
+if ($proc.HasExited) { Write-Host "FAIL: 进程启动后立即退出 code=$($proc.ExitCode)"; exit 1 }
+
+$h = $proc.MainWindowHandle
+if ($h -eq [IntPtr]::Zero) { Write-Host 'FAIL: 无主窗口句柄'; exit 1 }
+
+Write-Host "PID=$($proc.Id) hwnd=$h"
+
+function GetRoot { [System.Windows.Automation.AutomationElement]::FromHandle($h) }
+
+function GetTexts {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Text)
+    return (GetRoot).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+}
+
+function FindButton([string]$name) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    foreach ($b in (GetRoot).FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+        if ($b.Current.Name -eq $name) { return $b }
+    }
+    return $null
+}
+
+function InvokeButton([string]$name) {
+    $b = FindButton $name
+    if ($null -eq $b) { return $false }
+    if (-not $b.Current.IsEnabled) { return $false }
+    $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 500
+    return $true
+}
+
+# 任务行形如 "T0001 · 去上货 · P1→D1 · R03"。返回编号→整行文本 的字典。
+function GetTaskRows {
+    $rows = @{}
+    foreach ($t in (GetTexts)) {
+        $m = [regex]::Match($t.Current.Name, '^(T\d{4})\s*·\s*(.+)$')
+        if ($m.Success) { $rows[$m.Groups[1].Value] = $t.Current.Name }
+    }
+    return $rows
+}
+
+function GetCompletedTaskCount {
+    return @(GetTaskRows).Keys | Where-Object { (GetTaskRows)[$_] -match '已完成' } | Measure-Object | Select-Object -ExpandProperty Count
+}
+
+# 产能看板第一行："完成 N · 失败 N · 取消 N"
+function GetThroughput {
+    foreach ($t in (GetTexts)) {
+        $m = [regex]::Match($t.Current.Name, '完成\s*(\d+)\s*·\s*失败\s*(\d+)\s*·\s*取消\s*(\d+)')
+        if ($m.Success) {
+            return @{
+                Completed = [int]$m.Groups[1].Value
+                Failed    = [int]$m.Groups[2].Value
+                Cancelled = [int]$m.Groups[3].Value
+            }
+        }
+    }
+    return $null
+}
+
+# 左栏机器人行形如 "R03 · 移动中"。返回 编号→状态。
+function GetRobotRows {
+    $rows = @{}
+    foreach ($t in (GetTexts)) {
+        $m = [regex]::Match($t.Current.Name, '^(R\d+)\s*·\s*(\S+)$')
+        if ($m.Success) { $rows[$m.Groups[1].Value] = $m.Groups[2].Value }
+    }
+    return $rows
+}
+
+function GetStatusText {
+    $parts = @()
+    foreach ($t in (GetTexts)) { if ($t.Current.Name) { $parts += $t.Current.Name } }
+    return ($parts -join ' | ')
+}
+
+# 点击某个任务行：向该标签投递鼠标消息，不依赖窗口是否拿到前台焦点。
+function SelectTaskRow([string]$taskId) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class M6Native {
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    public const uint WM_MOUSEMOVE = 0x0200;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public static IntPtr MakeLParam(int x, int y) { return (IntPtr)((y << 16) | (x & 0xFFFF)); }
+}
+"@ -ErrorAction SilentlyContinue
+
+    foreach ($t in (GetTexts)) {
+        if ($t.Current.Name -match ('^' + $taskId + '\s*·')) {
+            $rowHandle = [IntPtr]$t.Current.NativeWindowHandle
+            if ($rowHandle -eq [IntPtr]::Zero) { return $false }
+
+            $lp = [M6Native]::MakeLParam(6, 6)
+            [void][M6Native]::PostMessage($rowHandle, [M6Native]::WM_MOUSEMOVE, [IntPtr]::Zero, $lp)
+            Start-Sleep -Milliseconds 100
+            [void][M6Native]::PostMessage($rowHandle, [M6Native]::WM_LBUTTONDOWN, [IntPtr]1, $lp)
+            Start-Sleep -Milliseconds 100
+            [void][M6Native]::PostMessage($rowHandle, [M6Native]::WM_LBUTTONUP, [IntPtr]::Zero, $lp)
+            Start-Sleep -Milliseconds 400
+            return $true
+        }
+    }
+    return $false
+}
+
+$results = [ordered]@{}
+
+# ---------- 基线 ----------
+$throughput0 = GetThroughput
+$taskRows0 = GetTaskRows
+$status0 = GetStatusText
+Write-Host "[baseline] tasks=$($taskRows0.Count) throughput=$($throughput0.Completed)/$($throughput0.Failed)/$($throughput0.Cancelled)"
+Write-Host "[baseline] status: $status0"
+
+$results['启动时无任务'] = ($taskRows0.Count -eq 0)
+$results['启动时产能为零'] = ($null -ne $throughput0 -and $throughput0.Completed -eq 0)
+$results['界面显示分拣任务区'] = ($status0 -match '分拣任务')
+$results['界面显示产能看板'] = ($null -ne $throughput0)
+
+# ---------- ① 创建任务 ----------
+$created = InvokeButton '创建任务'
+Start-Sleep -Milliseconds 900
+$taskRows1 = GetTaskRows
+Write-Host "[create] invoked=$created tasks=$($taskRows1 -join ',')"
+Write-Host "[create] rows: $($taskRows1.Values -join ' ;; ')"
+
+$results['点创建任务后任务出现在列表'] = ($created -and $taskRows1.Count -eq 1)
+
+if ($taskRows1.Count -eq 0) {
+    Write-Host 'FAIL: 未创建出任务，后续判据无法执行'
+    $proc.Kill()
+    Write-Host ''
+    foreach ($k in $results.Keys) { Write-Host ("  {0,-34} {1}" -f $k, $(if ($results[$k]) { 'PASS' } else { 'FAIL' })) }
+    exit 1
+}
+
+$firstTaskId = @($taskRows1.Keys)[0]
+Write-Host "[create] first task = $firstTaskId"
+
+# ---------- ② 状态随机器人实际移动推进 ----------
+# 记录整个观察窗口里出现过的状态集合，以及是否有机器人行进入「移动中」。
+$seenStates = New-Object System.Collections.Generic.HashSet[string]
+$robotMoved = $false
+$completed = $false
+$throughputAtCompletion = $null
+
+# 示例场地单程约 30 格、单格 0.55 m、1.5 m/s，含转向与停留，实测约 55 秒。
+# 给 150 秒上限，超时才算失败。
+for ($i = 0; $i -lt 150; $i++) {
+    Start-Sleep -Milliseconds 1000
+
+    $rows = GetTaskRows
+    if ($rows.ContainsKey($firstTaskId)) {
+        $m = [regex]::Match($rows[$firstTaskId], '^T\d{4}\s*·\s*(\S+)\s*·')
+        if ($m.Success) { [void]$seenStates.Add($m.Groups[1].Value) }
+    }
+
+    foreach ($state in (GetRobotRows).Values) {
+        if ($state -eq '移动中') { $robotMoved = $true }
+    }
+
+    if ($rows.ContainsKey($firstTaskId) -and $rows[$firstTaskId] -match '已完成') {
+        $completed = $true
+        $throughputAtCompletion = GetThroughput
+        Write-Host "[run] completed at iteration $i states: $($seenStates -join '→')"
+        break
+    }
+}
+
+Write-Host "[run] seen states: $($seenStates -join ' → ') robotMoved=$robotMoved completed=$completed"
+Write-Host "[run] throughput: $($throughputAtCompletion.Completed)/$($throughputAtCompletion.Failed)/$($throughputAtCompletion.Cancelled)"
+
+# 「不是停在 Created」同时要求：出现过除首个状态外的其它状态，且机器人确实动过。
+# 只看状态文字会被「UI 自己推进状态」蒙混过关，因此把机器人行的「移动中」也作为条件。
+$results['任务状态随实际移动推进'] = ($seenStates.Count -ge 3 -and $robotMoved)
+$results['任务走完进入已完成'] = $completed
+$results['完成后产能完成数为1'] = ($null -ne $throughputAtCompletion -and $throughputAtCompletion.Completed -eq 1)
+
+# ---------- ③ 取消任务 ----------
+$created2 = InvokeButton '创建任务'
+Start-Sleep -Milliseconds 900
+
+$rowsBefore = GetTaskRows
+$secondTaskId = @($rowsBefore.Keys | Where-Object { $_ -ne $firstTaskId })[0]
+Write-Host "[cancel] second task = $secondTaskId rows: $($rowsBefore.Values -join ' ;; ')"
+
+# 等它离开 Created：在 Created 就取消虽然也是合法路径，但那样验证不到
+# 「已派车、正在跑，被叫停时机器人要释放」这条更接近现场的情形。
+for ($i = 0; $i -lt 40; $i++) {
+    Start-Sleep -Milliseconds 500
+    $rows = GetTaskRows
+    if (-not $rows.ContainsKey($secondTaskId)) { break }
+    if ($rows[$secondTaskId] -notmatch '待分配') { break }
+}
+$rowsMid = GetTaskRows
+Write-Host "[cancel] before cancel: $(if ($rowsMid.ContainsKey($secondTaskId)) { $rowsMid[$secondTaskId] } else { '<gone>' })"
+
+$selectedRow = SelectTaskRow $secondTaskId
+$cancelEnabled = $true
+$cancelButton = FindButton '取消任务'
+if ($null -ne $cancelButton) { $cancelEnabled = $cancelButton.Current.IsEnabled }
+
+$cancelled = InvokeButton '取消任务'
+Start-Sleep -Milliseconds 1200
+
+$rowsAfter = GetTaskRows
+$throughputAfterCancel = GetThroughput
+Write-Host "[cancel] selected=$selectedRow buttonEnabled=$cancelEnabled invoked=$cancelled"
+Write-Host "[cancel] after: $(if ($rowsAfter.ContainsKey($secondTaskId)) { $rowsAfter[$secondTaskId] } else { '<gone>' })"
+Write-Host "[cancel] throughput: $($throughputAfterCancel.Completed)/$($throughputAfterCancel.Failed)/$($throughputAfterCancel.Cancelled)"
+
+$results['选中任务后取消按钮可用'] = ($selectedRow -and $cancelEnabled)
+$results['取消后状态变为已取消'] = ($rowsAfter.ContainsKey($secondTaskId) -and $rowsAfter[$secondTaskId] -match '已取消')
+$results['取消不计入完成数'] = ($null -ne $throughputAfterCancel -and $throughputAfterCancel.Completed -eq 1)
+$results['取消计入取消数'] = ($null -ne $throughputAfterCancel -and $throughputAfterCancel.Cancelled -eq 1)
+
+# ---------- ④ 去重判据：完成数 == 列表里已完成的行数 ----------
+# 这条是反向实验的靶子：若产能改成 UI 自己每帧累加，完成数会远超实际完成的任务条数。
+$rowsFinal = GetTaskRows
+$completedRows = 0
+foreach ($id in $rowsFinal.Keys) {
+    if ($rowsFinal[$id] -match '已完成') { $completedRows++ }
+}
+$throughputFinal = GetThroughput
+
+Write-Host "[dedup] completed rows=$completedRows throughput.Completed=$($throughputFinal.Completed)"
+
+$results['产能完成数等于已完成任务条数'] = (
+    $null -ne $throughputFinal -and
+    $completedRows -ge 1 -and
+    $throughputFinal.Completed -eq $completedRows)
+
+# ---------- ⑤ 进程存活 ----------
+$proc.Refresh()
+$alive = -not $proc.HasExited
+Write-Host "[alive] hasExited=$($proc.HasExited)"
+$results['全程进程存活'] = $alive
+
+# 截图留证（PrintWindow 失败也不影响判据，只是少了现场图）。
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class M6Cap {
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+    public struct RECT { public int Left, Top, Right, Bottom; }
+}
+"@ -ErrorAction SilentlyContinue
+    $r = New-Object M6Cap+RECT
+    if ([M6Cap]::GetWindowRect($h, [ref]$r)) {
+        $w = $r.Right - $r.Left
+        $ht = $r.Bottom - $r.Top
+        if ($w -gt 0 -and $ht -gt 0) {
+            $bmp = New-Object System.Drawing.Bitmap $w, $ht
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $hdc = $g.GetHdc()
+            [void][M6Cap]::PrintWindow($h, $hdc, 2)
+            $g.ReleaseHdc($hdc); $g.Dispose()
+            $bmp.Save((Join-Path $OutDir 'm6_sorting.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+        }
+    }
+} catch {
+    Write-Host "[shot] 截图失败（不影响判据）: $($_.Exception.Message)"
+}
+
+$proc.CloseMainWindow() | Out-Null
+Start-Sleep -Milliseconds 600
+if (-not $proc.HasExited) { $proc.Kill() }
+
+Write-Host ''
+Write-Host '=== M6 分拣任务 UI 闭环验收结果 ==='
+
+# 空集合不算通过：判据数组为空说明脚本自身没收集到任何结果，
+# 这时报 ALL PASS 是假绿，比 FAIL 更危险。
+if ($results.Count -eq 0) {
+    Write-Host 'FAIL: 未收集到任何判据，脚本逻辑有误'
+    exit 1
+}
+
+$allOk = $true
+foreach ($key in $results.Keys) {
+    $value = $results[$key]
+    if (-not $value) { $allOk = $false }
+    Write-Host ("  {0,-34} {1}" -f $key, $(if ($value) { 'PASS' } else { 'FAIL' }))
+}
+if (-not $allOk) { exit 1 }
+Write-Host 'ALL PASS'
+exit 0
