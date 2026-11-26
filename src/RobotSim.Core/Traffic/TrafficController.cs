@@ -164,12 +164,34 @@ public sealed class TrafficController
     }
 
     /// <summary>某机器人当前持有的全部格。</summary>
+    /// <remarks>
+    /// 返回的是内部列表的**引用**，只在仿真线程内立即消费才安全。
+    /// 要跨线程（例如塞进发布给界面的快照）必须先自行拷贝，
+    /// 否则界面读到一半时仿真线程正在往里追加，遍历会抛
+    /// <see cref="InvalidOperationException"/>。
+    /// </remarks>
     public IReadOnlyList<GridPosition> GetHeldCells(string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
         return _holds.TryGetValue(robotId, out List<GridPosition>? cells)
             ? cells
+            : Array.Empty<GridPosition>();
+    }
+
+    /// <summary>
+    /// 某机器人当前持有的全部格的**副本**，可安全交给其他线程。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="GetHeldCells"/> 并存而不是取代它：后者在仿真线程内的热路径上零分配，
+    /// 只有需要把持有格发布出去时才用这个拷贝版本。
+    /// </remarks>
+    public IReadOnlyList<GridPosition> GetHeldCellsCopy(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        return _holds.TryGetValue(robotId, out List<GridPosition>? cells) && cells.Count > 0
+            ? cells.ToArray()
             : Array.Empty<GridPosition>();
     }
 
