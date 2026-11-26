@@ -1,3 +1,22 @@
+> ## ⚠ 历史文档 · 非当前设计依据
+>
+> 本文原为 `docs/2-RCS系统设计方案-v4.md`，2026-11-26 随文档体系重构归档至 `docs/90-archive/`。
+> **正文曾自称「当前唯一事实源」，该声明已失效。**
+>
+> 现行文档职责划分：
+> - **目标架构** → `docs/01-architecture/RCS系统总体设计方案.md`
+> - **架构决策** → `docs/01-architecture/adr/`
+> - **源码事实** → `docs/03-implementation/当前实现基线.md`
+> - **验证结果** → `docs/06-testing/TEST_REPORT.md`
+> - **当前进展** → `docs/05-progress/DEVELOPMENT_PROGRESS.md`
+>
+> **已核实的失效表述，引用前必读：**
+> - §7.1 「独立仿真线程｜已接入」与 §11.8 「拆独立仿真线程」→ **不成立**。`SimulationHost` 与 `SortingSession` 在仓库中零实例化，`MainForm` 仍在 UI 线程内调 `_fleet.Step()`。
+> - §4.3 「A\* 作为主要路径规划算法」→ 已降级为候选之一，选型见 `ADR-0002`（状态 Proposed，无决策依据）。
+> - 「452 用例 / 385 声明」→ 与源码计数（379 Fact + 19 Theory）不符，来源待核实。
+>
+> 本文仍保留的理由：它是最完整的一次源码核查记录，§11 的反向实验与证据分级方法论具有长期价值，已部分迁入新体系。
+
 # RCS 机器人仿真与调度系统设计方案（基于当前代码）
 
 > **文档版本**：V4.2（现状基线版 + 演进记录）\
@@ -941,10 +960,10 @@ UI、任务业务 UI、真机通信适配和 WES 外部协议仍是后续工作�
 | 地图持久化 | `src/RobotSim.Core/Persistence/MapFileService.cs` |
 | WinForms 界面 | `src/RobotSim.WinForms/Forms/MainForm.cs`、`Controls/`、`Rendering/` |
 | 单元测试 | `tests/RobotSim.Core.Tests/` |
-| 进度记录 | `docs/1-DEVELOPMENT_PROGRESS.md` |
+| 进度记录 | `docs/05-progress/DEVELOPMENT_PROGRESS.md` |
 | 原设计记录 | `docs/2-RCS系统设计方案-v3.md` |
-| 测试报告 | `docs/1-TEST_REPORT.md` |
-| 并行推进计划 | `docs/2-PARALLEL_PLAN.md` |
+| 测试报告 | `docs/06-testing/TEST_REPORT.md` |
+| 并行推进计划 | `docs/90-archive/PARALLEL_PLAN.md` |
 
 ### 附录 A.1：docs 命名对照（2026-11-26 归类）
 

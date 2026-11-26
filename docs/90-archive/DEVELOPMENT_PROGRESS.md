@@ -1,54 +1,19 @@
+> ## ⚠ 历史快照 · 已被 `docs/05-progress/DEVELOPMENT_PROGRESS.md` 取代
+>
+> 本文原为 `docs/DEVELOPMENT_PROGRESS.md`，2026-11-26 归档至 `docs/90-archive/`。
+> **内容止于 M3 阶段（2026-11-25）**，未含后续 S6/S7/S8 与三条并行支线。
+> 其中「M3 已完成 → 下一步 M4」的表述已过期；项目后来改用 S 系编号，M4 不再作为里程碑节点。
+> **当前进展请以 `docs/05-progress/DEVELOPMENT_PROGRESS.md` 为准。**
+
 # 开发进度（DEVELOPMENT_PROGRESS）
 
-> 最后更新：2026-11-26
+> 最后更新：2026-11-25
 
 ## 当前里程碑
 
-**S8 已完成 — 死锁自动恢复 + 任务回流与超时 + 地图 schema v2 + 独立仿真线程**
-→ 下一步：分拣任务 UI 闭环（主干 2），再多机 UI（主干 3）
+**M3 — 寻路与单机任务（已完成）** → 下一步 M4 多机与管理 UI
 
-| 项 | 数值 |
-|---|---:|
-| 实际测试用例 | **452**（`dotnet test` 实测，通过 452 / 失败 0 / 跳过 0） |
-| 测试方法声明 | **385**（367 `[Fact]` + 18 `[Theory]`） |
-| 编译 | 0 警告、0 错误 |
-| 专项验证未通过项 | **1**（`verify-v3-path-stable.ps1`） |
-
-**`452/452 通过` 只描述单元测试，不等于系统通过所有验收。**
-三个数字口径详见 `docs/1-TEST_REPORT.md` 批次 #10。
-
-### 本轮完成能力（2026-11-26）
-
-| 项 | 依据 |
-|---|---|
-| 死锁自动恢复 | `DeadlockRecoveryPolicy` + `FleetSimulation` 恢复流程；15 项新测试 |
-| 任务回流 `Returning` | `TaskState.Returning = 9`，卸货后返回待命格，到达才 Completed |
-| 待命格可配置 | `DispatchOptions.StandbyCells`；排除已占用格后取最近，占满退回最近 |
-| 任务超时 | `NoProgressTimeoutSeconds` 默认 120s，仿真时间计时，只对在路上状态生效 |
-| 平均任务周期 | `ThroughputMetrics` 补指标，重复完成不重复计入 |
-| 地图 schema v2 | `ZoneDto` + v1/v2 双版本加载 + 区域几何校验（无调度语义） |
-| **独立仿真线程（主干 1）** | `SimulationHost`：后台线程独占引擎，UI 只投递命令与读快照；UI Timer 降为纯刷新 |
-
-### 本轮修复的串联缺陷（重要）
-
-`FleetSimulation` 到达目标后把计划永久钉在 `Arrived`，而调度器释放任务时不清目标。
-`SortingDispatcher` 原来只认 `Idle`，导致**做完一单的车再也接不到第二单**。
-370 项测试里没有一条能抓到——单任务周期测试证明不了连续两单能跑通。
-
-修复：空闲判据放宽到 `Idle || Arrived`，靠 `_robotToTask` 排除仍持有任务的车。
-
-### 已知未通过判据（不得被通过率掩盖）
-
-`tools/verify-v3-path-stable.ps1`：路径像素数单调不增判据在序列
-`135,123,119,346,339,325,307,307` 的第 4 点上升。已排除界面重算与引擎重规划，
-最可疑是**判据前提错误**（`PathIndex` 只在直线段末尾前移，整段行驶期间剩余路径长度不变）。
-该脚本仅作取证探针，**不作验收依据**；路径不漂移目前**仅有引擎层单测证据**。
-
-## 历史里程碑
-
-**S6 + S7 — 连续运动内核 + 站点/任务/分拣业务模块（已完成）。**
-
-状态：已完成并通过验证。依据见 `docs/1-TEST_REPORT.md` 批次 #9（当时基线 370） 。
+状态：**已完成并通过验证。** 编译 0 错误；单元测试 **180/180**；窗口级脚本 **9 个全 PASS**。
 
 | 项 | 依据 |
 |---|---|
@@ -219,8 +184,8 @@ TFM 必须写全平台版本：该包只提供 `net10.0-windows10.0.19041` 资�
   - `RobotSim.Core`（`net10.0`，类库，不依赖 WinForms）。
   - `RobotSim.WinForms`（`net10.0-windows`，WinExe）。
   - `RobotSim.Core.Tests`（`net11.0`，xUnit，仅测试 Core）。
-- 系统设计方案归档为 `docs/2-RCS系统设计方案-v2.md`。
-- `README.md`、`docs/1-DEVELOPMENT_PROGRESS.md`、`docs/1-TEST_REPORT.md`、`.gitignore`。
+- 系统设计方案归档为 `docs/RCS系统设计方案.md`。
+- `README.md`、`docs/DEVELOPMENT_PROGRESS.md`、`docs/TEST_REPORT.md`、`.gitignore`。
 - `tools/verify-m0.ps1`：启动程序 + DPI 感知捕获 + 网格线数量与间距验证（退出码即结论）。
 - `tools/verify-m0-interaction.ps1`：向真实窗口发送滚轮/中键拖拽/点击/最小化消息，验证缩放、锚点不漂移、平移、命中、恢复无残影。
 - `tools/verify-m0-zoom-limits.ps1`：滚到上下限，验证 20.00× / 0.10× 钳制。
@@ -315,7 +280,7 @@ TFM 必须写全平台版本：该包只提供 `net10.0-windows10.0.19041` 资�
 
 ## 下一阶段工作（M4 多机与管理 UI）
 
-推进计划与并行分组见 [`docs/2-PARALLEL_PLAN.md`](2-PARALLEL_PLAN.md)。要点：
+推进计划与并行分组见 [`docs/PARALLEL_PLAN.md`](../90-archive/PARALLEL_PLAN.md)。要点：
 
 1. **P0 闸门**（必须先做）：拆仿真线程、固定种子回放、清理 M2 迁移遗留的死代码。
 2. **线 A**（关键路径）：课题 7 多机交通——13 项里唯一 5/5 难度，单独占线。
