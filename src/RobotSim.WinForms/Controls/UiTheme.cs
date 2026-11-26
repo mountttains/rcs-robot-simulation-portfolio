@@ -52,6 +52,9 @@ internal static class UiTheme
     /// <summary>故障。</summary>
     public static readonly Color StateFault = Color.FromArgb(184, 52, 52);
 
+    /// <summary>列表选中行底色。是 <see cref="Accent"/> 的浅色调，不能与机器人机身色接近。</summary>
+    public static readonly Color SelectedRow = Color.FromArgb(228, 236, 248);
+
     // ---------- 字号 ----------
     public static readonly Font FontTitle = new("Segoe UI", 9F, FontStyle.Bold);
     public static readonly Font FontBody = new("Segoe UI", 8.5F, FontStyle.Regular);
