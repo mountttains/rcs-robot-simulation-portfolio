@@ -1,6 +1,6 @@
 param(
     [string]$ExePath = 'd:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
-    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\v3-shots'
+    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\07-assets\v3-shots'
 )
 
 # 路径稳定性验收：机器人移动过程中，画面上那条绿线必须是**同一条**，只允许变短。

@@ -1,6 +1,6 @@
 param(
     [string]$ExePath = 'd:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
-    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\m3-shots'
+    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\07-assets\m3-shots'
 )
 
 # M3 验收演示一键化验证：点「验收演示」按钮，验证四步自动推进全部落地。

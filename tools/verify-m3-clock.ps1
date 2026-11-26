@@ -1,6 +1,6 @@
 param(
     [string]$ExePath = 'd:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
-    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\m3-shots'
+    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\07-assets\m3-shots'
 )
 
 # 时间基准验证（设计方案 9.4.1）：单格运动耗时必须与运动学理论值一致。

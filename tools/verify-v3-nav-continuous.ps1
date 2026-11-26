@@ -1,6 +1,6 @@
 param(
     [string]$ExePath = 'd:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
-    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\v3-shots'
+    [string]$OutDir = 'd:\Projects\RcsRobotSimulation\docs\07-assets\v3-shots'
 )
 
 # v3 点击导航验收：多格行驶过程中速度**不得在每个格心归零**。
