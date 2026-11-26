@@ -2,16 +2,32 @@
 
 面向学习与阶段验收的仓储机器人网格仿真与调度系统，逐步从二维地图仿真演进到简易仓储控制系统（RCS/WES）。
 
-完整设计依据见 [`docs/RCS系统设计方案.md`](docs/RCS系统设计方案.md)。
+设计事实源：[`docs/2-RCS系统设计方案-v4.md`](docs/2-RCS系统设计方案-v4.md)（当前现状基线）；
+[`docs/2-RCS系统设计方案-v3.md`](docs/2-RCS系统设计方案-v3.md) 保留为历史改造方案与反向实验记录。
 
 ## 当前状态
 
-- **当前里程碑：M3 — 寻路与单机任务（已完成）。** 下一步 M4 多机与管理 UI，推进计划见 [`docs/PARALLEL_PLAN.md`](docs/PARALLEL_PLAN.md)
-- 已验证（2026-11-25）：编译 0 警告 0 错误、**180 项单元测试通过**；9 个窗口级脚本全部 PASS。
-- 已完成能力：网格视口（M0）→ 单机运动与键控（M1）→ Skia 渲染后端（M2）→ A*/Dijkstra 寻路与点击导航、右键/Esc 取消（M3）。
+- **当前阶段：S8 部分完成 — 死锁自动恢复 + 任务回流与超时 + 地图 schema v2。**
+  下一步：拆独立仿真线程，再把业务内核接入 UI。
+- 已验证（**2026-11-26**，Debug 配置、`dotnet` 11.0.100）：编译 **0 警告 0 错误**、单元测试 **452/452 通过**、0 失败。
+- 已完成能力：网格视口（M0）→ 单机运动与键控（M1）→ Skia 渲染后端（M2）→ A*/Dijkstra 寻路与导航（M3）→ 连续位姿与梯形速度曲线、多机交通预约、死锁自动恢复、站点/任务/分拣/地图持久化（S6–S8）。
 - **一键验收演示**：顶部「验收演示」按钮把 M0 视口 → 算法对比 → M3 导航 → M1 键控串成自动序列，随时可打开观察或中止。
-- M2 性能实测：端到端单帧绘制 **p50 3.49 ms / p95 6.35 ms**（帧预算 33.33 ms）；120 秒压力 10578 次滚轮无崩溃、内存收敛。
-- 详见 [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)。
+- 详见 [`docs/1-TEST_REPORT.md`](docs/1-TEST_REPORT.md) 与 [`docs/1-DEVELOPMENT_PROGRESS.md`](docs/1-DEVELOPMENT_PROGRESS.md)。
+
+### 测试口径：三个数字，不要混用
+
+| 概念 | 数值 | 含义 |
+|---|---:|---|
+| 实际测试用例数 | **452** | `Theory` 展开后的执行用例；实测 452 通过 / 0 失败 / 0 跳过 |
+| 测试方法声明数 | **385** | 367 个 `[Fact]` + 18 个 `[Theory]` |
+| 已知未通过的专项判据 | **1** | `tools/verify-v3-path-stable.ps1` |
+
+**452 个单元测试通过，不等于整个系统通过所有验收。** 这两个结论必须分开。
+
+> **已知未通过项**：`tools/verify-v3-path-stable.ps1` 的「路径像素数单调不增」判据实测出现一次上升
+> （`135,123,119,346,339,325,307,307`）。已排除界面重算与引擎重规划，最可疑是判据前提错误
+> （`PathIndex` 只在直线段末尾前移，整段行驶期间剩余路径长度本来就不变）。
+> 该脚本仅作取证探针，**不作验收依据**；路径不漂移目前仅有引擎层单测证据，界面层仍属未验证项。
 
 > 本项目遵守"只记录真实完成的工作"原则：未经实际编译/运行验证的内容一律标注为待验证。
 
@@ -50,10 +66,17 @@ RcsRobotSimulation/
 ├── README.md
 ├── .gitignore
 ├── docs/
-│   ├── RCS系统设计方案.md        # 系统设计依据（唯一事实源）
-│   ├── PARALLEL_PLAN.md          # M4 起的并行推进计划（支线契约）
-│   ├── DEVELOPMENT_PROGRESS.md   # 开发进度
-│   ├── TEST_REPORT.md            # 测试报告
+│   ├── 0-软件任务课题.docx       # 原始课题需求（原件）
+│   ├── 0-智能纪要-2026-11-25.md  # 需求评审会议纪要
+│   ├── 0-学习记录笔记.md         # 学习过程笔记
+│   ├── 1-DEVELOPMENT_PROGRESS.md # 开发进度（交付记录）
+│   ├── 1-TEST_REPORT.md          # 测试报告（交付记录）
+│   ├── 1-ui-template/            # UI 设计模板（人机 review 用）
+│   ├── 2-RCS系统设计方案-v4.md    # 系统设计依据（唯一事实源）
+│   ├── 2-RCS系统设计方案-v3.md    # 历史改造方案与反向实验记录
+│   ├── 2-RCS系统设计方案-v2.md    # V2.0 设计文档（已被 v4 取代）
+│   ├── 2-系统设计方案-v2过渡稿已停用.md  # 已停用过渡稿（仅作错误记录留存）
+│   ├── 2-PARALLEL_PLAN.md        # 并行推进计划（支线契约）
 │   ├── m0_verify.png             # M0 渲染验证截图
 │   └── m0-shots/                 # 交互验收截图（baseline/zoom/pan/pre_minimize/restore）
 ├── src/
@@ -69,7 +92,7 @@ RcsRobotSimulation/
 │       ├── Controls/  SkiaCanvasControl.cs · EventLogPanel.cs · RobotDetailPanel.cs · MetricTile.cs · SectionCard.cs · UiTheme.cs · GridCellEventArgs.cs
 │       └── Rendering/  SkiaGridRenderer.cs · SkiaRobotRenderer.cs · SkiaOverlayRenderer.cs
 ├── tests/
-│   └── RobotSim.Core.Tests/      # xUnit（180 项）
+│   └── RobotSim.Core.Tests/      # xUnit（452 用例 / 385 声明）
 └── tools/
     ├── verify-m0.ps1             # M0：网格线数量/间距
     ├── verify-m0-interaction.ps1 # M0：缩放/锚点/平移/命中/最小化恢复
@@ -196,7 +219,7 @@ $exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.Win
 
 ## 相关文档
 
-- 设计依据：[`docs/RCS系统设计方案.md`](docs/RCS系统设计方案.md)
-- 并行推进计划：[`docs/PARALLEL_PLAN.md`](docs/PARALLEL_PLAN.md)
-- 开发进度：[`docs/DEVELOPMENT_PROGRESS.md`](docs/DEVELOPMENT_PROGRESS.md)
-- 测试报告：[`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)
+- 设计依据：[`docs/2-RCS系统设计方案-v4.md`](docs/2-RCS系统设计方案-v4.md)
+- 并行推进计划：[`docs/2-PARALLEL_PLAN.md`](docs/2-PARALLEL_PLAN.md)
+- 开发进度：[`docs/1-DEVELOPMENT_PROGRESS.md`](docs/1-DEVELOPMENT_PROGRESS.md)
+- 测试报告：[`docs/1-TEST_REPORT.md`](docs/1-TEST_REPORT.md)

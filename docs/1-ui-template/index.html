@@ -1,0 +1,1471 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>分拣中心 · RCS 调度仿真</title>
+<style>
+  :root{
+    --font: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --mono: "Cascadia Mono", Consolas, monospace;
+
+    --bg: #F4F5F7;
+    --panel: #FFFFFF;
+    --line: #E6E8EC;
+    --line-soft: #F0F2F5;
+
+    --ink: #1B1E23;
+    --ink-2: #5A626E;
+    --ink-3: #9AA2AE;
+
+    --brand: #E04E2C;
+    --brand-soft: #FCEFEA;
+    --brand-line: #F5D4C9;
+
+    --ok: #2A9D6E;
+    --ok-soft: #EAF5F0;
+    --warn: #D3871A;
+    --warn-soft: #FBF3E4;
+    --danger: #CF443E;
+    --danger-soft: #FBECEB;
+
+    --map-bg: #F9FAFC;
+    --grid: #EDEFF3;
+    --grid-bold: #E4E7EC;
+    --lane: #E9F4F8;
+    --lane-line: #CFE4EC;
+
+    --r: 4px;
+    --shadow: 0 1px 2px rgba(23,32,50,.045);
+  }
+
+  *{ box-sizing: border-box; }
+  html, body{ height: 100%; margin: 0; }
+  body{
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  button{ font: inherit; color: inherit; }
+
+  .app{ display: flex; height: 100vh; }
+
+  /* ======================== 左侧导航 ======================== */
+  .rail{
+    flex: 0 0 72px; width: 72px;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 10px 0; gap: 2px;
+  }
+  .rail-logo{
+    width: 30px; height: 30px; border-radius: 6px;
+    background: var(--brand);
+    display: grid; place-items: center;
+    margin-bottom: 12px; flex: 0 0 auto;
+  }
+  .rail-logo svg{ width: 16px; height: 16px; }
+  .rail-item{
+    width: 60px; height: 54px;
+    border: 0; background: transparent; border-radius: 6px;
+    cursor: pointer; flex: 0 0 auto;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; color: var(--ink-3); font-size: 11.5px;
+    position: relative; white-space: nowrap;
+    transition: background .12s, color .12s;
+  }
+  .rail-item svg{ width: 19px; height: 19px; }
+  .rail-item:hover{ background: var(--line-soft); color: var(--ink-2); }
+  .rail-item.on{ background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .rail-item.on::before{
+    content: ""; position: absolute; left: -6px; top: 50%; transform: translateY(-50%);
+    width: 2px; height: 22px; border-radius: 2px; background: var(--brand);
+  }
+  .rail-spacer{ flex: 1; }
+
+  /* ======================== 右主体 ======================== */
+  .main{ flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+  .topbar{
+    flex: 0 0 54px;
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    overflow: hidden;
+  }
+  /* 顶栏子项一律不收缩、不换行，窗口再窄也只截断不挤压 */
+  .topbar > *{ flex: 0 0 auto; }
+  .topbar > .spacer{ flex: 1 1 auto; }
+  .brand{ display: flex; align-items: center; }
+  .brand-text{ white-space: nowrap; }
+  .brand-text h1{ margin: 0; font-size: 14px; font-weight: 600; letter-spacing: .1px; white-space: nowrap; }
+  .brand-text p{ margin: 0; font-size: 11.5px; color: var(--ink-3); line-height: 1.35; white-space: nowrap; }
+  .topbar-divider{ width: 1px; height: 22px; background: var(--line); flex: 0 0 auto; }
+  .mode{ display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .mode-label{ font-size: 12.5px; color: var(--ink-2); }
+  .spacer{ flex: 1; }
+
+  .seg{
+    display: flex; border: 1px solid var(--line); border-radius: var(--r);
+    overflow: hidden; background: var(--panel);
+  }
+  .seg button{
+    border: 0; background: transparent; cursor: pointer;
+    padding: 5px 11px; font-size: 12px; color: var(--ink-2);
+    border-right: 1px solid var(--line); white-space: nowrap;
+    transition: background .12s, color .12s;
+  }
+  .seg button:last-child{ border-right: 0; }
+  .seg button:hover{ background: var(--line-soft); }
+  .seg button.on{ background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .seg-sm button{ padding: 4px 9px; font-size: 11.5px; }
+
+  .btn{
+    height: 30px; padding: 0 14px;
+    border: 1px solid var(--line); border-radius: var(--r);
+    background: var(--panel); cursor: pointer;
+    font-size: 12.5px; color: var(--ink); white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover{ background: var(--line-soft); border-color: #D8DBE1; }
+  .btn svg{ width: 13px; height: 13px; }
+  .btn.primary{ background: var(--brand); border-color: var(--brand); color: #fff; }
+  .btn.primary:hover{ background: #C9431F; border-color: #C9431F; }
+  .btn.running{ background: var(--panel); border-color: var(--brand-line); color: var(--brand); }
+  .btn.running:hover{ background: var(--brand-soft); border-color: var(--brand); }
+  .btn.estop{ color: var(--danger); border-color: #EFC9C7; background: var(--danger-soft); }
+  .btn.estop:hover{ background: #F7DEDC; border-color: var(--danger); }
+
+  /* ======================== 视图容器 ======================== */
+  .view{ flex: 1; min-height: 0; display: none; flex-direction: column; }
+  .view.on{ display: flex; }
+
+  /* ======================== KPI ======================== */
+  .kpis{
+    flex: 0 0 auto;
+    display: grid; grid-template-columns: repeat(4, minmax(0,1fr));
+    gap: 12px; padding: 14px 20px 0;
+  }
+  .kpi{
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--r);
+    padding: 11px 14px 10px; box-shadow: var(--shadow);
+  }
+  .kpi-head{ display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+  .kpi-head .tag{ margin-left: auto; font-size: 11px; color: var(--ink-3); }
+  .kpi-val{
+    margin-top: 5px;
+    font-size: 23px; font-weight: 600; letter-spacing: -.3px;
+    font-variant-numeric: tabular-nums; line-height: 1.15;
+  }
+  .kpi-val u{ text-decoration: none; font-size: 12.5px; font-weight: 400; color: var(--ink-3); margin-left: 4px; }
+  .kpi-sub{ margin-top: 2px; font-size: 11.5px; color: var(--ink-3); }
+
+  /* ======================== 工作区 ======================== */
+  .workspace{
+    flex: 1; min-height: 0;
+    display: grid; grid-template-columns: minmax(0,1fr) 316px;
+    gap: 12px; padding: 12px 20px;
+  }
+  .col-left{ display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; }
+
+  .card{
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--r);
+    box-shadow: var(--shadow);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .card-head{
+    flex: 0 0 40px;
+    display: flex; align-items: center; gap: 9px;
+    padding: 0 14px; border-bottom: 1px solid var(--line);
+  }
+  .card-title{ font-size: 12.5px; font-weight: 600; }
+  .card-title em{ font-style: normal; font-weight: 400; color: var(--ink-3); font-size: 11.5px; margin-left: 5px; }
+  .card-head .right{ margin-left: auto; display: flex; align-items: center; gap: 10px; }
+  .meta{ font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+
+  /* -------- 地图 -------- */
+  .map-card{ flex: 1 1 auto; min-height: 260px; }
+  .map-wrap{ position: relative; flex: 1; min-height: 200px; background: var(--map-bg); }
+  .map-wrap svg{ display: block; width: 100%; height: 100%; }
+
+  .map-legend{
+    flex: 0 0 auto;
+    display: flex; align-items: center; gap: 18px;
+    padding: 7px 14px; border-top: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-2);
+  }
+  .map-legend span{ display: inline-flex; align-items: center; gap: 6px; }
+  .map-legend i{
+    width: 9px; height: 9px; border-radius: 50%;
+    border: 1px solid rgba(0,0,0,.10); display: inline-block;
+  }
+  .map-legend i.sq{ border-radius: 2px; }
+  .map-legend .hint{ margin-left: auto; color: var(--ink-3); }
+
+  .zone-label{ font-size: 11px; fill: var(--ink-3); font-weight: 600; letter-spacing: .3px; }
+  .cell-label{ font-size: 11.5px; fill: var(--ink-2); font-weight: 600; }
+  .cell-sub{ font-size: 9.5px; fill: var(--ink-3); }
+  .chute-code{ font-size: 11px; font-weight: 700; font-family: var(--mono); }
+  .bot-label{ font-size: 9.5px; fill: var(--ink-2); font-family: var(--mono); font-weight: 600; }
+  .clickable{ cursor: pointer; }
+
+  .cell-body{ transition: stroke .12s, fill .12s; }
+  .clickable:hover .cell-body{ stroke: #BFC5CE; }
+  .selected .cell-body{ stroke: var(--brand); stroke-width: 1.6; }
+  .selected .cell-label,
+  .selected .chute-code{ fill: var(--brand); }
+
+  /* 圆形机器人：外环提示 + 车身 + 正面朝向短线 */
+  .bot .ring{ opacity: 0; transition: opacity .12s; fill: none; stroke: #C2C8D2; stroke-width: 1.2; }
+  .bot .body{ transition: stroke .12s; stroke: var(--panel); stroke-width: 1.2; }
+  .bot .hd{ stroke: var(--panel); stroke-width: 2; stroke-linecap: round; transition: stroke .12s; }
+  .bot.selected .ring{ opacity: 1; stroke: var(--brand); }
+  .bot.selected .body{ stroke: var(--ink); stroke-width: 1.4; }
+  .bot.selected .hd{ stroke: var(--ink); }
+
+  /* 通道 */
+  .lane{ fill: var(--lane); stroke: var(--lane-line); stroke-width: 1; }
+  .lane-label{ font-size: 10px; fill: #7FA9BB; letter-spacing: .4px; }
+
+  /* -------- 事件流 -------- */
+  .events-card{ flex: 0 0 168px; }
+  .ev-scroll{ flex: 1; min-height: 0; overflow: auto; padding: 4px 0; }
+  .ev-scroll::-webkit-scrollbar{ width: 9px; }
+  .ev-scroll::-webkit-scrollbar-thumb{
+    background: #D5D9E0; border-radius: 99px; border: 3px solid transparent; background-clip: content-box;
+  }
+  .ev-item{
+    display: grid; grid-template-columns: 74px 8px 1fr;
+    gap: 10px; align-items: baseline;
+    padding: 5px 14px; font-size: 12px;
+  }
+  .ev-item:hover{ background: #FAFBFC; }
+  .ev-time{ font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .ev-dot{ width: 5px; height: 5px; border-radius: 50%; background: var(--ink-3); align-self: center; }
+  .ev-dot.ok{ background: var(--ok); }
+  .ev-dot.warn{ background: var(--warn); }
+  .ev-dot.err{ background: var(--danger); }
+  .ev-text{ color: var(--ink-2); }
+  .ev-text b{ color: var(--ink); font-weight: 600; }
+  .ev-text code{ font-family: var(--mono); font-size: 11.5px; color: var(--ink); }
+
+  /* ======================== 右面板 ======================== */
+  .tabs{
+    flex: 0 0 40px;
+    display: flex; align-items: stretch;
+    border-bottom: 1px solid var(--line);
+    padding: 0 6px;
+  }
+  .tab{
+    border: 0; background: transparent; cursor: pointer;
+    padding: 0 12px; font-size: 12.5px; color: var(--ink-2);
+    position: relative; border-bottom: 2px solid transparent;
+    transition: color .12s;
+  }
+  .tab:hover{ color: var(--ink); }
+  .tab.on{ color: var(--brand); font-weight: 600; border-bottom-color: var(--brand); }
+  .tab u{ text-decoration: none; font-size: 11px; color: var(--ink-3); margin-left: 4px; font-weight: 400; }
+
+  .pane{ flex: 1; min-height: 0; overflow: auto; display: none; padding: 6px; }
+  .pane.on{ display: block; }
+  .pane::-webkit-scrollbar{ width: 9px; }
+  .pane::-webkit-scrollbar-thumb{
+    background: #D5D9E0; border-radius: 99px; border: 3px solid transparent; background-clip: content-box;
+  }
+
+  .row{
+    display: flex; align-items: center; gap: 9px;
+    padding: 8px 10px; border-radius: var(--r);
+    border: 1px solid transparent; cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .row:hover{ background: #FAFBFC; border-color: var(--line); }
+  .row.on{ background: var(--brand-soft); border-color: var(--brand-line); }
+  .row + .row{ margin-top: 1px; }
+
+  .st{ width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; background: var(--ink-3); }
+  .st.ok{ background: var(--ok); }
+  .st.run{ background: var(--brand); }
+  .st.warn{ background: var(--warn); }
+  .st.err{ background: var(--danger); }
+  .st.off{ background: #C3C8D0; }
+
+  .row-main{ min-width: 0; flex: 1; }
+  .row-t{ font-size: 12.5px; font-weight: 600; font-family: var(--mono); letter-spacing: .2px; }
+  .row-t em{
+    font-style: normal; font-family: var(--font); font-weight: 400;
+    font-size: 12px; color: var(--ink-2); margin-left: 7px;
+  }
+  .row-s{
+    font-size: 11.5px; color: var(--ink-3); margin-top: 1px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .row-x{ font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+
+  .bar{ width: 34px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; flex: 0 0 auto; }
+  .bar i{ display: block; height: 100%; background: var(--ok); }
+  .bar.low i{ background: var(--warn); }
+
+  .pane-empty{ padding: 22px 12px; text-align: center; font-size: 12px; color: var(--ink-3); }
+
+  /* ======================== 任务视图 ======================== */
+  .pad{ padding: 14px 20px 18px; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+  .tbl{ width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .tbl th{
+    text-align: left; font-size: 11.5px; color: var(--ink-3); font-weight: 600;
+    padding: 0 12px 8px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  .tbl td{ padding: 9px 12px; border-bottom: 1px solid var(--line-soft); }
+  .tbl tbody tr{ cursor: pointer; }
+  .tbl tbody tr:hover{ background: #FAFBFC; }
+  .tbl tbody tr.on{ background: var(--brand-soft); }
+  .tbl .mono{ font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .tbl-wrap{ flex: 1; min-height: 0; overflow: auto; }
+
+  .pill{
+    display: inline-block; font-size: 11px; font-weight: 600;
+    padding: 1px 8px; border-radius: 3px; white-space: nowrap;
+  }
+  .pill.run{ background: var(--brand-soft); color: var(--brand); }
+  .pill.ok{ background: var(--ok-soft); color: var(--ok); }
+  .pill.warn{ background: var(--warn-soft); color: var(--warn); }
+  .pill.err{ background: var(--danger-soft); color: var(--danger); }
+  .pill.mute{ background: var(--line-soft); color: var(--ink-3); }
+
+  /* ======================== 统计视图 ======================== */
+  .stats-grid{ display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; }
+  .stats-row{ display: grid; grid-template-columns: minmax(0,1fr) 340px; gap: 12px; flex: 1; min-height: 0; }
+  .chart{ display: flex; align-items: flex-end; gap: 14px; height: 100%; min-height: 150px; padding: 14px 8px 0; }
+  .bar-col{ flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 7px; height: 100%; }
+  .bar-fill{
+    width: 100%; max-width: 40px; background: var(--brand);
+    border-radius: 2px 2px 0 0; opacity: .85; transition: opacity .12s;
+  }
+  .bar-col:hover .bar-fill{ opacity: 1; }
+  .bar-cap{ font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .bar-val{ font-size: 11px; color: var(--ink-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  /* ======================== 设置视图 ======================== */
+  .fieldset{
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--r);
+    padding: 14px 16px; box-shadow: var(--shadow);
+  }
+  .fieldset + .fieldset{ margin-top: 0; }
+  .fieldset h3{
+    margin: 0 0 12px; font-size: 12.5px; font-weight: 600;
+    padding-bottom: 9px; border-bottom: 1px solid var(--line-soft);
+  }
+  .site-grid{ display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .site-card{
+    border: 1px solid var(--line); border-radius: var(--r);
+    padding: 11px 13px; cursor: pointer; background: var(--panel);
+    transition: border-color .12s, background .12s;
+    text-align: left;
+  }
+  .site-card:hover{ border-color: #D8DBE1; background: #FAFBFC; }
+  .site-card.on{ border-color: var(--brand); background: var(--brand-soft); }
+  .site-card b{ display: block; font-size: 12.5px; font-weight: 600; }
+  .site-card span{ font-size: 11.5px; color: var(--ink-3); }
+
+  .opt{ display: flex; align-items: center; gap: 9px; padding: 7px 0; font-size: 12.5px; cursor: pointer; }
+  .opt input{ width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer; margin: 0; }
+  .opt span{ color: var(--ink-2); }
+
+  .settings-grid{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; align-content: start; }
+
+  /* ======================== 状态栏 ======================== */
+  .statusbar{
+    flex: 0 0 28px;
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 20px; background: var(--panel);
+    border-top: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-3);
+  }
+  .statusbar b{ color: var(--ink-2); font-weight: 600; }
+  .statusbar .sep{ width: 1px; height: 11px; background: var(--line); }
+  .statusbar .k{
+    font-family: var(--mono); font-size: 10.5px;
+    padding: 0 4px; border: 1px solid var(--line); border-radius: 3px;
+    background: #FAFBFC; color: var(--ink-2);
+  }
+  #simClock{ font-family: var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  /* 场地 B 隐藏下半通道与该区格口 */
+  .site-b .only-a{ display: none; }
+
+  @media (max-width: 1180px){
+    .workspace{ grid-template-columns: minmax(0,1fr) 280px; }
+    .kpis, .stats-grid{ grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .stats-row{ grid-template-columns: minmax(0,1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="appRoot">
+
+  <!-- ==================== 左侧导航 ==================== -->
+  <nav class="rail">
+    <div class="rail-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3.5" y="8.5" width="17" height="10" rx="2.5"/>
+        <path d="M8.5 8.5V5.5h7v3"/>
+      </svg>
+    </div>
+
+    <button class="rail-item on" data-view="monitor">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 21s7-5.2 7-11a7 7 0 1 0-14 0c0 5.8 7 11 7 11Z"/>
+        <circle cx="12" cy="10" r="2.5"/>
+      </svg>
+      监控
+    </button>
+
+    <button class="rail-item" data-view="task">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="6" width="16" height="14" rx="2.5"/>
+        <path d="M8 3v4M16 3v4M4 11h16"/>
+        <path d="M8.5 15h2M13.5 15h2"/>
+      </svg>
+      任务
+    </button>
+
+    <button class="rail-item" data-view="stats">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 20V13M12 20V6M19 20v-5"/>
+        <path d="M3 20h18"/>
+      </svg>
+      统计
+    </button>
+
+    <button class="rail-item" data-view="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="2.8"/>
+        <path d="M19.2 14.6a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 8.7 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H2.6a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.56-1.03 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H8.7a1.7 1.7 0 0 0 1.03-1.56V2.6a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V8.7a1.7 1.7 0 0 0 1.56 1.03h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.56 1.03Z"/>
+      </svg>
+      设置
+    </button>
+
+    <div class="rail-spacer"></div>
+  </nav>
+
+  <!-- ==================== 主体 ==================== -->
+  <div class="main">
+
+    <header class="topbar">
+      <div class="brand-text">
+        <h1 id="siteName">分拣中心 A 区</h1>
+        <p>RCS 调度仿真</p>
+      </div>
+
+      <div class="topbar-divider"></div>
+      <div class="mode">
+        <span class="mode-label">分拣模式</span>
+        <div class="seg seg-sm" id="modeSeg">
+          <button data-mode="单件分拣" class="on">单件分拣</button>
+          <button data-mode="批次分拣">批次分拣</button>
+        </div>
+      </div>
+
+      <div class="spacer"></div>
+
+      <div class="seg" id="speedSeg">
+        <button data-speed="1" class="on">1×</button>
+        <button data-speed="2">2×</button>
+        <button data-speed="4">4×</button>
+      </div>
+
+      <button class="btn primary" id="runBtn">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>
+        <span id="runText">开始仿真</span>
+      </button>
+
+      <button class="btn estop" id="estopBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>
+        </svg>
+        急停
+      </button>
+
+      <button class="btn" id="resetBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>
+        </svg>
+        重置
+      </button>
+    </header>
+
+    <!-- ==================== 监控 ==================== -->
+    <section class="view on" id="view-monitor">
+
+      <section class="kpis">
+        <div class="kpi">
+          <div class="kpi-head"><span>产能</span><span class="tag">Throughput</span></div>
+          <div class="kpi-val" id="kpiThroughput">1,284<u>件/时</u></div>
+          <div class="kpi-sub" id="kpiSubThroughput">本轮已完成 326 件</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head"><span>在线车辆</span><span class="tag">FloorBot</span></div>
+          <div class="kpi-val" id="kpiBot">8<u>/ 10 台</u></div>
+          <div class="kpi-sub">运行 6 · 待命 2 · 充电 2</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head"><span>进行中任务</span><span class="tag">Tasks</span></div>
+          <div class="kpi-val">12<u>条</u></div>
+          <div class="kpi-sub">排队 5 · 已完成 326</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-head"><span>格口占用</span><span class="tag">Chute</span></div>
+          <div class="kpi-val" id="kpiChute">3<u>/ 6 个</u></div>
+          <div class="kpi-sub" id="kpiSubChute">2 倾倒中 · 1 已满 · 3 空闲</div>
+        </div>
+      </section>
+
+      <section class="workspace">
+
+        <div class="col-left">
+
+          <div class="card map-card">
+            <div class="card-head">
+              <span class="card-title">场地布局 <em>Layout</em></span>
+              <div class="right"><span class="meta" id="mapMeta">30 × 13 格 · 单格 0.50 m</span></div>
+            </div>
+
+            <div class="map-wrap">
+              <svg id="mapSvg" viewBox="0 0 1200 520" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                  <pattern id="g1" width="40" height="40" patternUnits="userSpaceOnUse">
+                    <path d="M40 0H0v40" fill="none" stroke="var(--grid)" stroke-width="1"/>
+                  </pattern>
+                  <pattern id="g2" width="200" height="200" patternUnits="userSpaceOnUse">
+                    <path d="M200 0H0v200" fill="none" stroke="var(--grid-bold)" stroke-width="1"/>
+                  </pattern>
+                </defs>
+
+                <rect width="1200" height="520" fill="var(--map-bg)"/>
+                <g id="gridLayer">
+                  <rect width="1200" height="520" fill="url(#g1)"/>
+                  <rect width="1200" height="520" fill="url(#g2)"/>
+                </g>
+
+                <!-- ============ 上料区（人工上料） ============ -->
+                <g>
+                  <rect x="14" y="60" width="132" height="400" rx="4"
+                        fill="#FDF7F4" stroke="var(--brand-line)" stroke-width="1" stroke-dasharray="4 3"/>
+                  <text x="80" y="82" class="zone-label" text-anchor="middle">上料区 · Induction</text>
+                </g>
+
+                <g class="clickable station" data-kind="induction" data-id="上料 1" data-bot="R05"
+                   data-state="取货中" data-note="R05 正在接收人工投放的料箱">
+                  <rect class="cell-body" x="28" y="94" width="104" height="66" rx="3"
+                        fill="#FFFFFF" stroke="#F0D3C0" stroke-width="1"/>
+                  <text x="80" y="120" class="cell-label" text-anchor="middle">上料 1</text>
+                  <text x="80" y="136" class="cell-sub" text-anchor="middle">Induction 1</text>
+                  <circle cx="80" cy="150" r="2.8" fill="var(--brand)"/>
+                  <text x="88" y="153" class="cell-sub">取货中</text>
+                </g>
+
+                <g class="clickable station" data-kind="induction" data-id="上料 2" data-bot=""
+                   data-state="空闲" data-note="等待人工投放料箱">
+                  <rect class="cell-body" x="28" y="170" width="104" height="66" rx="3"
+                        fill="#FFFFFF" stroke="#F0D3C0" stroke-width="1"/>
+                  <text x="80" y="196" class="cell-label" text-anchor="middle">上料 2</text>
+                  <text x="80" y="212" class="cell-sub" text-anchor="middle">Induction 2</text>
+                  <circle cx="80" cy="226" r="2.8" fill="#C3C8D0"/>
+                  <text x="88" y="229" class="cell-sub">空闲</text>
+                </g>
+
+                <g class="clickable station" data-kind="induction" data-id="上料 3" data-bot="R07"
+                   data-state="排队 2" data-note="R07 已等待 4.2 s，R09 排队中">
+                  <rect class="cell-body" x="28" y="246" width="104" height="66" rx="3"
+                        fill="#FFFFFF" stroke="#F0D3C0" stroke-width="1"/>
+                  <text x="80" y="272" class="cell-label" text-anchor="middle">上料 3</text>
+                  <text x="80" y="288" class="cell-sub" text-anchor="middle">Induction 3</text>
+                  <circle cx="80" cy="302" r="2.8" fill="var(--warn)"/>
+                  <text x="88" y="305" class="cell-sub">排队 2</text>
+                </g>
+
+                <g>
+                  <rect x="28" y="348" width="104" height="66" rx="3" fill="#F7F8FA" stroke="var(--line)" stroke-width="1"/>
+                  <text x="80" y="374" class="cell-sub" text-anchor="middle">充电位</text>
+                  <text x="80" y="390" class="cell-sub" text-anchor="middle">Charging</text>
+                  <text x="80" y="404" class="cell-sub" text-anchor="middle" fill="var(--ok)">2 台充电中</text>
+                </g>
+
+                <!-- ============ 通道网络 ============ -->
+                <g id="lanes">
+                  <rect class="lane" x="154" y="60" width="68" height="400" rx="3"/>
+                  <rect class="lane" x="222" y="104" width="782" height="76" rx="3"/>
+                  <rect class="lane only-a" x="222" y="340" width="782" height="76" rx="3"/>
+                  <rect class="lane" x="1004" y="60" width="68" height="400" rx="3"/>
+                  <text class="lane-label" x="234" y="98">运输通道</text>
+                  <text class="lane-label only-a" x="234" y="334">运输通道</text>
+                </g>
+
+                <!-- ============ 格口（沿通道外沿） ============ -->
+                <!-- 上排 -->
+                <g class="clickable station chute" data-kind="chute" data-id="格口 A1"
+                   data-state="倾倒中" data-note="R06 停留 2.4 / 3.0 s">
+                  <rect class="cell-body" x="356" y="72" width="46" height="32" rx="2"
+                        fill="var(--brand)" stroke="var(--brand)" stroke-width="1"/>
+                  <text x="379" y="92" class="chute-code" fill="#FFFFFF" text-anchor="middle">A1</text>
+                </g>
+
+                <g class="clickable station chute" data-kind="chute" data-id="格口 A2"
+                   data-state="空闲" data-note="可接收派单 · 容量 42%">
+                  <rect class="cell-body" x="536" y="72" width="46" height="32" rx="2"
+                        fill="#EAF5F0" stroke="#AEDCC7" stroke-width="1"/>
+                  <text x="559" y="92" class="chute-code" fill="var(--ok)" text-anchor="middle">A2</text>
+                </g>
+
+                <g class="clickable station chute" data-kind="chute" data-id="格口 A3"
+                   data-state="空闲" data-note="可接收派单 · 容量 25%">
+                  <rect class="cell-body" x="716" y="72" width="46" height="32" rx="2"
+                        fill="#EAF5F0" stroke="#AEDCC7" stroke-width="1"/>
+                  <text x="739" y="92" class="chute-code" fill="var(--ok)" text-anchor="middle">A3</text>
+                </g>
+
+                <!-- 下排（仅场地 A） -->
+                <g class="clickable station chute only-a" data-kind="chute" data-id="格口 B1"
+                   data-state="空闲" data-note="可接收派单 · 容量 55%">
+                  <rect class="cell-body" x="356" y="416" width="46" height="32" rx="2"
+                        fill="#EAF5F0" stroke="#AEDCC7" stroke-width="1"/>
+                  <text x="379" y="436" class="chute-code" fill="var(--ok)" text-anchor="middle">B1</text>
+                </g>
+
+                <g class="clickable station chute only-a" data-kind="chute" data-id="格口 B2"
+                   data-state="倾倒中" data-note="R08 停留 1.1 / 3.0 s">
+                  <rect class="cell-body" x="536" y="416" width="46" height="32" rx="2"
+                        fill="var(--brand)" stroke="var(--brand)" stroke-width="1"/>
+                  <text x="559" y="436" class="chute-code" fill="#FFFFFF" text-anchor="middle">B2</text>
+                </g>
+
+                <g class="clickable station chute only-a" data-kind="chute" data-id="格口 B3"
+                   data-state="已满" data-note="容量 100%，需人工换袋">
+                  <rect class="cell-body" x="716" y="416" width="46" height="32" rx="2"
+                        fill="#FBECEB" stroke="#E5B4B1" stroke-width="1"/>
+                  <text x="739" y="436" class="chute-code" fill="var(--danger)" text-anchor="middle">B3</text>
+                </g>
+
+                <text x="356" y="62" class="zone-label">格口 · Chute</text>
+
+                <!-- ============ 待命 / 充电区 ============ -->
+                <g>
+                  <rect x="1080" y="60" width="106" height="400" rx="4"
+                        fill="#F7F8FA" stroke="var(--line)" stroke-width="1" stroke-dasharray="4 3"/>
+                  <text x="1133" y="82" class="zone-label" text-anchor="middle">待命区</text>
+                  <text x="1133" y="97" class="cell-sub" text-anchor="middle">Standby</text>
+                </g>
+
+                <!-- ============ 机器人（圆形 + 正面短线） ============ -->
+                <!-- R05：在上料 1 取货，车头朝东 -->
+                <g class="clickable bot" data-bot="R05" transform="translate(188 127)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="var(--brand)"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R05</text>
+                </g>
+
+                <!-- R07：上料 3 排队，车头朝东 -->
+                <g class="clickable bot" data-bot="R07" transform="translate(188 279)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="#BFC5CE"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R07</text>
+                </g>
+
+                <!-- R06：在格口 A1 倾倒，车头朝北（对准格口） -->
+                <g class="clickable bot" data-bot="R06" transform="translate(379 142)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="var(--brand)"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(-90)"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R06</text>
+                </g>
+
+                <!-- R01：载货前往 A2，车头朝东 -->
+                <g class="clickable bot" data-bot="R01" transform="translate(500 142)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="var(--brand)"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R01</text>
+                </g>
+
+                <!-- R02：载货前往 B1，车头朝东 -->
+                <g class="clickable bot" data-bot="R02" transform="translate(700 142)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="var(--brand)"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R02</text>
+                </g>
+
+                <!-- R08：在格口 B2 倾倒，车头朝南 -->
+                <g class="clickable bot only-a" data-bot="R08" transform="translate(559 378)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="var(--brand)"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(90)"/>
+                  <text class="bot-label" y="22" text-anchor="middle">R08</text>
+                </g>
+
+                <!-- R03 / R04：待命 -->
+                <g class="clickable bot" data-bot="R03" transform="translate(1133 180)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="#BFC5CE"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(180)"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R03</text>
+                </g>
+
+                <g class="clickable bot" data-bot="R04" transform="translate(1133 300)">
+                  <circle class="ring" r="13"/>
+                  <circle class="body" r="8.5" fill="#BFC5CE"/>
+                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(180)"/>
+                  <text class="bot-label" y="-16" text-anchor="middle">R04</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="map-legend">
+              <span><i style="background:var(--brand)"></i>载货 / 倾倒中</span>
+              <span><i style="background:#BFC5CE"></i>空载 / 待命</span>
+              <span><i class="sq" style="background:var(--brand)"></i>格口倾倒中</span>
+              <span><i class="sq" style="background:#EAF5F0;border-color:#AEDCC7"></i>格口空闲</span>
+              <span class="hint">车头短线指示朝向 · 点击任意站点查看详情</span>
+            </div>
+          </div>
+
+          <div class="card events-card">
+            <div class="card-head">
+              <span class="card-title">运行记录</span>
+              <div class="right"><span class="meta">最近 7 条</span></div>
+            </div>
+            <div class="ev-scroll">
+              <div class="ev-item">
+                <span class="ev-time">04:12.30</span><span class="ev-dot"></span>
+                <span class="ev-text">R06 到达 <code>格口 A1</code>，开始倾倒，预计停留 3.0 s</span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:11.05</span><span class="ev-dot ok"></span>
+                <span class="ev-text">R02 在 <code>上料 1</code> 完成取箱，载货前往 <code>格口 B1</code></span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:10.72</span><span class="ev-dot warn"></span>
+                <span class="ev-text"><code>格口 B3</code> 已满（100%），需人工换袋，暂不再派单</span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:09.88</span><span class="ev-dot ok"></span>
+                <span class="ev-text">R01 完成 <code>格口 A2</code> 倾倒，返回上料区</span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:08.40</span><span class="ev-dot"></span>
+                <span class="ev-text">任务 <code>T-0142</code> 已分配：<code>上料 3</code> → <code>格口 B2</code>，车 R08</span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:07.15</span><span class="ev-dot warn"></span>
+                <span class="ev-text">R07 与 R09 在 <code>上料 3</code> 通道口排队等待</span>
+              </div>
+              <div class="ev-item">
+                <span class="ev-time">04:06.00</span><span class="ev-dot ok"></span>
+                <span class="ev-text">仿真启动，8 台机器人就位，单件分拣模式</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ============ 右面板 ============ -->
+        <div class="card">
+          <div class="tabs" id="tabs">
+            <button class="tab on" data-pane="robot">车辆<u>8</u></button>
+            <button class="tab" data-pane="task">任务<u>12</u></button>
+            <button class="tab" data-pane="chute">格口<u>6</u></button>
+          </div>
+
+          <div class="pane on" id="pane-robot">
+            <div class="row on" data-bot="R05">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">R05<em>取货中</em></div>
+                <div class="row-s">上料 1 · 等待人工投箱</div>
+              </div>
+              <div class="bar"><i style="width:88%"></i></div>
+            </div>
+            <div class="row" data-bot="R06">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">R06<em>倾倒中</em></div>
+                <div class="row-s">格口 A1 · 停留 2.4 / 3.0 s</div>
+              </div>
+              <div class="bar"><i style="width:71%"></i></div>
+            </div>
+            <div class="row" data-bot="R01">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">R01<em>载货运行</em></div>
+                <div class="row-s">前往 格口 A2 · 1.2 m/s</div>
+              </div>
+              <div class="bar"><i style="width:64%"></i></div>
+            </div>
+            <div class="row" data-bot="R02">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">R02<em>载货运行</em></div>
+                <div class="row-s">前往 格口 B1 · 1.4 m/s</div>
+              </div>
+              <div class="bar"><i style="width:52%"></i></div>
+            </div>
+            <div class="row only-a" data-bot="R08">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">R08<em>倾倒中</em></div>
+                <div class="row-s">格口 B2 · 停留 1.1 / 3.0 s</div>
+              </div>
+              <div class="bar"><i style="width:45%"></i></div>
+            </div>
+            <div class="row" data-bot="R07">
+              <span class="st warn"></span>
+              <div class="row-main">
+                <div class="row-t">R07<em>排队等待</em></div>
+                <div class="row-s">上料 3 通道口 · 已等待 4.2 s</div>
+              </div>
+              <div class="bar low"><i style="width:27%"></i></div>
+            </div>
+            <div class="row" data-bot="R03">
+              <span class="st off"></span>
+              <div class="row-main">
+                <div class="row-t">R03<em>待命</em></div>
+                <div class="row-s">待命区 · 电量 93%</div>
+              </div>
+              <div class="bar"><i style="width:93%"></i></div>
+            </div>
+            <div class="row" data-bot="R04">
+              <span class="st off"></span>
+              <div class="row-main">
+                <div class="row-t">R04<em>待命</em></div>
+                <div class="row-s">待命区 · 电量 81%</div>
+              </div>
+              <div class="bar"><i style="width:81%"></i></div>
+            </div>
+            <div class="pane-empty" id="inductionHint">点击地图中的上料台可定位对应车辆</div>
+          </div>
+
+          <div class="pane" id="pane-task">
+            <div class="row">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">T-0142<em>前往格口</em></div>
+                <div class="row-s">上料 3 → 格口 B2 · R08</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">T-0143<em>倾倒中</em></div>
+                <div class="row-s">上料 1 → 格口 A1 · R06</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">T-0144<em>载货运行</em></div>
+                <div class="row-s">上料 1 → 格口 B1 · R02</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st warn"></span>
+              <div class="row-main">
+                <div class="row-t">T-0145<em>等待上料</em></div>
+                <div class="row-s">上料 3 → 格口 A2 · R07</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st off"></span>
+              <div class="row-main">
+                <div class="row-t">T-0146<em>待分配</em></div>
+                <div class="row-s">上料 2 → 格口 A3 · —</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st ok"></span>
+              <div class="row-main">
+                <div class="row-t">T-0141<em>已完成</em></div>
+                <div class="row-s">上料 2 → 格口 A2 · R01 · 38.4 s</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="st ok"></span>
+              <div class="row-main">
+                <div class="row-t">T-0140<em>已完成</em></div>
+                <div class="row-s">上料 1 → 格口 B1 · R03 · 41.2 s</div>
+              </div>
+            </div>
+            <div class="pane-empty">仅显示最近 7 条</div>
+          </div>
+
+          <div class="pane" id="pane-chute">
+            <div class="row" data-chute="格口 A1">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">A1<em>倾倒中</em></div>
+                <div class="row-s">R06 停留 2.4 / 3.0 s</div>
+              </div>
+              <div class="row-x">68%</div>
+            </div>
+            <div class="row" data-chute="格口 A2">
+              <span class="st ok"></span>
+              <div class="row-main">
+                <div class="row-t">A2<em>空闲</em></div>
+                <div class="row-s">可接收派单</div>
+              </div>
+              <div class="row-x">42%</div>
+            </div>
+            <div class="row" data-chute="格口 A3">
+              <span class="st ok"></span>
+              <div class="row-main">
+                <div class="row-t">A3<em>空闲</em></div>
+                <div class="row-s">可接收派单</div>
+              </div>
+              <div class="row-x">25%</div>
+            </div>
+            <div class="row only-a" data-chute="格口 B1">
+              <span class="st ok"></span>
+              <div class="row-main">
+                <div class="row-t">B1<em>空闲</em></div>
+                <div class="row-s">可接收派单</div>
+              </div>
+              <div class="row-x">55%</div>
+            </div>
+            <div class="row only-a" data-chute="格口 B2">
+              <span class="st run"></span>
+              <div class="row-main">
+                <div class="row-t">B2<em>倾倒中</em></div>
+                <div class="row-s">R08 停留 1.1 / 3.0 s</div>
+              </div>
+              <div class="row-x">37%</div>
+            </div>
+            <div class="row only-a" data-chute="格口 B3">
+              <span class="st err"></span>
+              <div class="row-main">
+                <div class="row-t">B3<em>已满</em></div>
+                <div class="row-s">需人工换袋</div>
+              </div>
+              <div class="row-x">100%</div>
+            </div>
+            <div class="pane-empty" id="chuteHint">点击地图中的格口可定位</div>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ==================== 任务 ==================== -->
+    <section class="view" id="view-task">
+      <div class="pad">
+        <div class="card" style="flex:1;min-height:0">
+          <div class="card-head">
+            <span class="card-title">任务清单 <em>Tasks</em></span>
+            <div class="right"><span class="meta">共 12 条 · 执行中 5</span></div>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th style="width:110px">任务号</th>
+                  <th style="width:110px">状态</th>
+                  <th style="width:150px">起点</th>
+                  <th style="width:150px">终点</th>
+                  <th style="width:90px">车辆</th>
+                  <th style="width:150px">倾倒停留</th>
+                  <th>耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono">T-0142</td><td><span class="pill run">前往格口</span></td>
+                  <td>上料 3</td><td>格口 B2</td><td class="mono">R08</td>
+                  <td class="mono">1.1 / 3.0 s</td><td class="mono">—</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0143</td><td><span class="pill run">倾倒中</span></td>
+                  <td>上料 1</td><td>格口 A1</td><td class="mono">R06</td>
+                  <td class="mono">2.4 / 3.0 s</td><td class="mono">—</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0144</td><td><span class="pill run">载货运行</span></td>
+                  <td>上料 1</td><td>格口 B1</td><td class="mono">R02</td>
+                  <td class="mono">—</td><td class="mono">—</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0145</td><td><span class="pill warn">等待上料</span></td>
+                  <td>上料 3</td><td>格口 A2</td><td class="mono">R07</td>
+                  <td class="mono">—</td><td class="mono">4.2 s</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0146</td><td><span class="pill mute">待分配</span></td>
+                  <td>上料 2</td><td>格口 A3</td><td class="mono">—</td>
+                  <td class="mono">—</td><td class="mono">—</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0141</td><td><span class="pill ok">已完成</span></td>
+                  <td>上料 2</td><td>格口 A2</td><td class="mono">R01</td>
+                  <td class="mono">3.0 / 3.0 s</td><td class="mono">38.4 s</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0140</td><td><span class="pill ok">已完成</span></td>
+                  <td>上料 1</td><td>格口 B1</td><td class="mono">R03</td>
+                  <td class="mono">3.0 / 3.0 s</td><td class="mono">41.2 s</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0139</td><td><span class="pill ok">已完成</span></td>
+                  <td>上料 1</td><td>格口 A1</td><td class="mono">R06</td>
+                  <td class="mono">3.0 / 3.0 s</td><td class="mono">36.7 s</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0138</td><td><span class="pill err">失败</span></td>
+                  <td>上料 3</td><td>格口 B3</td><td class="mono">R08</td>
+                  <td class="mono">—</td><td class="mono">52.0 s</td>
+                </tr>
+                <tr>
+                  <td class="mono">T-0137</td><td><span class="pill ok">已完成</span></td>
+                  <td>上料 2</td><td>格口 A3</td><td class="mono">R02</td>
+                  <td class="mono">3.0 / 3.0 s</td><td class="mono">39.8 s</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 统计 ==================== -->
+    <section class="view" id="view-stats">
+      <div class="pad">
+        <div class="stats-grid">
+          <div class="kpi">
+            <div class="kpi-head"><span>累计产能</span></div>
+            <div class="kpi-val">326<u>件</u></div>
+            <div class="kpi-sub">本轮仿真累计</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>平均任务时长</span></div>
+            <div class="kpi-val">42.6<u>s</u></div>
+            <div class="kpi-sub">含倾倒停留 3.0 s</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>车辆平均电量</span></div>
+            <div class="kpi-val">87<u>%</u></div>
+            <div class="kpi-sub">最低 R10 · 34%</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-head"><span>平均行驶速度</span></div>
+            <div class="kpi-val">1.2<u>m/s</u></div>
+            <div class="kpi-sub">上限 5.0 m/s</div>
+          </div>
+        </div>
+
+        <div class="stats-row">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">分时产能 <em>Throughput</em></span>
+              <div class="right"><span class="meta">件 / 半小时</span></div>
+            </div>
+            <div class="chart">
+              <div class="bar-col"><span class="bar-val">96</span><div class="bar-fill" style="height:30%"></div><span class="bar-cap">08:00</span></div>
+              <div class="bar-col"><span class="bar-val">142</span><div class="bar-fill" style="height:45%"></div><span class="bar-cap">08:30</span></div>
+              <div class="bar-col"><span class="bar-val">188</span><div class="bar-fill" style="height:60%"></div><span class="bar-cap">09:00</span></div>
+              <div class="bar-col"><span class="bar-val">214</span><div class="bar-fill" style="height:68%"></div><span class="bar-cap">09:30</span></div>
+              <div class="bar-col"><span class="bar-val">262</span><div class="bar-fill" style="height:83%"></div><span class="bar-cap">10:00</span></div>
+              <div class="bar-col"><span class="bar-val">241</span><div class="bar-fill" style="height:76%"></div><span class="bar-cap">10:30</span></div>
+              <div class="bar-col"><span class="bar-val">298</span><div class="bar-fill" style="height:94%"></div><span class="bar-cap">11:00</span></div>
+              <div class="bar-col"><span class="bar-val">276</span><div class="bar-fill" style="height:87%"></div><span class="bar-cap">11:30</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title">格口分流 <em>By Chute</em></span>
+            </div>
+            <div class="pane on" style="display:block">
+              <div class="row"><span class="st run"></span>
+                <div class="row-main"><div class="row-t">A1<em>68%</em></div><div class="row-s">累计 82 件</div></div>
+                <div class="row-x">82</div>
+              </div>
+              <div class="row"><span class="st ok"></span>
+                <div class="row-main"><div class="row-t">A2<em>42%</em></div><div class="row-s">累计 51 件</div></div>
+                <div class="row-x">51</div>
+              </div>
+              <div class="row"><span class="st ok"></span>
+                <div class="row-main"><div class="row-t">A3<em>25%</em></div><div class="row-s">累计 30 件</div></div>
+                <div class="row-x">30</div>
+              </div>
+              <div class="row"><span class="st ok"></span>
+                <div class="row-main"><div class="row-t">B1<em>55%</em></div><div class="row-s">累计 66 件</div></div>
+                <div class="row-x">66</div>
+              </div>
+              <div class="row"><span class="st run"></span>
+                <div class="row-main"><div class="row-t">B2<em>37%</em></div><div class="row-s">累计 45 件</div></div>
+                <div class="row-x">45</div>
+              </div>
+              <div class="row"><span class="st err"></span>
+                <div class="row-main"><div class="row-t">B3<em>100%</em></div><div class="row-s">已满 · 52 件</div></div>
+                <div class="row-x">52</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 设置 ==================== -->
+    <section class="view" id="view-settings">
+      <div class="pad">
+        <div class="settings-grid">
+
+          <div class="fieldset">
+            <h3>切换场地</h3>
+            <div class="site-grid">
+              <button class="site-card on" data-site="a">
+                <b>分拣中心 A 区</b>
+                <span>30 × 13 格 · 6 格口 · 8 台车</span>
+              </button>
+              <button class="site-card" data-site="b">
+                <b>分拣中心 B 区</b>
+                <span>30 × 8 格 · 3 格口 · 6 台车</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="fieldset">
+            <h3>仿真参数</h3>
+            <div class="opt"><span style="width:110px;color:var(--ink-3)">仿真步长</span><span>20 ms</span></div>
+            <div class="opt"><span style="width:110px;color:var(--ink-3)">速度上限</span><span>5.0 m/s</span></div>
+            <div class="opt"><span style="width:110px;color:var(--ink-3)">倾倒停留</span><span>3.0 s（以停留时间计倾倒）</span></div>
+            <div class="opt"><span style="width:110px;color:var(--ink-3)">单格尺寸</span><span>0.50 m</span></div>
+          </div>
+
+          <div class="fieldset">
+            <h3>显示选项</h3>
+            <label class="opt"><input type="checkbox" id="optGrid" checked><span>显示网格线</span></label>
+            <label class="opt"><input type="checkbox" id="optLabels" checked><span>显示机器人编号</span></label>
+            <label class="opt"><input type="checkbox" id="optLane" checked><span>显示通道底纹</span></label>
+            <label class="opt"><input type="checkbox" id="optChute" checked><span>显示格口色标</span></label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <span><b>仿真时钟</b> <span id="simClock">00:04:12.30</span></span>
+      <i class="sep"></i>
+      <span><b>步长</b> 20 ms</span>
+      <i class="sep"></i>
+      <span><b>速度</b> <span id="speedText">1×</span></span>
+      <i class="sep"></i>
+      <span><span class="k">点击</span> 上料台 / 格口 / 机器人 查看详情</span>
+      <div class="spacer"></div>
+      <span id="runState">已暂停</span>
+    </footer>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var state = {
+    running: false,
+    speed: 1,
+    mode: '单件分拣',
+    site: 'a',
+    simMs: (4 * 60 + 12) * 1000 + 300
+  };
+
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) {
+    return Array.prototype.slice.call((r || document).querySelectorAll(s));
+  };
+
+  /* ---------------- 左侧导航：视图切换 ---------------- */
+  $$('.rail-item').forEach(function (b) {
+    b.addEventListener('click', function () {
+      $$('.rail-item').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      var view = b.dataset.view;
+      $$('.view').forEach(function (v) {
+        v.classList.toggle('on', v.id === 'view-' + view);
+      });
+    });
+  });
+
+  /* ---------------- 开始 / 暂停 ---------------- */
+  var runBtn = $('#runBtn');
+  var runText = $('#runText');
+  var runState = $('#runState');
+
+  function setRunning(on) {
+    state.running = on;
+    var icon = runBtn.querySelector('svg');
+    if (on) {
+      runText.textContent = '暂停仿真';
+      runBtn.classList.remove('primary');
+      runBtn.classList.add('running');
+      icon.innerHTML = '<rect x="6" y="5" width="4" height="14" rx="1"/>' +
+                       '<rect x="14" y="5" width="4" height="14" rx="1"/>';
+      runState.textContent = '运行中';
+      runState.style.color = 'var(--ok)';
+    } else {
+      runText.textContent = '继续仿真';
+      runBtn.classList.add('primary');
+      runBtn.classList.remove('running');
+      icon.innerHTML = '<path d="M7 4.5v15l13-7.5z"/>';
+      runState.textContent = '已暂停';
+      runState.style.color = '';
+    }
+  }
+
+  runBtn.addEventListener('click', function () { setRunning(!state.running); });
+
+  /* ---------------- 急停 ---------------- */
+  $('#estopBtn').addEventListener('click', function () {
+    setRunning(false);
+    runText.textContent = '开始仿真';
+    runState.textContent = '已急停';
+    runState.style.color = 'var(--danger)';
+    appendEvent('warn', '急停已按下：全部车辆立即停止，所有路径预约释放');
+  });
+
+  /* ---------------- 重置 ---------------- */
+  $('#resetBtn').addEventListener('click', function () {
+    state.simMs = 0;
+    setRunning(false);
+    runText.textContent = '开始仿真';
+    runState.textContent = '已重置';
+    runState.style.color = '';
+    clearAllSelection();
+  });
+
+  /* ---------------- 分拣模式 ---------------- */
+  $$('#modeSeg button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      $$('#modeSeg button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      state.mode = b.dataset.mode;
+
+      if (state.mode === '批次分拣') {
+        $('#kpiThroughput').innerHTML = '2,840<u>件/时</u>';
+        $('#kpiSubThroughput').textContent = '本轮已完成 1,124 件 · 按批次合并投放';
+      } else {
+        $('#kpiThroughput').innerHTML = '1,284<u>件/时</u>';
+        $('#kpiSubThroughput').textContent = '本轮已完成 326 件';
+      }
+    });
+  });
+
+  /* ---------------- 速度 ---------------- */
+  $$('#speedSeg button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      $$('#speedSeg button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      state.speed = Number(b.dataset.speed);
+      $('#speedText').textContent = state.speed + '×';
+    });
+  });
+
+  /* ---------------- 右面板 Tab ---------------- */
+  function switchTab(name) {
+    $$('#tabs .tab').forEach(function (x) {
+      x.classList.toggle('on', x.dataset.pane === name);
+    });
+    $$('.pane').forEach(function (p) {
+      p.classList.toggle('on', p.id === 'pane-' + name);
+    });
+  }
+
+  $$('#tabs .tab').forEach(function (t) {
+    t.addEventListener('click', function () { switchTab(t.dataset.pane); });
+  });
+
+  /* ---------------- 选中态 ---------------- */
+  function clearAllSelection() {
+    $$('.station.selected').forEach(function (g) { g.classList.remove('selected'); });
+    $$('.bot.selected').forEach(function (g) { g.classList.remove('selected'); });
+    $$('.row.on').forEach(function (r) { r.classList.remove('on'); });
+  }
+
+  /* ---------------- 地图站点 → 右侧面板 ---------------- */
+  $$('.station').forEach(function (g) {
+    g.addEventListener('click', function () {
+      if (g.classList.contains('selected')) { clearAllSelection(); return; }
+      clearAllSelection();
+      g.classList.add('selected');
+
+      if (g.dataset.kind === 'chute') {
+        switchTab('chute');
+        var target = null;
+        $$('#pane-chute .row').forEach(function (r) {
+          if (r.dataset.chute === g.dataset.id) { target = r; }
+        });
+        if (target) { target.classList.add('on'); target.scrollIntoView({ block: 'nearest' }); }
+        $('#chuteHint').textContent =
+          g.dataset.id + ' · ' + g.dataset.state + ' · ' + g.dataset.note;
+      } else {
+        switchTab('robot');
+        var botId = g.dataset.bot;
+        var matched = null;
+        if (botId) {
+          $$('#pane-robot .row').forEach(function (r) {
+            if (r.dataset.bot === botId) { matched = r; }
+          });
+        }
+        if (matched) {
+          matched.classList.add('on');
+          matched.scrollIntoView({ block: 'nearest' });
+          $$('.bot').forEach(function (b) {
+            if (b.dataset.bot === botId) { b.classList.add('selected'); }
+          });
+        }
+        $('#inductionHint').textContent =
+          g.dataset.id + ' · ' + g.dataset.state + ' · ' + g.dataset.note;
+      }
+    });
+  });
+
+  /* ---------------- 地图机器人 → 车辆 tab ---------------- */
+  $$('.bot').forEach(function (g) {
+    g.addEventListener('click', function () {
+      clearAllSelection();
+      g.classList.add('selected');
+      switchTab('robot');
+      $$('#pane-robot .row').forEach(function (r) {
+        if (r.dataset.bot === g.dataset.bot) {
+          r.classList.add('on');
+          r.scrollIntoView({ block: 'nearest' });
+        }
+      });
+    });
+  });
+
+  /* ---------------- 右栏 → 地图 ---------------- */
+  $$('#pane-robot .row[data-bot]').forEach(function (r) {
+    r.addEventListener('click', function () {
+      var id = r.dataset.bot;
+      clearAllSelection();
+      r.classList.add('on');
+      $$('.bot').forEach(function (g) {
+        if (g.dataset.bot === id) { g.classList.add('selected'); }
+      });
+    });
+  });
+
+  $$('#pane-chute .row[data-chute]').forEach(function (r) {
+    r.addEventListener('click', function () {
+      var id = r.dataset.chute;
+      clearAllSelection();
+      r.classList.add('on');
+      $$('.station').forEach(function (g) {
+        if (g.dataset.kind === 'chute' && g.dataset.id === id) { g.classList.add('selected'); }
+      });
+      $('#chuteHint').textContent = id + ' · 已在地图中选中';
+    });
+  });
+
+  /* ---------------- 任务表行选中 ---------------- */
+  $$('#view-task .tbl tbody tr').forEach(function (tr) {
+    tr.addEventListener('click', function () {
+      $$('#view-task .tbl tbody tr').forEach(function (x) { x.classList.remove('on'); });
+      tr.classList.add('on');
+    });
+  });
+
+  /* ---------------- 切换场地 ---------------- */
+  var siteMeta = {
+    a: { name: '分拣中心 A 区', meta: '30 × 13 格 · 单格 0.50 m', bot: '8<u>/ 10 台</u>', chute: '3<u>/ 6 个</u>', chuteSub: '2 倾倒中 · 1 已满 · 3 空闲' },
+    b: { name: '分拣中心 B 区', meta: '30 × 8 格 · 单格 0.50 m', bot: '6<u>/ 6 台</u>', chute: '2<u>/ 3 个</u>', chuteSub: '1 倾倒中 · 2 空闲' }
+  };
+
+  function applySite(site) {
+    state.site = site;
+    var s = siteMeta[site];
+    $('#siteName').textContent = s.name;
+    $('#mapMeta').textContent = s.meta;
+    $('#kpiBot').innerHTML = s.bot;
+    $('#kpiChute').innerHTML = s.chute;
+    $('#kpiSubChute').textContent = s.chuteSub;
+    $('#mapSvg').classList.toggle('site-b', site === 'b');
+    $('#appRoot').classList.toggle('site-b', site === 'b');
+    $$('.site-card').forEach(function (c) {
+      c.classList.toggle('on', c.dataset.site === site);
+    });
+    clearAllSelection();
+  }
+
+  $$('.site-card').forEach(function (c) {
+    c.addEventListener('click', function () { applySite(c.dataset.site); });
+  });
+
+  /* ---------------- 显示选项 ---------------- */
+  $('#optGrid').addEventListener('change', function (e) {
+    $('#gridLayer').style.display = e.target.checked ? '' : 'none';
+  });
+  $('#optLabels').addEventListener('change', function (e) {
+    $$('.bot-label').forEach(function (t) { t.style.display = e.target.checked ? '' : 'none'; });
+  });
+  $('#optLane').addEventListener('change', function (e) {
+    $$('.lane').forEach(function (r) { r.style.display = e.target.checked ? '' : 'none'; });
+  });
+  $('#optChute').addEventListener('change', function (e) {
+    $$('.station.chute rect.cell-body').forEach(function (r) {
+      r.style.display = e.target.checked ? '' : 'none';
+    });
+    $$('.station.chute text').forEach(function (t) {
+      t.style.display = e.target.checked ? '' : 'none';
+    });
+  });
+
+  /* ---------------- 事件流追加 ---------------- */
+  function appendEvent(level, text) {
+    var scroll = $('.ev-scroll');
+    if (!scroll) { return; }
+    var item = document.createElement('div');
+    item.className = 'ev-item';
+    var t = document.createElement('span');
+    t.className = 'ev-time';
+    t.textContent = formatTimeShort(state.simMs);
+    var dot = document.createElement('span');
+    dot.className = 'ev-dot' + (level === 'ok' ? ' ok' : level === 'warn' ? ' warn' : level === 'err' ? ' err' : '');
+    var body = document.createElement('span');
+    body.className = 'ev-text';
+    body.textContent = text;
+    item.appendChild(t);
+    item.appendChild(dot);
+    item.appendChild(body);
+    scroll.insertBefore(item, scroll.firstChild);
+    while (scroll.children.length > 30) { scroll.removeChild(scroll.lastChild); }
+  }
+
+  /* ---------------- 仿真时钟 ---------------- */
+  function pad(n, w) {
+    var s = String(n);
+    while (s.length < (w || 2)) { s = '0' + s; }
+    return s;
+  }
+
+  function formatTimeShort(ms) {
+    var totalS = Math.floor(ms / 1000);
+    return pad(Math.floor((totalS % 3600) / 60)) + ':' + pad(totalS % 60) + '.' +
+           pad(Math.floor((ms % 1000) / 10));
+  }
+
+  setInterval(function () {
+    if (state.running) { state.simMs += 50 * state.speed; }
+    var totalS = Math.floor(state.simMs / 1000);
+    $('#simClock').textContent =
+      pad(Math.floor(totalS / 3600)) + ':' +
+      pad(Math.floor((totalS % 3600) / 60)) + ':' +
+      pad(totalS % 60) + '.' + pad(Math.floor((state.simMs % 1000) / 10));
+  }, 50);
+})();
+</script>
+</body>
+</html>
