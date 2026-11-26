@@ -27,6 +27,12 @@ internal static class GridNeighbors
     /// <summary>可通行邻居数量上限，用于调用方预分配。</summary>
     public const int MaxNeighborCount = 4;
 
+    /// <summary>方向数量，与 <see cref="Offsets"/> 一致；带方向的搜索状态用它约束入向取值。</summary>
+    public const int DirectionCount = 4;
+
+    /// <summary>无入向：路径起点没有「从哪个方向来」。</summary>
+    public const int NoDirection = -1;
+
     /// <summary>
     /// 枚举可通行邻居，写入调用方提供的缓冲区并返回实际个数。
     /// </summary>
