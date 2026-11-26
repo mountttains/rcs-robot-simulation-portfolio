@@ -75,6 +75,7 @@ RcsRobotSimulation/
 │   ├── 2-RCS系统设计方案-v4.md    # 系统设计依据（唯一事实源）
 │   ├── 2-RCS系统设计方案-v3.md    # 历史改造方案与反向实验记录
 │   ├── 2-RCS系统设计方案-v2.md    # V2.0 设计文档（已被 v4 取代）
+│   ├── 2-RCS系统设计方案-v1.md    # V1.0 初稿原文留档（按 13 项课题顺序）
 │   ├── 2-系统设计方案-v2过渡稿已停用.md  # 已停用过渡稿（仅作错误记录留存）
 │   ├── 2-PARALLEL_PLAN.md        # 并行推进计划（支线契约）
 │   ├── m0_verify.png             # M0 渲染验证截图
@@ -220,6 +221,7 @@ $exe = "src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.Win
 ## 相关文档
 
 - 设计依据：[`docs/2-RCS系统设计方案-v4.md`](docs/2-RCS系统设计方案-v4.md)
+- 历史设计记录：[`docs/2-RCS系统设计方案-v1.md`](docs/2-RCS系统设计方案-v1.md)（V1.0 原文）、[`v2`](docs/2-RCS系统设计方案-v2.md)、[`v3`](docs/2-RCS系统设计方案-v3.md)
 - 并行推进计划：[`docs/2-PARALLEL_PLAN.md`](docs/2-PARALLEL_PLAN.md)
 - 开发进度：[`docs/1-DEVELOPMENT_PROGRESS.md`](docs/1-DEVELOPMENT_PROGRESS.md)
 - 测试报告：[`docs/1-TEST_REPORT.md`](docs/1-TEST_REPORT.md)
