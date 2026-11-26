@@ -194,7 +194,15 @@ $robotPixels = 0
 for ($y = 0; $y -lt $bmp2.Height; $y += 2) {
     for ($x = 0; $x -lt $bmp2.Width; $x += 2) {
         $c = $bmp2.GetPixel($x, $y)
-        if ([Math]::Abs($c.R - 58) -le 14 -and [Math]::Abs($c.G - 116) -le 14 -and [Math]::Abs($c.B - 214) -le 14) { $robotPixels++ }
+        # 机身色随调度状态变化，必须按全部状态色匹配（详见 SkiaRobotRenderer.BodyPaintFor）。
+        $isBody = $false
+        foreach ($rgb in @(@(58,116,214), @(138,74,196), @(214,160,40), @(38,158,92), @(226,118,36), @(196,48,48))) {
+            if ([Math]::Abs($c.R - $rgb[0]) -le 14 -and [Math]::Abs($c.G - $rgb[1]) -le 14 -and [Math]::Abs($c.B - $rgb[2]) -le 14) {
+                $isBody = $true
+                break
+            }
+        }
+        if ($isBody) { $robotPixels++ }
     }
 }
 $bmp2.Dispose()

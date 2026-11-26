@@ -129,15 +129,30 @@ function SendKey([int]$virtualKey) {
     [void][M1NativeV2]::PostMessage($canvasHandle, [M1NativeV2]::WM_KEYUP, [IntPtr]$virtualKey, [IntPtr]::Zero)
 }
 
-# 机器人机身色 RGB(58,116,214)。容差必须收紧到 14：
-# 放宽到 24 会把状态栏文字抗锯齿、窗口标题渐变等整窗范围的蓝色像素一起纳入，
-# 使重心被拉向窗口左下并掩盖真实位移。逐像素（step=1）采样避免漏掉细圆。
+# 机器人机身色按调度状态不同（渲染层 BodyPaintFor）：
+#   空闲 (58,116,214) / 执行中 (138,74,196) / 等待 (214,160,40)
+#   已到达 (38,158,92) / 恢复中 (226,118,36) / 恢复失败 (196,48,48)
+# 脚本必须认得全部状态色：只认蓝色的话，机器人一跑起来变成紫色，
+# 判据就会误报「找不到机器人」。容差收紧到 14，避免把状态栏文字抗锯齿纳入。
+function TestRobotBodyColor([int]$r, [int]$g, [int]$b, [int]$tol) {
+    $colors = @(
+        @(58, 116, 214), @(138, 74, 196), @(214, 160, 40),
+        @(38, 158, 92), @(226, 118, 36), @(196, 48, 48)
+    )
+    foreach ($c in $colors) {
+        if ([Math]::Abs($r - $c[0]) -le $tol -and [Math]::Abs($g - $c[1]) -le $tol -and [Math]::Abs($b - $c[2]) -le $tol) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function FindRobotPixels($bmp) {
     $count = 0; $sumX = 0; $sumY = 0
     for ($y = 0; $y -lt $bmp.Height; $y++) {
         for ($x = 0; $x -lt $bmp.Width; $x++) {
             $c = $bmp.GetPixel($x, $y)
-            if ([Math]::Abs($c.R - 58) -le 14 -and [Math]::Abs($c.G - 116) -le 14 -and [Math]::Abs($c.B - 214) -le 14) {
+            if (TestRobotBodyColor $c.R $c.G $c.B 14) {
                 $count++; $sumX += $x; $sumY += $y
             }
         }
