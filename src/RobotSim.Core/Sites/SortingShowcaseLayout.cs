@@ -1,5 +1,4 @@
 using RobotSim.Core.Map;
-using RobotSim.Core.Sites;
 
 namespace RobotSim.Core.Sites;
 
@@ -28,6 +27,22 @@ public static class SortingShowcaseLayout
 
     /// <summary>各站点的列位置。分散排布以制造交叉路线。</summary>
     private static readonly int[] Columns = { 6, 12, 18, 24 };
+
+    /// <summary>
+    /// 分散充电位的格坐标（不含 C1）。
+    /// </summary>
+    /// <remarks>
+    /// 全部放在卸货行下方三行：任务完成后机器人只需短距离回流，
+    /// 且按列分散到 4 / 15 / 27，四台车各停各位，不会挤在同一个格口排队。
+    /// 若只留 C1 一个充电位，「最近充电位」等于「全部回同一格」，
+    /// 回流耗时随车数线性膨胀——这正是 Returning 要解决的问题。
+    /// </remarks>
+    private static readonly GridPosition[] SpareChargingCells =
+    {
+        new(DropRow + 3, 4),
+        new(DropRow + 3, 15),
+        new(DropRow + 3, 27),
+    };
 
     /// <summary>
     /// 构造示例站点表。
@@ -59,10 +74,29 @@ public static class SortingShowcaseLayout
         }
 
         // 充电位放角落，本期不建模电量，仅作位置占位。
+        // C1 的坐标被示例地图与已有测试钉住，只能追加不能挪动。
         stations.Add(Station.Create("C1", StationKind.Charging, new GridPosition(2, 2)));
+
+        for (int i = 0; i < SpareChargingCells.Length; i++)
+        {
+            stations.Add(Station.Create($"C{i + 2}", StationKind.Charging, SpareChargingCells[i]));
+        }
 
         return new StationMap(stations);
     }
+
+    /// <summary>
+    /// 示例场地的固定待命格：全部充电位所在格。
+    /// </summary>
+    /// <remarks>
+    /// 单独提供而不是让调用方自己从站点表里筛，是为了让「待命格就是这些充电位」
+    /// 这件事只有一处定义。传给 <c>DispatchOptions.StandbyCells</c> 即可启用。
+    /// </remarks>
+    public static IReadOnlyList<GridPosition> CreateStandbyCells() =>
+        Create()
+            .GetByKind(StationKind.Charging)
+            .Select(s => s.Cell)
+            .ToArray();
 
     /// <summary>
     /// 校验示例布局与给定地图相容。返回问题清单，空表示相容。

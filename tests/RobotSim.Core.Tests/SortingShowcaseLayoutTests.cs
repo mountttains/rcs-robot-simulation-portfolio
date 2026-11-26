@@ -29,7 +29,10 @@ public class SortingShowcaseLayoutTests
 
         Assert.NotEmpty(stations.GetByKind(StationKind.Pickup));
         Assert.NotEmpty(stations.GetByKind(StationKind.Drop));
-        Assert.Equal(2, stations.GetByKind(StationKind.Charging).Count + 1);
+
+        // 充电位必须是多个：只有 C1 一个时「最近充电位」等于「全部回同一格」，
+        // 多车回流会在那一个格口排队。
+        Assert.True(stations.GetByKind(StationKind.Charging).Count > 1);
     }
 
     [Fact]

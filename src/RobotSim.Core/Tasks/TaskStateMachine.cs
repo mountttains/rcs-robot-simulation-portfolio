@@ -19,16 +19,18 @@ public readonly record struct TaskTransition(bool Accepted, string Message);
 /// <para>
 /// **允许的迁移**（除此之外一律拒绝）：
 /// <code>
-/// Created  → Assigned | Cancelled | Failed
-/// Assigned → ToPickup | Cancelled | Failed
-/// ToPickup → Picking  | Failed
-/// Picking  → ToDrop   | Failed
-/// ToDrop   → Dropping | Failed
-/// Dropping → Completed| Failed
+/// Created   → Assigned | Cancelled | Failed
+/// Assigned  → ToPickup | Cancelled | Failed
+/// ToPickup  → Picking  | Failed
+/// Picking   → ToDrop   | Failed
+/// ToDrop    → Dropping | Failed
+/// Dropping  → Returning| Completed | Failed
+/// Returning → Completed| Failed
 /// </code>
-/// 终态不接受任何迁移。**回流（Dropping → ToPickup）不在本期状态集内**：
-/// 评审给的简化口径是「到站等 2 秒即完成」，没有返程业务；
-/// 需要回流时新增 <see cref="TaskState"/> 值并在此处显式加边，而不是复用 Completed。
+/// 终态不接受任何迁移。
+/// `Dropping → Completed` 只留给「没有任何可用待命点」的退化路径：
+/// 有充电位或等待区时必须先回 <see cref="TaskState.Returning"/>，
+/// 否则机器人会一直占着卸货格口，任务一多就把卸货区堵死。
 /// </para>
 /// </remarks>
 public static class TaskStateMachine
@@ -72,6 +74,10 @@ public static class TaskStateMachine
             task.FinishedSeconds = nowSeconds;
             task.RemainingDwellSeconds = 0.0;
         }
+
+        // 状态变化本身就是进展，必须刷新进展基准：否则一个刚刚推进过状态的任务
+        // 会被上一个状态的陈旧时刻误判为超时。
+        task.ProgressSeconds = nowSeconds;
 
         task.State = target;
         return new TaskTransition(true, $"任务 {task.TaskId}：{from} → {target}");
@@ -142,7 +148,9 @@ public static class TaskStateMachine
         (TaskState.ToPickup, TaskState.Picking) => true,
         (TaskState.Picking, TaskState.ToDrop) => true,
         (TaskState.ToDrop, TaskState.Dropping) => true,
+        (TaskState.Dropping, TaskState.Returning) => true,
         (TaskState.Dropping, TaskState.Completed) => true,
+        (TaskState.Returning, TaskState.Completed) => true,
 
         // 异常收场：任意非终态都可进入 Failed / Cancelled
         (_, TaskState.Failed) => !IsTerminal(from),

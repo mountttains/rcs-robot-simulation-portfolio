@@ -1,6 +1,13 @@
+using RobotSim.Core.Map;
+
 namespace RobotSim.Core.Tasks;
 
 /// <summary>任务状态。与 v2 设计文档 5.3.2 的状态机一致，去掉本期不建模的分支。</summary>
+/// <remarks>
+/// <see cref="Returning"/> 的数值是 9 而不是插在 6：既有的六个流转态与三个终态
+/// 已经对外可见（测试、界面、日志都按名字比对），插值会让所有后续编号整体移位。
+/// 枚举顺序不影响迁移合法性——迁移只看 <see cref="TaskStateMachine.IsAllowed"/>。
+/// </remarks>
 public enum TaskState
 {
     /// <summary>已创建，等待分配机器人。</summary>
@@ -29,6 +36,12 @@ public enum TaskState
 
     /// <summary>被取消。**终态**。</summary>
     Cancelled = 8,
+
+    /// <summary>
+    /// 正在返回待命点。**非终态**：到达待命点后才进入 Completed。
+    /// 无可用待命点时不会进入本状态，卸货结束直接 Completed（原地转 Idle）。
+    /// </summary>
+    Returning = 9,
 }
 
 /// <summary>
@@ -65,6 +78,7 @@ public sealed class SortingTask
         PickupStationId = pickupStationId;
         DropStationId = dropStationId;
         CreatedSeconds = createdSeconds;
+        ProgressSeconds = createdSeconds;
         State = TaskState.Created;
     }
 
@@ -90,6 +104,27 @@ public sealed class SortingTask
 
     /// <summary>当前状态内的剩余停留时长，单位秒。非装/卸货状态恒为 0。</summary>
     public double RemainingDwellSeconds { get; internal set; }
+
+    /// <summary>
+    /// 回流目标站点编号。进入 <see cref="TaskState.Returning"/> 时确定。
+    /// null 表示目标来自固定待命格（待命格不是站点），或没有可用待命点。
+    /// </summary>
+    public string? ReturnStationId { get; internal set; }
+
+    /// <summary>
+    /// 回流目标格。进入 <see cref="TaskState.Returning"/> 时确定，是所有回流形态的统一载体——
+    /// 待命格与站点都落到一个格上。null 表示没有可用待命点，任务已在卸货点就地收尾。
+    /// </summary>
+    public GridPosition? ReturnCell { get; internal set; }
+
+    /// <summary>
+    /// 最近一次可观察进展的仿真时刻，单位秒。超时判据以它为基准，
+    /// 不用墙钟——墙钟在暂停/快进/掉帧时会给出与现场无关的结论。
+    /// </summary>
+    public double ProgressSeconds { get; internal set; }
+
+    /// <summary>最近一次观察到的机器人所在格。仅用于判定「机器人是否有进展」。</summary>
+    public GridPosition? LastSeenCell { get; internal set; }
 
     /// <summary>是否为终态。终态任务不再接受任何推进。</summary>
     public bool IsTerminal => State is TaskState.Completed or TaskState.Failed or TaskState.Cancelled;
