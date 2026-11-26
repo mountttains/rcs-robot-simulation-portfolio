@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using RobotSim.Core.Map;
@@ -42,6 +43,62 @@ public sealed class MapFileDto
 
     [JsonPropertyName("stations")]
     public List<StationDto>? Stations { get; set; }
+
+    /// <summary>区域列表。仅 schemaVersion ≥ 2 有效。</summary>
+    [JsonPropertyName("zones")]
+    public List<ZoneDto>? Zones { get; set; }
+}
+
+/// <summary>
+/// 区域的 DTO。
+/// </summary>
+/// <remarks>
+/// <para>
+/// 区域语义尚未定义，因此这里只保留**几何形状**与**类型标签**两项，不含任何规则字段。
+/// 将来若确认语义（限速、禁入等），应新增**可选**字段并继续向后兼容，
+/// 而不是改动已有字段的含义。
+/// </para>
+/// <para>
+/// 形状支持两种写法，二选一：<see cref="Cells"/> 显式枚举格子（适合不规则区域），
+/// 或 <see cref="Range"/> 矩形范围（适合手写大地图）。两者都给会造成「以哪个为准」的歧义，
+/// 因此视为格式错误而不是择一优先。
+/// </para>
+/// </remarks>
+public sealed class ZoneDto
+{
+    [JsonPropertyName("id")]
+    public string? Id { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    /// <summary>预留类型标签。加载器不解释取值，只原样保存。</summary>
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+
+    /// <summary>显式格子列表。</summary>
+    [JsonPropertyName("cells")]
+    public List<CellDto>? Cells { get; set; }
+
+    /// <summary>矩形范围。</summary>
+    [JsonPropertyName("range")]
+    public ZoneRangeDto? Range { get; set; }
+}
+
+/// <summary>区域矩形的 DTO。以左上角格加行列跨度为定义，两端均含。</summary>
+public sealed class ZoneRangeDto
+{
+    [JsonPropertyName("row")]
+    public int? Row { get; set; }
+
+    [JsonPropertyName("column")]
+    public int? Column { get; set; }
+
+    [JsonPropertyName("rowCount")]
+    public int? RowCount { get; set; }
+
+    [JsonPropertyName("columnCount")]
+    public int? ColumnCount { get; set; }
 }
 
 /// <summary>网格坐标的 DTO。</summary>
@@ -79,25 +136,49 @@ public sealed class StationDto
 }
 
 /// <summary>
-/// 地图加载结果。失败时携带全部问题描述，成功时携带可用的地图与站点。
+/// 地图加载结果。失败时携带全部问题描述，成功时携带可用的地图、站点与区域。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 用结果对象而不是抛异常表达业务失败：加载坏文件是**预期内的输入**，
 /// 上层需要给它一个提示文案，而不是让异常穿透到 UI 线程。
 /// 真正的编程错误（null 参数等）仍然抛异常。
+/// </para>
+/// <para>
+/// <see cref="SchemaVersion"/> 记录**文件里写的**版本，而不是当前支持的最大版本。
+/// 这样调用方不必自己解析 JSON 就能判断「这次加载的是旧格式文件」，
+/// 进而在界面上提示「该文件为 v1 格式，保存后将升级为 v2」。
+/// </para>
 /// </remarks>
 public sealed record MapLoadResult(
     bool Success,
     GridMap? Map,
     StationMap? Stations,
+    ZoneMap? Zones,
     string? Name,
+    int SchemaVersion,
     IReadOnlyList<string> Problems)
 {
-    public static MapLoadResult Ok(GridMap map, StationMap stations, string? name) =>
-        new(true, map, stations, name, Array.Empty<string>());
+    /// <summary>
+    /// 是否为旧版本文件（低于 <see cref="MapFileService.CurrentSchemaVersion"/> 且已成功加载）。
+    /// </summary>
+    /// <remarks>
+    /// 旧版本能读但**不代表功能等价**：v1 文件没有区域字段，加载后
+    /// <see cref="Zones"/> 必为空表。调用方若需要区分「文件里确实没有区域」
+    /// 与「文件太旧根本没这个概念」，看这个属性。
+    /// </remarks>
+    public bool IsLegacyVersion => Success && SchemaVersion < MapFileService.CurrentSchemaVersion;
+
+    public static MapLoadResult Ok(
+        GridMap map,
+        StationMap stations,
+        ZoneMap zones,
+        string? name,
+        int schemaVersion) =>
+        new(true, map, stations, zones, name, schemaVersion, Array.Empty<string>());
 
     public static MapLoadResult Fail(IReadOnlyList<string> problems) =>
-        new(false, null, null, null, problems);
+        new(false, null, null, null, null, 0, problems);
 }
 
 /// <summary>
@@ -115,8 +196,11 @@ public sealed record MapLoadResult(
 /// </remarks>
 public static class MapFileService
 {
-    /// <summary>当前文件格式版本。</summary>
-    public const int CurrentSchemaVersion = 1;
+    /// <summary>保存时写出、以及能解析的最高文件格式版本。</summary>
+    public const int CurrentSchemaVersion = 2;
+
+    /// <summary>仍可加载的最低版本。低于此版本的格式视为不可解析。</summary>
+    public const int MinSupportedSchemaVersion = 1;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -128,8 +212,10 @@ public static class MapFileService
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    /// <summary>把地图与站点序列化为 JSON 文本。</summary>
-    public static string Serialize(GridMap map, StationMap stations, string? name = null)
+    /// <summary>把地图、站点与区域序列化为 JSON 文本。始终写出 <see cref="CurrentSchemaVersion"/>。</summary>
+    /// <param name="zones">区域表。为 null 视为无区域。</param>
+    /// <param name="name">场地名。</param>
+    public static string Serialize(GridMap map, StationMap stations, string? name = null, ZoneMap? zones = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
@@ -157,9 +243,71 @@ public static class MapFileService
                     DwellSeconds = s.DwellSeconds,
                 })
                 .ToList(),
+            Zones = (zones?.Zones ?? Enumerable.Empty<Zone>())
+                .OrderBy(z => z.Id, StringComparer.Ordinal)
+                .Select(ToZoneDto)
+                .ToList(),
         };
 
         return JsonSerializer.Serialize(dto, SerializerOptions);
+    }
+
+    /// <summary>
+    /// 转成 DTO。矩形区域写 <c>range</c>，不规则区域写 <c>cells</c>——
+    /// 前者让手写文件短得多，后者是通用形式，两者加载器都支持。
+    /// </summary>
+    private static ZoneDto ToZoneDto(Zone zone)
+    {
+        var dto = new ZoneDto { Id = zone.Id, Name = zone.Name, Kind = zone.Kind };
+
+        if (TryGetRectangle(zone, out ZoneRangeDto? range))
+        {
+            dto.Range = range;
+            return dto;
+        }
+
+        dto.Cells = zone.Cells.Select(CellDto.From).ToList();
+        return dto;
+    }
+
+    /// <summary>判断区域格子是否恰好铺满一个矩形；是则给出该矩形。</summary>
+    private static bool TryGetRectangle(Zone zone, [NotNullWhen(true)] out ZoneRangeDto? range)
+    {
+        range = null;
+
+        int minRow = zone.Cells.Min(c => c.Row);
+        int maxRow = zone.Cells.Max(c => c.Row);
+        int minColumn = zone.Cells.Min(c => c.Column);
+        int maxColumn = zone.Cells.Max(c => c.Column);
+
+        int rowCount = maxRow - minRow + 1;
+        int columnCount = maxColumn - minColumn + 1;
+
+        // 格数不匹配就不可能是满矩形，无需逐格核对。
+        if (rowCount * columnCount != zone.CellCount)
+        {
+            return false;
+        }
+
+        for (int row = minRow; row <= maxRow; row++)
+        {
+            for (int column = minColumn; column <= maxColumn; column++)
+            {
+                if (!zone.Contains(new GridPosition(row, column)))
+                {
+                    return false;
+                }
+            }
+        }
+
+        range = new ZoneRangeDto
+        {
+            Row = minRow,
+            Column = minColumn,
+            RowCount = rowCount,
+            ColumnCount = columnCount,
+        };
+        return true;
     }
 
     /// <summary>
@@ -190,13 +338,25 @@ public static class MapFileService
 
         var problems = new List<string>();
 
-        if (dto.SchemaVersion is not { } version)
+        // 版本策略必须显式区分三种情况，而不是「不等就报错」：
+        //   · 低于最低支持版本 → 结构已经无法理解（例如更早的实验格式），拒绝；
+        //   · 旧版本但仍在支持区间 → 兼容加载，并把「这是旧版本」反映到结果里；
+        //   · 高于当前版本 → 文件里有本程序不认识的字段语义，猜它等于读错它，拒绝。
+        int version = dto.SchemaVersion ?? 0;
+        if (dto.SchemaVersion is not { } declaredVersion)
         {
             problems.Add("缺少 schemaVersion 字段。");
         }
-        else if (version != CurrentSchemaVersion)
+        else if (declaredVersion < MinSupportedSchemaVersion)
         {
-            problems.Add($"schemaVersion={version} 与当前支持版本 {CurrentSchemaVersion} 不符。");
+            problems.Add(
+                $"schemaVersion={declaredVersion} 低于最低支持版本 {MinSupportedSchemaVersion}，无法解析。");
+        }
+        else if (declaredVersion > CurrentSchemaVersion)
+        {
+            problems.Add(
+                $"schemaVersion={declaredVersion} 高于当前支持版本 {CurrentSchemaVersion}：" +
+                "该文件由更新版本的程序写出，本版本不认识其中的新字段，拒绝加载以免误读。");
         }
 
         int rows = dto.Rows ?? 0;
@@ -215,6 +375,13 @@ public static class MapFileService
         if (cellSize <= 0.0 || !double.IsFinite(cellSize))
         {
             problems.Add("cellSizeMeters 缺失或不是有限正数。");
+        }
+
+        // v1 文件里不该出现 zones：那个版本的格式声明里没有区域概念。
+        // 静默忽略会让「改错了版本号的文件」看起来像正常加载，所以宁可报错。
+        if (version == 1 && dto.Zones is { Count: > 0 })
+        {
+            problems.Add("schemaVersion=1 的文件不得包含 zones 字段：该版本没有区域概念，请把 schemaVersion 改成 2。");
         }
 
         // 结构性字段有问题时不再往下走：继续解析只会在错误前提上产生更多噪声错误。
@@ -286,15 +453,120 @@ public static class MapFileService
             return MapLoadResult.Fail(new[] { ex.Message });
         }
 
-        // 站点与地图的相容性校验必须放在最后：站点落在障碍上属于语义错误，
-        // 但它不影响「地图本身可用」这个判断，所以要先把结构问题全部报完。
-        IReadOnlyList<string> compatibility = stations.Validate(map);
+        var zoneList = new List<Zone>();
+        foreach (ZoneDto zoneDto in dto.Zones ?? new List<ZoneDto>())
+        {
+            if (string.IsNullOrWhiteSpace(zoneDto.Id))
+            {
+                problems.Add("存在缺少 id 的区域。");
+                continue;
+            }
+
+            if (zoneDto.Cells is { Count: > 0 } && zoneDto.Range is not null)
+            {
+                problems.Add($"区域 {zoneDto.Id} 同时给了 cells 与 range，无法确定以哪个为准。");
+                continue;
+            }
+
+            IReadOnlyList<GridPosition>? cells = null;
+            if (zoneDto.Cells is { Count: > 0 } cellsDto)
+            {
+                cells = cellsDto.Select(c => c.ToGridPosition()).ToList();
+            }
+            else if (zoneDto.Range is { } range)
+            {
+                cells = ExpandRange(zoneDto.Id, range, problems);
+            }
+
+            if (cells is null)
+            {
+                problems.Add($"区域 {zoneDto.Id} 缺少格子定义（cells 或 range 二选一）。");
+                continue;
+            }
+
+            try
+            {
+                // Kind 不做取值校验：语义未定义，任何标签都只能原样保存。
+                zoneList.Add(Zone.Create(zoneDto.Id, cells, zoneDto.Name, zoneDto.Kind));
+            }
+            catch (ArgumentException ex)
+            {
+                problems.Add(ex.Message);
+            }
+        }
+
+        if (problems.Count > 0)
+        {
+            return MapLoadResult.Fail(problems);
+        }
+
+        ZoneMap zones;
+        try
+        {
+            zones = new ZoneMap(zoneList);
+        }
+        catch (ArgumentException ex)
+        {
+            return MapLoadResult.Fail(new[] { ex.Message });
+        }
+
+        // 站点与区域对地图的相容性校验必须放在最后：它们落在障碍上属于语义错误，
+        // 但不影响「地图本身可用」这个判断，所以要先把结构问题全部报完。
+        // 区域不得压障碍格 —— 前提：区域用于框定「可用范围」，范围内不该含不可通行格。
+        // 区域不得重叠 —— 前提：区域语义未定义时共享格没有唯一归属，按区域分支的规则会随遍历顺序变化。
+        // 语义若改为禁入区／分层区域，这两条校验需重新评估，不得默认沿用。
+        var compatibility = new List<string>();
+        compatibility.AddRange(stations.Validate(map));
+        compatibility.AddRange(zones.Validate(map));
         if (compatibility.Count > 0)
         {
             return MapLoadResult.Fail(compatibility);
         }
 
-        return MapLoadResult.Ok(map, stations, dto.Name);
+        return MapLoadResult.Ok(map, stations, zones, dto.Name, version);
+    }
+
+    /// <summary>
+    /// 把矩形范围展开成格子列表。范围非法返回 null，并把原因写进 <paramref name="problems"/>。
+    /// </summary>
+    /// <remarks>
+    /// 行数/列数必须是正整数：允许 0 或负数会得到「空区域」或「反向区域」，
+    /// 前者迟早被误当成合法配置，后者展开后是空集，都属于静默失败。
+    /// 越界不在这里判断——统一交给 <see cref="ZoneMap.Validate"/>，错误口径只保留一处。
+    /// </remarks>
+    private static IReadOnlyList<GridPosition>? ExpandRange(
+        string zoneId,
+        ZoneRangeDto range,
+        List<string> problems)
+    {
+        if (range.Row is not { } startRow || range.Column is not { } startColumn)
+        {
+            problems.Add($"区域 {zoneId} 的 range 缺少 row/column。");
+            return null;
+        }
+
+        if (range.RowCount is not { } rowCount || rowCount <= 0)
+        {
+            problems.Add($"区域 {zoneId} 的 range.rowCount 必须是正整数。");
+            return null;
+        }
+
+        if (range.ColumnCount is not { } columnCount || columnCount <= 0)
+        {
+            problems.Add($"区域 {zoneId} 的 range.columnCount 必须是正整数。");
+            return null;
+        }
+
+        var cells = new List<GridPosition>(rowCount * columnCount);
+        for (int row = startRow; row < startRow + rowCount; row++)
+        {
+            for (int column = startColumn; column < startColumn + columnCount; column++)
+            {
+                cells.Add(new GridPosition(row, column));
+            }
+        }
+
+        return cells;
     }
 
     /// <summary>从文件读取。文件不存在或读取失败返回失败结果。</summary>
@@ -323,13 +595,20 @@ public static class MapFileService
     /// <summary>
     /// 保存到文件。先写临时文件再原子替换，避免写到一半崩溃留下截断文件。
     /// </summary>
-    public static void Save(string path, GridMap map, StationMap stations, string? name = null)
+    /// <param name="zones">区域表。为 null 视为无区域。</param>
+    /// <param name="name">场地名。</param>
+    public static void Save(
+        string path,
+        GridMap map,
+        StationMap stations,
+        string? name = null,
+        ZoneMap? zones = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
-        string json = Serialize(map, stations, name);
+        string json = Serialize(map, stations, name, zones);
         string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
         if (!string.IsNullOrEmpty(directory))
         {

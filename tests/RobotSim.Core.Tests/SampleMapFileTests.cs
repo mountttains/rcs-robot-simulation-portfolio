@@ -43,6 +43,40 @@ public class SampleMapFileTests
     }
 
     [Fact]
+    public void SampleFile_IsSchemaVersion2_AndNotLegacy()
+    {
+        // 示例地图是升级后的参照物：它必须已经是当前版本，否则「v2 往返一致」
+        // 这类判据拿不到真实样本。
+        MapLoadResult result = MapFileService.Load(SampleMapPath());
+
+        Assert.True(result.Success);
+        Assert.Equal(MapFileService.CurrentSchemaVersion, result.SchemaVersion);
+        Assert.False(result.IsLegacyVersion);
+    }
+
+    [Fact]
+    public void SampleFile_MatchesShowcaseZones()
+    {
+        // 与站点同理：区域写在 JSON 里、也写在代码里，两者必须完全一致。
+        // 「站点挪了、区域忘了挪」这类分叉只有把两边钉起来才会暴露。
+        MapLoadResult result = MapFileService.Load(SampleMapPath());
+        Assert.True(result.Success);
+
+        ZoneMap expected = SortingShowcaseZones.Create();
+
+        Assert.Equal(expected.Count, result.Zones!.Count);
+
+        foreach (Zone zone in expected.Zones)
+        {
+            Zone? actual = result.Zones.FindById(zone.Id);
+            Assert.NotNull(actual);
+            Assert.Equal(zone.Name, actual!.Name);
+            Assert.Equal(zone.Kind, actual.Kind);
+            Assert.Equal(zone.Cells, actual.Cells);
+        }
+    }
+
+    [Fact]
     public void SampleFile_MatchesShowcaseLayout()
     {
         // 文件里的站点集合必须与代码生成的布局完全相同，包括坐标与停留时长。
@@ -91,12 +125,13 @@ public class SampleMapFileTests
         MapLoadResult first = MapFileService.Load(SampleMapPath());
         Assert.True(first.Success);
 
-        string reserialized = MapFileService.Serialize(first.Map!, first.Stations!, first.Name);
+        string reserialized = MapFileService.Serialize(first.Map!, first.Stations!, first.Name, first.Zones);
         MapLoadResult second = MapFileService.Parse(reserialized);
 
         Assert.True(second.Success);
         Assert.Equal(first.Map!.ObstacleCount, second.Map!.ObstacleCount);
         Assert.Equal(first.Stations!.Count, second.Stations!.Count);
+        Assert.Equal(first.Zones!.Count, second.Zones!.Count);
         Assert.Equal(first.Name, second.Name);
     }
 }

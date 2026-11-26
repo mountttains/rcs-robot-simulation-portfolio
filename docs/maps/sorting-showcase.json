@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "name": "分拣示例场地",
   "rows": 30,
   "columns": 30,
@@ -37,6 +37,9 @@
   ],
   "stations": [
     { "id": "C1", "kind": "Charging", "row": 2, "column": 2 },
+    { "id": "C2", "kind": "Charging", "row": 27, "column": 4 },
+    { "id": "C3", "kind": "Charging", "row": 27, "column": 15 },
+    { "id": "C4", "kind": "Charging", "row": 27, "column": 27 },
     { "id": "D1", "kind": "Drop", "row": 24, "column": 9, "dwellSeconds": 2.0 },
     { "id": "D2", "kind": "Drop", "row": 24, "column": 15, "dwellSeconds": 2.0 },
     { "id": "D3", "kind": "Drop", "row": 24, "column": 21, "dwellSeconds": 2.0 },
@@ -45,5 +48,20 @@
     { "id": "P2", "kind": "Pickup", "row": 6, "column": 12, "dwellSeconds": 2.0 },
     { "id": "P3", "kind": "Pickup", "row": 6, "column": 18, "dwellSeconds": 2.0 },
     { "id": "P4", "kind": "Pickup", "row": 6, "column": 24, "dwellSeconds": 2.0 }
+  ],
+  // 区域只描述几何范围，当前不含任何调度语义（限速/禁入/寻路代价均未定义）。
+  "zones": [
+    {
+      "id": "Z-PICKUP",
+      "name": "上货区",
+      "kind": "PickupArea",
+      "range": { "row": 5, "column": 5, "rowCount": 3, "columnCount": 21 }
+    },
+    {
+      "id": "Z-DROP",
+      "name": "卸货区",
+      "kind": "DropArea",
+      "range": { "row": 23, "column": 8, "rowCount": 3, "columnCount": 21 }
+    }
   ]
 }
