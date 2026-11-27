@@ -92,7 +92,39 @@ public sealed class TrafficController
     /// 新格也拿不到」的中间态，机器人凭空失去立足点。
     /// </para>
     /// </remarks>
-    public ReservationResult TryReserve(string robotId, IReadOnlyList<GridPosition> segment)
+    public ReservationResult TryReserve(string robotId, IReadOnlyList<GridPosition> segment) =>
+        TryReserve(robotId, segment, recordWaitRelation: true);
+
+    /// <summary>
+    /// 为一次穿越申请整段独占，并可选择**不写入等待关系**。
+    /// </summary>
+    /// <param name="robotId">申请者。</param>
+    /// <param name="segment">本次要经过的全部格，按行进顺序。必须包含起点格。</param>
+    /// <param name="recordWaitRelation">
+    /// 为 false 时不写 Wait-For 边。手动键控通道用它：被挡时调用方当场把一个 <c>false</c>
+    /// 返回给用户，不存在「正在等」这个状态，写进等待图会让死锁环把人工操作当成一环，
+    /// 进而替一台由人手动操纵的车安排退让。
+    /// </param>
+    /// <remarks>
+    /// <para>
+    /// 全部格空闲才授予；任一被他人占用则整体拒绝并（可选）记录等待关系。
+    /// 不做「先拿一部分」的增量授予——那正是死锁的来源。
+    /// </para>
+    /// <para>
+    /// **持有时允许再次申请**，采用「换约」语义：新申请里的格若与旧持有的格重叠，
+    /// 重叠部分视为自己已持有；不重叠的旧格在新申请通过后释放。
+    /// 这条规则来自真机的行进方式——机器人只能持有一格，走一步就要立刻申请下一格，
+    /// 若禁止持有时申请，它永远无法前进。
+    /// </para>
+    /// <para>
+    /// 关键约束：旧格在新申请**通过之前不得释放**。否则会出现「放开旧格 → 别人抢走 →
+    /// 新格也拿不到」的中间态，机器人凭空失去立足点。
+    /// </para>
+    /// </remarks>
+    public ReservationResult TryReserve(
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        bool recordWaitRelation)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(segment);
@@ -113,7 +145,11 @@ public sealed class TrafficController
             string? owner = _table.GetOwner(cell);
             if (owner is not null && owner != robotId)
             {
-                _waitFor[robotId] = owner;
+                if (recordWaitRelation)
+                {
+                    _waitFor[robotId] = owner;
+                }
+
                 return new ReservationResult(ReservationOutcome.BlockedByOccupancy, owner, cell);
             }
         }
