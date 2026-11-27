@@ -212,7 +212,7 @@
   .cell-label{ font-size: 11.5px; fill: var(--ink-2); font-weight: 600; }
   .cell-sub{ font-size: 9.5px; fill: var(--ink-3); }
   .chute-code{ font-size: 11px; font-weight: 700; font-family: var(--mono); }
-  .bot-label{ font-size: 9.5px; fill: var(--ink-2); font-family: var(--mono); font-weight: 600; }
+  .bot-label{ font-size: 8.6px; fill: #fff; font-family: var(--mono); font-weight: 700; pointer-events: none; }
   .clickable{ cursor: pointer; }
 
   .cell-body{ transition: stroke .12s, fill .12s; }
@@ -224,12 +224,10 @@
   /* 圆形机器人：外环提示 + 车身 + 正面朝向短线 */
   .bot .ring{ opacity: 0; transition: opacity .12s; fill: none; stroke: #C2C8D2; stroke-width: 1.2; }
   .bot .body{ transition: stroke .12s; stroke: var(--panel); stroke-width: 1.2; }
-  .bot .hd{ stroke: var(--panel); stroke-width: 2; stroke-linecap: round; transition: stroke .12s; }
-  .bot.selected .ring{ opacity: 1; stroke: var(--brand); }
-  .bot.selected .body{ stroke: var(--ink); stroke-width: 1.4; }
-  .bot.selected .hd{ stroke: var(--ink); }
-
-  /* 通道 */
+.bot .hd{ fill: #fff; transition: fill .12s; }
+.bot.selected .ring{ opacity: 1; stroke: var(--brand); stroke-width: 1.6; }
+.bot.selected .body{ stroke: var(--ink); stroke-width: 1.4; }
+.bot.selected .hd{ fill: var(--ink); }
   .lane{ fill: var(--lane); stroke: var(--lane-line); stroke-width: 1; }
   .lane-label{ font-size: 10px; fill: #7FA9BB; letter-spacing: .4px; }
 
@@ -667,63 +665,60 @@
                 <g class="clickable bot" data-bot="R05" transform="translate(188 127)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="var(--brand)"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R05</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R05</text>
                 </g>
 
                 <!-- R07：上料 3 排队，车头朝东 -->
                 <g class="clickable bot" data-bot="R07" transform="translate(188 279)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="#BFC5CE"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R07</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R07</text>
                 </g>
 
                 <!-- R06：在格口 A1 倾倒，车头朝北（对准格口） -->
                 <g class="clickable bot" data-bot="R06" transform="translate(379 142)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="var(--brand)"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(-90)"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R06</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z" transform="rotate(-90)"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R06</text>
                 </g>
 
                 <!-- R01：载货前往 A2，车头朝东 -->
                 <g class="clickable bot" data-bot="R01" transform="translate(500 142)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="var(--brand)"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R01</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R01</text>
                 </g>
 
                 <!-- R02：载货前往 B1，车头朝东 -->
                 <g class="clickable bot" data-bot="R02" transform="translate(700 142)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="var(--brand)"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R02</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R02</text>
                 </g>
 
                 <!-- R08：在格口 B2 倾倒，车头朝南 -->
                 <g class="clickable bot only-a" data-bot="R08" transform="translate(559 378)">
-                  <circle class="ring" r="13"/>
-                  <circle class="body" r="8.5" fill="var(--brand)"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(90)"/>
-                  <text class="bot-label" y="22" text-anchor="middle">R08</text>
+                  <circle class="ring" r="13"/><circle class="body" r="8.5" fill="var(--brand)"/><path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z" transform="rotate(90)"/><text class="bot-label" y="7.6" text-anchor="middle">R08</text>
                 </g>
 
                 <!-- R03 / R04：待命 -->
                 <g class="clickable bot" data-bot="R03" transform="translate(1133 180)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="#BFC5CE"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(180)"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R03</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z" transform="rotate(180)"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R03</text>
                 </g>
 
                 <g class="clickable bot" data-bot="R04" transform="translate(1133 300)">
                   <circle class="ring" r="13"/>
                   <circle class="body" r="8.5" fill="#BFC5CE"/>
-                  <line class="hd" x1="0" y1="0" x2="8.5" y2="0" transform="rotate(180)"/>
-                  <text class="bot-label" y="-16" text-anchor="middle">R04</text>
+                  <path class="hd" d="M0 -7.4 L4.2 1.2 L-4.2 1.2 Z" transform="rotate(180)"/>
+                  <text class="bot-label" y="7.6" text-anchor="middle">R04</text>
                 </g>
               </svg>
             </div>
@@ -733,7 +728,7 @@
               <span><i style="background:#BFC5CE"></i>空载 / 待命</span>
               <span><i class="sq" style="background:var(--brand)"></i>格口倾倒中</span>
               <span><i class="sq" style="background:#EAF5F0;border-color:#AEDCC7"></i>格口空闲</span>
-              <span class="hint">车头短线指示朝向 · 点击任意站点查看详情</span>
+              <span class="hint">圆内三角指示朝向 · 点击任意站点查看详情</span>
             </div>
           </div>
 
