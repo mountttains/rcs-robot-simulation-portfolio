@@ -66,6 +66,78 @@ internal static class GridNeighbors
         Math.Abs(from.Row - to.Row) + Math.Abs(from.Column - to.Column);
 
     /// <summary>
+    /// 求「从 <paramref name="from"/> 走到相邻格 <paramref name="to"/>」这一步的方向序号。
+    /// </summary>
+    /// <param name="direction">方向序号，取值与 <see cref="Offsets"/> 一致；相邻格以外返回 -1。</param>
+    /// <returns>两格确实相邻（曼哈顿距离 1）返回 true。</returns>
+    /// <remarks>
+    /// 方向序号是 <see cref="PathState.Incoming"/> 的取值来源。用线性扫描 4 个偏移而不是
+    /// 用符号函数拼序号：两者结果必须与 <see cref="Offsets"/> 严格一致，而这个一致关系
+    /// 是「转向判定」正确性的唯一依据，只有一处定义才不会分叉。
+    /// </remarks>
+    public static bool TryGetDirection(GridPosition from, GridPosition to, out int direction)
+    {
+        int rowDelta = to.Row - from.Row;
+        int columnDelta = to.Column - from.Column;
+
+        for (int i = 0; i < Offsets.Length; i++)
+        {
+            if (Offsets[i].RowDelta == rowDelta && Offsets[i].ColumnDelta == columnDelta)
+            {
+                direction = i;
+                return true;
+            }
+        }
+
+        direction = NoDirection;
+        return false;
+    }
+
+    /// <summary>
+    /// 由带方向的 <c>cameFrom</c> 回溯出格序列。
+    /// </summary>
+    /// <remarks>
+    /// 与按 <see cref="GridPosition"/> 回溯分开：带方向时前驱必须用 <see cref="PathState"/>
+    /// 作键，否则同一格的多个入向会互相覆盖前驱记录，回溯出的路径与搜索认定代价对不上。
+    /// </remarks>
+    public static List<GridPosition> RebuildPathWithDirection(
+        GridPosition start,
+        GridPosition goal,
+        IReadOnlyDictionary<PathState, PathState> cameFrom,
+        int goalIncoming)
+    {
+        var path = new List<GridPosition> { goal };
+
+        var current = new PathState(goal, goalIncoming);
+        int guard = 0;
+        int limit = (start.Row - goal.Row) + (start.Column - goal.Column);
+
+        // 上限用「最大可能步数」兜底，防止搜索记录自相矛盾时死循环。
+        _ = limit;
+
+        while (current.Cell != start)
+        {
+            if (!cameFrom.TryGetValue(current, out PathState previous))
+            {
+                // 没有前驱却还没回到起点：搜索记录自相矛盾。返回空路径，
+                // 由调用方按「不可达」处理，而不是让仿真循环抛异常。
+                return new List<GridPosition>();
+            }
+
+            path.Add(previous.Cell);
+            current = previous;
+
+            if (++guard > 100_000)
+            {
+                return new List<GridPosition>();
+            }
+        }
+
+        path.Reverse();
+        return path;
+    }
+
+    /// <summary>
     /// 由 <c>cameFrom</c> 从终点回溯出起点到终点的完整路径。
     /// </summary>
     public static List<GridPosition> RebuildPath(

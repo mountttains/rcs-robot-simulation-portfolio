@@ -50,6 +50,35 @@ public static class Pathfinder
             _ => throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。"),
         };
 
+    /// <summary>
+    /// 按指定算法规划路径，并可把一组格当作**临时障碍**。
+    /// </summary>
+    /// <param name="blocked">视为不可通行的格（其它车当前占着的位置）。null 或空表示无额外障碍。</param>
+    /// <remarks>
+    /// 供「被阻塞后的局部绕行」使用。不把这组格写进地图：那是别人的临时占用，
+    /// 不该污染地图的不变语义。代价是每次重规划要重新构造一遍搜索上下文，
+    /// 但重规划只在被阻塞超过阈值时触发，频次极低。
+    /// </remarks>
+    public static PathResult FindPath(
+        GridMap map,
+        GridPosition start,
+        GridPosition goal,
+        IReadOnlySet<GridPosition>? blocked,
+        PathfindingAlgorithm algorithm = PathfindingAlgorithm.AStar)
+    {
+        if (blocked is null || blocked.Count == 0)
+        {
+            return FindPath(map, start, goal, algorithm);
+        }
+
+        return algorithm switch
+        {
+            PathfindingAlgorithm.Dijkstra => DijkstraPathfinder.FindPath(map, start, goal, blocked),
+            PathfindingAlgorithm.AStar => AStarPathfinder.FindPath(map, start, goal, blocked),
+            _ => throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。"),
+        };
+    }
+
     /// <summary>同一张图、同一起终点跑两种算法并对照。</summary>
     public static PathComparison Compare(GridMap map, GridPosition start, GridPosition goal) =>
         new(

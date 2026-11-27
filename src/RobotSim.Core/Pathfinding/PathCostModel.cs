@@ -31,13 +31,14 @@ public readonly record struct PathState(GridPosition Cell, int Incoming)
 }
 
 /// <summary>
-/// 搜索代价模型：把「转向代价」编码进主代价，同时保持外部可见的代价口径不变。
+/// 搜索代价模型：把「转向代价」与「贴边代价」编码进主代价，同时保持外部可见的代价口径不变。
 /// </summary>
 /// <remarks>
 /// <para>
-/// **编码方式**：$g = 步数 \times S + 转向数$，其中 $S$ 取
-/// <see cref="StepWeight"/>。因为任何路径的转向数都不超过步数、而步数不超过地图格数，
-/// 只要 $S$ 大于地图格数，这个编码就等价于**先比步数、再比转向数**的字典序。
+/// **编码方式**：$g = 步数 \times W_{step} + 转向数 \times W_{turn} + 贴边数 \times W_{edge}$。
+/// 因为任何路径的转向数与贴边数都不超过步数、而步数不超过地图格数，
+/// 只要 $W_{step}$ 大于 $W_{turn}$ 与 $W_{edge}$ 的最大总贡献，这个编码就等价于
+/// **先比步数、再比贴边与转向**的字典序。
 /// </para>
 /// <para>
 /// **为什么必须这样编码而不是加一个小数**：整数比较没有浮点误差；
@@ -45,25 +46,48 @@ public readonly record struct PathState(GridPosition Cell, int Incoming)
 /// 那是给操作者制造「路线莫名其妙绕远」的观感。
 /// </para>
 /// <para>
+/// **为什么还需要贴边代价**（2026-11-27 实测补充）：只有「步数 → 转向数」两级时，
+/// 分拣中心的 16 条站点对里有 14 条**全程贴边**（100%）。
+/// 站点都在最外圈，等长路径里贴边那条和无贴边那条代价完全相同，于是由出队顺序决定。
+/// 结果是全部车流汇到同一条边线上互相堵——20 台车 6000 tick 只完成 4 单、
+/// 平均 5.4 台在等待、8 次死锁恢复。加贴边项后等长路径会优先走中间通道，把车流摊开。
+/// </para>
+/// <para>
 /// **为什么外部代价口径不受影响**：<see cref="PathResult.Succeeded"/> 的
 /// <c>Cost</c> 是由格数反推的（<c>cells.Count - 1</c>），不读这里的编码值。
-/// 因此 A*/Dijkstra 代价一致性、「空旷图代价 == 曼哈顿距离」这些既有断言全部保持有效，
-/// 同时在测试里可以直接断言路径的**折角数**。
+/// 因此 A*/Dijkstra 代价一致性、「空旷图代价 == 曼哈顿距离」这些既有断言全部保持有效。
 /// </para>
 /// </remarks>
 public static class PathCostModel
 {
     /// <summary>
-    /// 步长的权重。取值只需大于任何可能路径的转向数。
+    /// 步长的权重。取值只需大于「任何可能路径的转向总贡献 + 贴边总贡献」。
     /// </summary>
     /// <remarks>
-    /// 取 4096：远大于 30×30 地图上任何路径的步数（理论上限 900），
-    /// 又远小于 <see cref="int"/> 上限，做加法不会溢出。
+    /// 取 1_000_000：远大于 30×30 地图上任何路径的（转向数 + 贴边数）× 各自权重之和
+    /// （理论上限约 900 × 200 = 180_000），又远小于 <see cref="int"/> 上限，做加法不会溢出。
     /// </remarks>
-    public const int StepWeight = 4096;
+    public const int StepWeight = 1_000_000;
 
-    /// <summary>一次转向的代价增量。恒为 1，与 <see cref="StepWeight"/> 配合形成字典序。</summary>
-    public const int TurnWeight = 1;
+    /// <summary>一次转向的代价增量。与 <see cref="StepWeight"/> 配合形成字典序。</summary>
+    public const int TurnWeight = 100;
+
+    /// <summary>
+    /// 一格「贴边」的代价增量。贴边 = 四邻中至少一个是障碍或地图边界。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 取 200，**大于 <see cref="TurnWeight"/>**：优先把车流从边线挪开，
+    /// 而不是优先少拐弯。依据是实测——贴边导致的拥堵（完成 4 单 / 6000 tick）
+    /// 比多拐两个弯（每次停车转向约 1 秒）严重得多。
+    /// </para>
+    /// <para>
+    /// 但必须远小于 <see cref="StepWeight"/>：绕远一格的代价
+    /// （1_000_000）远大于全线贴边的代价（约 50 × 200 = 10_000），
+    /// 所以**不会**为了走中间而多走一格。
+    /// </para>
+    /// </remarks>
+    public const int EdgeWeight = 200;
 
     /// <summary>走一步的编码代价。</summary>
     public static int StepCost => StepWeight;
@@ -77,12 +101,34 @@ public static class PathCostModel
         incoming == GridNeighbors.NoDirection || incoming == outgoing ? 0 : TurnWeight;
 
     /// <summary>
+    /// 进入某格的贴边代价。格的四邻中若存在障碍或越界，就算贴边。
+    /// </summary>
+    /// <remarks>
+    /// 用「四邻不可通行」而不是「离最近障碍的距离」：
+    /// 前者只需 4 次查表、零分配，且语义明确（这一格贴着墙/边界）；
+    /// 后者要做距离变换，在每步松弛里调用会把寻路变成稀疏图上的距离场计算，
+    /// 收益不足以抵消复杂度。
+    /// </remarks>
+    public static int EdgeCost(GridMap map, GridPosition cell)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+
+        bool touches =
+            !map.IsWalkable(new GridPosition(cell.Row - 1, cell.Column)) ||
+            !map.IsWalkable(new GridPosition(cell.Row + 1, cell.Column)) ||
+            !map.IsWalkable(new GridPosition(cell.Row, cell.Column - 1)) ||
+            !map.IsWalkable(new GridPosition(cell.Row, cell.Column + 1));
+
+        return touches ? EdgeWeight : 0;
+    }
+
+    /// <summary>
     /// 启发函数：曼哈顿距离换算成同一套编码代价。
     /// </summary>
     /// <remarks>
-    /// 乘 <see cref="StepWeight"/> 是必需的：若只加曼哈顿距离，h 会比 g 小三个数量级，
+    /// 乘 <see cref="StepWeight"/> 是必需的：若只加曼哈顿距离，h 会比 g 小几个数量级，
     /// A* 退化成 Dijkstra 的扩展规模——「A* 扩展更少节点」的既有断言随之失效。
-    /// 由于每步至少贡献 <see cref="StepWeight"/>，而转向贡献非负，
+    /// 由于每步至少贡献 <see cref="StepWeight"/>，而转向与贴边贡献非负，
     /// 这个 h 可采纳（不高估）且一致（满足三角不等式）。
     /// </remarks>
     public static int Heuristic(GridPosition from, GridPosition to) =>

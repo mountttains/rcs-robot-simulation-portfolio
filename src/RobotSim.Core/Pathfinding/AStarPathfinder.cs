@@ -8,13 +8,21 @@ namespace RobotSim.Core.Pathfinding;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="Heuristic"/> 在四邻接、单位边权的网格上是**可采纳**（不高估真实代价）
-/// 且**一致**（满足三角不等式）的，因此 A* 求得的代价必然与 Dijkstra 相同；
+/// <see cref="Heuristic"/> 在四邻接网格上是**可采纳**（不高估真实代价）
+/// 且**一致**（满足三角不等式）的，因此 A* 求得的步数必然与 Dijkstra 相同；
 /// 同时它会把搜索引导向终点方向，扩展节点数通常更少。
 /// </para>
 /// <para>
-/// 与 <see cref="DijkstraPathfinder"/> 是两份独立的搜索主循环。这里要自己维护 f 与 g 两套值，
-/// 并且必须**检查 closed 集**——启发一致时可以不重开已关闭节点，但前提是这个检查真的存在。
+/// **搜索状态带方向**（<see cref="PathState"/>）：只按格做状态时，「从西边进来」与
+/// 「从北边进来」被视为同一节点，于是「这一步要不要转弯」无从判断，
+/// 所有等长候选在搜索看来完全等价，最终挑中哪条由优先队列的出队顺序决定——
+/// 表现为每两三格就拐一次。在本仿真里折角格外昂贵：**每次转向都要停车原地旋转**
+/// （真机不能边走边转），所以折角多 = 吞吐低，不只是观感问题。
+/// </para>
+/// <para>
+/// 代价编码见 <see cref="PathCostModel"/>：$g = 步数 \times 4096 + 转向数$，
+/// 等价于「先比步数、再比转向数」的字典序。对外 <see cref="PathResult.Cost"/> 仍按格数反推，
+/// 口径不变。
 /// </para>
 /// </remarks>
 public static class AStarPathfinder
@@ -22,14 +30,29 @@ public static class AStarPathfinder
     /// <summary>算法名，用于日志与对比表。</summary>
     public const string AlgorithmName = "A*";
 
-    /// <summary>启发函数：四邻接网格上用曼哈顿距离。</summary>
+    /// <summary>启发函数：四邻接网格上用曼哈顿距离（已换算成 <see cref="PathCostModel"/> 的编码量级）。</summary>
     public static int Heuristic(GridPosition from, GridPosition to) =>
-        GridNeighbors.ManhattanDistance(from, to);
+        PathCostModel.Heuristic(from, to);
 
     /// <summary>
     /// 在 <paramref name="map"/> 上规划 <paramref name="start"/> 到 <paramref name="goal"/> 的最短路径。
     /// </summary>
-    public static PathResult FindPath(GridMap map, GridPosition start, GridPosition goal)
+    public static PathResult FindPath(GridMap map, GridPosition start, GridPosition goal) =>
+        FindPath(map, start, goal, blocked: null);
+
+    /// <summary>
+    /// 在 <paramref name="map"/> 上规划路径，并把 <paramref name="blocked"/> 视为额外障碍。
+    /// </summary>
+    /// <param name="blocked">视为不可通行的格（例如其它车当前占着的位置）。可为 null。</param>
+    /// <remarks>
+    /// 起点与终点**不**受 <paramref name="blocked"/> 影响：起点就是车自己的位置，
+    /// 终点已在业务层校验过可达性。把它们也排除会让「车站在自己占的格上」变成不可解。
+    /// </remarks>
+    public static PathResult FindPath(
+        GridMap map,
+        GridPosition start,
+        GridPosition goal,
+        IReadOnlySet<GridPosition>? blocked)
     {
         ArgumentNullException.ThrowIfNull(map);
 
@@ -46,21 +69,21 @@ public static class AStarPathfinder
 
         long stamp = Stopwatch.GetTimestamp();
 
-        var gScore = new Dictionary<GridPosition, int> { [start] = 0 };
-        var cameFrom = new Dictionary<GridPosition, GridPosition>();
-        var closed = new HashSet<GridPosition>();
+        PathState origin = PathState.Origin(start);
 
-        // 优先级是该节点的 f 值。入队时算好，避免弹出时再查表。
-        var open = new PriorityQueue<GridPosition, int>();
-        open.Enqueue(start, Heuristic(start, goal));
+        var gScore = new Dictionary<PathState, int> { [origin] = 0 };
+        var cameFrom = new Dictionary<PathState, PathState>();
+        var closed = new HashSet<PathState>();
+
+        var open = new PriorityQueue<PathState, int>();
+        open.Enqueue(origin, Heuristic(start, goal));
 
         Span<GridPosition> neighbors = stackalloc GridPosition[GridNeighbors.MaxNeighborCount];
         int expandedNodes = 0;
 
-        while (open.TryDequeue(out GridPosition current, out _))
+        while (open.TryDequeue(out PathState current, out _))
         {
-            // 启发一致（consistent）时，第一次弹出某节点即其最优 g，
-            // 因此关闭后无需重开；这也正是要求启发函数一致的实用原因。
+            // 启发一致（consistent）时，第一次弹出某状态即其最优 g，因此关闭后无需重开。
             if (!closed.Add(current))
             {
                 continue;
@@ -68,9 +91,10 @@ public static class AStarPathfinder
 
             expandedNodes++;
 
-            if (current == goal)
+            if (current.Cell == goal)
             {
-                List<GridPosition> path = GridNeighbors.RebuildPath(start, goal, cameFrom);
+                List<GridPosition> path = GridNeighbors.RebuildPathWithDirection(
+                    start, goal, cameFrom, current.Incoming);
                 double elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
 
                 return path.Count > 0
@@ -79,30 +103,46 @@ public static class AStarPathfinder
             }
 
             int currentG = gScore[current];
-            int neighborCount = GridNeighbors.WriteWalkableNeighbors(map, current, neighbors);
+            int neighborCount = GridNeighbors.WriteWalkableNeighbors(map, current.Cell, neighbors);
 
             for (int i = 0; i < neighborCount; i++)
             {
                 GridPosition neighbor = neighbors[i];
 
-                if (closed.Contains(neighbor))
+                // 额外障碍：其它车当前占着的格。终点例外（见方法注释）。
+                if (blocked is not null && neighbor != goal && blocked.Contains(neighbor))
                 {
                     continue;
                 }
 
-                int tentativeG = currentG + 1;
-
-                if (gScore.TryGetValue(neighbor, out int knownG) && tentativeG >= knownG)
+                if (!GridNeighbors.TryGetDirection(current.Cell, neighbor, out int outgoing))
                 {
                     continue;
                 }
 
-                gScore[neighbor] = tentativeG;
-                cameFrom[neighbor] = current;
+                var next = new PathState(neighbor, outgoing);
+
+                if (closed.Contains(next))
+                {
+                    continue;
+                }
+
+                int tentativeG = currentG
+                    + PathCostModel.StepCost
+                    + PathCostModel.TurnCost(current.Incoming, outgoing)
+                    + PathCostModel.EdgeCost(map, neighbor);
+
+                if (gScore.TryGetValue(next, out int knownG) && tentativeG >= knownG)
+                {
+                    continue;
+                }
+
+                gScore[next] = tentativeG;
+                cameFrom[next] = current;
 
                 // 排序键是 f = g + h，不是 g。这一行正是 A* 与 Dijkstra 的实质差别。
                 int f = tentativeG + Heuristic(neighbor, goal);
-                open.Enqueue(neighbor, f);
+                open.Enqueue(next, f);
             }
         }
 
