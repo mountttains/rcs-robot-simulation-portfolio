@@ -1,5 +1,6 @@
 using RobotSim.Core.Map;
 using RobotSim.Core.Viewport;
+using RobotSim.WinForms.Controls;
 using SkiaSharp;
 
 namespace RobotSim.WinForms.Rendering;
@@ -20,17 +21,24 @@ namespace RobotSim.WinForms.Rendering;
 /// </remarks>
 internal sealed class SkiaOverlayRenderer : IDisposable
 {
-    /// <summary>障碍填充色。取中性深灰，避免与机器人蓝、路径绿混淆。</summary>
-    private static readonly SKColor ObstacleFill = new(96, 104, 116);
+    /// <summary>障碍填充色。中性灰，避免与机器人蓝、路径绿混淆。</summary>
+    private static readonly SKColor ObstacleFill = SkiaPalette.Of(UiTheme.MapObstacle);
 
     /// <summary>障碍斜纹色，略深于填充色，让障碍看起来是「实体」而不是普通格子。</summary>
-    private static readonly SKColor ObstacleStripe = new(70, 78, 90);
+    private static readonly SKColor ObstacleStripe = SkiaPalette.Of(UiTheme.MapObstacleStripe);
 
-    /// <summary>路径高亮色。与机器人的蓝、告警的橙都拉开距离。</summary>
-    private static readonly SKColor PathColor = new(24, 160, 88);
+    /// <summary>
+    /// 路径高亮色。
+    /// </summary>
+    /// <remarks>
+    /// 取低饱和的蓝灰而不是纯绿：机器人改半透明立体球后，四种状态色（蓝/绿/黄/红）
+    /// 已经占满了整张图的彩度，路线再用饱和色会和「绿色=载货」直接撞色，
+    /// 让人分不清哪是车、哪是路线。降为淡蓝灰后路线退成“背景信息”。
+    /// </remarks>
+    private static readonly SKColor PathColor = new(120, 158, 196, 150);
 
-    /// <summary>目的地标记色，用醒目的红棕，与路径色区分。</summary>
-    private static readonly SKColor GoalColor = new(200, 56, 48);
+    /// <summary>目的地标记色。同样降饱和，只保留“这块格子”的指向性。</summary>
+    private static readonly SKColor GoalColor = new(196, 132, 120, 170);
 
     private readonly SKPaint _obstacleFillPaint;
     private readonly SKPaint _obstacleStripePaint;
@@ -61,7 +69,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         {
             Color = PathColor,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.5f,
+            StrokeWidth = 2.0f,
             IsAntialias = true,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
@@ -74,11 +82,11 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             IsAntialias = true,
         };
 
-        // 目的地用半透明填充 + 实心边框：半透明让底下的网格仍然可见，
+        // 目的地用半透明填充 + 淡描边：半透明让底下的网格仍然可见，
         // 说明「这是叠加标记」而不是地图上真有一块新障碍。
         _goalFillPaint = new SKPaint
         {
-            Color = GoalColor.WithAlpha(64),
+            Color = GoalColor.WithAlpha(46),
             Style = SKPaintStyle.Fill,
             IsAntialias = false,
         };
@@ -87,7 +95,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         {
             Color = GoalColor,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.0f,
+            StrokeWidth = 1.6f,
             IsAntialias = false,
         };
     }
@@ -196,9 +204,10 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         canvas.DrawPath(polyline, _pathPaint);
 
         // 拐点画小圆点，让路径能被「数」出来，也方便肉眼确认它确实逐格经过。
+        // 圆点半径取 1.2 而不是 1.5：路径整体降淡后，原点会成为最显眼的部分。
         foreach (GridPosition cell in cells)
         {
-            canvas.DrawCircle(GetCellCenter(map, view, cell), 1.5f, _pathNodePaint);
+            canvas.DrawCircle(GetCellCenter(map, view, cell), 1.2f, _pathNodePaint);
         }
     }
 

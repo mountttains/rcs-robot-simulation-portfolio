@@ -20,8 +20,10 @@ internal sealed class EventLogPanel : Panel
     private const int MaxEntries = 500;
 
     // 以下尺寸以 96 DPI 为基准，按当前 DPI 换算。
-    // 不能写成 const：144 DPI 下行高 18px 装不下 8.5pt 文字，会裁掉下半截。
-    private static readonly int RowHeight = UiTheme.Scale(18);
+    // 行高由实测文字高度反推：写死 18 设计像素时，144 DPI 下 9pt 正文实测行高已近 24px，
+    // 会被裁掉下半截。
+    private static readonly int RowHeight =
+        Math.Max(TextRenderer.MeasureText("系统 12:00:00", UiTheme.FontBody).Height + UiTheme.Scale(6), UiTheme.Scale(20));
 
     private static readonly int TimeColumnWidth = UiTheme.Scale(62);
     private static readonly int CategoryColumnWidth = UiTheme.Scale(44);

@@ -2,6 +2,7 @@
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Sites;
 using RobotSim.Core.Viewport;
 using RobotSim.WinForms.Rendering;
 using SkiaSharp;
@@ -10,14 +11,21 @@ using SkiaSharp.Views.Desktop;
 namespace RobotSim.WinForms.Controls;
 
 /// <summary>
-/// 网格地图画布（SkiaSharp 实现）。承载 Skia 绘制、滚轮缩放、中键/空格+左键平移，以及网格命中测试。
+/// 网格地图画布（SkiaSharp 实现）。承载 Skia 绘制、滚轮缩放、左键拖动平移，以及网格命中测试。
 /// 只负责把输入翻译成视口变化并抛出事件，不实现任何仿真算法。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 与 <see cref="GridCanvasControl"/> 的公开契约一致（事件名、<see cref="Map"/>、<see cref="Zoom"/>、
-/// <see cref="UpdateRobotSnapshot"/>、<see cref="ResetView"/>），差别只在绘制后端。
+/// <see cref="UpdateFleetSnapshot"/>、<see cref="ResetView"/>），差别只在绘制后端。
+/// </para>
+/// <para>
+/// **鼠标分工**：左键拖动 = 平移地图（最高频操作，不该需要修饰键）；空格+左键 = 给当前操作车辆
+/// 设目的地。两者共用左键，靠空格修饰键区分，因此不需要「拖动距离阈值」之类含糊的启发式——
+/// 用户按住空格就明确表达「我要点格，不是要拖图」。中键不再赋功能。
+/// </para>
 /// </remarks>
-public sealed class SkiaCanvasControl : SKControl
+internal sealed class SkiaCanvasControl : SKControl
 {
     /// <summary>滚轮每格（120 delta）对应的缩放倍数。</summary>
     private const double ZoomFactorPerWheelNotch = 1.15;
@@ -25,23 +33,55 @@ public sealed class SkiaCanvasControl : SKControl
     /// <summary>自适应视图时地图四周留出的像素边距。</summary>
     private const double FitPaddingPixels = 24.0;
 
-    /// <summary>画布背景色，与 GDI+ 版 BackColor 保持一致。</summary>
-    private static readonly SKColor BackgroundColor = new(248, 249, 251);
+    /// <summary>左键拖动超过该像素数才视为平移，否则当作一次点击。</summary>
+    /// <remarks>
+    /// 没有这个阈值时，任何一次点击都会先挪动 1~2 px 地图——手一歪画面就跳。
+    /// 阈值取 3px：比手抖大，比有意的拖动小。
+    /// </remarks>
+    private const int PanDragThresholdPixels = 3;
+
+    /// <summary>画布背景色。取主题里的地图底色，换主题时不会与卡片拉开色差。</summary>
+    private static readonly SKColor BackgroundColor = SkiaPalette.Of(UiTheme.MapBackground);
 
     private readonly SkiaGridRenderer _renderer = new();
     private readonly SkiaRobotRenderer _robotRenderer = new();
+    private readonly SkiaSiteRenderer _siteRenderer = new();
     private readonly SkiaOverlayRenderer _overlayRenderer = new();
     private readonly ViewTransform _view = new();
 
     private GridPosition? _hoveredCell;
     private Point _lastPanPointer;
-    private bool _isPanning;
+    private Point _leftDownPointer;
+    private bool _isLeftButtonHeld;
+    private bool _leftDragExceededThreshold;
     private bool _isPanModifierDown;
     private bool _hasUserAdjustedView;
-    private RobotSnapshot? _robotSnapshot;
+
+    /// <summary>当前处于按下状态的手动控制键。用于过滤系统自动重复，并在失焦时补发抬起。</summary>
+    private readonly HashSet<ManualControlAction> _heldControlKeys = new();
     private IReadOnlyList<AgvSnapshot> _fleetRobots = Array.Empty<AgvSnapshot>();
+
+    /// <summary>当前操作车辆编号。渲染时给它加选中框，让键盘生效对象在画布上可见。</summary>
+    private string? _selectedRobotId;
+
+    /// <summary>机器人编号 → 视觉状态。缺项的车按空闲上色。</summary>
+    private IReadOnlyDictionary<string, AgvVisualState> _robotVisualStates =
+        new Dictionary<string, AgvVisualState>(StringComparer.Ordinal);
+
     private IReadOnlyList<GridPosition> _pathCells = Array.Empty<GridPosition>();
     private GridPosition? _goalCell;
+
+    /// <summary>机器人编号 → 该车已预约的格段。用于一次性画出全车队的路线。</summary>
+    private IReadOnlyDictionary<string, IReadOnlyList<GridPosition>> _robotPaths =
+        new Dictionary<string, IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
+
+    /// <summary>机器人编号 → 目的地格。</summary>
+    private IReadOnlyDictionary<string, GridPosition> _robotGoals =
+        new Dictionary<string, GridPosition>(StringComparer.Ordinal);
+    private StationMap _stations = StationMap.Empty;
+    private ZoneMap _zones = ZoneMap.Empty;
+    private IReadOnlyList<ZoneRect> _lanes = Array.Empty<ZoneRect>();
+    private Func<GridPosition, bool>? _isChuteBusy;
 
     public SkiaCanvasControl()
     {
@@ -57,12 +97,62 @@ public sealed class SkiaCanvasControl : SKControl
     /// 默认地图：30×30，并在中部放一段带缺口的墙。
     /// </summary>
     /// <remarks>
-    /// 默认就带障碍而不是空旷地图，是为了让课题 5/6 的能力「开箱可见」：
-    /// 空旷地图上 A* 与 Dijkstra 的差别、绕行行为都无从观察。
-    /// 缺口留在一侧，保证任意两格之间仍然连通，不会出现开局就不可达的演示。
+    /// 默认就带障碍而不是空旷地图，是为了让绕行与多车穿缺口的冲突「开箱可见」：
+    /// 空旷地图上任何调度行为都无从观察。缺口只留一个，保证任意两格之间仍然连通，
+    /// 不会出现开局就不可达的演示。
     /// </remarks>
     private static GridMap CreateDefaultMap() =>
         PathfindingTestMaps.CreateWallWithGap();
+
+    /// <summary>
+    /// 换掉当前地图。会重置视口到「整图居中」并清掉路径覆盖层。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Map"/> 是只读属性而不是可变属性：地图换掉之后原来那批格子坐标可能不再有意义，
+    /// 悬停格、路径快照、目的地标记都必须一起失效。收在一个方法里做，
+    /// 比让调用方自己逐个清更容易保证不漏。
+    /// </remarks>
+    public void SetMap(GridMap map)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+
+        if (ReferenceEquals(Map, map))
+        {
+            return;
+        }
+
+        Map = map;
+        _hoveredCell = null;
+        _pathCells = Array.Empty<GridPosition>();
+        _goalCell = null;
+        _robotPaths = new Dictionary<string, IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
+        _robotGoals = new Dictionary<string, GridPosition>(StringComparer.Ordinal);
+        _hasUserAdjustedView = false;
+
+        ResetView();
+    }
+
+    /// <summary>
+    /// 设置场地语义图层：站点、区域、通道，以及格口占用的查询委托。
+    /// </summary>
+    /// <remarks>
+    /// 占用状态用委托传进来而不是把任务表塞进控件：本控件是纯绘制件，
+    /// 一旦持有业务表就会与调度器形成双向依赖，换业务（比如改巡检）要改渲染。
+    /// 委托在每次重绘时调用，调用方须保证它足够轻量（只做一次集合查询）。
+    /// </remarks>
+    public void SetSiteLayers(
+        StationMap stations,
+        ZoneMap zones,
+        IReadOnlyList<ZoneRect>? lanes = null,
+        Func<GridPosition, bool>? isChuteBusy = null)
+    {
+        _stations = stations ?? StationMap.Empty;
+        _zones = zones ?? ZoneMap.Empty;
+        _lanes = lanes ?? Array.Empty<ZoneRect>();
+        _isChuteBusy = isChuteBusy;
+
+        Invalidate();
+    }
 
     /// <summary>视口/光标/点击相关状态变化时触发，供状态栏刷新显示。</summary>
     public event EventHandler? ViewChanged;
@@ -70,40 +160,43 @@ public sealed class SkiaCanvasControl : SKControl
     /// <summary>鼠标停留单元格发生变化时触发。</summary>
     public event EventHandler<GridCellEventArgs>? HoveredCellChanged;
 
-    /// <summary>在地图上按下鼠标左键时触发。</summary>
+    /// <summary>在地图上用「空格+左键」点击某格时触发。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
 
     /// <summary>请求取消当前目的地时触发（右键或 Esc）。</summary>
     public event EventHandler? CancelRequested;
 
-    /// <summary>需要向仿真引擎投递命令时触发（M1 起）。</summary>
-    public event EventHandler<SimulationCommand>? SimulationCommandRequested;
+    /// <summary>手动控制键按下/抬起。按住时长由调用方判定。</summary>
+    public event EventHandler<ManualControlEventArgs>? ManualControlChanged;
 
     /// <summary>当前显示的地图。</summary>
-    public GridMap Map { get; }
+    public GridMap Map { get; private set; }
+
     /// <summary>当前缩放倍数。</summary>
     public double Zoom => _view.Zoom;
 
     /// <summary>
-    /// 推入最新机器人快照并请求重绘。由 UI 定时器在 UI 线程调用，
-    /// 因此这里不需要加锁——跨线程同步在仿真引擎内部完成。
+    /// 推入多机快照与各自的视觉状态（v3 连续位姿引擎）。传空序列表示不画任何机器人。
     /// </summary>
-    public void UpdateRobotSnapshot(RobotSnapshot? snapshot)
-    {
-        _robotSnapshot = snapshot;
-        Invalidate();
-    }
-
-    /// <summary>
-    /// 推入多机快照（v3 连续位姿引擎）。传空序列表示不画任何机器人。
-    /// </summary>
-    /// <remarks>
-    /// 与 <see cref="UpdateRobotSnapshot"/> 并存而不是替换：v2 单机引擎仍在运行，
-    /// 两条通道各自负责自己的快照类型，迁移期不会互相干扰。
-    /// </remarks>
-    public void UpdateFleetSnapshot(IReadOnlyList<AgvSnapshot>? robots)
+    /// <param name="visualStates">
+    /// 机器人编号 → 视觉状态。颜色语义由调用方按「任务状态 + 调度状态」合并得出，
+    /// 绘制层不参与该判断：调度状态分不出「载货」与「卸货」，那两者是任务状态。
+    /// 缺项的车按空闲上色，不会因为漏传而消失。
+    /// </param>
+    public void UpdateFleetSnapshot(
+        IReadOnlyList<AgvSnapshot>? robots,
+        IReadOnlyDictionary<string, AgvVisualState>? visualStates = null,
+        string? selectedRobotId = null)
     {
         _fleetRobots = robots ?? Array.Empty<AgvSnapshot>();
+        _robotVisualStates = visualStates ?? new Dictionary<string, AgvVisualState>(StringComparer.Ordinal);
+
+        // 选中量单独存：《选中变化时也要重绘》，而它不属于快照。
+        if (!string.Equals(_selectedRobotId, selectedRobotId, StringComparison.Ordinal))
+        {
+            _selectedRobotId = selectedRobotId;
+        }
+
         Invalidate();
     }
 
@@ -118,6 +211,25 @@ public sealed class SkiaCanvasControl : SKControl
     {
         _pathCells = pathCells ?? Array.Empty<GridPosition>();
         _goalCell = goalCell;
+        Invalidate();
+    }
+
+    /// <summary>
+    /// 推入全车队的路线与目的地，每台车各画各的。
+    /// </summary>
+    /// <param name="paths">机器人编号 → 已预约格段。</param>
+    /// <param name="goals">机器人编号 → 目的地格。</param>
+    /// <remarks>
+    /// 与 <see cref="UpdatePathOverlay"/> 的区别是「多车同时可见」：
+    /// 后者只能存一条线，多车场景下后来者会覆盖前者，表现就是「只有一台车有路线」。
+    /// 两个方法并存，因为地图上手工点击设目的地那一路是单车语义，不需要按车区分。
+    /// </remarks>
+    public void UpdateFleetPaths(
+        IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>? paths,
+        IReadOnlyDictionary<string, GridPosition>? goals)
+    {
+        _robotPaths = paths ?? new Dictionary<string, IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
+        _robotGoals = goals ?? new Dictionary<string, GridPosition>(StringComparer.Ordinal);
         Invalidate();
     }
 
@@ -158,23 +270,44 @@ public sealed class SkiaCanvasControl : SKControl
         // SKControl 不会用 BackColor 填底，必须自己清屏，否则会看到上一帧残留。
         canvas.Clear(BackgroundColor);
 
+        // 图层顺序固定为「网格 → 场地语义 → 障碍/路径/目的地 → 机器人」，每一层的理由：
+        // 网格是最底层参考线；场地语义（区域框、通道、站点）压住网格但不能压住路径，
+        // 否则「走去哪」的绿线会被站点方块截断；障碍与路径属于地图事实与计划，
+        // 必须盖住站点方块（车不会开进障碍，视觉上也不该被站点盖住）；
+        // 机器人最后画，任何标记都不该盖住它——盖住了就看不出它是否已经到位。
         _renderer.Draw(canvas, Map, _view, new SKSize(e.Info.Width, e.Info.Height));
 
-        // 覆盖层夹在网格与机器人之间：障碍属于地图本身，必须盖住网格线；
-        // 路径与目的地属于「计划」，要能被机器人本体的绘制压住，
-        // 否则机器人走到目的地时会被红色标记盖掉，看不出它已经到位。
+        if (_stations.Count > 0 || _zones.Count > 0)
+        {
+            _siteRenderer.Draw(canvas, Map, _view, _stations, _zones, _lanes, _isChuteBusy);
+        }
+
         _overlayRenderer.Draw(canvas, Map, _view, _pathCells, _goalCell);
 
-        if (_robotSnapshot is { } robot)
+        // 全车队路线：每台车的已预约格段各画一条，并标出自己的目的地。
+        // 路线画在机器人之前、车站之后：路线是「计划」，不能让计划盖住「车现在在哪」。
+        foreach ((string robotId, IReadOnlyList<GridPosition> path) in _robotPaths)
         {
-            // 机器人画在网格之上，保证机身覆盖网格线，视觉上「站在格子里」。
-            _robotRenderer.Draw(canvas, robot, Map, _view);
+            if (path.Count == 0)
+            {
+                continue;
+            }
+
+            GridPosition? goal = _robotGoals.TryGetValue(robotId, out GridPosition g) ? g : null;
+            _overlayRenderer.Draw(canvas, Map, _view, path, goal);
         }
 
         foreach (AgvSnapshot agv in _fleetRobots)
         {
-            // 连续位姿机器人：任意角度朝向，机身沿朝向旋转。
-            _robotRenderer.DrawAgv(canvas, agv, Map, _view);
+            // 机身颜色由业务状态决定，绘制层只负责按枚举查色。
+            // 缺项按空闲上色：漏传一台车不应该让它从地图上消失。
+            AgvVisualState visualState = _robotVisualStates.TryGetValue(agv.RobotId, out AgvVisualState state)
+                ? state
+                : AgvVisualState.Idle;
+
+            _robotRenderer.DrawAgv(
+                canvas, agv, Map, _view, visualState,
+                string.Equals(agv.RobotId, _selectedRobotId, StringComparison.Ordinal));
         }
     }
 
@@ -213,27 +346,28 @@ public sealed class SkiaCanvasControl : SKControl
 
         base.OnMouseDown(e);
 
-        // 自定义绘制控件不会自动获得键盘焦点，这里补上，空格平移修饰键才生效。
+        // 自定义绘制控件不会自动获得键盘焦点，这里补上，空格修饰键才生效。
         Focus();
 
-        bool isPanRequest = e.Button == MouseButtons.Middle
-            || (e.Button == MouseButtons.Left && _isPanModifierDown);
-
-        if (isPanRequest)
-        {
-            _isPanning = true;
-            _lastPanPointer = e.Location;
-            Cursor = Cursors.SizeAll;
-            return;
-        }
-
-        if (e.Button == MouseButtons.Left)
+        // 空格 + 左键：给当前操作车辆设目的地。
+        if (e.Button == MouseButtons.Left && _isPanModifierDown)
         {
             CellClicked?.Invoke(this, CreateCellEventArgs(e.Location));
             return;
         }
 
-        // 右键取消目的地，与「左键设定」成对。误触设目的地后最直觉的撤销动作就是右键，
+        // 左键（不带修饰键）：开始可能的拖动平移。
+        // 按下瞬间不判为平移，等移动超过阈值才真开始拖，否则单击也会推地图。
+        if (e.Button == MouseButtons.Left)
+        {
+            _leftDragExceededThreshold = false;
+            _leftDownPointer = e.Location;
+            _lastPanPointer = e.Location;
+            _isLeftButtonHeld = true;
+            return;
+        }
+
+        // 右键取消目的地，与「空格+左键设定」成对。误触设目的地后最直觉的撤销动作就是右键，
         // 而且它不落在任何一个格子上，不会被误读成「又设了一个新目的地」。
         if (e.Button == MouseButtons.Right)
         {
@@ -247,8 +381,23 @@ public sealed class SkiaCanvasControl : SKControl
 
         base.OnMouseMove(e);
 
-        if (_isPanning)
+        if (_isLeftButtonHeld)
         {
+            if (!_leftDragExceededThreshold)
+            {
+                int dx = Math.Abs(e.X - _leftDownPointer.X);
+                int dy = Math.Abs(e.Y - _leftDownPointer.Y);
+
+                if (dx < PanDragThresholdPixels && dy < PanDragThresholdPixels)
+                {
+                    UpdateHoveredCell(e.Location);
+                    return;
+                }
+
+                _leftDragExceededThreshold = true;
+                Cursor = Cursors.SizeAll;
+            }
+
             _view.Pan(e.X - _lastPanPointer.X, e.Y - _lastPanPointer.Y);
             _lastPanPointer = e.Location;
 
@@ -267,12 +416,17 @@ public sealed class SkiaCanvasControl : SKControl
 
         base.OnMouseUp(e);
 
-        bool isPanReleaseButton = e.Button == MouseButtons.Middle || e.Button == MouseButtons.Left;
-        if (_isPanning && isPanReleaseButton)
+        if (e.Button != MouseButtons.Left)
         {
-            _isPanning = false;
-            Cursor = Cursors.Default;
+            return;
         }
+
+        _isLeftButtonHeld = false;
+        _leftDragExceededThreshold = false;
+        Cursor = Cursors.Default;
+
+        // 普通左键拖动只平移，不设目的地：设目的地需要空格修饰键。
+        // 因此这里不做任何点击判定——拖完或单击都不产生副作用。
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -309,21 +463,37 @@ public sealed class SkiaCanvasControl : SKControl
             return;
         }
 
-        // 课题 3 只要求三种控制：前进、左转、右转。方向键不额外映射为平移，
-        // 避免与「朝向」语义混淆（North 是朝向而不是屏幕上箭头键）。
-        SimulationCommand? command = e.KeyCode switch
+        // 手动控制：W/↑ 前进，A/← 左转，D/→ 右转。
+        // 方向键不额外映射为平移，避免与「朝向」语义混淆。
+        //
+        // 按下只发一个事件，不在这里决定「转多少度」：按一下与按住必须区分，
+        // 而「按住多久」只有调用方（带计时器）才知道。画布只负责翻译按键。
+        ManualControlAction? action = e.KeyCode switch
         {
-            Keys.W or Keys.Up => new SimulationCommand.MoveForward(),
-            Keys.A or Keys.Left => new SimulationCommand.TurnLeft(),
-            Keys.D or Keys.Right => new SimulationCommand.TurnRight(),
+            Keys.W or Keys.Up => ManualControlAction.Forward,
+            Keys.A or Keys.Left => ManualControlAction.TurnLeft,
+            Keys.D or Keys.Right => ManualControlAction.TurnRight,
             _ => null,
         };
 
-        if (command is not null)
+        if (action is not null)
         {
-            SimulationCommandRequested?.Invoke(this, command);
+            // 系统自动重复会在按住期间连发 KeyDown；只认第一次，否则按住会变成高频连发。
+            if (!e.Control && !e.Shift && !e.Alt)
+            {
+                if (!_heldControlKeys.Add(action.Value))
+                {
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return;
+                }
+
+                ManualControlChanged?.Invoke(this, new ManualControlEventArgs(action.Value, isPressed: true));
+            }
+
             e.Handled = true;
             e.SuppressKeyPress = true;
+            return;
         }
     }
 
@@ -337,6 +507,21 @@ public sealed class SkiaCanvasControl : SKControl
         {
             _isPanModifierDown = false;
             e.Handled = true;
+            return;
+        }
+
+        ManualControlAction? action = e.KeyCode switch
+        {
+            Keys.W or Keys.Up => ManualControlAction.Forward,
+            Keys.A or Keys.Left => ManualControlAction.TurnLeft,
+            Keys.D or Keys.Right => ManualControlAction.TurnRight,
+            _ => null,
+        };
+
+        if (action is not null && _heldControlKeys.Remove(action.Value))
+        {
+            ManualControlChanged?.Invoke(this, new ManualControlEventArgs(action.Value, isPressed: false));
+            e.Handled = true;
         }
     }
 
@@ -344,8 +529,29 @@ public sealed class SkiaCanvasControl : SKControl
     {
         base.OnLostFocus(e);
 
-        // 失焦后收不到 KeyUp，必须在这里复位，否则平移修饰键会一直卡在按下状态。
+        // 失焦后收不到 KeyUp，必须在这里复位，否则修饰键会一直卡在按下状态，
+        // 手动键控也会一直“按着不放”。
         _isPanModifierDown = false;
+        _isLeftButtonHeld = false;
+        _leftDragExceededThreshold = false;
+
+        ReleaseAllHeldControlKeys();
+    }
+
+    /// <summary>把仍在按下状态的控制键全部补发一次抬起，避免视角切走后机器人一直前进。</summary>
+    private void ReleaseAllHeldControlKeys()
+    {
+        if (_heldControlKeys.Count == 0)
+        {
+            return;
+        }
+
+        foreach (ManualControlAction action in _heldControlKeys.OrderBy(a => (int)a))
+        {
+            ManualControlChanged?.Invoke(this, new ManualControlEventArgs(action, isPressed: false));
+        }
+
+        _heldControlKeys.Clear();
     }
 
     protected override void OnDoubleClick(EventArgs e)

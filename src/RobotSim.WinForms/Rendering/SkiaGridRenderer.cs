@@ -1,5 +1,6 @@
 using RobotSim.Core.Map;
 using RobotSim.Core.Viewport;
+using RobotSim.WinForms.Controls;
 using SkiaSharp;
 
 namespace RobotSim.WinForms.Rendering;
@@ -30,9 +31,11 @@ internal sealed class SkiaGridRenderer : IDisposable
 
     public SkiaGridRenderer()
     {
-        _minorLinePaint = CreateLinePaint(new SKColor(214, 219, 226), LineWidthPixels);
-        _referenceLinePaint = CreateLinePaint(new SKColor(158, 168, 182), LineWidthPixels);
-        _borderPaint = CreateLinePaint(new SKColor(46, 54, 66), BorderWidthPixels);
+        // 配色走主题：地图底色是浅色，网格线必须跟着调浅，
+        // 否则旧版深色网格线在浅底上会变成一张「铁栅栏」，压住站点与机器人。
+        _minorLinePaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapGrid), LineWidthPixels);
+        _referenceLinePaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapGridBold), LineWidthPixels);
+        _borderPaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapBorder), BorderWidthPixels);
     }
 
     /// <summary>把网格画到指定画布上。背景由调用方（控件）负责填充。</summary>
