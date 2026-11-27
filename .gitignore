@@ -44,14 +44,5 @@ $RECYCLE.BIN/
 err.txt
 out.txt
 
-# 验收脚本一次性截图（由 tools/verify-*.ps1 生成，产物不入库）
-docs/07-assets/m0-shots/
-docs/07-assets/m1-shots/
-docs/07-assets/m2-shots/
-docs/07-assets/m3-shots/
-docs/07-assets/v3-shots/
-docs/07-assets/pre-m2-gate/
-docs/07-assets/m0_verify.png
-
 # 个人学习记录，不入库
 docs/08-input/0-学习记录笔记.md
