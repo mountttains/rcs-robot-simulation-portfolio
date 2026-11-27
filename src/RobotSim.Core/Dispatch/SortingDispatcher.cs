@@ -694,6 +694,47 @@ public sealed class SortingDispatcher
         }
     }
 
+    /// <summary>
+    /// 强制释放某台机器人手上的任务：任务标为失败，机器人从映射表里摘掉。
+    /// </summary>
+    /// <returns>该机器人手上确实有任务并已释放返回 true。</returns>
+    /// <remarks>
+    /// <para>
+    /// 供「移除机器人」使用。与 <see cref="CancelTask"/> 的区别是语义方向相反：
+    /// 那个是「任务不要了，车留下」，这个是「车不要了，任务作废」。
+    /// </para>
+    /// <para>
+    /// **任务必须标失败而不是静默丢弃**：否则产能统计里会凭空少一单，
+    /// 操作者看不出「这一单是被撤车弄丢的」。标成失败后统计页的失败数会 +1，
+    /// 与「有人手工撤了一台正在干活的���」这个事实对应得上。
+    /// </para>
+    /// </remarks>
+    public bool ReleaseRobotByForce(string robotId, double nowSeconds)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        if (!_robotToTask.TryGetValue(robotId, out string? taskId))
+        {
+            return false;
+        }
+
+        _robotToTask.Remove(robotId);
+
+        SortingTask? task = _tasks.FirstOrDefault(t => t.TaskId == taskId);
+        if (task is null || task.IsTerminal)
+        {
+            return true;
+        }
+
+        TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Failed, nowSeconds);
+        if (transition.Accepted)
+        {
+            Metrics.RecordFailed(task);
+        }
+
+        return true;
+    }
+
     private Station RequireStation(string stationId, StationKind expectedKind)
     {
         Station? station = _stations.FindById(stationId);
