@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 最后更新 | 2026-11-26 |
-| 代码基线 | Git `4fe053e`（工作区无未提交源码改动） |
+| 最后更新 | 2026-12-02 |
+| 代码基线 | 当前工作区（存在未提交源码与文档改动） |
 | 本文件职责 | **记录当前进展与待办**。不描述目标架构，不承担设计依据职责 |
 | 相关文档 | 目标架构 → `docs/01-architecture/RCS系统总体设计方案.md`<br>源码事实 → `docs/03-implementation/当前实现基线.md`<br>验证结果 → `docs/06-testing/TEST_REPORT.md`<br>架构决策 → `docs/01-architecture/adr/` |
 
@@ -24,72 +24,94 @@
 
 ## 一、当前阶段
 
-**文档体系重构阶段（D 阶段），2026-11-26 起。**
+**单机器人控制与多机决策边界加固阶段，2026-12-01 起。**
 
-代码开发处于暂停状态。本轮工作的产出是文档体系，不是功能。
+代码开发已恢复。当前优先目标是把单机器人移动、路径规划端口、交通预约不变量和任务/人工接管边界收口，
+并在证据补齐前避免继续扩大演示功能。
 
 | 项 | 状态 |
 |---|---|
-| 目标架构文档 | **已完成**（`01-architecture/RCS系统总体设计方案.md`，1120 行，11 张图） |
-| ADR 体系 | **已完成框架**，三份算法 ADR 均无决策依据（见第三节） |
-| 实现基线 | **已完成**（`03-implementation/当前实现基线.md`） |
-| 设计符合性矩阵 | **已完成**（44 条要求逐项核对：符合 18 / 部分符合 14 / 不符合 12） |
-| 实验体系 | **已完成模板与索引**，实验 0 个已完成 |
-| 历史文档归档 | **已完成**（9 份移入 `docs/90-archive/`） |
+| 演示运行控制与信息架构 | **本轮已重构（窗口级手验）**：程序装载后保持 `Stopped`，默认 4 车且不自动补单；顶栏只放开始/暂停/停止/倍速；任务派发与取消移入任务页；停止保留最终快照，再次开始重建场景 |
+| 单机器人手动控制 | **已窗口验证主链路**：W 按住连续跨格达到 1.5 m/s；路径导航跨 6 格；A/D 格网转向与自由朝向不吸附均通过；真实“空格+左键”进入 ManualDirect，Esc/右键取消与失焦释放均通过 |
+| 操作层位姿所有权 | **迁移中**：Fleet 新增 `RobotTrack`，VEH 返回 `RobotMotionDelta` 并由操作层累加；`AgvRobot` 仍保留兼容 `Pose/RobotId`，完整移除留待后续；相关既有判据已纳入 2026-12-02 Core 全量回归 |
+| 路径规划端口 | **已接入运行链**：`IPathPlanner.Plan(PathPlanningRequest)` 携带当前朝向；`EfficiencyFirst` 会传入其他车辆持有格与既定路线；`FleetSimulation` 可注入 A*/Dijkstra；2026-12-02 最新 Core Debug/Release 全量 698/698 通过 |
+| 交通感知首次规划 | **暂定接入并完成全场地多种子实验**：4 场地、2/5/8/20 车、light/dense、3 个固定种子共 96 对；完成数改善 54、回退 9、持平 33，冲突 0，ADR-0008 保持 Proposed |
+| 交通策略端口 | **已落地**：新增 `ITrafficPolicy`，默认可继续使用当前 `TrafficController`；替代策略尚未实现；现有判据已纳入 Core 全量回归 |
+| WES 外部协作 | **DevelopmentLoopback 最小链路已实现并接入仿真**：HTTP 创建/重放/冲突/取消/查询、文件幂等/outbox、TCP cursor/长连接/显式 ACK 窗口、RCS→WES UDP robotObservation 发布、容量拒绝和稳定错误均通过测试。UDP 回灌控制不能创建或改变任务。gRPC、TLS/OIDC/mTLS、共享网络认证、生产存储介质与保留策略未实现；ADR-0010 仍为 **Proposed** |
+| 路径结果口径 | **已扩展**：保留最短步数 `Cost`，新增目标代价、转向数、贴边数；相关寻路判据已纳入 Core 全量回归 |
+| 执行时间估计 | **已扩展**：有运动参数时输出理想执行秒数；估算从格心起算，尚未计初始偏移回中；相关判据已纳入全量回归 |
+| 交通预约 | **已加固**：换约要求保留连续持有格，等待图可记录多个阻塞方；现有判据已纳入 Core 全量回归 |
+| 运行指标 | **已统一投影**：`rcs-metrics-v1` 注册 13 个任务/Fleet/TRAF/PLAN 指标并含 30 s 分时桶；场景快照、VIEW KPI/分时图、WES 指标查询与实验导出消费统一快照 |
+| 产能统计 | **已修正**：完成数不再依赖周期样本数量，缺少周期的任务不会伪造 0 秒样本；相关判据已纳入 Core 全量回归 |
+| 人工直连改派与显示 | **已修正显示语义**：直连快照暴露 `ManualDirectTarget`，UI 绘制当前位姿到目标的一条直线；交通 `ReservedPath` 仅用于占用展示，不再被误画成运动轨迹 |
+| SIM 六态与监督器 | **暂定方案已实现并完成有限实验**：六态授予 tick、单步/停止屏障、只读监督、容量 128 的迁移事件日志已接入。监督器新增“实际所在格必须由自己持有”，预约脱节会进入 Faulted。EXP-0010 验证 Core 同格冲突、后台异常、非法命令、观察线程阻塞、真实局部失败与监督开销；ADR-0006 仍为 **Provisional** |
+| SIM 验证 | Debug Core 故障专项覆盖冲突证据、当前格预约脱节、人工复位、非法命令、阻塞观察线程与本地失败分层；真实 WinForms 消息泵阻塞 1100 ms 时后台继续推进；Release 2/5/20 车监督平均约 1.72/5.37/9.00 µs/次。本地失败保护反向实验已完成 |
+| EXEC 路径执行状态 | **第一批迁移完成并接入**：`IPathExecutionPlanner` 负责同向段与下一动作；新增 `PathExecutionState` 持有不可变活动路径、游标、段末和转向/位移阶段。通行申请、等待归因与死锁恢复仍在 FleetSimulation；ADR-0005 保持 **Provisional** |
+| EXEC 阶段移交 | **第一层已接入**：`TaskExecutionHandoff` 以不可变任务号/机器人/目标格/阶段目标经 `ITaskExecutionCommandPort` 下发；默认适配器保持 SetGoal 行为等价。整条路径移交尚未完成 |
+| EXEC 双实现一致性 | **有限实验完成**：三条固定路线上 `RouteCommandBuilder` 与生产段级执行器的动作类型顺序和最终位姿一致；完整场景/交通上下文仍待覆盖 |
+| TASK 分配策略端口 | **本轮已接入**：`ITaskAssignmentPolicy` 从默认空闲车集合选择机器人；默认实现保持最近距离/编号稳定排序；注入测试证明生产调度使用端口，非法返回显式失败。回流与优先级策略仍未抽出 |
+| ADPT 实验文件接线 | **本轮已完成**：新增 `IExperimentRecordStore`，STAT 只生成记录内容，`JsonExperimentRecordStore` 负责原子文件写入，MainForm 经接口保存。WES 已另行实现 DevelopmentLoopback HTTP、幂等/outbox 与有界容量；共享网络认证仍未实现 |
+| ADPT 仿真设备端口 | **本轮已完成仿真侧最小闭环**：`IRobotDevicePort` 隔离 `RobotCommand` 与值状态快照；`SimulationDeviceAdapter` 包装 `AgvRobot` 并由 Fleet 可注入工厂接入。设备 Rejected/TimedOut/Disconnected/Unresponsive 不阻塞宿主 tick；**不代表支持真机** |
+| WES 进程入口与 UI | **DevelopmentLoopback 已有页面化人工入口**：第五个导航页可配置 HTTP/TCP/UDP 端口、启动/停止服务、查看状态和发包数，手工创建/查询/取消任务、读取 TCP 事件，并执行正向与版本/幂等负向自检。命令行参数仍可自动启动。进程 smoke 11/11；UI 14/14、自检 12/12。普通启动不自动开启服务 |
+| 人工接管守卫 | **本轮已下沉**：`ManualTakeoverPolicy` 与 `ManualControlCommandService` 统一守卫路径导航、人工直连、前进、转向和全停；`ManualControlCommandService.TryApply` 在任务占用时不做 Fleet 写；路径/直连负向判据通过 |
+| VIEW 人工命令适配 | **已完成 Core 与窗口闭环**：路径导航与人工直连形成 `SetManualDestinationCommand`；Esc/右键形成带来源的 `CancelManualDestinationsCommand`；`ManualControlInputState` 独立维护按住集合、唯一生效动作和失焦释放。真实空格+左键直连、Esc/右键取消与失焦 5/5 |
+| 任务/参数应用命令 | **本轮已收口**：`SortingCommandService` 提供任务创建/取消与三类运动参数的显式结果；车队增删不再依赖异常控制流；窗口级任务创建/取消、4→30 台调整和速度更新通过 |
+| Core 仿真宿主与场景快照 | **已完成基础与接线**：`SimulationHost` 迁入 Core，后台线程、命令消费、暂停/继续与故障透出有 5 项判据；`SortingRuntimeSnapshot` 有 2 项判据，并由 `SortingScenarioHost` 接入 MainForm |
+| 生产窗口宿主接线 | **本轮已完成结构切换**：`SortingScenarioHost` 独占场景，`MainForm` 不再持有可变 `SortingScenario`、不再直接 `Step`；读取使用场景快照，写入投递到宿主线程；同步命令回执阶段 |
+| 有界异步命令队列 | **本轮已完成基础、UI 迁移与人工背压**：Core 宿主支持容量限制、命令编号、异步票据和队列满/未执行显式失败；所有 UI 写命令已异步化；人工通道由可测试的 `ManualCommandGate` 抑制重复在途命令 |
+| 实验编号与导出闭环 | **本轮已完成 v2 最小闭环**：`rcs-experiment-v2` 原子写入；实验编号必须为 `EXP-NNNN` 且不得使用模板编号，至少关联一个 ADR；清单从拍末快照读取实际规划/交通实现、场地/种子、地图摘要、Fleet 阈值、任务与运动参数、环境和 tick/仿真时间。格式仍为**暂定** |
+| STAT 导出验证 | **本轮已执行**：Core 导出相关 9 个用例通过（含非法编号负向判据）；统计页元数据对话框 8 项窗口判据通过。用户目录文件选择后的最终落盘未自动化，未写成已通过 |
+| MAP 文件 UI | **本轮已完成**：设置页打开/保存地图；文件场景由 `ShowcaseVenue.CreateLoaded` 全量校验后装配；坏文件拒绝并保留当前场景。自定义地图无充电/停车位时以首个可通行格作为待命参照，是**暂定最小规则** |
+| MAP 文件验证 | 2026-12-02 已执行：Core 新增 4 个场景装配判据并纳入全量回归；窗口脚本 7/7，覆盖有效文件加载、场景切换、保存回读、坏文件拒绝和进程存活 |
+| 窗口交互验证 | 2026-12-02 已通过：路径导航 4/4、连续/自由转向 5/5、UI 阻塞 3/3、人工直连/Esc/右键/失焦 5/5、WES 联调页 14/14 |
+| 模拟结果验证 | 2026-12-02 已执行 Debug/Release `0 警告 / 0 错误` 构建、Core Debug/Release `698/698`、SIM 预约所有权故障收敛、EXP-0009 96 对种子对照、STAT 8/8、WES smoke 11/11、人工直连入口 3/3；EXEC 一致性与目标切换回归通过 |
+| 设计文档同步 | **已完成静态闭环**：TASK/STAT/VIEW/ADPT/WES 详细设计、总体模块入口、实现基线、符合性矩阵、REQ/TEST 追踪和进度口径已同步 |
+| 接力调度 | **候选，默认关闭**：少跑与多完成存在指标冲突，需独立实验 |
 
 **下一步（按依赖顺序）**：
 
-1. **Q1 / Q2 决议** —— 「算法可替换覆盖范围」与「契约表达形式」。这是所有后续工作的前置，未决议时开始改造返工概率接近 1。
-2. **建立决策类契约** —— 当前路径求解与交通控制均无注入点。
-3. **接入 `SimulationHost`** —— 解耦界面与仿真推进（详见第二节）。
-4. **统一测试口径并补齐判据** —— 见第五节。
+1. 人工评审 ADR-0010 的认证 profile、生产持久介质、事件保留窗口和背压阈值；未批准前继续保持 Proposed。
+2. 推进共享网络 WES 的认证/profile、生产持久介质与压力实验；gRPC 若需新依赖则先记录阻塞。
+3. 按 ADR-0005 继续建立 EXEC 协调器边界，把等待归因、预约申请与到达/取消结果从 `FleetSimulation.RobotPlan` 收口。
+4. 扩展 STAT 实验场景与 Release 数据。
 
 ---
 
 ## 二、独立仿真线程：必须澄清的状态
 
-这一项在历史文档中被反复记为「已完成」，但**与代码事实不符**。本文件按事实记录，并保留历史描述的成因。
+本节保留 2026-11-27 的历史误记与后续接线结果。当前生产窗口已经通过 `SortingScenarioHost` 使用 Core `SimulationHost`，UI 定时器只刷新快照。
 
 ### 2.1 事实
 
 | 事实 | 证据 |
 |---|---|
-| `SimulationHost` 完整实现（233 行）：后台线程、`Post` 命令队列、`volatile` 快照整体替换、`Fault` 异常捕获、`Dispose` 5 秒 `Join` 兜底 | `src/RobotSim.WinForms/Simulation/SimulationHost.cs` |
-| `SortingSession` 完整实现（234 行）：分拣业务挂到仿真线程、每步回调推进调度器 | `src/RobotSim.WinForms/Simulation/SortingSession.cs` |
-| **两者在全仓库零实例化** | 搜索 `new SimulationHost` / `new SortingSession` / `.Attach(` 在 `src/` 与 `tests/` 中**无命中** |
-| **界面仍在 UI 线程内推进仿真** | `MainForm.cs:104` 持有 `System.Windows.Forms.Timer _simulationTimer`；`:592` 注册 Tick；**`:983` `_fleet.Step()` 在 `AdvanceSimulation()` 内直接调用** |
-| Git 提交信息本身就写明了 | `56575ed feat(ui): 独立仿真线程宿主与分拣任务列表（**尚未接入 MainForm**）` |
+| `SimulationHost` 已迁入 Core：后台线程、`Post` 命令队列、`volatile` 快照整体替换、暂停/继续、`Fault` 异常捕获、`Dispose` 5 秒 `Join` 兜底 | `src/RobotSim.Core/Simulation/SimulationHost.cs` |
+| `SortingScenarioHost` 独占 `SortingScenario` 与 `SimulationHost`，后台消费命令并发布 `SortingRuntimeSnapshot` | `src/RobotSim.WinForms/Simulation/SortingScenarioHost.cs` |
+| `MainForm` 的 33 ms `_simulationTimer` 只调用 `AdvanceSimulation()` 刷新宿主快照、清故障提示与处理人工续约，不再直接调用 `Fleet.Step()` | `MainForm.AdvanceSimulation` |
+| UI 写入口通过 `_host.Submit/Post` 进入有界命令队列；读取只使用快照 | `MainForm` 中的任务、参数、人工目的地与运行控制入口 |
+| 真实 UI 线程阻塞 1100 ms 时后台 tick 继续增长 | `verify-ui-blocked-host.ps1` 3/3 |
+| `SortingSession` 仍是旧实现且零实例化 | 生产路径使用 `SortingScenarioHost`，不依赖 `SortingSession` |
 
 ### 2.2 结论
 
-**状态：已编码未接线。**
+**状态：`SimulationHost` 已实现、接入生产并完成窗口阻塞判据。**
 
-- 独立仿真线程的**宿主实现已完成**，设计质量高，可作为目标态参考。
-- 但**从未运行过**：无实例化、无测试、无窗口级脚本覆盖。
-- 因此其线程安全、快照一致性、异常透出**全部未经验证**。
-- 当前实际线程模型仍是：UI 定时器 → `AdvanceSimulation()` → `_fleet.Step()` → 绘制，全部在 UI 线程。
+- 宿主实现、命令线程归属、快照发布、暂停/继续、故障透出和未启动释放已有自动化判据。
+- 当前线程模型：`SimulationHost` 后台推进 → `SortingScenarioHost` 发布场景快照 → UI 定时器只刷新快照。
+- UI 线程阻塞期间 SIM 继续推进已有窗口级证据。
+- 旧 `SortingSession` 不再代表生产路径，是否删除或复用应作为遗留清理决策。
 
 ### 2.3 历史描述的处理
 
-历史文档中的以下表述**已核实为失实**，已在归档文档开头标注，此处保留以便追溯：
+历史文档中的以下表述在当时与代码事实不符，现保留追溯并标注当前状态：
 
 | 历史表述 | 出处 | 实际 |
 |---|---|---|
-| 「独立仿真线程｜已实现｜已接入」 | v4 §7.1 | 已实现但未接入 |
-| 「已完成（2026-11-26）：拆出 `SimulationHost` 独立线程」 | v4 §10 风险表 | 同上 |
-| 「UI 定时器只剩一个 33ms 的 `_refreshTimer`」 | v4 §11.8 | 实际变量名仍为 `_simulationTimer`，且承担推进职责 |
-| 「S8 已完成 — …+ 独立仿真线程」 | 旧版进度文档 L7 | 不成立（已归档备查） |
-| 「主干 1 拆仿真线程 ✅ 已完成」 | `90-archive/PARALLEL_PLAN.md` L16 | 不成立，应为「已编码未接线」 |
-| 「UI 定时器驱动仿真（未解决，M4 前置）」 | 旧版进度文档 L301 | **这一条反而是准确的** |
+| 「独立仿真线程｜已实现｜已接入」 | v4 §7.1 | 历史时点未接线；当前已完成接线 |
+| 「UI 定时器驱动仿真（未解决，M4 前置）」 | 旧版进度文档 L301 | 历史时点成立；当前定时器只刷新快照 |
+| 「主干 1 拆仿真线程 ✅ 已完成」 | `90-archive/PARALLEL_PLAN.md` L16 | 历史时点为“已编码未接线”；当前已接线 |
 
-> 成因推测（**未验证**）：v4 §11.8 记录过 `_goalPending` 跨线程时序缺陷的修复过程，说明那次改造确实在某个工作状态下跑通过。但成果未留在主干代码中。Git 历史为单线（只有 master），无法从提交判断是否存在未合并分支。此点需人工确认。
-
-### 2.4 接线所需工作量（估算，未验证）
-
-1. `MainForm` 拆为两个定时器/线程：`_refreshTimer`（33ms，只读快照刷新）+ `SimulationHost`（推进）。
-2. 把 `MainForm` 中 5 处直接引擎调用改为 `Post(...)` 投递：`SetGoal`（`:648`）、`StopAll`（`:684`）、`PutCommand`（`:587`、`:954`、`:1182`）。
-3. 把 `_pendingGoalCell` 逻辑改为等待快照中出现目标（v4 §11.8 记录过这个坑）。
-4. 为 `SimulationHost` 补至少一组可失败判据（当前零测试）。
+> 历史成因不再影响当前实现判断。`SimulationHostTests`、宿主命令票据测试、`verify-ui-blocked-host.ps1` 和当前生产入口共同证明接线。
 
 ---
 
@@ -100,21 +122,23 @@
 | 能力 | 状态 | 判据情况 |
 |---|---|---|
 | 栅格地图、坐标换算、障碍校验 | **已完成** | 单元测试覆盖 |
-| 连续位姿机器人：梯形加减速、匀速转向、倒车 | **已完成** | 单元测试覆盖 |
+| 连续位姿机器人：梯形加减速、匀速转向（**不支持倒车**） | **已完成** | 单元测试覆盖；负距在 `Move` 构造处被拒 |
 | 三类底层指令与单槽覆盖 | **已完成** | 单元测试覆盖 |
-| 单机器人键控、点击导航、路径高亮、取消目标 | **已完成（无自动化判据）** | 仅人工与 PowerShell 脚本 |
-| 视图缩放/平移/复位 | **已完成（无自动化判据）** | 同上 |
+| 单机器人键控、路径导航、人工直连、取消目标 | **已窗口验证** | 前进/路径导航/连续与自由转向/直连/Esc/右键/失焦均有脚本判据 |
+| 视图缩放/平移/复位 | **已完成** | 历史窗口交互脚本覆盖；新改版未全量复验 |
 | 交通原子授予、换约、等待关系 | **已完成** | 单元测试覆盖 |
 | 死锁环检测 + 事件流告警 | **已完成** | 单元测试覆盖 |
 | 按实测经过时间换算步长 | **已完成** | **仅单测证据**，窗口级不可区分（见 §5.4） |
+| 分拣任务创建、分配、推进、回流和取消 | **已完成**（相关 Core 判据纳入 2026-12-02 全量回归） | 已通过 `MainForm`、`SortingScenario`、`SortingDispatcher` 接入运行路径 |
+| 任务页与统计页 | **已接入运行路径** | 任务创建/取消、统计导出入口已有窗口判据；筛选/搜索和全部统计展示仍缺完整自动化 |
+| 地图文件打开/保存 | **已完成** | Core 版本/坏文件/往返 + 文件场景装配；窗口脚本覆盖打开、切换、保存回读和坏文件保留场景 |
 
 ### 3.2 已编码未接线
 
 | 能力 | 代码位置 | 影响 |
 |---|---|---|
-| 独立仿真线程宿主 | `SimulationHost.cs` | 见第二节 |
-| 分拣业务宿主 | `SortingSession.cs` | 分拣 UI 闭环的前提 |
-| 任务列表控件 | `Controls/TaskListView.cs` | 同上 |
+| 旧分拣会话 | `SortingSession.cs` | 零实例化；生产已由 `SortingScenarioHost` 取代 |
+| 旧任务列表控件 | `Controls/TaskListView.cs` | 零实例化；生产任务页使用 `TaskTable` |
 
 > **2026-11-27 已接线**：`Pathfinding/PathCostModel.cs` 已接入两套搜索主循环，
 > 折角优化生效。该条目从本表移除，详见 §5.5。
@@ -123,20 +147,17 @@
 
 | 能力 | 状态 | 缺口 |
 |---|---|---|
-| 分拣任务领域模型、状态机、调度 | **已完成**（单元测试充分） | 无界面入口 |
-| 产能统计（含去重） | **已完成** | 界面显示 `—` 占位（不伪造数字，属正确行为） |
-| 地图 JSON 读写（schema v1/v2） | **已完成**（版本兼容有测试） | 界面无打开/保存入口 |
+| 地图 JSON 读写（schema v1/v2） | **已完成**（版本兼容有测试） | UI 入口已接入 |
 | 死锁自动恢复 | **部分完成** | Core 有；退让过程无可视化；失败后无业务处置 |
 | 站点模型 | **已完成** | 无站点编辑/管理 UI |
 | 区域模型 | **部分完成** | 结构就位，`Kind` 字段不参与任何判断（语义未定） |
 
 ### 3.4 未实现
 
-- 多机器人管理界面（界面只初始化一台 `R01`）。
-- 真实设备通道抽象（`IRobotLink` 之类类型在仓库中**不存在**）。
-- 外部系统接口（WES 等）。
-- 运行结果持久化、实验记录导出。
-- 单步/暂停/变速推进。
+- 完整的批量/高级多机器人管理界面（当前默认 20 台，支持数量调整、选择和基础详情）。
+- 真实设备通道实现（仿真端口已存在，但没有网络/串口设备适配器）。
+- 共享网络 WES（DevelopmentLoopback HTTP、TCP 长连接/ACK 与 RCS→WES UDP 观测已实现；TLS/OIDC/mTLS、gRPC、生产介质与共享网络压力未实现）。
+- 任务流/历史指标持久仓库；实验 JSON 快照导出已实现但格式暂定。
 - 任务类型扩展（当前只有分拣）。
 - 优先级、抢占、公平性老化。
 - 路口/保护区语义实际参与仲裁（`IntersectionMap` 有类型无消费者）。
@@ -148,11 +169,12 @@
 | 项 | 状态 |
 |---|---|
 | A* / Dijkstra 两份实现 | 存在且可运行，属**候选** |
-| 统一入口 | 静态分派 + 枚举，无注入点（不符合算法可替换要求） |
+| 统一入口 | `IPathPlanner` 可由 `FleetSimulation` 注入；静态 `Pathfinder` 仍保留为兼容与对照门面 |
 | `ADR-0002` 路径规划选型 | **Proposed**，无决策依据 |
 | `ADR-0003` 交通控制策略 | **Provisional**，无对比数据 |
 | `ADR-0004` 死锁检测与恢复 | **Provisional**，无对比数据 |
-| 已完成的算法实验 | **0 个** |
+| `ADR-0008` 交通感知首次规划 | **Proposed**（EXP-0009 触发 T1，已从 Provisional 降级）；代码能力保留，全场地多种子扩展为改善 54 / 回退 9 / 持平 33，仍有反例 |
+| 已完成的算法实验 | **5 个有限场景实验**（EXP-0002/0003/0006/0009/0010）；ADR-0002/0003/0004 仍无足够决策数据 |
 
 ---
 
@@ -166,7 +188,7 @@
 | B 有单测但未反向 | 单元测试覆盖，未做反向实验 | 站点校验、任务状态迁移、地图 JSON 往返 |
 | C 仅引擎层证据 | 界面层无有效判据 | 路径不漂移 |
 | D 仅单测、窗口级不可区分 | 窗口级环境掩盖了缺陷 | 时间基准 |
-| E 未验证 | 明确未构造场景 | UI 线程被拖慢时的补算行为；`SimulationHost` 全部行为；全部界面渲染 |
+| E 未验证 | 明确未构造场景 | 全部界面渲染；部分旧窗口脚本与全部分辨率/DPI 组合 |
 
 ---
 
@@ -187,28 +209,31 @@
 
 ### 5.2 界面层整体缺判据
 
-`tests/` 项目**不引用 WinForms**。因此以下能力全部无自动化判据：`MainForm`、`SkiaCanvasControl`、三个 Skia 渲染器、事件流、指标面板、`SimulationHost`、`SortingSession`。
+`tests/` 项目**不引用 WinForms**。`SimulationHost` 与场景快照已有 Core 测试；以下能力仍无自动化判据：`MainForm`、`SortingScenarioHost`、`SkiaCanvasControl`、三个 Skia 渲染器、事件流、指标面板、`SortingSession`。
 
-现有窗口级验证依赖 `tools/` 下 24 个 PowerShell 脚本，其中：
+现有窗口级验证依赖 `tools/` 下多个 PowerShell 脚本，其中：
 
 - 部分脚本依赖本机前台焦点，在自动化环境下不可靠。
-- 部分脚本验收的功能界面尚未接入（如 `verify-m4-fleet`、`verify-m6-sorting`）。
-- **本轮未执行任何脚本**，因此不提供当前通过情况。
+- `verify-m4-fleet`、`verify-m6-sorting`、`verify-m7-heading-arrow` 对应的多车、任务/统计和朝向界面当前均已有运行入口，但脚本是否仍匹配最新选择器必须执行后才能确认。
+- 2026-12-02 本轮只执行了 `tools/verify-stat-experiment-export.ps1`，8 项通过；其余脚本当前通过情况未全量复验。
 
-### 5.3 测试数字口径不一致
+### 5.3 测试数字口径与当前证据边界
 
 | 来源 | 数字 |
 |---|---|
 | 历史文档（README / v4 / 进度文档 / 并行计划） | 452 用例 / 385 声明（367 Fact + 18 Theory） |
 | v4 §10 风险表 | 452 用例 / **306** 声明 |
 | `06-testing/TEST_REPORT.md` 批次 #9 | 370 用例 / **306** 声明 |
-| **2026-11-27 实测（本轮核对）** | **518 用例全部通过**（`dotnet test` 实跑，退出码 0） |
+| 2026-11-27 历史实测 | **518 用例全部通过**（`dotnet test` 实跑，退出码 0） |
+| `TEST_REPORT.md` 最近记录 | Core 551 passed / 0 failed / 0 skipped；不是本轮执行 |
+| 2026-12-02 本轮最新实际执行 | Core Debug/Release **698/698**；SIM 预约所有权故障收敛；EXP-0009 **96 对种子对照**；WES transport 8/8；WES smoke 11/11；WES UI 14/14；STAT 8/8；人工直连窗口 5/5；连续/自由转向 5/5；人工直连入口 3/3；EXEC 一致性 3/3；EXP-0002/0003/0006/0009/0010 Release |
 
 - 367+18 = 385 这个组合在 Git 历史中**从未出现过**（历史序列为 306 → 394 → 398）。
-- 2026-11-27 本轮实际执行 `dotnet test`：**518 passed / 0 failed**。此前长期存在的
-  3 个 `PathSmoothnessTests` 失败已在本次修复（见 §5.5）。
-  518 = 505 + 9（`ManualDirectMoveTests`）+ 4（`TurnAwarePathingTests` 正交不变量）。
-- 结论：历史测试数字**不可引用为当前状态**；引用时应以最新实测数字为准。
+- 2026-11-27 曾实际执行 `dotnet test`：518 passed / 0 failed；此前长期存在的
+  3 个 `PathSmoothnessTests` 失败在当次修复（见 §5.5）。
+- `TEST_REPORT.md` 保留更晚一次 551/551 的执行记录；445 Fact + 23 Theory 经 `InlineData`/`MemberData` 展开与 551 用例口径相容。
+- **2026-12-02 本轮已获得连续推进授权，实际执行构建、Core 测试和 STAT 导出入口窗口脚本。**
+- 结论：本轮最新 Core Debug/Release 698/698、SIM 预约所有权故障收敛、EXP-0009 96 对全场地种子对照零冲突、WES transport 8/8、WES smoke 11/11、WES UI 14/14、STAT 8/8、人工直连窗口 5/5、连续/自由转向 5/5、应用内直连 3/3、EXEC 一致性 3/3、五个有限实验 Release 通过；这不代表全部窗口行为、共享网络行为或算法实验已通过。
 
 ### 5.2b 路径贴边与死锁风暴（2026-11-27 处理）
 
@@ -248,13 +273,14 @@
 | 失败态车数 | 0 | **4** |
 | 完成单数 | 8 | 8（无改善） |
 
-**结论：负优化，已回退。** 代码保留在 `FleetSimulation.TryReplanAroundBlockage`，
-由 `FleetTuningOptions.ReplanAfterBlockedTicks = 0`（默认关闭）控制。
+**结论：负优化，已回退。** 2026-12-01 已删除无调用方的
+`TryReplanAroundBlockage` 和 `ReplanAfterBlockedTicks` 死配置；上述实验数据保留为历史证据，
+不代表当前仍存在可启用入口。
 
 **根因推测（未单独验证）**：重规划释放旧预约再重占，而新路径又把别人的占用当障碍参与搜索，
 多台车同时重规划就互相踩踏——A 绕开 B，B 又绕开 A 的新位置，来回震荡。
 **若要重开这个能力**，必须先把「谁有权重规划」串行化（如每 tick 最多一台，或按优先级排队），
-并为它单独写可失败判据。在那之前保持关闭。
+并为它单独建立可失败判据和实验记录。
 
 ### 5.2d 人工直连通道（斜向直线，2026-11-27）
 
@@ -316,6 +342,38 @@
 
 新增判据：`TurnAwarePathingTests`（5 个）与 `TurnReductionThroughputTests`（2 个）。
 
+### 5.2e 手动长按前进改为滚动前视（2026-11-27）
+
+**原先的「一格一顿」成因**：界面按下前进时只发放 `max(0.55, v×0.4)` 的一小段（默认约 0.6 m，
+向下取整到 1 格 = 0.55 m），走完 `LinearMotionProfile` 自然到达并置速度 0，
+下一帧才重新 `PutCommand`。覆盖语义下 `PutCommand` 会 `LinearMotion.Reset()`，
+于是每格都从 0 加速、到格心刹到 0。
+
+**本轮方案**（当前实现，暂定）：
+
+- `AgvRobot.ExtendCurrentMove(d)`：只增加 `_commandRemainingMeters`，不动速度与已走距离。
+- `ManualForwardRun` 增加 `LookaheadMeters`，前视窗口**存进计划**而不是只由界面持有。
+- `FleetSimulation.Step()` 在调度决策之后、物理推进之前逐个调用
+  `RenewManualForwardLookahead`，即**续约由仿真 tick 驱动**。
+- 按下时登记窗口并补一次；松键调 `ReleaseManualForwardLookahead` 把窗口清零，
+  已预约的余量照常走完并沿刹车曲线减速。
+- 新增 `HasManualForwardLookahead` 供界面区分「被挡停稳」与「窗口已撤销」；
+  窗口仍开着且车完全静止时，调度分支会重新起步（此时速度为 0，不构成速度跳变）。
+- 续约成功后清 `ReservationShrunk`：否则被挡时的那次提前收缩会让最终收缩被跳过，
+  整条走廊永久被锁。
+
+**为什么续约必须下沉到 tick 而不是留在界面**：界面一帧可推进多个 tick
+（`MaxCatchUpTicksPerLoop = 8`），也可能掉帧、失去焦点。按帧续约会漏拍，
+车照样走完视窗停在格心——这正是「改完 UI 仍然一顿一顿」的隐藏原因。
+
+**安全语义未变**：八方向解析（`TryResolveStep`，分量容差 0.03）、corner-cut 侧格
+（检查 + 一并预约以防 TOCTOU）、占用表判定、整段原子换约全部沿用；
+`recordWaitRelation: false` 保持手动通道不参与死锁环。
+
+**新增判据**：`ManualRunAndFleetGrowthTests` 6 项（跨格速度连续、松键有限视窗刹停、
+点按单格、被占格前停、被挡后障碍让开自动续行、完全停稳后仍能续行、斜向不切角）；
+`AgvRobotTests` 3 项（`ExtendCurrentMove`）。
+
 ---
 
 ## 六、历史里程碑记录
@@ -368,9 +426,11 @@
 
 | # | 问题 | 为何必须人工 |
 |---|---|---|
-| 1 | `SimulationHost` / `SortingSession` 是「计划接线但没做」还是「曾接线后被回退」？ | Git 单线历史无法判断意图，直接影响第二节的表述方式 |
-| 2 | `dotnet test` 实际执行结果是多少？ | 本轮未执行，历史数字不可信 |
+| 1 | ~~`SimulationHost` / `SortingSession` 是「计划接线但没做」还是「曾接线后被回退」？~~ | **已解决（2026-12-02）**：当前生产使用 `SortingScenarioHost + SimulationHost`；`SortingSession` 为未实例化旧实现，不再作为当前线程模型依据 |
+| 2 | ~~`dotnet test` 实际执行结果是多少？~~ | **已解决（2026-12-02）**：最新 Core Debug/Release 均 698/698 通过 |
 | 3 | 385 / 367 / 18 这组数字从何而来？ | Git 历史中从未出现该组合 |
 | 4 | ~~`PathCostModel` 是「待启用」还是「已否决」？~~ | **已解决（2026-11-27）**：已接入两套搜索，`PathSmoothnessTests` 转而全绿；反向实验证明判据有效（见 §5.5） |
 | 5 | VS「.NET 桌面开发」工作负载当前是否已安装？ | README 内部矛盾 |
-| 6 | `verify-m4-fleet` / `verify-m6-sorting` / `verify-m7-heading-arrow` 是否纳入当前验收范围？ | 它们验收的功能界面尚未接入，若纳入则必然 FAIL |
+| 6 | `verify-m4-fleet` / `verify-m6-sorting` / `verify-m7-heading-arrow` 是否纳入当前验收范围？ | 对应界面已接入，但窗口脚本的选择器和时序未在本轮执行确认 |
+| 7 | ADR-0010 的认证 profile、持久幂等介质和事件保留窗口是否接受？ | 属安全、可靠性和部署决策，AI 不得代为宣布 Accepted |
+| 8 | ~~何时允许执行构建、Core 测试和窗口级脚本？~~ | **已解决（2026-12-02）**：用户已授权连续推进；本轮已实际执行，后续每个切片继续按需验证 |
