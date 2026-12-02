@@ -1,0 +1,126 @@
+// NON-BUILDING TARGET CONTRACT
+// This file documents the proposed gRPC shape only. The project currently has
+// no gRPC dependency and does not build this proto. ADR-0010 remains Proposed.
+
+syntax = "proto3";
+
+package rcs.wes.v1;
+
+option csharp_namespace = "RobotSim.Adapters.Wes.Grpc.Generated";
+
+service WesTaskService {
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (Capabilities);
+  rpc CreateTask(CreateTaskRequest) returns (CommandResult);
+  rpc CancelTask(CancelTaskRequest) returns (CommandResult);
+  rpc GetTask(GetTaskRequest) returns (TaskView);
+  rpc ListRobots(ListRobotsRequest) returns (RobotList);
+  rpc GetMetricsSummary(GetMetricsRequest) returns (MetricsSummary);
+  rpc WatchEvents(WatchEventsRequest) returns (stream Event);
+}
+
+message GetCapabilitiesRequest {}
+
+message Capabilities {
+  string profile = 1;
+  string min_protocol_version = 2;
+  string max_protocol_version = 3;
+  repeated int32 supported_schema_versions = 4;
+  repeated string features = 5;
+  repeated string authentication_profiles = 6;
+  string server_instance_id = 7;
+}
+
+message CreateTaskRequest {
+  string request_id = 1;
+  string external_task_id = 2;
+  string pickup_station_id = 3;
+  string drop_station_id = 4;
+  int32 priority = 5;
+  string deadline = 6;
+  string requested_at = 7;
+  map<string, string> metadata = 8;
+}
+
+message CancelTaskRequest {
+  string request_id = 1;
+  string external_task_id = 2;
+}
+
+message GetTaskRequest {
+  string external_task_id = 1;
+}
+
+message ListRobotsRequest {}
+
+message GetMetricsRequest {}
+
+message WatchEventsRequest {
+  int64 cursor = 1;
+}
+
+message CommandResult {
+  bool accepted = 1;
+  string code = 2;
+  string message = 3;
+  bool retryable = 4;
+  string request_id = 5;
+  string rcs_task_id = 6;
+  string received_at = 7;
+  string correlation_id = 8;
+}
+
+message TaskView {
+  string external_task_id = 1;
+  string rcs_task_id = 2;
+  string pickup_station_id = 3;
+  string drop_station_id = 4;
+  string state = 5;
+  string assigned_robot_id = 6;
+  double created_sim_time = 7;
+  optional double finished_sim_time = 8;
+}
+
+message RobotView {
+  string robot_id = 1;
+  double x_meters = 2;
+  double y_meters = 3;
+  double theta_radians = 4;
+  int32 cell_row = 5;
+  int32 cell_column = 6;
+  string state = 7;
+  double speed_mps = 8;
+  string current_task_id = 9;
+  int64 sequence = 10;
+  double sample_sim_time = 11;
+}
+
+message RobotList {
+  repeated RobotView robots = 1;
+}
+
+message MetricsSummary {
+  string schema_version = 1;
+  int64 sample_sequence = 2;
+  int64 sample_tick = 3;
+  double sample_sim_time = 4;
+  repeated MetricSample metrics = 5;
+}
+
+message MetricSample {
+  string metric_id = 1;
+  string unit = 2;
+  string time_basis = 3;
+  string source = 4;
+  optional double value = 5;
+  int64 sample_count = 6;
+}
+
+message Event {
+  int64 sequence = 1;
+  string event_type = 2;
+  string severity = 3;
+  string rcs_task_id = 4;
+  string external_task_id = 5;
+  double sample_sim_time = 6;
+  string payload = 7;
+}
