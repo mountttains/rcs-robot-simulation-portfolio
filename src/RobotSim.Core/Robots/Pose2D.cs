@@ -1,3 +1,5 @@
+using RobotSim.Core.Simulation;
+
 namespace RobotSim.Core.Robots;
 
 /// <summary>
@@ -109,6 +111,27 @@ public readonly record struct Pose2D(double XMeters, double YMeters, double Thet
 
         (double dx, double dy) = Direction;
         return this with { XMeters = XMeters + (dx * distance), YMeters = YMeters + (dy * distance) };
+    }
+
+    /// <summary>把执行器返回的相对运动增量应用到操作层推算位姿。</summary>
+    public Pose2D ApplyMotion(RobotMotionDelta delta)
+    {
+        Pose2D result = this;
+
+        if (delta.TurnRadians != 0.0)
+        {
+            result = result with
+            {
+                ThetaRadians = NormalizeRadians(result.ThetaRadians + delta.TurnRadians),
+            };
+        }
+
+        if (delta.ForwardMeters != 0.0)
+        {
+            result = result.Advance(delta.ForwardMeters);
+        }
+
+        return result;
     }
 
     public override string ToString() =>

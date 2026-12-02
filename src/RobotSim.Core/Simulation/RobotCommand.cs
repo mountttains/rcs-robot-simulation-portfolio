@@ -19,15 +19,57 @@ namespace RobotSim.Core.Simulation;
 public abstract record RobotCommand
 {
     /// <summary>
-    /// 直线移动。正值为前进，负值为后退。
+    /// 直线**前进**。距离必须为非负：本阶段机器人物理上不支持倒车。
     /// </summary>
     /// <remarks>
+    /// <para>
     /// 位移是**相对量**而不是目标坐标，与真机一致：真机自己闭环走完这段距离，
     /// 上层不需要（也无法）干预中间过程。
+    /// </para>
+    /// <para>
+    /// **负距离在构造处就被拒绝，不再靠调用方自觉**。倒车能力一旦存在于指令层，
+    /// 任何一条新通道（键盘、直连、死锁退让）都可能不自觉地用它，
+    /// 而「退让时倒一格再前进一格」这类循环在日志里表现为无意义的抖动。
+    /// 要回到身后的格，正确做法是原地掉头（<see cref="Turn"/>）后前进。
+    /// </para>
+    /// <para>
+    /// 零距离不在这里拒绝：调用方按「本段长度为 0，无需下发」自行裁剪是更贴切的处理，
+    /// 而构造期抛异常会把「算出来正好是 0」这种正常边界变成崩溃。
+    /// </para>
     /// </remarks>
-    public sealed record Move(double DistanceMeters) : RobotCommand
+    public sealed record Move : RobotCommand
     {
-        /// <summary>是否为倒退。倒退不改变朝向。</summary>
+        /// <summary>构造前进指令。负数距离、非有限值直接拒绝。</summary>
+        /// <exception cref="ArgumentOutOfRangeException">距离为负或非有限数。</exception>
+        public Move(double distanceMeters)
+        {
+            if (!double.IsFinite(distanceMeters))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(distanceMeters), distanceMeters, "位移必须是有限数值。");
+            }
+
+            if (distanceMeters < 0.0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(distanceMeters),
+                    distanceMeters,
+                    "本阶段机器人不支持倒车：位移必须为非负。要回到身后的格请先原地转向。");
+            }
+
+            DistanceMeters = distanceMeters;
+        }
+
+        /// <summary>要前进的距离，单位米，非负。</summary>
+        public double DistanceMeters { get; init; }
+
+        /// <summary>
+        /// 位移是否为负。
+        /// </summary>
+        /// <remarks>
+        /// 保留这个属性只用于诊断与断言：现在它恒为 false，因为负数在构造时已抛异常。
+        /// 删掉它会连带改掉 <see cref="AgvRobot"/> 里几处方向记账，收益不抵风险。
+        /// </remarks>
         public bool IsReverse => DistanceMeters < 0.0;
     }
 
@@ -48,12 +90,27 @@ public abstract record RobotCommand
 /// <summary>指令执行进度。由机器人自身状态推导，供调度层判断能否下发下一条。</summary>
 /// <param name="Pose">当前位姿。</param>
 /// <param name="IsBusy">是否仍在执行当前指令。</param>
-/// <param name="ProgressRatio">当前指令完成比例，0~1。空闲时为 1。</param>
-public readonly record struct CommandProgress(Pose2D Pose, bool IsBusy, double ProgressRatio)
+/// <param name="ProgressRatio">当前指令完成比例，0~1。空闲时为 1；进度未知时为 0。</param>
+/// <param name="IsProgressKnown">
+/// 当前进度是否有确定终点。持续旋转没有目标角度，因此该值为 false；
+/// 调用方不得把此时的 <paramref name="ProgressRatio"/> 当成完成度。
+/// </param>
+public readonly record struct CommandProgress(
+    Pose2D Pose,
+    bool IsBusy,
+    double ProgressRatio,
+    bool IsProgressKnown = true)
 {
     /// <summary>空闲且已完成，可以接受新指令。</summary>
     public bool IsReady => !IsBusy;
 }
+
+/// <summary>一个 tick 产生的相对运动增量，由操作/控制层累加到推算位姿。</summary>
+public readonly record struct RobotMotionDelta(
+    double ForwardMeters,
+    double TurnRadians,
+    double SpeedMps,
+    ActiveMotion Phase);
 
 /// <summary>
 /// 指令槽：只装一条指令，新指令覆盖旧指令，**不排队**。

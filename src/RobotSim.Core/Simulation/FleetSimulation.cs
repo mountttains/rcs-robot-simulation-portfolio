@@ -1,3 +1,4 @@
+using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
@@ -72,6 +73,11 @@ public enum DispatchState
 /// 而真机指令是单条覆盖、不排队的（纪要 32:40），中途随时可能被让行改写。
 /// </para>
 /// </param>
+/// <param name="ManualDirectTarget">
+/// 人工直连的世界坐标目标，非直连时为 null。界面必须据此绘制真实直线路径，
+/// 不能把 <paramref name="ReservedPath"/> 当作运动轨迹；后者还包含斜穿时用于
+/// 车体足迹保护、但并不实际经过的侧格。
+/// </param>
 public readonly record struct AgvSnapshot(
     string RobotId,
     Pose2D Pose,
@@ -82,7 +88,9 @@ public readonly record struct AgvSnapshot(
     string? WaitingForRobotId,
     IReadOnlyList<GridPosition> RemainingPath,
     int RecoveryAttempts = 0,
-    IReadOnlyList<GridPosition>? ReservedPath = null);
+    IReadOnlyList<GridPosition>? ReservedPath = null,
+    WorldPosition? ManualDirectTarget = null,
+    bool HasManualForwardLookahead = false);
 
 /// <summary>多机仿真快照。</summary>
 /// <param name="Robots">全部机器人快照，按编号升序。</param>
@@ -106,6 +114,29 @@ public sealed record FleetSnapshot(
         .Where(r => r.State == DispatchState.DeadlockRecoveryFailed)
         .Select(r => r.RobotId)
         .ToArray();
+}
+
+/// <summary>
+/// 多机运行累计指标。用于比较路径规划、交通控制和调度策略，不参与控制决策。
+/// </summary>
+public readonly record struct FleetRuntimeMetrics(
+    long TickCount,
+    double SimulatedSeconds,
+    double TotalDrivingDistanceMeters,
+    double TotalTurnDegrees,
+    long WaitingRobotTicks,
+    int ReservationRejectionCount,
+    int PathPlanningCount,
+    double TotalPathPlanningMilliseconds,
+    int DeadlockRecoveryCount,
+    int DeadlockAutoRetryCount,
+    int TrafficAwarePlanningCount = 0,
+    int TrafficAwarePlanningFallbackCount = 0)
+{
+    public double AveragePathPlanningMilliseconds =>
+        PathPlanningCount > 0
+            ? TotalPathPlanningMilliseconds / PathPlanningCount
+            : 0.0;
 }
 
 /// <summary>
@@ -188,19 +219,38 @@ public sealed class FleetSimulation
     public const int BlockedStallTicks = FleetTuningOptions.DefaultBlockedStallTicks;
 
     private readonly GridMap _map;
-    private readonly TrafficController _traffic;
+    private readonly ITrafficPolicy _traffic;
     private readonly FleetTuningOptions _tuning;
+    private readonly IPathPlanner _pathPlanner;
+    private readonly IPathExecutionPlanner _executionPlanner;
+    private readonly Func<AgvRobot, IRobotDevicePort> _devicePortFactory;
     private readonly List<AgvRobot> _robots = new();
+    private readonly Dictionary<string, RobotTrack> _tracks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IRobotDevicePort> _devicePorts =
+        new(StringComparer.Ordinal);
     private readonly Dictionary<string, RobotPlan> _plans = new();
     private long _tickCount;
     private double _simulatedSeconds;
     private int _deadlockRecoveryCount;
+    private int _deadlockAutoRetryCount;
+    private double _totalDrivingDistanceMeters;
+    private double _totalTurnDegrees;
+    private long _waitingRobotTicks;
+    private int _reservationRejectionCount;
+    private int _pathPlanningCount;
+    private double _totalPathPlanningMilliseconds;
+    private int _trafficAwarePlanningCount;
+    private int _trafficAwarePlanningFallbackCount;
 
     public FleetSimulation(
         GridMap map,
         IntersectionMap intersections,
         double stepSeconds = 0.05,
-        FleetTuningOptions? tuning = null)
+        FleetTuningOptions? tuning = null,
+        IPathPlanner? pathPlanner = null,
+        ITrafficPolicy? trafficPolicy = null,
+        IPathExecutionPlanner? executionPlanner = null,
+        Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(intersections);
@@ -214,12 +264,21 @@ public sealed class FleetSimulation
         _tuning.Validate();
 
         _map = map;
-        _traffic = new TrafficController(intersections);
+        _traffic = trafficPolicy ?? new TrafficController(intersections);
+        _pathPlanner = pathPlanner ?? new PathfinderPlanner();
+        _executionPlanner = executionPlanner ?? new DefaultPathExecutionPlanner();
+        _devicePortFactory = devicePortFactory ?? (robot => new SimulationDeviceAdapter(robot));
         StepSeconds = stepSeconds;
     }
 
     /// <summary>当前生效的调度阈值。参数化后便于做阈值扫描与 A/B 对比。</summary>
     public FleetTuningOptions Tuning => _tuning;
+
+    /// <summary>当前路径规划端口。替换它即可切换候选算法，无需修改仿真推进主循环。</summary>
+    public IPathPlanner PathPlanner => _pathPlanner;
+
+    /// <summary>当前路径执行规划端口。替换它即可改变段拆分与动作生成，无需改推进主循环。</summary>
+    public IPathExecutionPlanner ExecutionPlanner => _executionPlanner;
 
     /// <summary>仿真步长，单位秒。</summary>
     public double StepSeconds { get; }
@@ -229,6 +288,32 @@ public sealed class FleetSimulation
 
     /// <summary>累计执行过的死锁退让动作次数，用于诊断与验收。</summary>
     public int DeadlockRecoveryCount => _deadlockRecoveryCount;
+
+    /// <summary>
+    /// 失败态被自动清除、重新投入调度的次数。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="DeadlockRecoveryCount"/> 分开计：那个是「主动退让让路」，
+    /// 这个是「自己卡死后重试」。混在一起看不出是哪条机制在起作用。
+    /// 该值持续偏高说明阈值或退让判据仍有问题，值得单独排查。
+    /// </remarks>
+    public int DeadlockAutoRetryCount => _deadlockAutoRetryCount;
+
+    /// <summary>读取累计运行指标。</summary>
+    public FleetRuntimeMetrics GetRuntimeMetrics() =>
+        new(
+            _tickCount,
+            _simulatedSeconds,
+            _totalDrivingDistanceMeters,
+            _totalTurnDegrees,
+            _waitingRobotTicks,
+            _reservationRejectionCount,
+            _pathPlanningCount,
+            _totalPathPlanningMilliseconds,
+            _deadlockRecoveryCount,
+            _deadlockAutoRetryCount,
+            _trafficAwarePlanningCount,
+            _trafficAwarePlanningFallbackCount);
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -248,7 +333,7 @@ public sealed class FleetSimulation
     public Random? VictimRandom { get; set; }
 
     /// <summary>交通控制器，供测试与诊断读取。</summary>
-    public TrafficController Traffic => _traffic;
+    public ITrafficPolicy Traffic => _traffic;
 
     /// <summary>
     /// 当前全部机器人的只读列表。
@@ -258,6 +343,45 @@ public sealed class FleetSimulation
     /// 正常调度不应绕过 <see cref="SetGoal"/> 自己碰机器人，否则预约就不成立。
     /// </remarks>
     public IReadOnlyList<AgvRobot> Robots => _robots;
+
+    /// <summary>操作层机器人注册表。编号与推算位姿以本表为准。</summary>
+    public IReadOnlyCollection<RobotTrack> Tracks => _tracks.Values;
+
+    /// <summary>读取指定机器人的设备端口；当前生产实现为仿真适配器。</summary>
+    public IRobotDevicePort GetDevicePort(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        return _devicePorts.TryGetValue(robotId, out IRobotDevicePort? port)
+            ? port
+            : throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+    }
+
+    private DeviceCommandResult SubmitDeviceCommand(AgvRobot robot, RobotCommand command) =>
+        GetDevicePort(robot.RobotId).TrySubmit(command);
+
+    /// <summary>读取某机器人的操作层推算位姿。</summary>
+    public Pose2D GetTrackedPose(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        return _tracks.TryGetValue(robotId, out RobotTrack? track)
+            ? track.TrackedPose
+            : throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+    }
+
+    /// <summary>尝试读取操作层推算位姿，找不到机器人时返回 false。</summary>
+    public bool TryGetTrackedPose(string robotId, out Pose2D pose)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        if (_tracks.TryGetValue(robotId, out RobotTrack? track))
+        {
+            pose = track.TrackedPose;
+            return true;
+        }
+
+        pose = default;
+        return false;
+    }
 
     /// <summary>立即停止全部机器人：清空指令槽并丢弃目标。</summary>
     public void StopAll()
@@ -269,11 +393,7 @@ public sealed class FleetSimulation
 
             RobotPlan plan = _plans[robot.RobotId];
             plan.Goal = null;
-            plan.Path = null;
-            plan.PathIndex = 0;
-            plan.NeedsTurn = false;
-            plan.SegmentMoving = false;
-            plan.LegEndIndex = 0;
+            plan.Execution.Clear();
             plan.State = DispatchState.Idle;
             plan.WaitingFor = null;
             plan.WaitingSinceTick = -1;
@@ -283,6 +403,8 @@ public sealed class FleetSimulation
             plan.RetreatCooldownUntilTick = 0;
             plan.ReservationShrunk = false;
             plan.ManualDirectTarget = null;
+            plan.ManualForwardRun = null;
+            plan.ManualMotion = false;
         }
     }
 
@@ -347,21 +469,8 @@ public sealed class FleetSimulation
         }
 
         // 手动接管：放弃原目标与路径，避免调度器与手动操作各下发一半。
-        plan.Goal = null;
-        plan.Path = null;
-        plan.PathIndex = 0;
-        plan.NeedsTurn = false;
-        plan.SegmentMoving = false;
-        plan.LegEndIndex = 0;
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.BlockedCell = null;
-        plan.BlockedSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
+        ClearPlanForManualTakeover(plan);
+        plan.ManualMotion = true;
 
         if (command is RobotCommand.Move move)
         {
@@ -383,24 +492,61 @@ public sealed class FleetSimulation
             }
 
             plan.State = DispatchState.Executing;
-            robot.PutCommand(command);
-            return true;
+            DeviceCommandResult result = SubmitDeviceCommand(robot, command);
+            if (!result.IsAccepted)
+            {
+                plan.State = DispatchState.Idle;
+            }
+
+            return result.IsAccepted;
         }
 
         // 转向：只保留脚下这一格。
         _traffic.Release(robotId);
         _traffic.TryReserve(robotId, new[] { currentCell });
         plan.State = DispatchState.Idle;
-        robot.PutCommand(command);
-        return true;
+        return SubmitDeviceCommand(robot, command).IsAccepted;
+    }
+
+    /// <summary>
+    /// 手动接管时清空调度计划里的一切「意图」：目标、路径、路径游标、等待、退让、人工直连目标。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 提成一处是因为此前有九处各写一遍，字段清单一旦分叉就会漏。已经漏过一次：
+    /// <see cref="RobotPlan.ManualDirectTarget"/> 在手动接管时没被清，
+    /// 于是「先人工直连、再按 W」会留下一个过期的直连目标，
+    /// 切换目的地后车会朝那个旧点开过去。
+    /// </para>
+    /// <para>
+    /// 只清意图，不动预约、不动位姿、不动机器人：这三项由调用方按自己的语义处置
+    ///（手动转向要保留脚下格、手动前进要重新扫格、切换自动要释放旧路线）。
+    /// </para>
+    /// </remarks>
+    private static void ClearPlanForManualTakeover(RobotPlan plan)
+    {
+        plan.Goal = null;
+        plan.Execution.Clear();
+        plan.WaitingFor = null;
+        plan.WaitingSinceTick = -1;
+        plan.BlockedCell = null;
+        plan.BlockedSinceTick = -1;
+        plan.RecoveryAttempts = 0;
+        plan.RetreatTarget = null;
+        plan.RetreatStep = null;
+        plan.RetreatRequiresReplan = false;
+        plan.RetreatCooldownUntilTick = 0;
+        plan.ReservationShrunk = false;
+        plan.ManualForwardRun = null;
+        plan.ManualDirectTarget = null;
     }
 
     /// <summary>
     /// 为手动位移申请目标格；通过则返回 true。
     /// </summary>
     /// <remarks>
-    /// 位移为负（倒车）时也按「进入车尾那一格」申请——占据的格不因倒车而与前进不同，
-    /// 只按前进方向算会让倒车绕过仲裁。
+    /// 只处理前进：本阶段机器人不支持倒车（<see cref="RobotCommand.Move"/> 在构造处拒绝负距），
+    /// 因此目标格恒为「沿朝向轴前方一格」。
     /// </remarks>
     private bool TryReserveManualStep(
         AgvRobot robot,
@@ -419,12 +565,11 @@ public sealed class FleetSimulation
             return true;
         }
 
-        // 目标格 = 沿朝向轴前进（倒车则后退）一格。
+        // 目标格 = 沿朝向轴前进一格。
         (double dirX, double dirY) = robot.Pose.Direction;
-        double sign = distanceMeters >= 0.0 ? 1.0 : -1.0;
         WorldPosition ahead = new(
-            robot.Pose.XMeters + (dirX * sign * _map.CellSizeMeters),
-            robot.Pose.YMeters + (dirY * sign * _map.CellSizeMeters));
+            robot.Pose.XMeters + (dirX * _map.CellSizeMeters),
+            robot.Pose.YMeters + (dirY * _map.CellSizeMeters));
 
         if (!_map.TryGetCell(ahead, out GridPosition nextCell) || !_map.IsWalkable(nextCell))
         {
@@ -479,6 +624,17 @@ public sealed class FleetSimulation
         }
 
         _robots.Add(robot);
+        _tracks[robot.RobotId] = new RobotTrack(robot.RobotId, robot, robot.Pose);
+        IRobotDevicePort devicePort = _devicePortFactory(robot)
+            ?? throw new InvalidOperationException(
+                $"机器人 {robot.RobotId} 的设备端口工厂返回 null。");
+        if (!string.Equals(devicePort.RobotId, robot.RobotId, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"设备端口编号 {devicePort.RobotId} 与机器人 {robot.RobotId} 不一致。");
+        }
+
+        _devicePorts[robot.RobotId] = devicePort;
         _plans[robot.RobotId] = new RobotPlan();
 
         // 初始格立即占住：否则开局那一瞬间别的车可以「合法」挤进同一格。
@@ -536,20 +692,9 @@ public sealed class FleetSimulation
             return false;
         }
 
-        // 运动中的车能不能接管，取决于它是**哪种运动**：
-        //
-        //   已在人工直连中 → 拒绝。此时它正沿另一条直线开，中途改方向会从当前位置
-        //                    突然拐走，而原来承诺的那条沿线格还占着没人认领。
-        //   自动调度中     → 允许。人工介入的本意就是"打断调度、马上照我说的走"，
-        //                    拒绝等于要求操作者先手动停车，反而更慢。
-        //                    自动段的沿线预约在下面会被整体释放。
-        if (plan.State == DispatchState.ManualDirect && !robot.IsIdle)
-        {
-            blockedReason = "该车正在人工直连中，请等它停稳或先停止";
-            return false;
-        }
-
-        // 自动调度中的车要接管，必须先让它停下：否则覆盖指令会让它带着旧速度转向。
+        // 自动调度或已有直连中的车都可以改派。先停住当前运动，再从当前真实位姿
+        // 重新扫描新直线；新路线校验和换约成功之前不清理旧目标，因此新目标不可达时
+        // 仍可恢复旧直连，不会把机器人留在“无目标但已停机”的中间态。
         if (!robot.IsIdle)
         {
             robot.Stop();
@@ -569,35 +714,42 @@ public sealed class FleetSimulation
 
         WorldPosition target = _map.GetCellCenter(targetCell);
 
-        if (!TryCollectSweptCells(robot.Pose, target, out List<GridPosition> swept, out string? sweepReason))
+        double dx = target.XMeters - robot.Pose.XMeters;
+        double dy = target.YMeters - robot.Pose.YMeters;
+        double distance = Math.Sqrt((dx * dx) + (dy * dy));
+
+        if (distance < 1e-9)
         {
-            blockedReason = sweepReason;
+            blockedReason = "目标即当前位姿";
             return false;
         }
 
-        // 除了脚下这一格，其余被扫到的格都必须是空的。
-        foreach (GridPosition cell in swept)
+        SweptRun run = TraceRun(
+            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
+            (dx / distance, dy / distance),
+            distance,
+            robotId);
+
+        if (run.BlockingReason is { } reason)
         {
-            if (cell == currentCell)
-            {
-                continue;
-            }
-
-            if (!_map.IsWalkable(cell))
-            {
-                blockedReason = $"直线经过不可通行格 {cell.Row}行{cell.Column}列";
-                return false;
-            }
-
-            string? owner = _traffic.Table.GetOwner(cell);
-            if (owner is not null && !string.Equals(owner, robotId, StringComparison.Ordinal))
-            {
-                blockedReason = $"直线经过 {owner} 占用的格 {cell.Row}行{cell.Column}列";
-                return false;
-            }
+            blockedReason = reason;
+            return false;
         }
 
-        ReservationResult reservation = _traffic.TryReserve(robotId, swept, recordWaitRelation: false);
+        if (run.ReachableMeters < distance - BoundaryToleranceMeters)
+        {
+            blockedReason = "直线超出地图范围";
+            return false;
+        }
+
+        // 一次扫过太多格会让沿线独占把场地锁住，而且「全程通畅」几乎不可能成立。
+        if (run.Cells.Count > MaxManualDirectCells)
+        {
+            blockedReason = $"直线经过约 {run.Cells.Count} 格，超出直连上限 {MaxManualDirectCells} 格";
+            return false;
+        }
+
+        ReservationResult reservation = _traffic.TryReserve(robotId, run.Cells, recordWaitRelation: false);
         if (!reservation.IsGranted)
         {
             blockedReason = reservation.BlockingRobotId is { } blocker
@@ -606,23 +758,10 @@ public sealed class FleetSimulation
             return false;
         }
 
-        // 放弃自动调度的一切：目标、路径、等待关系、退让状态。
-        // 不清理的话调度器会拿旧路径继续下发，与直连指令互相覆盖。
-        plan.Goal = null;
-        plan.Path = null;
-        plan.PathIndex = 0;
-        plan.NeedsTurn = false;
-        plan.SegmentMoving = false;
-        plan.LegEndIndex = 0;
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.BlockedCell = null;
-        plan.BlockedSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
+        // 放弃自动调度与人工计划的一切：目标、路径、等待关系、退让状态、旧的直连目标。
+        // 不清的话调度器会拿旧路径继续下发，与直连指令互相覆盖。
+        ClearPlanForManualTakeover(plan);
+        plan.ManualMotion = true;
 
         plan.State = DispatchState.ManualDirect;
         plan.ManualDirectTarget = target;
@@ -631,82 +770,211 @@ public sealed class FleetSimulation
     }
 
     /// <summary>
-    /// 收集从 <paramref name="from"/> 直线运动到 <paramref name="to"/> 所扫过的全部格。
+    /// 沿给定方向扫描一段行程所经过的格，并给出「可以安全前进多远」。
     /// </summary>
+    /// <param name="origin">起点世界坐标。</param>
+    /// <param name="unitDirection">单位方向向量。可以不是格方向：任意朝向都要能走。</param>
+    /// <param name="maxDistanceMeters">本次最多扫多远。</param>
+    /// <param name="robotId">申请者。自己已占的格不算冲突。</param>
     /// <remarks>
     /// <para>
-    /// 采样而不是解析求交：格边长 0.55 m，按 1/8 格步长沿直线取点，任何被扫过的格
-    /// 都不可能漏掉（相邻采样点的间距远小于格宽）。解析法（求线段与所有格边界的交点）
-    /// 在浮点下更容易漏掉正好擦过顶点的情况。
+    /// **逐格边界推进（Amanatides–Woo 体素遍历）而不是按固定步长采样。** 采样步长再小
+    /// 也可能整个跳过「线段只擦过极短一段」的格，而这里漏一格就意味着车会从墙里或
+    /// 另一台车上穿过去。逐边界推进天然不重复、不遗漏，代价只是一个循环。
     /// </para>
     /// <para>
-    /// 采样点落在格边界上时按 <c>floor</c> 归格（与 <see cref="GridMap.TryGetCell"/> 一致），
-    /// 因此擦过顶点的情形会同时收进两侧的格——这正是我们想要的保守行为。
+    /// **同时跨行跨列（对角）时额外检查两个侧格，并把它们一并纳入本次扫过的格。**
+    /// 零宽线段穿过两格公共顶点时，数学上并没有进入侧格；但车体有宽度，斜穿时确实压在两格上。
+    /// 只检查不预约还会留下 TOCTOU：别的车能在本车穿越途中合法开进侧格。
+    /// </para>
+    /// <para>
+    /// **可安全距离取「最后一个安全格的格心在方向轴上的投影」，不取格边界。**
+    /// 停在边界上时 <c>floor</c> 反算可能落到尚未获准进入的那一格，下一步续约就会
+    /// 从别人的地上起步——这正是「贴着墙走突然穿墙」以及「两车同格」的共同成因。
     /// </para>
     /// </remarks>
-    private bool TryCollectSweptCells(
-        Pose2D from,
-        WorldPosition to,
-        out List<GridPosition> swept,
-        out string? reason)
+    private SweptRun TraceRun(
+        WorldPosition origin,
+        (double X, double Y) unitDirection,
+        double maxDistanceMeters,
+        string robotId)
     {
-        swept = new List<GridPosition>();
-        reason = null;
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
-        double dx = to.XMeters - from.XMeters;
-        double dy = to.YMeters - from.YMeters;
-        double distance = Math.Sqrt((dx * dx) + (dy * dy));
+        var cells = new List<GridPosition>();
 
-        if (distance < 1e-9)
+        double dirX = unitDirection.X;
+        double dirY = unitDirection.Y;
+
+        if (!(maxDistanceMeters > 0.0) || !double.IsFinite(maxDistanceMeters))
         {
-            return false;
+            return new SweptRun(cells, default, 0.0, "行程长度必须是有限正数", null);
         }
 
-        // 采样步长取 1/8 格：保证每个被扫过的格至少落到一个采样点。
-        double sampleStep = _map.CellSizeMeters / 8.0;
-        int sampleCount = Math.Max(1, (int)Math.Ceiling(distance / sampleStep));
-
-        // 直线过长时拒绝：一次扫过几十格会让沿线独占把整个场地锁住，
-        // 而且"全程通畅"这个前提几乎不可能成立。快速复位本身也该是短距离。
-        if (sampleCount > MaxManualDirectSamples)
+        if (Math.Abs(dirX) < 1e-12 && Math.Abs(dirY) < 1e-12)
         {
-            reason = $"直线距离过长（约 {(sampleCount * sampleStep) / _map.CellSizeMeters:0} 格），超出直连上限";
-            return false;
+            return new SweptRun(cells, default, 0.0, "方向向量为零", null);
         }
 
-        var seen = new HashSet<GridPosition>();
-
-        for (int i = 0; i <= sampleCount; i++)
+        if (!_map.TryGetCell(origin, out GridPosition startCell))
         {
-            double ratio = (double)i / sampleCount;
-            var point = new WorldPosition(
-                from.XMeters + (dx * ratio),
-                from.YMeters + (dy * ratio));
+            return new SweptRun(cells, default, 0.0, "起点在地图范围之外", null);
+        }
 
-            if (!_map.TryGetCell(point, out GridPosition cell))
+        if (!_map.IsWalkable(startCell))
+        {
+            return new SweptRun(
+                cells, startCell, 0.0,
+                $"起点格 {startCell.Row}行{startCell.Column}列 不可通行", null);
+        }
+
+        double cellSize = _map.CellSizeMeters;
+
+        int row = startCell.Row;
+        int column = startCell.Column;
+        int stepRow = dirY > 0.0 ? 1 : dirY < 0.0 ? -1 : 0;
+        int stepColumn = dirX > 0.0 ? 1 : dirX < 0.0 ? -1 : 0;
+
+        double tMaxRow = double.PositiveInfinity;
+        double tDeltaRow = double.PositiveInfinity;
+        if (stepRow != 0)
+        {
+            double nextRowBoundary = (stepRow > 0 ? row + 1 : row) * cellSize;
+            tMaxRow = (nextRowBoundary - origin.YMeters) / dirY;
+            tDeltaRow = cellSize / Math.Abs(dirY);
+        }
+
+        double tMaxColumn = double.PositiveInfinity;
+        double tDeltaColumn = double.PositiveInfinity;
+        if (stepColumn != 0)
+        {
+            double nextColumnBoundary = (stepColumn > 0 ? column + 1 : column) * cellSize;
+            tMaxColumn = (nextColumnBoundary - origin.XMeters) / dirX;
+            tDeltaColumn = cellSize / Math.Abs(dirX);
+        }
+
+        var seen = new HashSet<GridPosition> { startCell };
+        cells.Add(startCell);
+
+        GridPosition endCell = startCell;
+        string? stopReason = null;
+        string? blockingRobotId = null;
+
+        while (true)
+        {
+            bool crossRow;
+            bool crossColumn;
+            double boundaryDistance;
+
+            if (tMaxRow < tMaxColumn - BoundaryToleranceMeters)
             {
-                reason = "直线超出地图范围";
-                return false;
+                crossRow = true;
+                crossColumn = false;
+                boundaryDistance = tMaxRow;
+            }
+            else if (tMaxColumn < tMaxRow - BoundaryToleranceMeters)
+            {
+                crossRow = false;
+                crossColumn = true;
+                boundaryDistance = tMaxColumn;
+            }
+            else
+            {
+                // 两个边界在同一时刻到达：斜穿顶点。45° 时浮点差在 1e-15 量级，必须合并。
+                crossRow = true;
+                crossColumn = true;
+                boundaryDistance = Math.Min(tMaxRow, tMaxColumn);
             }
 
-            if (seen.Add(cell))
+            if (boundaryDistance > maxDistanceMeters + BoundaryToleranceMeters)
             {
-                swept.Add(cell);
+                break;
+            }
+
+            int nextRow = row + (crossRow ? stepRow : 0);
+            int nextColumn = column + (crossColumn ? stepColumn : 0);
+
+            var stepCells = new List<GridPosition>(3) { new(nextRow, nextColumn) };
+
+            if (crossRow && crossColumn)
+            {
+                stepCells.Add(new GridPosition(nextRow, column));
+                stepCells.Add(new GridPosition(row, nextColumn));
+            }
+
+            foreach (GridPosition cell in stepCells)
+            {
+                if (!_map.IsWalkable(cell))
+                {
+                    stopReason = $"前方 {cell.Row}行{cell.Column}列 不可通行";
+                    break;
+                }
+
+                string? owner = _traffic.Table.GetOwner(cell);
+                if (owner is not null && !string.Equals(owner, robotId, StringComparison.Ordinal))
+                {
+                    stopReason = $"{owner} 占用了 {cell.Row}行{cell.Column}列";
+                    blockingRobotId = owner;
+                    break;
+                }
+            }
+
+            if (stopReason is not null)
+            {
+                break;
+            }
+
+            foreach (GridPosition cell in stepCells)
+            {
+                if (seen.Add(cell))
+                {
+                    cells.Add(cell);
+                }
+            }
+
+            row = nextRow;
+            column = nextColumn;
+            endCell = new GridPosition(row, column);
+
+            if (crossRow)
+            {
+                tMaxRow += tDeltaRow;
+            }
+
+            if (crossColumn)
+            {
+                tMaxColumn += tDeltaColumn;
             }
         }
 
-        return swept.Count > 0;
+        // 没跨出起点格 = 整段都在这一个格里，走满不会越界。
+        double reachable = endCell == startCell
+            ? maxDistanceMeters
+            : Math.Min(
+                maxDistanceMeters,
+                Math.Max(0.0, ProjectOnto(origin, unitDirection, _map.GetCellCenter(endCell))));
+
+        return new SweptRun(cells, endCell, reachable, stopReason, blockingRobotId);
     }
 
     /// <summary>
-    /// 直连采样点的数量上限。
+    /// 判定「同时跨行跨列」的容差，单位米。
     /// </summary>
     /// <remarks>
-    /// 每个正交格边长产生 8 个采样点。取 320 = 40 格：分拣中心对角线约 42 格，
-    /// 略小于它——即「大致覆盖半张地图」的直连被允许，再长就拒绝。
-    /// 这个上限是**安全阀**而不是精确指标，取值未做参数扫描。
+    /// 45° 斜行时两个边界理论上同时到达，浮点上只差 1e-15 量级；容差取 1e-9 米
+    /// （格边长的十亿分之一量级）足以合并它，又远小于任何真实的角度偏差。
     /// </remarks>
-    private const int MaxManualDirectSamples = 320;
+    private const double BoundaryToleranceMeters = 1e-9;
+
+    /// <summary>
+    /// 一次人工直连允许扫过的格数上限。
+    /// </summary>
+    /// <remarks>
+    /// 取 40 格：分拣中心对角线约 42 格，略小于它——即「大致覆盖半张地图」的直连被允许，
+    /// 再长就拒绝。这条上限是**安全阀**而不是精确指标：一次扫过几十格会让沿线独占
+    /// 把整个场地锁住，而且「全程通畅」这个前提几乎不可能成立。
+    /// </remarks>
+    private const int MaxManualDirectCells = 40;
 
     /// <summary>
     /// 推进人工直连导航：朝目标点转向、直线推进、到达后交还调度。
@@ -731,6 +999,8 @@ public sealed class FleetSimulation
         if (plan.ManualDirectTarget is not { } target)
         {
             // 目标丢失（例如被 StopAll 清过）：直接退出直连。
+            // 人工运动标记一并清掉，否则下一次 SetGoal 会误判「上一段还是手动」而多发一次停机。
+            plan.ManualMotion = false;
             plan.State = DispatchState.Idle;
             return false;
         }
@@ -758,7 +1028,7 @@ public sealed class FleetSimulation
         // 朝向未对准：先转。这一步不移动，所以下一 tick 会重新进来。
         if (Math.Abs(turnDegrees) > 1.0)
         {
-            robot.PutCommand(new RobotCommand.Turn(turnDegrees));
+            SubmitDeviceCommand(robot, new RobotCommand.Turn(turnDegrees));
             return true;
         }
 
@@ -774,7 +1044,7 @@ public sealed class FleetSimulation
             return false;
         }
 
-        robot.PutCommand(new RobotCommand.Move(distance));
+        SubmitDeviceCommand(robot, new RobotCommand.Move(distance));
         return true;
     }
 
@@ -782,6 +1052,7 @@ public sealed class FleetSimulation
     private void ArriveFromManualDirect(AgvRobot robot, RobotPlan plan)
     {
         plan.ManualDirectTarget = null;
+        plan.ManualMotion = false;
         plan.State = DispatchState.Idle;
 
         _traffic.Release(robot.RobotId);
@@ -793,16 +1064,23 @@ public sealed class FleetSimulation
     }
 
     /// <summary>
-    /// 当前朝向能否沿格方向手动行进；若不能，返回把车转正所需的角度（度，带符号）。
+    /// 判断当前朝向能否手动前进，并给出「车头落在格方向的偏差角」供界面提示。
     /// </summary>
     /// <param name="robotId">目标机器人。</param>
     /// <param name="suggestedTurnDegrees">
-    /// 需要转的角度，单位度，正值为顺时针。已对齐时为 0。
+    /// 车头偏离最近格方向的角度，单位度，正值为顺时针。已对齐时为 0。
     /// </param>
-    /// <returns>朝向已在 8 个格方向之一（容差 1.2°）内返回 true。</returns>
+    /// <returns>朝向已在 8 个格方向之一（容差约 1.2°）内返回 true。</returns>
     /// <remarks>
-    /// 供界面在长按前进被拒绝时给出可执行的提示（「先转 22°」比「无法前进」有用得多）。
-    /// 只读，不改变任何状态。
+    /// <para>
+    /// **它不再决定「能不能前进」**：手动前进沿任意朝向都成立（见 <see cref="PutManualForwardRun(string,double,out double)"/>）。
+    /// 保留它只为一件事：界面可以在车头悬在 22° 这种角度时提示「再转 22° 可走正交路径」，
+    /// 因为正交朝向在栅格地图上仍然更好读、更容易预判会经过哪些格。
+    /// </para>
+    /// <para>
+    /// 这也是「45°/15° 只是输入策略、不是机器人能力上限」在 API 层的体现：
+    /// 对齐是一个**建议**，而不是一道门禁。
+    /// </para>
     /// </remarks>
     public bool IsManualHeadingAligned(string robotId, out double suggestedTurnDegrees)
     {
@@ -859,6 +1137,8 @@ public sealed class FleetSimulation
         _traffic.Release(robotId);
 
         _robots.Remove(robot);
+        _tracks.Remove(robotId);
+        _devicePorts.Remove(robotId);
         _plans.Remove(robotId);
         return true;
     }
@@ -871,6 +1151,10 @@ public sealed class FleetSimulation
     /// <param name="grantedMeters">实际下发的位移长度；被挡时为 0。</param>
     /// <returns>是否下发了指令。</returns>
     /// <remarks>
+    /// <para>
+    /// 不传前视窗口即「点按」语义：只走 <paramref name="maxDistanceMeters"/> 内的一小段，
+    /// 走完自然停下。长按请用带 <c>lookaheadMeters</c> 的重载。
+    /// </para>
     /// <para>
     /// **为什么不用「一格一条 Move」实现长按**：覆盖语义下每次下发都会
     /// <see cref="AgvRobot.PutCommand"/> 里的 <c>LinearMotion.Reset()</c> 把速度清零，
@@ -890,6 +1174,29 @@ public sealed class FleetSimulation
     public bool PutManualForwardRun(
         string robotId,
         double maxDistanceMeters,
+        out double grantedMeters) =>
+        PutManualForwardRun(robotId, maxDistanceMeters, lookaheadMeters: 0.0, out grantedMeters);
+
+    /// <summary>
+    /// 手动直行，并可登记「滚动前视」窗口：按住期间由仿真 tick 自动续约。
+    /// </summary>
+    /// <param name="robotId">目标机器人。</param>
+    /// <param name="maxDistanceMeters">本次最多走多远；被挡时缩短到障碍前。</param>
+    /// <param name="lookaheadMeters">
+    /// 前方希望保持的已预约行程，单位米。<c>0</c> 表示只走这一段的点按语义。
+    /// </param>
+    /// <param name="grantedMeters">实际下发的位移长度；被挡时为 0。</param>
+    /// <returns>是否下发了指令。</returns>
+    /// <remarks>
+    /// 视窗写进计划而不是由界面每帧喂进来：一旦界面掉帧或一帧推进多个 tick，
+    /// 按帧续约就会漏拍，车走完视窗在格心停住，速度又归零。
+    /// 松键时调 <see cref="ReleaseManualForwardLookahead"/> 把窗口清零即可，
+    /// 已预约的部分照常走完并沿刹车曲线自然减速。
+    /// </remarks>
+    public bool PutManualForwardRun(
+        string robotId,
+        double maxDistanceMeters,
+        double lookaheadMeters,
         out double grantedMeters)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
@@ -900,14 +1207,38 @@ public sealed class FleetSimulation
             return false;
         }
 
+        if (lookaheadMeters < 0.0 || !double.IsFinite(lookaheadMeters))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(lookaheadMeters),
+                lookaheadMeters,
+                "前视距离必须是非负有限数。");
+        }
+
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
         RobotPlan plan = _plans[robotId];
 
-        if (plan.State == DispatchState.DeadlockRecoveryFailed || !robot.IsIdle)
+        // 失败态的车不接受手动前进：它已停机并只占着一格，让它动起来会让「已判停」名不副实。
+        if (plan.State == DispatchState.DeadlockRecoveryFailed)
         {
             return false;
+        }
+
+        // 正在人工直连中的车不能按 W 接管：它正沿另一条直线开，
+        // 中途改方向会从当前位置突然拐走，原来承诺的沿线格还占着没人认领。
+        // 这与「自动调度中可按 W 接管」不同——自动段本来就允许被打断。
+        if (plan.State == DispatchState.ManualDirect && !robot.IsIdle)
+        {
+            return false;
+        }
+
+        // 自动段或手动转向中按 W：先硬停，再按当前位置扫格。
+        // 不先停会让覆盖指令带着旧速度走，转向也永远不会被打断。
+        if (!robot.IsIdle)
+        {
+            robot.Stop();
         }
 
         if (CellOf(robot.Pose) is not { } currentCell)
@@ -916,89 +1247,37 @@ public sealed class FleetSimulation
         }
 
         // 手动接管：放弃原目标与路径。与 PutManualCommand 同口径。
-        plan.Goal = null;
-        plan.Path = null;
-        plan.PathIndex = 0;
-        plan.NeedsTurn = false;
-        plan.SegmentMoving = false;
-        plan.LegEndIndex = 0;
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.BlockedCell = null;
-        plan.BlockedSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
+        ClearPlanForManualTakeover(plan);
+        plan.ManualMotion = true;
 
-        // 沿朝向逐格扫描。用格心差而不是「位姿 + 距离」推进，
-        // 否则起始带横向偏移时扫描链会逐渐偏离格中心线（与自动段同样的漂移成因）。
+        // 沿**当前真实朝向**扫一段：不要求朝向落在 0°/45°/90° 上。
+        // 机器人是连续位姿，能停在任意角度；禁止非八方向前进等于给能力加了一条
+        // 机器人本身并不存在的限制。
         (double dirX, double dirY) = robot.Pose.Direction;
 
-        if (!TryResolveStep(dirX, dirY, out int stepRow, out int stepColumn, out bool isDiagonal))
+        // 长按时首段就直接铺满前视窗口：起步那一条 Move 已经覆盖整窗，
+        // 不必等下一 tick 才扩张，否则起步瞬间仍在按「一格」的刹车曲线走。
+        double requestMeters = Math.Max(maxDistanceMeters, lookaheadMeters);
+
+        SweptRun run = TraceRun(
+            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
+            (dirX, dirY),
+            requestMeters,
+            robotId);
+
+        // 一格都进不去：仍占住脚下格，保持「不占位的车不存在」这个不变量。
+        // 不在这里清 <see cref="RobotPlan.ManualMotion"/>：这条不是「手动前进自然结束」，
+        // 而是「本次没动成」——前视窗口可能还在（用户仍按着），手动通道的意图依然有效。
+        if (run.EndCell == currentCell || run.ReachableMeters <= 1e-6)
         {
-            // 朝向不对齐 8 个方向中的任何一个：先拒绝，让用户把车转正。
-            // 贪心地「找个最近的格凑数」会在车头与运动方向之间制造看不见的夹角，
-            // 表现是车斜着蹭过格线，比拒绝更难排查。
-            return false;
-        }
-
-        // 斜向一步走对角，长度是格边长的 √2 倍；正交一步就是一格。
-        double stepLength = isDiagonal
-            ? _map.CellSizeMeters * Math.Sqrt(2.0)
-            : _map.CellSizeMeters;
-
-        var run = new List<GridPosition> { currentCell };
-        GridPosition cursor = currentCell;
-        int maxCells = Math.Max(1, (int)Math.Floor(maxDistanceMeters / stepLength));
-
-        for (int i = 0; i < maxCells; i++)
-        {
-            var next = new GridPosition(cursor.Row + stepRow, cursor.Column + stepColumn);
-
-            if (!_map.IsWalkable(next) || _traffic.Table.GetOwner(next) is not null)
-            {
-                break;
-            }
-
-            // corner-cut 规则：斜向一步会**擦过**两个侧格的公共顶点。
-            // 侧格里有障碍或别的车时不能走——那一步会从它身上切过去。
-            // 车体在仿真里只有「格」这一种占用粒度（没有半径/足迹），
-            // 所以这条侧格检查就是唯一的几何防撞手段，不能省。
-            if (isDiagonal)
-            {
-                var sideA = new GridPosition(cursor.Row + stepRow, cursor.Column);
-                var sideB = new GridPosition(cursor.Row, cursor.Column + stepColumn);
-
-                if (!_map.IsWalkable(sideA) || !_map.IsWalkable(sideB) ||
-                    _traffic.Table.GetOwner(sideA) is not null ||
-                    _traffic.Table.GetOwner(sideB) is not null)
-                {
-                    break;
-                }
-
-                // 侧格也要预约：只检查不预约的话，另一台车可以在本车穿越途中开进侧格，
-                // 于是「检查时为空」这个前提在行驶过程中失效（TOCTOU）。
-                // 代价是斜向长距离行进会占住一条三格宽的带，因此单次行程不宜过长。
-                run.Add(sideA);
-                run.Add(sideB);
-            }
-
-            run.Add(next);
-            cursor = next;
-        }
-
-        if (cursor == currentCell)
-        {
-            // 一格都进不去：仍占住脚下格，保持「不占位的车不存在」这个不变量。
             _traffic.Release(robotId);
             _traffic.TryReserve(robotId, new[] { currentCell }, recordWaitRelation: false);
             plan.State = DispatchState.Idle;
+            plan.WaitingFor = run.BlockingRobotId;
             return false;
         }
 
-        ReservationResult reservation = _traffic.TryReserve(robotId, run, recordWaitRelation: false);
+        ReservationResult reservation = _traffic.TryReserve(robotId, run.Cells, recordWaitRelation: false);
         if (!reservation.IsGranted)
         {
             // 扫描时是空的，落表时被别人抢先：把行程缩到脚下这一格。
@@ -1009,20 +1288,246 @@ public sealed class FleetSimulation
             return false;
         }
 
-        // 位移量取「最后那个自由格的格心」在朝向轴上的投影：
-        // 停车点可能带偏移，直接乘格数会把它再叠一次。
-        WorldPosition lastCenter = _map.GetCellCenter(cursor);
-        double distance = Math.Max(0.0, AxialProjection(robot.Pose, lastCenter));
+        plan.State = DispatchState.Executing;
+        SubmitDeviceCommand(robot, new RobotCommand.Move(run.ReachableMeters));
+        plan.ManualForwardRun = new ManualForwardRun(
+            Math.Sign(dirY),
+            Math.Sign(dirX),
+            (dirX, dirY),
+            run.EndCell,
+            lookaheadMeters);
+        grantedMeters = run.ReachableMeters;
+        return true;
+    }
 
-        if (distance <= 1e-6)
+    /// <summary>
+    /// 设置手动前进的滚动前视窗口，并立刻尝试补齐一次。
+    /// </summary>
+    /// <param name="robotId">目标机器人。</param>
+    /// <param name="lookaheadMeters">希望保持的前方已预约行程，单位米。</param>
+    /// <param name="grantedAdditionalMeters">本次实际追加的距离，单位米。</param>
+    /// <returns>确实追加了行程返回 true。</returns>
+    /// <remarks>
+    /// <para>
+    /// 只负责「登记窗口 + 补一次」，持续续约由 <see cref="Step"/> 每 tick 自动完成。
+    /// 界面按住期间只需在按下时登记一次，不必也不应该按帧调用：
+    /// 一帧可能推进多个 tick，也可能掉帧，按帧续约会漏拍。
+    /// </para>
+    /// <para>
+    /// 之前界面要等上一条一格的 <see cref="PutManualForwardRun"/> 完全停稳后才追加下一条，
+    /// 每次都会让 <see cref="AgvRobot.PutCommand"/> 把速度清零。本方法沿当前朝向继续
+    /// 申请空闲格，并延长**同一条**位移目标，因此速度曲线可以跨格连续。
+    /// </para>
+    /// <para>
+    /// 视窗有界：松键后车只会走完当前已预约的一小段并自然减速，不会一路滑到场地尽头。
+    /// 新增格仍沿用八方向与 corner-cut 规则，且整段换约是原子的。
+    /// </para>
+    /// </remarks>
+    public bool MaintainManualForwardLookahead(
+        string robotId,
+        double lookaheadMeters,
+        out double grantedAdditionalMeters)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        grantedAdditionalMeters = 0.0;
+
+        if (!(lookaheadMeters > 0.0) || !double.IsFinite(lookaheadMeters))
         {
-            plan.State = DispatchState.Idle;
+            throw new ArgumentOutOfRangeException(
+                nameof(lookaheadMeters),
+                lookaheadMeters,
+                "前视距离必须是有限正数。");
+        }
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+
+        RobotPlan plan = _plans[robotId];
+        if (plan.State == DispatchState.DeadlockRecoveryFailed ||
+            plan.ManualForwardRun is not { } run)
+        {
             return false;
         }
 
+        // 登记窗口：即使这一次补不上（前方已到障碍），后续 tick 仍会继续尝试，
+        // 障碍让开后不必等用户重新按键。
+        plan.ManualForwardRun = run with { LookaheadMeters = lookaheadMeters };
+
+        if (robot.IsIdle)
+        {
+            return false;
+        }
+
+        return TryExtendManualForward(robot, plan, lookaheadMeters, out grantedAdditionalMeters);
+    }
+
+    /// <summary>
+    /// 撤销滚动前视窗口：松键时调用。已预约的那一小段照常走完并自然减速。
+    /// </summary>
+    /// <returns>确实有窗口被撤销返回 true。</returns>
+    public bool ReleaseManualForwardLookahead(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        if (!_plans.TryGetValue(robotId, out RobotPlan? plan) ||
+            plan.ManualForwardRun is not { } run ||
+            run.LookaheadMeters <= 0.0)
+        {
+            return false;
+        }
+
+        plan.ManualForwardRun = run with { LookaheadMeters = 0.0 };
+        return true;
+    }
+
+    /// <summary>
+    /// 键盘松键：撤销前视窗口，并把当前位移目标缩短到可自然停车的位置。
+    /// </summary>
+    /// <returns>确实存在手动前进动作并进入受控制动返回 true。</returns>
+    /// <remarks>
+    /// 与 <see cref="ReleaseManualForwardLookahead"/> 的区别：后者只停止续约，
+    /// 已承诺的窗口仍会走完；本方法保留当前速度，但立即从松键时刻开始计算停车距离。
+    /// </remarks>
+    public bool RequestManualForwardBrake(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+
+        if (!_plans.TryGetValue(robotId, out RobotPlan? plan) ||
+            plan.ManualForwardRun is not { } run)
+        {
+            return false;
+        }
+
+        plan.ManualForwardRun = run with { LookaheadMeters = 0.0 };
+        return robot.BeginControlledStop();
+    }
+
+    /// <summary>当前是否登记着滚动前视窗口（即「键还按着」）。</summary>
+    /// <remarks>
+    /// 界面用它区分两种停稳：窗口仍在 = 被挡或正在等障碍让开，不要再下发新指令；
+    /// 窗口已撤销 = 这是点按走完的那个停稳，可以重新起步。
+    /// </remarks>
+    public bool HasManualForwardLookahead(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        return _plans.TryGetValue(robotId, out RobotPlan? plan) &&
+               plan.ManualForwardRun is { LookaheadMeters: > 0.0 };
+    }
+
+    /// <summary>每 tick 的续约：把前视窗口内尚缺的空闲格补进当前这条位移。</summary>
+    /// <remarks>
+    /// 放在调度决策之后、物理推进之前调用：预约与目标延长基于本 tick 的最新位姿，
+    /// 延长后当 tick 的位移就按新目标准确积分，不会滞后一 tick。
+    /// </remarks>
+    private void RenewManualForwardLookahead(AgvRobot robot, RobotPlan plan)
+    {
+        if (plan.ManualForwardRun is not { LookaheadMeters: > 0.0 } run ||
+            robot.IsIdle ||
+            plan.State == DispatchState.DeadlockRecoveryFailed)
+        {
+            return;
+        }
+
+        TryExtendManualForward(robot, plan, run.LookaheadMeters, out _);
+    }
+
+    /// <summary>
+    /// 沿当前朝向把窗口内缺失的空闲格补进预约，并延长同一条位移目标。
+    /// </summary>
+    /// <returns>确实追加了行程返回 true。</returns>
+    /// <remarks>
+    /// 延长的距离取「新扫到终点相对当前位姿在朝向轴上的投影」，不取「新增格数 × 步长」：
+    /// 任意角度下格步长不再是常量（同一段行程跨过的行、列格数不同），按格数算会超程或欠程。
+    /// </remarks>
+    private bool TryExtendManualForward(
+        AgvRobot robot,
+        RobotPlan plan,
+        double lookaheadMeters,
+        out double grantedAdditionalMeters)
+    {
+        grantedAdditionalMeters = 0.0;
+
+        if (plan.ManualForwardRun is not { } run)
+        {
+            return false;
+        }
+
+        WorldPosition endCenter = _map.GetCellCenter(run.EndCell);
+        double reservedAhead = AxialProjection(robot.Pose, endCenter);
+        double lookaheadRemaining = lookaheadMeters - reservedAhead;
+        if (lookaheadRemaining <= 1e-9)
+        {
+            return false;
+        }
+
+        // **从已预约远端的格心继续往前扫，而不是从当前位姿重新扫一遍视窗。**
+        // 从当前位姿扫的话窗口天然只覆盖「到远端为止」，于是「新可得距离 − 已预约距离」
+        // 恒为 0，续约永远失败：车被刹车曲线一路压到格心停住，长按变成一格一停。
+        // 起点取格心也让链式扫描严格沿同一条直线，不因车体横向偏移而逐格漂移。
+        // 至少准备两格：视窗余量不足一格时仍要能补进下一格（与旧实现「至少补一格」同义）。
+        WorldPosition scanOrigin = endCenter;
+        double scanDistance = Math.Max(_map.CellSizeMeters * 2.0, lookaheadRemaining + _map.CellSizeMeters);
+
+        SweptRun next = TraceRun(scanOrigin, run.Direction, scanDistance, robot.RobotId);
+        if (next.Cells.Count <= 1)
+        {
+            return false;
+        }
+
+        double newReachable = ProjectOnto(
+            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
+            run.Direction,
+            _map.GetCellCenter(next.EndCell));
+
+        if (newReachable <= reservedAhead + 1e-9)
+        {
+            return false;
+        }
+        if (next.EndCell == run.EndCell || next.ReachableMeters <= reservedAhead + 1e-9)
+        {
+            return false;
+        }
+
+        var previousHold = new List<GridPosition>(_traffic.GetHeldCells(robot.RobotId));
+        var extendedHold = new List<GridPosition>(previousHold);
+        foreach (GridPosition cell in next.Cells)
+        {
+            if (!extendedHold.Contains(cell))
+            {
+                extendedHold.Add(cell);
+            }
+        }
+
+        ReservationResult reservation = _traffic.TryReserve(
+            robot.RobotId,
+            extendedHold,
+            recordWaitRelation: false);
+        if (!reservation.IsGranted)
+        {
+            return false;
+        }
+
+        double additionalDistance = newReachable - reservedAhead;
+        if (!(additionalDistance > 1e-9) || !robot.ExtendCurrentMove(additionalDistance))
+        {
+            // 同一线程内正常情况下不会走到这里；若机器人状态已变，
+            // 把刚扩展的预约恢复成延长前版本，避免多锁前方格。
+            _traffic.TryReserve(robot.RobotId, previousHold, recordWaitRelation: false);
+            return false;
+        }
+
+        plan.ManualForwardRun = run with { EndCell = next.EndCell };
         plan.State = DispatchState.Executing;
-        robot.PutCommand(new RobotCommand.Move(distance));
-        grantedMeters = distance;
+
+        // 续约成功后必须清掉收缩标记：被挡停稳时曾把预约收缩到脚下这一格，
+        // 不清的话最后停稳那次收缩会被这个标志挡掉，整条走廊永久被锁。
+        plan.ReservationShrunk = false;
+
+        grantedAdditionalMeters = additionalDistance;
         return true;
     }
 
@@ -1033,13 +1538,12 @@ public sealed class FleetSimulation
     /// <returns>朝向与任何一个格方向的夹角超过约 1.2° 时返回 false。</returns>
     /// <remarks>
     /// <para>
-    /// **容差取 0.03（分量差）而不是更宽的值**：因为这里不是「就近取整」而是「必须真的朝向那个方向」。
-    /// 若容差放宽到 ±5°，一辆朝 40° 的车会被当成走 45°，视觉上车头与运动方向出现 5° 夹角，
-    /// 表现为「斜着蹭」，而这种偏差在连续行走中会累积成横向漂移。
+    /// **只用于「对齐建议」与诊断，不再作为手动前进的前提。** 手动前进走
+    /// <see cref="TraceRun"/>，沿真实朝向扫格，任意角度都成立。
     /// </para>
     /// <para>
-    /// 15° 的转向步进能精确落在 0°／45°／90° 上（<see cref="RotationMotion"/> 到达时会吸附到精确角度），
-    /// 因此严格容差不影响正常操作，只拦真正的「没转正」。
+    /// 容差取 0.03（分量差）而不是更宽的值：这里不是「就近取整」而是「必须真的朝向那个方向」，
+    /// 否则界面会在车头偏 5° 时就报「已对齐」，误导操作者。
     /// </para>
     /// </remarks>
     private static bool TryResolveStep(
@@ -1103,11 +1607,7 @@ public sealed class FleetSimulation
         robot.Stop();
 
         plan.Goal = null;
-        plan.Path = null;
-        plan.PathIndex = 0;
-        plan.NeedsTurn = false;
-        plan.SegmentMoving = false;
-        plan.LegEndIndex = 0;
+        plan.Execution.Clear();
         plan.WaitingFor = null;
         plan.WaitingSinceTick = -1;
         plan.BlockedCell = null;
@@ -1118,6 +1618,8 @@ public sealed class FleetSimulation
         plan.RetreatCooldownUntilTick = 0;
         plan.ReservationShrunk = false;
         plan.ManualDirectTarget = null;
+        plan.ManualForwardRun = null;
+        plan.ManualMotion = false;
         plan.State = DispatchState.Idle;
 
         _traffic.Release(robotId);
@@ -1132,17 +1634,40 @@ public sealed class FleetSimulation
     /// <summary>
     /// 给机器人下达目标格。已在执行任务时直接覆盖（与真机覆盖语义一致）。
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **从当前位置重新规划，不做任何位姿吸附。** 机器人可能停在格内任意位置、任意角度
+    ///（手动键控允许这样停），此时「当前格」由 <c>floor(pose / cellSize)</c> 反算得到，
+    /// 路径从这一格起算，但车本身留在原地。执行器会先转向第一段的方向，
+    /// 再沿轴向投影前进，偏移量与角差都由后续位移自然吸收——不会瞬移，也不该瞬移。
+    /// </para>
+    /// <para>
+    /// **必须停掉仍在执行的手动动作。** 手动前进的位移指令是「还能走多远」，
+    /// 切换到自动路径时若不停，车会先把手动那一段走完，期间调度器以为它在执行自动段，
+    /// 两边的预约互相对不上。
+    /// </para>
+    /// <para>
+    /// **换目标要释放旧路线预约，但脚下这一格必须立刻重占。** 只 Release 不重占会制造
+    /// 「不占位的车」——它在等待让行期间 held == 0，于是别的车完全合法地把这一格
+    /// 当成自己的路径格开进来，表现为「两车同格」甚至「穿过停在原地的车」。
+    /// </para>
+    /// </remarks>
     public void SetGoal(string robotId, GridPosition goal)
     {
         RobotPlan plan = GetPlanOrThrow(robotId);
 
+        // 换目标会清空活动路径并释放旧预约，因此必须先停掉仍在执行的位移。
+        // 旧实现只停手动动作，自动段继续跑但已丢掉路径与预约，车会进入
+        // “物理位置移动、交通表只锁旧格”的脱节状态，最终可能穿过等待车辆。
+        // 自动段中途改目标也先停车；随后从实际位置重新规划，是此处唯一安全语义。
+        if (FindRobot(robotId) is { IsIdle: false } movingRobot)
+        {
+            movingRobot.Stop();
+        }
+
         plan.Goal = goal;
-        plan.Path = null;
-        plan.PathIndex = 0;
+        plan.Execution.Clear();
         plan.State = DispatchState.Idle;
-        plan.NeedsTurn = false;
-        plan.SegmentMoving = false;
-        plan.LegEndIndex = 0;
         plan.WaitingFor = null;
         plan.WaitingSinceTick = -1;
         plan.RecoveryAttempts = 0;
@@ -1150,6 +1675,8 @@ public sealed class FleetSimulation
         plan.RetreatStep = null;
         plan.RetreatCooldownUntilTick = 0;
         plan.ReservationShrunk = false;
+        plan.ManualForwardRun = null;
+        plan.ManualMotion = false;
 
         // 人工直连中又被下达了自动目标：放弃直连，回到逐格调度。
         // 不清理的话车会停在 ManualDirect 状态且同时持有 Goal，两个通道都不动它。
@@ -1159,16 +1686,100 @@ public sealed class FleetSimulation
         _traffic.Release(robotId);
 
         // 但**脚下这一格必须立刻重新占住**：机器人还站在这里。
-        //
         // 只 Release 不重占会制造「不占位的车」——它在等待让行期间 held == 0，
         // 于是别的车完全合法地把这一格当成自己的路径格开进来，
         // 表现为「两车同格」甚至「穿过停在原地的车」。
-        // 实测：三车场景里 R02 在 Waiting 中 held 恒为 0，被 R01 直接开进它所在的格。
-        // 旧路径碰巧从不经过别人脚下，所以这个洞一直没被触发。
         if (FindRobot(robotId) is { } ownRobot && CellOf(ownRobot.Pose) is { } ownCell)
         {
             _traffic.TryReserve(robotId, new[] { ownCell });
         }
+    }
+
+    /// <summary>
+    /// 开始一次手动持续转向：按住期间一直转，直到 <see cref="EndManualTurn"/>。
+    /// </summary>
+    /// <param name="robotId">目标机器人。</param>
+    /// <param name="direction">+1 顺时针（右转），−1 逆时针（左转）。</param>
+    /// <returns>确实开始旋转返回 true。</returns>
+    /// <remarks>
+    /// <para>
+    /// **不走 <see cref="PutManualCommand"/> 的 <see cref="RobotCommand.Turn"/>**：那条指令带固定角度，
+    /// 转完就吸附到目标角度。按住需要的是「没有终点、松开才停」，因此由
+    /// <see cref="AgvRobot.BeginContinuousTurn"/> 直接接管转向模型。
+    /// </para>
+    /// <para>
+    /// 转向不改变占据的格，所以不需要向交通层申请新格；但仍要放掉旧的整段预约并占住脚下这一格：
+    /// 否则一条已经不再需要的走廊会被这台车锁着，而后车完全有权开进它脚下。
+    /// </para>
+    /// </remarks>
+    public bool BeginManualTurn(string robotId, int direction)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        if (direction is not (1 or -1))
+        {
+            throw new ArgumentOutOfRangeException(nameof(direction), direction, "转向方向只能是 1 或 -1。");
+        }
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+
+        RobotPlan plan = _plans[robotId];
+        if (plan.State == DispatchState.DeadlockRecoveryFailed)
+        {
+            return false;
+        }
+
+        if (CellOf(robot.Pose) is not { } currentCell)
+        {
+            return false;
+        }
+
+        ClearPlanForManualTakeover(plan);
+        plan.ManualMotion = true;
+
+        // 持续转向期间不能报空闲：快照会被界面当成「没在做事」，
+        // 而调度器也把 Idle 当成可分配任务的车，会在人正在转车头时派一单下来。
+        plan.State = DispatchState.Executing;
+
+        _traffic.Release(robotId);
+        _traffic.TryReserve(robotId, new[] { currentCell }, recordWaitRelation: false);
+
+        robot.BeginContinuousTurn(direction);
+        return true;
+    }
+
+    /// <summary>
+    /// 结束手动持续转向：立即停在**当前真实角度**，不吸附到任何整角。
+    /// </summary>
+    /// <param name="robotId">目标机器人。</param>
+    /// <param name="turnedDegrees">本次实际转过的角度，单位度，带符号（正为顺时针）。</param>
+    /// <returns>确实打断了一次持续旋转返回 true。</returns>
+    public bool EndManualTurn(string robotId, out double turnedDegrees)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        turnedDegrees = 0.0;
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+
+        if (!robot.Rotation.IsContinuous)
+        {
+            return false;
+        }
+
+        // 取有符号净转角：按住期间可能改过方向，绝对值相加会报错净方向。
+        turnedDegrees = robot.Rotation.ContinuousNetRadians * 180.0 / Math.PI;
+
+        robot.CancelContinuousTurn();
+
+        // 松开即结束：人工运动标记必须一起清。留着它会让之后每一次
+        // <see cref="SetGoal"/> 都以为「上一段是手动」，对一台已经停稳的车多发一次停机。
+        RobotPlan plan = _plans[robotId];
+        plan.ManualMotion = false;
+        plan.State = DispatchState.Idle;
+
+        return true;
     }
 
     /// <summary>推进一步：死锁恢复 → 规划 → 预约 → 下发 → 推进物理。</summary>
@@ -1190,9 +1801,34 @@ public sealed class FleetSimulation
             TryAdvanceDispatch(robot, _plans[robot.RobotId]);
         }
 
+        // 滚动前视在这里续约而不是靠界面按帧调用：一帧可能推进多个 tick，
+        // 界面也可能掉帧。续约必须在每个 tick 的推进之前完成，
+        // 当 tick 的位移才会按延长后的目标积分，速度曲线不出现断点。
         foreach (AgvRobot robot in _robots)
         {
-            robot.Advance(StepSeconds);
+            RenewManualForwardLookahead(robot, _plans[robot.RobotId]);
+        }
+
+        foreach (AgvRobot robot in _robots)
+        {
+            if (_plans[robot.RobotId].State == DispatchState.Waiting)
+            {
+                _waitingRobotTicks++;
+            }
+        }
+
+        foreach (AgvRobot robot in _robots)
+        {
+            Pose2D before = robot.Pose;
+            RobotMotionDelta delta = robot.AdvanceMotion(StepSeconds);
+            _tracks[robot.RobotId].ApplyMotionDelta(delta);
+            robot.ApplyMotionDelta(delta);
+            Pose2D after = _tracks[robot.RobotId].TrackedPose;
+
+            _totalDrivingDistanceMeters += before.DistanceTo(after);
+            _totalTurnDegrees += Math.Abs(
+                Pose2D.ShortestDeltaRadians(before.ThetaRadians, after.ThetaRadians)) *
+                180.0 / Math.PI;
         }
 
         _tickCount++;
@@ -1269,7 +1905,9 @@ public sealed class FleetSimulation
             }
 
             long waitingSince = plan.WaitingSinceTick >= 0 ? plan.WaitingSinceTick : _tickCount;
-            int remaining = plan.Path is { } route ? Math.Max(0, route.Count - 1 - plan.PathIndex) : 0;
+            int remaining = plan.Execution.ActivePath is { } route
+                ? Math.Max(0, route.Count - 1 - plan.Execution.PathIndex)
+                : 0;
             candidateList.Add(new RecoveryCandidate(
                 id, waitingSince, remaining, intent.Target, intent.Step, intent.RequiresReplan));
         }
@@ -1328,25 +1966,34 @@ public sealed class FleetSimulation
         }
 
         var blocked = CollectCycleRemainingCells(selfId, cycle);
-        if (blocked.Count == 0)
+
+        // 严格模式要求「落点在所有对方剩余路径之外」；宽松模式只要求「对方还没走到」。
+        //
+        // 严格判据在一格宽走廊里恒无解：退到哪都在对方必经路上，候选为空，
+        // 于是两车干等到 600/1200 tick 被判停——这就是「死锁后一分钟不动」。
+        // 宽松模式承认「短暂共用走廊」是可接受的代价：先让开的一方几 tick 内就能通过。
+        if (!_tuning.RetreatIntoPeersPath && blocked.Count == 0)
         {
+            // 连对方路径都取不到（对方尚无路径）：无从判断，按无解处理。
             return false;
         }
 
-        IReadOnlyList<GridPosition>? route = plan.Path;
+        IReadOnlyList<GridPosition>? route = plan.Execution.ActivePath;
 
         // 第一档：退到既定路径上**已经走过**的格，路径一字不改，代价最小。
-        if (route is { Count: > 0 } && plan.PathIndex >= 1 && plan.PathIndex < route.Count)
+        if (route is { Count: > 0 } &&
+            plan.Execution.PathIndex >= 1 &&
+            plan.Execution.PathIndex < route.Count)
         {
-            GridPosition first = route[plan.PathIndex - 1];
+            GridPosition first = route[plan.Execution.PathIndex - 1];
             if (IsAdjacent(currentCell, first) &&
                 _map.IsWalkable(first) &&
                 IsRetreatCellFree(first, selfId))
             {
-                for (int i = plan.PathIndex - 1; i >= 0; i--)
+                for (int i = plan.Execution.PathIndex - 1; i >= 0; i--)
                 {
                     GridPosition cell = route[i];
-                    if (!_map.IsWalkable(cell) || blocked.Contains(cell) || !IsRetreatCellFree(cell, selfId))
+                    if (!_map.IsWalkable(cell) || IsRetreatCellBlocked(cell, blocked) || !IsRetreatCellFree(cell, selfId))
                     {
                         continue;
                     }
@@ -1361,7 +2008,7 @@ public sealed class FleetSimulation
         // 这条路给「一步都还没走、身后没有历史格」的车留出退让手段——
         // 它往往正是刚被堵在环入口的那台，恰恰最该退。
         //
-        // **假设**：退让格必须是**相邻**格（一次倒车能到），不允许长途绕行。
+        // **假设**：退让格必须是**相邻**格（掉头一次转向 + 一格前进能到），不允许长途绕行。
         // 这是为「退让本身不撞车」服务的：跨格退让会穿过未经预约的中间格。
         Span<GridPosition> neighbors = stackalloc GridPosition[4];
         neighbors[0] = new GridPosition(currentCell.Row - 1, currentCell.Column);
@@ -1371,13 +2018,14 @@ public sealed class FleetSimulation
 
         foreach (GridPosition neighbor in neighbors)
         {
-            if (!_map.IsWalkable(neighbor) || blocked.Contains(neighbor) || !IsRetreatCellFree(neighbor, selfId))
+            if (!_map.IsWalkable(neighbor) || IsRetreatCellBlocked(neighbor, blocked) || !IsRetreatCellFree(neighbor, selfId))
             {
                 continue;
             }
 
             // 退到自己路径的前方等于没退，排除。
-            if (route is { Count: > 0 } && IsOnRouteAhead(route, plan.PathIndex, neighbor))
+            if (route is { Count: > 0 } &&
+                IsOnRouteAhead(route, plan.Execution.PathIndex, neighbor))
             {
                 continue;
             }
@@ -1388,6 +2036,19 @@ public sealed class FleetSimulation
 
         return false;
     }
+
+    /// <summary>
+    /// 某格是否因为落在对方剩余路径上而被排除。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="FleetTuningOptions.RetreatIntoPeersPath"/> 为 true 时直接放行：
+    /// 允许退到「对方还没走到」的格。这是解开一格宽走廊互锁的**唯一**出路——
+    /// 严格判据下走廊里没有任何一格是安全的。
+    /// 代价是两车短暂共用一条走廊，但环在几 tick 内就解开，
+    /// 比起「双方干等 30 秒后被一起判停」这个代价可以接受。
+    /// </remarks>
+    private bool IsRetreatCellBlocked(GridPosition cell, HashSet<GridPosition> peersRemainingCells) =>
+        !_tuning.RetreatIntoPeersPath && peersRemainingCells.Contains(cell);
 
     /// <summary>两格是否四邻接相邻。用曼哈顿距离判定，与网格邻接口径一致。</summary>
     private static bool IsAdjacent(GridPosition a, GridPosition b) =>
@@ -1405,9 +2066,13 @@ public sealed class FleetSimulation
                 continue;
             }
 
-            if (_plans.TryGetValue(otherId, out RobotPlan? other) && other.Path is { Count: > 0 } otherRoute)
+            if (_plans.TryGetValue(otherId, out RobotPlan? other) &&
+                other.Execution.ActivePath is { Count: > 0 } otherRoute)
             {
-                int from = Math.Clamp(other.PathIndex, 0, otherRoute.Count - 1);
+                int from = Math.Clamp(
+                    other.Execution.PathIndex,
+                    0,
+                    otherRoute.Count - 1);
                 for (int i = from; i < otherRoute.Count; i++)
                 {
                     blocked.Add(otherRoute[i]);
@@ -1456,7 +2121,8 @@ public sealed class FleetSimulation
             return false;
         }
 
-        if (plan.RetreatTarget is not { } target || plan.Path is not { } route)
+        if (plan.RetreatTarget is not { } target ||
+            plan.Execution.ActivePath is not { } route)
         {
             AbortRetreat(plan);
             return false;
@@ -1481,6 +2147,10 @@ public sealed class FleetSimulation
         if (!reservation.IsGranted)
         {
             // 目标已被抢走：本次退让作废，下一 tick 重新选受害者。
+            // 先把预约收回到脚下这一格再放弃：Turn 分支会带着「脚下+目标」两格的预约
+            // 停在原地等下一 tick 掉头，若此刻直接 Abort，车会以 Waiting 状态占着
+            // 两格不放，阻塞方照样拿不到资源，环还解不开。
+            _traffic.TryReserve(robot.RobotId, new[] { currentCell });
             AbortRetreat(plan);
             return false;
         }
@@ -1495,18 +2165,17 @@ public sealed class FleetSimulation
         if (Math.Abs(deltaDegrees) <= 1.0)
         {
             // 车头已对准退让格：前进，距离取沿轴的投影（正）。
-            robot.PutCommand(new RobotCommand.Move(Math.Max(0.0, AxialProjection(robot.Pose, center))));
-        }
-        else if (Math.Abs(Math.Abs(deltaDegrees) - 180.0) <= 1.0)
-        {
-            // 退让格在正后方：倒车。倒车不改变朝向，与真机一致。
-            // 此处投影是**负数**，倒车距离要取它的绝对值再取负，保留负数而不是 0。
-            robot.PutCommand(new RobotCommand.Move(-Math.Abs(AxialProjection(robot.Pose, center))));
+            SubmitDeviceCommand(
+                robot,
+                new RobotCommand.Move(Math.Max(0.0, AxialProjection(robot.Pose, center))));
         }
         else
         {
-            // 拐角处朝向不对：原地转正，下一 tick 再下发位移。
-            robot.PutCommand(new RobotCommand.Turn(deltaDegrees));
+            // 其余角度一律**原地转向**，下一 tick 再下发位移。
+            // 这包括「退让格在正后方」——本阶段机器人不支持倒车（见 RobotCommand.Move），
+            // 要回到身后的格必须先掉头。掉头比倒车多花一次转向，但它与真机能力一致，
+            // 也让「车头永远指向即将行进的方向」成为可依赖的视觉不变量。
+            SubmitDeviceCommand(robot, new RobotCommand.Turn(deltaDegrees));
             return false;
         }
 
@@ -1522,9 +2191,7 @@ public sealed class FleetSimulation
         plan.RetreatTarget = null;
         plan.RetreatStep = null;
         plan.RetreatRequiresReplan = false;
-        plan.SegmentMoving = false;
-        plan.NeedsTurn = false;
-        plan.LegEndIndex = 0;
+        plan.Execution.ResetSegment();
         plan.WaitingFor = null;
         plan.WaitingSinceTick = -1;
 
@@ -1533,18 +2200,17 @@ public sealed class FleetSimulation
             // 退到了路径外：旧路径已不连续，必须重新规划。
             // 这不违背「界面路径稳定」——那条约束针对的是正常行进，
             // 而退让本身已经让位置回退了，旧路径不可能还成立。
-            plan.Path = null;
-            plan.PathIndex = 0;
+            plan.Execution.Clear();
             plan.ReservationShrunk = false;
         }
-        else if (plan.Path is { } route)
+        else if (plan.Execution.ActivePath is { } route)
         {
             // 既定路径不变，只把索引退回到安全格。
             for (int i = 0; i < route.Count; i++)
             {
                 if (route[i] == target)
                 {
-                    plan.PathIndex = i;
+                    plan.Execution.RewindTo(i);
                     break;
                 }
             }
@@ -1602,6 +2268,23 @@ public sealed class FleetSimulation
     }
 
     /// <summary>把某台车转入明确的失败态：停机、释放预约、只保留当前格。</summary>
+    /// <remarks>
+    /// <para>
+    /// 失败态是**可观测**的，不是终态：停放 <see cref="FleetTuningOptions.FailedRetryCooldownTicks"/>
+    /// 之后由 <see cref="TryAdvanceDispatch"/> 自动清除，重新从当前位置规划。
+    /// </para>
+    /// <para>
+    /// **为什么必须能自动清**：早前失败态是永久的——车停下、仍在调度里但被
+    /// <see cref="TryAdvanceDispatch"/> 第一行直接跳过，任务靠无进展超时（120 秒）兜底，
+    /// 表现为「这台车从此再也不动了」。若它恰好停在一格宽的走廊里，那条通路就此永久关闭，
+    /// 后面的车全部堵死。对一台演示用的仿真来说，「停下来想一想再重试」
+    /// 远优于「永久报废」。
+    /// </para>
+    /// <para>
+    /// 自动清除时**清掉路径保留目标**：车已经退到别处，旧路径的 PathIndex 不再可信，
+    /// 必须从当前位置重新规划，否则会朝一个已经走不到的方向继续下发指令。
+    /// </para>
+    /// </remarks>
     private void FailRobot(string robotId, RobotPlan plan)
     {
         AgvRobot? robot = FindRobot(robotId);
@@ -1619,11 +2302,17 @@ public sealed class FleetSimulation
         plan.State = DispatchState.DeadlockRecoveryFailed;
         plan.RetreatTarget = null;
         plan.RetreatStep = null;
-        plan.SegmentMoving = false;
-        plan.NeedsTurn = false;
-        plan.LegEndIndex = 0;
         plan.WaitingFor = null;
         plan.WaitingSinceTick = -1;
+
+        // 路径作废：停机位置与 PathIndex 已经不匹配，重启时必须重新规划。
+        plan.Execution.Clear();
+        plan.ReservationShrunk = false;
+        plan.ManualForwardRun = null;
+        plan.ManualDirectTarget = null;
+        plan.ManualMotion = false;
+
+        plan.FailedUntilTick = _tickCount + _tuning.FailedRetryCooldownTicks;
     }
 
     /// <summary>
@@ -1639,6 +2328,13 @@ public sealed class FleetSimulation
     /// <para>
     /// 计时锚在**阻塞方格**上而不是「等了多久」：正常排队时前车开走、阻塞方格随即改变，
     /// 计时自动清零；只有前车真的不动，格子才会一直是同一个。
+    /// </para>
+    /// <para>
+    /// 阈值到达后转 <see cref="DispatchState.DeadlockRecoveryFailed"/>。
+    /// 不在这里尝试绕行重规划：实测（2026-11-30）在「同一格卡满 60 秒」时才重算，
+    /// 对用户感知的死锁时长毫无帮助（该响的时候已经不响了），反而把最坏静止
+    /// 从 119 秒抬高到 459 秒——绕出去的路更长，静默时间被拖长。
+    /// 要缩短死锁时长必须靠退让判据与冷却，不是靠最后一刻换路。
     /// </para>
     /// </remarks>
     private void EnforceBlockedStallWatchdog()
@@ -1719,10 +2415,25 @@ public sealed class FleetSimulation
     /// </summary>
     private bool TryAdvanceDispatch(AgvRobot robot, RobotPlan plan)
     {
-        // 已进入失败态的车不再参与调度：它停位不动、预约已释放，其它车照常跑。
+        // 已进入失败态的车：配置了自动重试冷却时到点恢复调度，否则永久退出。
+        //
+        // 永久退出的后果是这台车所在格被永久占住，若它停在一格宽走廊里，
+        // 整条通路就此关闭——这才是「死锁之后一直不动」的收尾原因。
+        // 冷却为 0（默认）时保持历史行为，既有的判停断言不受影响。
         if (plan.State == DispatchState.DeadlockRecoveryFailed)
         {
-            return false;
+            if (_tuning.FailedRetryCooldownTicks <= 0 || _tickCount < plan.FailedUntilTick)
+            {
+                return false;
+            }
+
+            // 失效计数与冷却一并清零：这是一次全新的尝试，不是延续上一次失败的记账。
+            plan.RecoveryAttempts = 0;
+            plan.DeadlockSinceTick = -1;
+            plan.BlockedCell = null;
+            plan.BlockedSinceTick = -1;
+            plan.State = plan.Goal is null ? DispatchState.Idle : DispatchState.AwaitingReservation;
+            _deadlockAutoRetryCount++;
         }
 
         // 人工直连中：走独立通道，**完全不进**逐格预约与死锁逻辑。
@@ -1739,24 +2450,71 @@ public sealed class FleetSimulation
             return TryAdvanceRetreat(robot, plan);
         }
 
+        // 手动前进是独立的手动通道：动作未完成时保持 Executing；
+        // 一旦停稳，只占脚下格并交还空闲状态，不能让前视预约永久锁住走廊。
+        if (plan.ManualForwardRun is { } forwardRun)
+        {
+            if (!robot.IsIdle)
+            {
+                plan.State = DispatchState.Executing;
+                return true;
+            }
+
+            // 停稳但窗口还在（用户仍按着，只是前方被占或被障碍挡住）：
+            // 车已经完全静止，无法靠 ExtendCurrentMove 续上，只能重新起步。
+            // 这里速度本来就是 0，重新下发不构成速度跳变。
+            if (forwardRun.LookaheadMeters > 0.0)
+            {
+                ShrinkReservationToCurrentCell(robot, plan);
+
+                if (PutManualForwardRun(
+                    robot.RobotId,
+                    _map.CellSizeMeters,
+                    forwardRun.LookaheadMeters,
+                    out _))
+                {
+                    return true;
+                }
+
+                // 前方仍被占：**保留窗口**等下一 tick 重试。
+                // 清掉窗口等于偷偷把用户按着的手指松开——障碍让开后车就不会再走了。
+                // EndCell 改到脚下格，续约从当前位置重新扫起。
+                if (CellOf(robot.Pose) is { } stillHere)
+                {
+                    plan.ManualForwardRun = forwardRun with { EndCell = stillHere };
+                }
+
+                return true;
+            }
+
+            ShrinkReservationToCurrentCell(robot, plan);
+            plan.ManualForwardRun = null;
+            plan.ManualMotion = false;
+            plan.State = DispatchState.Idle;
+            return true;
+        }
+
         if (plan.Goal is not { } goal)
         {
-            plan.State = DispatchState.Idle;
+            // 持续转向的车没有目标格，但它并不空闲：正在转就是一个正在执行的动作。
+            // 不区分的话每 tick 都会把它重置成 Idle，界面显示空闲而车头还在转。
+            plan.State = robot.Rotation.IsContinuous ? DispatchState.Executing : DispatchState.Idle;
             return true;
         }
 
         // 已到达目标格且动作完成 → 完成。
         GridPosition currentCell = CellOf(robot.Pose) ?? default;
-        if (robot.IsIdle && currentCell == goal && plan.Path is null)
+        if (robot.IsIdle && currentCell == goal && !plan.Execution.HasActivePath)
         {
             plan.State = DispatchState.Arrived;
             return true;
         }
 
         // 尚未规划路径：规划一次。
-        if (plan.Path is null)
+        if (!plan.Execution.HasActivePath)
         {
-            PathResult path = Pathfinder.FindPath(_map, currentCell, goal);
+            PathResult path = PlanPath(robot, currentCell, goal);
+            _pathPlanningCount++;
             if (!path.Success)
             {
                 plan.State = DispatchState.Idle;
@@ -1765,16 +2523,15 @@ public sealed class FleetSimulation
                 return true;
             }
 
-            plan.Path = path.Cells;
-            plan.PathIndex = 0;
+            plan.Execution.Accept(path.Cells);
             plan.ReservationShrunk = false;
             plan.State = DispatchState.AwaitingReservation;
         }
 
-        IReadOnlyList<GridPosition> route = plan.Path!;
+        IReadOnlyList<GridPosition> route = plan.Execution.ActivePath!;
 
         // 路径已走完但仍未到目标格（浮点位置偏差）→ 收尾。
-        if (plan.PathIndex >= route.Count - 1 && robot.IsIdle)
+        if (plan.Execution.PathIndex >= route.Count - 1 && robot.IsIdle)
         {
             ShrinkReservationToCurrentCell(robot, plan);
             plan.State = DispatchState.Arrived;
@@ -1793,23 +2550,22 @@ public sealed class FleetSimulation
         // 段末结算而不是格末结算，是让机器人能连续跑长距离的关键：
         // 若每格结算，每格都要重新下发一条 Move，而覆盖语义会在每次下发时
         // 把速度清零（见 AgvRobot.PutCommand），于是走十格就停十次。
-        if (plan.SegmentMoving)
+        if (plan.Execution.SegmentMoving)
         {
             SyncPathIndexToPosition(robot, plan, route);
-            plan.PathIndex = Math.Max(plan.PathIndex, plan.LegEndIndex);
-            plan.SegmentMoving = false;
+            plan.Execution.CompleteSegment();
         }
 
         // 上一 tick 只下发了转向，此刻转角已完成、角度已对齐。
         // 直接按同一段下发位移，不重新找段：重新找段会用当前位置重算方向，
         // 而当前位置已经因转向而略偏离格心，算出的段可能退化成零长度。
-        bool turnJustFinished = plan.NeedsTurn;
+        bool turnJustFinished = plan.Execution.NeedsTurn;
         if (turnJustFinished)
         {
-            plan.NeedsTurn = false;
+            plan.Execution.CompleteTurn();
         }
 
-        if (plan.PathIndex >= route.Count - 1)
+        if (plan.Execution.PathIndex >= route.Count - 1)
         {
             ShrinkReservationToCurrentCell(robot, plan);
             plan.State = DispatchState.Arrived;
@@ -1820,30 +2576,20 @@ public sealed class FleetSimulation
         // 转向完成的情况下不再重复预约——预约在上一 tick 找段时已经拿到。
         if (!turnJustFinished)
         {
-            int segmentEnd = FindStraightSegmentEnd(route, plan.PathIndex);
-
-            // 滑动视窗：只预约前方有限格。整段预约（历史行为）一次把整条直线段锁死，
-            // 后车必须等前车走完整段才能进入，这是「路口空转」的主要来源
-            // （ADR-0003 问题 P-2）。视窗模式把锁定范围缩到 N 格，走完再续约。
-            //
-            // 代价必须说清：换约频次随 1/N 上升，每 tick 都要重新全量检查占用；
-            // N 过小（如 1）时退化成逐格锁，两车在路口中间相遇会互相等待——
-            // 那正是 TrafficController 类注释里明确要避免的死锁形状。
-            if (_tuning.SegmentReservationCells > 0)
-            {
-                int windowEnd = Math.Min(segmentEnd, plan.PathIndex + _tuning.SegmentReservationCells);
-                segmentEnd = windowEnd;
-            }
-
-            var segmentCells = new List<GridPosition>(segmentEnd - plan.PathIndex + 1);
-            for (int i = plan.PathIndex; i <= segmentEnd; i++)
-            {
-                segmentCells.Add(route[i]);
-            }
+            // 段拆分由 EXEC 规划端口负责；预约粒度仍由交通参数决定。
+            ExecutionSegmentPlan segment =
+                _executionPlanner.PlanSegment(
+                    route,
+                    plan.Execution.PathIndex,
+                    _tuning.SegmentReservationCells);
+            int segmentEnd = segment.EndIndex;
+            IReadOnlyList<GridPosition> segmentCells = segment.Cells;
 
             ReservationResult reservation = _traffic.TryReserve(robot.RobotId, segmentCells);
             if (!reservation.IsGranted)
             {
+                _reservationRejectionCount++;
+
                 // 记下从哪一 tick 开始等，受害者选择要用「等待最久」这个量。
                 if (plan.State != DispatchState.Waiting)
                 {
@@ -1868,104 +2614,93 @@ public sealed class FleetSimulation
             plan.WaitingSinceTick = -1;
             plan.BlockedCell = null;
             plan.BlockedSinceTick = -1;
-            plan.LegEndIndex = segmentEnd;
+            plan.Execution.BeginSegment(segmentEnd);
         }
 
         plan.State = DispatchState.Executing;
 
         // 拿到预约才下发指令：这是本类存在的核心理由。
-        IssueCommandForSegment(robot, route, plan.PathIndex, plan.LegEndIndex, plan);
+        IssueCommandForSegment(
+            robot,
+            route,
+            plan.Execution.PathIndex,
+            plan.Execution.SegmentEndIndex,
+            plan);
         return true;
     }
 
     /// <summary>
-    /// 长时间被同一格阻塞时尝试换一条路，绕开当前拥堵。
+    /// 生成一次任务路径。交通感知模式只在首次规划时读取当前交通快照，不参与后续逐段执行。
     /// </summary>
-    /// <param name="goal">最终目标格。</param>
-    /// <param name="currentCell">机器人当前所在格。</param>
-    /// <returns>确实换了新路径返回 true。</returns>
     /// <remarks>
     /// <para>
-    /// **默认不启用**：<see cref="FleetTuningOptions.ReplanAfterBlockedTicks"/> 为 0 时直接返回。
-    /// 实测开启后是负优化（死锁恢复 8 → 2374 次），详见该参数的说明。
+    /// 其他车当前持有的整段资源作为硬障碍，避免一开始就选一条必然等待的路线；
+    /// 其尚未走完的既定路线作为软代价，让后规划的车在等价或近似等价的路线中主动分流。
     /// </para>
     /// <para>
-    /// **只在不拥塞的替选路径确实存在时才换**。若新路径与旧路径前半段完全相同，
-    /// 换过去等于把同一次等待重新计时一遍，还会丢掉已拿到的预约——净亏损。
-    /// 因此要求新路径在「被阻塞格之前」就与原路径分叉。
+    /// **硬障碍必须有回退**：其他车的占用是临时的，若当前快照把地图切成不可达，
+    /// 直接清空目标会把正常的交通等待误判成规划失败。此时退回“只保留软代价”的请求，
+    /// 由交通层继续仲裁；规划结果仍不授予任何新预约。
     /// </para>
     /// <para>
-    /// **不做全局最优**：这是一次局部脱困，不是重新做全程规划。
-    /// 求全局最优需要把其它车的计划路径全当成动态障碍放进搜索空间，
-    /// 那是时空 A*（带时间维）的范畴，代价与复杂度都远超当前阶段需要。
+    /// 这里不做运行中连续重规划。Q15 的真实重规划准入与串行化必须先有实验依据；
+    /// 本方法只在 <see cref="PathExecutionState.ActivePath"/> 为空时调用。
     /// </para>
     /// </remarks>
-    private bool TryReplanAroundBlockage(
-        AgvRobot robot,
-        RobotPlan plan,
-        GridPosition goal,
-        GridPosition currentCell)
+    private PathResult PlanPath(AgvRobot robot, GridPosition start, GridPosition goal)
     {
-        if (_tuning.ReplanAfterBlockedTicks <= 0)
+        var request = new PathPlanningRequest(
+            _map,
+            start,
+            goal,
+            InitialHeadingRadians: robot.Pose.ThetaRadians,
+            Motion: new PathMotionParameters(
+                robot.LinearMotion.MaxSpeedMps,
+                robot.LinearMotion.AccelerationMps2,
+                robot.Rotation.AngularSpeedDegPerSec));
+
+        if (!_tuning.TrafficAwarePlanning)
         {
-            return false;
+            PathResult plain = _pathPlanner.Plan(request);
+            _totalPathPlanningMilliseconds += plain.ElapsedMs;
+            return plain;
         }
 
-        // 还在排队初期：不动。刚被挡就换路会让路径在拥堵时反复横跳。
-        if (plan.BlockedSinceTick < 0 || _tickCount - plan.BlockedSinceTick < _tuning.ReplanAfterBlockedTicks)
+        TrafficPlanningContext context = CollectTrafficPlanningContext(robot.RobotId);
+        var awareRequest = request with
         {
-            return false;
+            BlockedCells = context.BlockedCells,
+            CellPenalties = context.CellPenalties,
+        };
+
+        _trafficAwarePlanningCount++;
+        PathResult aware = _pathPlanner.Plan(awareRequest);
+        _totalPathPlanningMilliseconds += aware.ElapsedMs;
+
+        if (aware.Success ||
+            context.BlockedCells.Count == 0 ||
+            aware.FailureReason != PathFailureReason.Unreachable)
+        {
+            return aware;
         }
 
-        // 同一段阻塞只试一次重规划：失败后继续每 tick 重算毫无意义，
-        // 只会把 CPU 烧在同一个必然失败的搜索上。
-        if (plan.LastReplanBlockedTick == plan.BlockedSinceTick)
-        {
-            return false;
-        }
-
-        plan.LastReplanBlockedTick = plan.BlockedSinceTick;
-
-        // 把「别人占着的格」当作临时障碍参与搜索。
-        //
-        // 这是本次脱困的关键：不加这一步，重算出来的路径会与旧路径一模一样
-        // （同一张图、同一起终点，A* 是确定性的），于是「重试」变成纯空转。
-        HashSet<GridPosition> blocked = CollectBlockedCells(robot.RobotId);
-
-        PathResult detour = Pathfinder.FindPath(_map, currentCell, goal, blocked);
-        if (!detour.Success)
-        {
-            // 绕不开是正常结果（走廊只有一条路时必然如此）。保持原路径继续排队，
-            // 交给死锁恢复与看门狗兜底，不要把目标清掉。
-            return false;
-        }
-
-        // 新路径必须真的不同：前几步就与原路径分叉才算有效脱困。
-        if (!IsDifferentRoute(plan.Path, plan.PathIndex, detour.Cells))
-        {
-            return false;
-        }
-
-        plan.Path = detour.Cells;
-        plan.PathIndex = 0;
-        plan.LegEndIndex = 0;
-        plan.SegmentMoving = false;
-        plan.NeedsTurn = false;
-        plan.ReservationShrunk = false;
-        plan.State = DispatchState.AwaitingReservation;
-
-        // 旧预约必须释放，否则旧路径上的格会一直被占着，别人也过不去。
-        // 但脚下这一格要立刻重占——车还站在这里。
-        _traffic.Release(robot.RobotId);
-        _traffic.TryReserve(robot.RobotId, new[] { currentCell });
-
-        return true;
+        _trafficAwarePlanningFallbackCount++;
+        PathResult fallback = _pathPlanner.Plan(awareRequest with { BlockedCells = null });
+        _totalPathPlanningMilliseconds += fallback.ElapsedMs;
+        return fallback;
     }
 
-    /// <summary>收集当前被其它机器人占着的格，供重规划当作临时障碍。</summary>
-    private HashSet<GridPosition> CollectBlockedCells(string selfId)
+    /// <summary>
+    /// 收集一次首次规划所需的动态交通上下文。
+    /// </summary>
+    /// <remarks>
+    /// 集合只在当前仿真线程内使用，并随本次调用结束丢弃。交通控制器仍是资源真值：
+    /// 规划时读到的占用只影响候选路线，不能替代执行前的 <c>TryReserve</c>。
+    /// </remarks>
+    private TrafficPlanningContext CollectTrafficPlanningContext(string selfId)
     {
-        var blocked = new HashSet<GridPosition>();
+        var blockedCells = new HashSet<GridPosition>();
+        var cellPenalties = new Dictionary<GridPosition, int>();
 
         foreach (AgvRobot other in _robots)
         {
@@ -1974,43 +2709,44 @@ public sealed class FleetSimulation
                 continue;
             }
 
+            // 当前持有格是已承诺给他人的资源。即使机器人尚未驶入整段，
+            // 后续申请也会被拒绝，因此首次规划阶段将其视为硬障碍更接近真实代价。
             foreach (GridPosition cell in _traffic.GetHeldCells(other.RobotId))
             {
-                blocked.Add(cell);
+                blockedCells.Add(cell);
+                AddPlanningPenalty(cellPenalties, cell);
+            }
+
+            if (!_plans.TryGetValue(other.RobotId, out RobotPlan? otherPlan) ||
+                otherPlan.Execution.ActivePath is not { Count: > 0 } otherRoute)
+            {
+                continue;
+            }
+
+            int from = Math.Clamp(
+                otherPlan.Execution.PathIndex,
+                0,
+                otherRoute.Count - 1);
+            for (int i = from; i < otherRoute.Count; i++)
+            {
+                AddPlanningPenalty(cellPenalties, otherRoute[i]);
             }
         }
 
-        return blocked;
+        return new TrafficPlanningContext(blockedCells, cellPenalties);
     }
 
     /// <summary>
-    /// 两条路线在「原路径尚未走过的那一段」上是否不同。
+    /// 同一格只记一次拥堵代价，避免多台车路线重叠时把整数代价无界放大。
     /// </summary>
-    /// <remarks>
-    /// 只比前几步：绕行的意义在于**尽早分叉**。若新路径前五格与旧路径相同，
-    /// 那么它同样会撞上同一个阻塞格，换过去只是白丢预约。
-    /// </remarks>
-    private static bool IsDifferentRoute(
-        IReadOnlyList<GridPosition>? oldRoute,
-        int pathIndex,
-        IReadOnlyList<GridPosition> newRoute)
+    private void AddPlanningPenalty(Dictionary<GridPosition, int> penalties, GridPosition cell)
     {
-        if (oldRoute is null || oldRoute.Count == 0)
+        if (_tuning.PlannedRouteCellPenalty <= 0)
         {
-            return true;
+            return;
         }
 
-        int lookAhead = Math.Min(5, Math.Min(oldRoute.Count - pathIndex, newRoute.Count));
-
-        for (int i = 0; i < lookAhead; i++)
-        {
-            if (oldRoute[pathIndex + i] != newRoute[i])
-            {
-                return true;
-            }
-        }
-
-        return false;
+        penalties.TryAdd(cell, _tuning.PlannedRouteCellPenalty);
     }
 
     /// <summary>
@@ -2021,33 +2757,6 @@ public sealed class FleetSimulation
     /// 因为转向必须停车：真机的转向是原地旋转（<see cref="RobotCommand.Turn"/>），
     /// 不能边走边转。
     /// </remarks>
-    private static int FindStraightSegmentEnd(IReadOnlyList<GridPosition> route, int startIndex)
-    {
-        int end = startIndex + 1;
-        if (end >= route.Count)
-        {
-            return Math.Max(startIndex, route.Count - 1);
-        }
-
-        int rowDelta = route[end].Row - route[startIndex].Row;
-        int columnDelta = route[end].Column - route[startIndex].Column;
-
-        while (end + 1 < route.Count)
-        {
-            int nextRowDelta = route[end + 1].Row - route[end].Row;
-            int nextColumnDelta = route[end + 1].Column - route[end].Column;
-
-            if (nextRowDelta != rowDelta || nextColumnDelta != columnDelta)
-            {
-                break;
-            }
-
-            end++;
-        }
-
-        return end;
-    }
-
     /// <summary>把路径索引对齐到机器人实际所在格，避免覆盖或浮点偏差导致索引漂移。</summary>
     private void SyncPathIndexToPosition(AgvRobot robot, RobotPlan plan, IReadOnlyList<GridPosition> route)
     {
@@ -2061,7 +2770,7 @@ public sealed class FleetSimulation
         {
             if (route[i] == cell)
             {
-                plan.PathIndex = Math.Max(i, plan.PathIndex);
+                plan.Execution.AdvanceTo(Math.Max(i, plan.Execution.PathIndex));
                 return;
             }
         }
@@ -2100,59 +2809,23 @@ public sealed class FleetSimulation
         int endIndex,
         RobotPlan plan)
     {
-        GridPosition targetCell = route[endIndex];
-        WorldPosition target = _map.GetCellCenter(targetCell);
-
-        // 段内行进方向：取路径上「段首→段首的下一格」的格心差。
-        // startIndex == endIndex 时（单格段）退化为当前位置到该格心的连线，
-        // 此时段内只有一格，用连线方向不会引入跨格横向漂移。
-        double desired;
-        if (endIndex > startIndex && startIndex >= 0 && startIndex + 1 < route.Count)
+        ExecutionCommandPlan command = _executionPlanner.PlanNextCommand(
+            _map,
+            robot.Pose,
+            route,
+            startIndex,
+            endIndex);
+        SubmitDeviceCommand(robot, command.Command);
+        if (command.NeedsTurn)
         {
-            WorldPosition from = _map.GetCellCenter(route[startIndex]);
-            WorldPosition to = _map.GetCellCenter(route[startIndex + 1]);
-            desired = Math.Atan2(to.YMeters - from.YMeters, to.XMeters - from.XMeters);
-        }
-        else
-        {
-            desired = Math.Atan2(
-                target.YMeters - robot.Pose.YMeters,
-                target.XMeters - robot.Pose.XMeters);
-        }
-
-        double turnDegrees = Pose2D.ShortestDeltaRadians(robot.Pose.ThetaRadians, desired) * 180.0 / Math.PI;
-
-        if (Math.Abs(turnDegrees) > 1.0)
-        {
-            // 先只下发转向。下一 tick 车空闲后会重新走到这里，那时角度已对齐，
-            // 于是按同一段（LegEndIndex 仍是同一个值，因为 LegIssued 未置位）下发位移。
-            robot.PutCommand(new RobotCommand.Turn(turnDegrees));
-            plan.NeedsTurn = true;
+            plan.Execution.MarkTurning();
             return;
         }
 
-        // 位移量取「目标格心相对当前位置」在**朝向轴上**的投影，不能取两点欧氏距离，
-        // 也不能取「格数 × 格边长」。
-        //
-        // <para>
-        // 三种取法各自错在哪：
-        // <list type="bullet">
-        //   <item><b>格数 × 格边长</b>：忽略停车偏移，每次 StopAll/让行都叠一次，累计过半格后穿墙（实测 40705 次）；</item>
-        //   <item><b>两点欧氏距离</b>：车头是轴向的，沿轴走斜边长度必然超程，
-        //         每段都多走 <c>√(a²+o²) − a</c>，越走越偏，实测反而恶化；</item>
-        //   <item><b>轴向投影</b>（当前）：车头朝哪就走多远，与真机一致。
-        //         垂直方向的分量留给后续段自然收敛，不会累积放大。</item>
-        // </list>
-        // </para>
-        (double dirX, double dirY) = robot.Pose.Direction;
-        double offsetX = target.XMeters - robot.Pose.XMeters;
-        double offsetY = target.YMeters - robot.Pose.YMeters;
-
-        // 朝向已对准，投影必然为正；夹到 0 只防浮点噪声造成负位移（会被当成倒车）。
-        double distance = Math.Max(0.0, (offsetX * dirX) + (offsetY * dirY));
-
-        robot.PutCommand(new RobotCommand.Move(distance));
-        plan.SegmentMoving = true;
+        if (command.SegmentMoving)
+        {
+            plan.Execution.MarkMoving();
+        }
 
         // 真正重新跑起来 = 上一次退让有效，连续无效计数归零。
         plan.RecoveryAttempts = 0;
@@ -2162,8 +2835,9 @@ public sealed class FleetSimulation
     /// 两点差在朝向轴上的**带符号**投影：正为车头前方，负为正后方。
     /// </summary>
     /// <remarks>
-    /// 不在这里夹正负：前进与倒车对符号的用法相反。夹成非负会让倒车退化成 0，
-    /// 表现为「退让不发任何位移指令」——既有退让测试正是这么发现的。
+    /// 保留符号而不夹成非负：调用方需要靠正负判断「目标在前还是身后」。
+    /// 身后时正确处置是**原地掉头**（本阶段不支持倒车），而不是传负距给 <see cref="RobotCommand.Move"/>——
+    /// 负数在那里会被构造处直接拒绝。
     /// </remarks>
     private static double AxialProjection(Pose2D pose, WorldPosition target)
     {
@@ -2171,6 +2845,24 @@ public sealed class FleetSimulation
         double offsetX = target.XMeters - pose.XMeters;
         double offsetY = target.YMeters - pose.YMeters;
         return (offsetX * dirX) + (offsetY * dirY);
+    }
+
+    /// <summary>
+    /// 任意方向向量上的带符号投影：正为沿 <paramref name="direction"/> 方向，负为反向。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="AxialProjection"/> 的区别只有一点：方向向量来自参数而不是位姿。
+    /// 手动前进在**扫描时定下的那条直线**上算距离，不能用当前位姿做轴——
+    /// 车在行进中位置在变，而这条直线不变。
+    /// </remarks>
+    private static double ProjectOnto(
+        WorldPosition origin,
+        (double X, double Y) direction,
+        WorldPosition target)
+    {
+        double offsetX = target.XMeters - origin.XMeters;
+        double offsetY = target.YMeters - origin.YMeters;
+        return (offsetX * direction.X) + (offsetY * direction.Y);
     }
 
     /// <summary>当前位姿到某格中心的直线距离，单位米。</summary>
@@ -2193,18 +2885,21 @@ public sealed class FleetSimulation
         foreach (AgvRobot robot in _robots.OrderBy(r => r.RobotId, StringComparer.Ordinal))
         {
             RobotPlan plan = _plans[robot.RobotId];
+            Pose2D trackedPose = _tracks[robot.RobotId].TrackedPose;
 
             snapshots.Add(new AgvSnapshot(
                 robot.RobotId,
-                robot.Pose,
+                trackedPose,
                 plan.State,
-                CellOf(robot.Pose) ?? default,
+                CellOf(trackedPose) ?? default,
                 robot.SpeedMps,
                 plan.Goal,
                 plan.WaitingFor,
                 BuildRemainingPath(plan),
                 plan.RecoveryAttempts,
-                _traffic.GetHeldCellsCopy(robot.RobotId)));
+                _traffic.GetHeldCellsCopy(robot.RobotId),
+                plan.ManualDirectTarget,
+                plan.ManualForwardRun is { LookaheadMeters: > 0.0 }));
         }
 
         return new FleetSnapshot(snapshots, _tickCount, _simulatedSeconds, _traffic.FindDeadlockCycle());
@@ -2221,12 +2916,12 @@ public sealed class FleetSimulation
     /// </remarks>
     private static IReadOnlyList<GridPosition> BuildRemainingPath(RobotPlan plan)
     {
-        if (plan.Path is not { Count: > 0 } route)
+        if (plan.Execution.ActivePath is not { Count: > 0 } route)
         {
             return Array.Empty<GridPosition>();
         }
 
-        int start = Math.Clamp(plan.PathIndex, 0, route.Count - 1);
+        int start = Math.Clamp(plan.Execution.PathIndex, 0, route.Count - 1);
         if (start == route.Count - 1)
         {
             return Array.Empty<GridPosition>();
@@ -2257,12 +2952,65 @@ public sealed class FleetSimulation
     }
 
     /// <summary>
+    /// 一次首次路径规划使用的其他车辆快照。
+    /// </summary>
+    /// <param name="BlockedCells">其他车辆当前已持有的资源，作为硬障碍尝试避让。</param>
+    /// <param name="CellPenalties">当前占用与其他车辆既定未来路线形成的软拥堵代价。</param>
+    private readonly record struct TrafficPlanningContext(
+        HashSet<GridPosition> BlockedCells,
+        Dictionary<GridPosition, int> CellPenalties);
+
+    /// <summary>
     /// 一次退让意图：退到哪里、下一小步落在哪、是否需要重规划。
     /// </summary>
     private readonly record struct RetreatIntent(
         GridPosition Target,
         GridPosition Step,
         bool RequiresReplan);
+
+    /// <summary>
+    /// 当前手动前进的直线描述：真实朝向、已预约远端格与前视窗口。
+    /// </summary>
+    /// <param name="StepRow">行方向符号（−1/0/+1）。仅用于诊断与旧日志。</param>
+    /// <param name="StepColumn">列方向符号（−1/0/+1）。仅用于诊断与旧日志。</param>
+    /// <param name="Direction">
+    /// 单位朝向向量。**续约必须沿它扫格**，不能沿「行/列符号」重推：
+    /// 37° 这类角度下符号组合无法还原方向，按符号续约会拐到另一条斜线上。
+    /// </param>
+    /// <param name="EndCell">已预约行程的远端格。</param>
+    /// <param name="LookaheadMeters">
+    /// 前方希望保持的已预约行程，单位米。<c>0</c> 表示不自动续约（点按、或已松键）。
+    /// </param>
+    /// <remarks>
+    /// 前视窗口存在这里而不是只由界面持有，是因为续约必须由仿真 tick 驱动：
+    /// 界面一帧可能推进多个 tick，也可能掉帧，靠界面按帧调用会在低帧率、高倍速、
+    /// 窗口失去焦点等情况下漏掉续约，车照样走完视窗停在格心。
+    /// </remarks>
+    private readonly record struct ManualForwardRun(
+        int StepRow,
+        int StepColumn,
+        (double X, double Y) Direction,
+        GridPosition EndCell,
+        double LookaheadMeters);
+
+    /// <summary>
+    /// 一次直线扫格的结果。
+    /// </summary>
+    /// <param name="Cells">扫过并确认可通行、无他人占用的格（含起点格）。</param>
+    /// <param name="EndCell">最后一个安全格。</param>
+    /// <param name="ReachableMeters">从起点出发可以安全行驶的距离，单位米。</param>
+    /// <param name="BlockingReason">被挡原因，未被挡时为 null。</param>
+    /// <param name="BlockingRobotId">阻挡的机器人编号，被障碍或地图边界挡住时为 null。</param>
+    /// <remarks>
+    /// 手动前进与人工直连共用这一个结果类型：两条通道对「扫过哪些格、能走多远」的口径
+    /// 必须完全一致，否则同一段直线会在两条通道上得到不同的落点。
+    /// </remarks>
+    private readonly record struct SweptRun(
+        List<GridPosition> Cells,
+        GridPosition EndCell,
+        double ReachableMeters,
+        string? BlockingReason,
+        string? BlockingRobotId);
 
     /// <summary>单台机器人的调度计划。</summary>
     private sealed class RobotPlan
@@ -2271,18 +3019,8 @@ public sealed class FleetSimulation
 
         public GridPosition? Goal { get; set; }
 
-        public IReadOnlyList<GridPosition>? Path { get; set; }
-
-        public int PathIndex { get; set; }
-
-        /// <summary>本格的两阶段标志：正在转向（还没起步）。</summary>
-        public bool NeedsTurn { get; set; }
-
-        /// <summary>本段的位移指令已下发、正在执行。</summary>
-        public bool SegmentMoving { get; set; }
-
-        /// <summary>本次下发的直线段在路径上的末索引。段末结算时用它前移 <see cref="PathIndex"/>。</summary>
-        public int LegEndIndex { get; set; }
+        /// <summary>EXEC 持有的不可变活动路径与路径游标。</summary>
+        public PathExecutionState Execution { get; } = new();
 
         public string? WaitingFor { get; set; }
 
@@ -2313,18 +3051,18 @@ public sealed class FleetSimulation
         /// <summary>从哪一 tick 开始持续等同一个阻塞方格。−1 表示当前不计时。</summary>
         public long BlockedSinceTick { get; set; } = -1;
 
-        /// <summary>到达后已把预约收缩到脚下单格，不再重复收缩。</summary>
-        public bool ReservationShrunk { get; set; }
-
         /// <summary>
-        /// 上一次尝试重规划时所处的阻塞计时的起点（<see cref="BlockedSinceTick"/>）。
+        /// 失败态最早可以自动解除的 tick。
         /// </summary>
         /// <remarks>
-        /// 与 <see cref="BlockedSinceTick"/> 比对即可判断「这一段阻塞已经试过重规划」。
-        /// 不这样记账的话，每 tick 都会重跑一次必然失败的搜索——
-        /// 走廊只有一条路时重规划永远失败，而失败的重算要烧掉一次完整 A*。
+        /// 早前 <see cref="DispatchState.DeadlockRecoveryFailed"/> 是永久的，
+        /// 车停在哪里就永久占住那格。改成立即永远不动之后，一台车卡在走廊里
+        /// 就等于整条走廊作废。现在到点自动重试，代价是多一次规划，收益是通路还在。
         /// </remarks>
-        public long LastReplanBlockedTick { get; set; } = -1;
+        public long FailedUntilTick { get; set; }
+
+        /// <summary>到达后已把预约收缩到脚下单格，不再重复收缩。</summary>
+        public bool ReservationShrunk { get; set; }
 
         /// <summary>
         /// 人工直连导航的目标点（世界坐标，米）。非 <see cref="DispatchState.ManualDirect"/> 时为 null。
@@ -2334,6 +3072,20 @@ public sealed class FleetSimulation
         /// 配合这个通道的语义（快速复位）保留连续坐标才是合理的。
         /// </remarks>
         public WorldPosition? ManualDirectTarget { get; set; }
+
+        /// <summary>非 null 表示当前正在执行可续约的手动前进。</summary>
+        public ManualForwardRun? ManualForwardRun { get; set; }
+
+        /// <summary>
+        /// 上一段动作来自手动通道（键盘/直连）。
+        /// </summary>
+        /// <remarks>
+        /// 只用来回答一个问题：重新下达自动目标时是否需要先把手动动作硬停。
+        /// 自动段中途换目标不能停（会把连续位移打断成急刹），手动段必须停
+        ///（否则滚动前视会继续把车往前推，与自动段的预约对不上）。
+        /// 没有这个标记时只能靠「机器人此刻在不在动」猜，而自动段同样在动。
+        /// </remarks>
+        public bool ManualMotion { get; set; }
 
         public PathFailureReason LastFailure { get; set; }
     }

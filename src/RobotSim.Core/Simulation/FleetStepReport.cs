@@ -1,6 +1,4 @@
-using RobotSim.Core.Simulation;
-
-namespace RobotSim.WinForms.Simulation;
+namespace RobotSim.Core.Simulation;
 
 /// <summary>
 /// 一轮推进的现场报告，交给 <see cref="SimulationHost.SetStepObserver"/> 注册的观察者。

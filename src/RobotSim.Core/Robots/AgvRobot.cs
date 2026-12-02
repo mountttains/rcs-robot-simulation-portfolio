@@ -45,9 +45,6 @@ public sealed class AgvRobot
 
     private double _commandRemainingMeters;
 
-    /// <summary>当前位移指令的方向：+1 前进，−1 后退。倒退不改变朝向。</summary>
-    private double _commandDirection = 1.0;
-
     /// <summary>槽内是否有已投递但尚未开始执行的指令。</summary>
     private bool _hasPendingCommand;
 
@@ -66,9 +63,17 @@ public sealed class AgvRobot
         Rotation = new RotationMotion(angularSpeedDegPerSec);
     }
 
+    /// <summary>操作层注入的兼容绑定键；机器人不得据此自行定位或识别业务身份。</summary>
     public string RobotId { get; }
 
-    /// <summary>当前位姿。只应由本类的推进方法改变。</summary>
+    /// <summary>
+    /// 操作层维护的推算位姿镜像，仅供兼容独立运动模型与现有快照调用。
+    /// </summary>
+    /// <remarks>
+    /// Fleet 运行链通过 <see cref="AdvanceMotion"/> 获取相对增量，再调用
+    /// <see cref="ApplyMotionDelta"/> 更新该镜像；快照的位置真相在
+    /// <c>RobotTrack.TrackedPose</c>。最终目标是从本类移除位姿。
+    /// </remarks>
     public Pose2D Pose { get; private set; }
 
     /// <summary>直线运动曲线。对外只读，参数调整走 <see cref="ReconfigureMotion"/>。</summary>
@@ -105,11 +110,40 @@ public sealed class AgvRobot
         LinearMotion.Reset();
         Rotation.Reset();
         _commandRemainingMeters = 0.0;
-        _commandDirection = 1.0;
     }
 
     /// <summary>是否仍有指令待执行（已入槽但未开始）。</summary>
     public bool HasPendingCommand => _hasPendingCommand;
+
+    /// <summary>
+    /// 开始一次**持续旋转**（键盘按住转向），一直转到被 <see cref="Stop"/> 打断。
+    /// </summary>
+    /// <param name="direction">+1 顺时针，−1 逆时针。</param>
+    /// <remarks>
+    /// <para>
+    /// 与 <see cref="PutCommand"/> 的区别是**不吸附终点**：没有目标角度，松开那一刻的
+    /// 真实角度就是最终角度。用「转 15°」这种有限角度指令做不到按住连续转——
+    /// 转完就吸附，按住期间只能反复下发，而每次下发都会把当前转角扔掉。
+    /// </para>
+    /// <para>
+    /// 仍然清掉位移进度：边走边转不在本期范围内，转向必须从静止开始。
+    /// </para>
+    /// </remarks>
+    public void BeginContinuousTurn(int direction)
+    {
+        if (direction is not (1 or -1))
+        {
+            throw new ArgumentOutOfRangeException(nameof(direction), direction, "持续旋转方向只能是 1 或 -1。");
+        }
+
+        _slot.Clear();
+        _hasPendingCommand = false;
+        LinearMotion.Reset();
+        _commandRemainingMeters = 0.0;
+
+        Rotation.StartContinuous(Pose.ThetaRadians, direction);
+        ActiveMotion = ActiveMotion.Turning;
+    }
 
     /// <summary>
     /// 机器人是否空闲。空闲 = 槽内无指令且当前动作已完成。
@@ -142,8 +176,8 @@ public sealed class AgvRobot
         switch (command)
         {
             case RobotCommand.Move move:
-                _commandRemainingMeters = Math.Abs(move.DistanceMeters);
-                _commandDirection = move.IsReverse ? -1.0 : 1.0;
+                // 距离在构造处已保证非负（本阶段不支持倒车），因此无需记录方向。
+                _commandRemainingMeters = move.DistanceMeters;
 
                 LinearMotion.Reset();
                 ActiveMotion = _commandRemainingMeters > DistanceToleranceMeters
@@ -175,52 +209,131 @@ public sealed class AgvRobot
     /// </remarks>
     public void Advance(double deltaSeconds)
     {
+        ApplyMotionDelta(AdvanceMotion(deltaSeconds));
+    }
+
+    /// <summary>
+    /// 只推进执行器并返回相对运动增量，不修改位姿。
+    /// </summary>
+    /// <remarks>
+    /// 操作/控制层使用本方法并维护唯一地图位姿；<see cref="Advance"/> 仅作为独立
+    /// 运动模型的兼容入口。
+    /// </remarks>
+    public RobotMotionDelta AdvanceMotion(double deltaSeconds)
+    {
         StartPendingCommand();
+
+        double forwardMeters = 0.0;
+        double turnRadians = 0.0;
 
         switch (ActiveMotion)
         {
             case ActiveMotion.Moving:
-                AdvanceLinear(deltaSeconds);
+                forwardMeters = AdvanceLinear(deltaSeconds);
                 break;
 
             case ActiveMotion.Turning:
-                AdvanceRotation(deltaSeconds);
+                turnRadians = AdvanceRotation(deltaSeconds);
                 break;
 
             case ActiveMotion.None:
             default:
                 break;
         }
+
+        return new RobotMotionDelta(forwardMeters, turnRadians, SpeedMps, ActiveMotion);
     }
 
-    private void AdvanceLinear(double deltaSeconds)
+    /// <summary>把执行器返回的增量应用到操作层维护的位姿。</summary>
+    public void ApplyMotionDelta(RobotMotionDelta delta) => Pose = Pose.ApplyMotion(delta);
+
+    private double AdvanceLinear(double deltaSeconds)
     {
         double step = LinearMotion.Advance(_commandRemainingMeters, deltaSeconds);
-
-        // 倒退时沿车头反向位移，但朝向不变——真机倒退时车头方向不变，只是轮子反向。
-        // 通过改朝向再把位移取正来「实现」倒退是错的方法：朝向会被永久改掉，
-        // 后续任何前进都会朝反方向走。
-        Pose = Pose.Advance(step * _commandDirection);
 
         if (LinearMotion.IsComplete)
         {
             ActiveMotion = ActiveMotion.None;
             _commandRemainingMeters = 0.0;
-            _commandDirection = 1.0;
         }
+
+        return step;
     }
 
-    private void AdvanceRotation(double deltaSeconds)
+    private double AdvanceRotation(double deltaSeconds)
     {
         double step = Rotation.Advance(deltaSeconds);
-        Pose = Pose with { ThetaRadians = Pose2D.NormalizeRadians(Pose.ThetaRadians + step) };
 
         if (!Rotation.IsRotating)
         {
-            // 吸附到精确目标角度，避免几十次转向后累积误差。
-            Pose = Pose with { ThetaRadians = Rotation.TargetRadians };
             ActiveMotion = ActiveMotion.None;
         }
+
+        return step;
+    }
+
+    /// <summary>
+    /// 延长正在执行的直线位移目标，保留当前速度与已走距离。
+    /// </summary>
+    /// <param name="additionalDistanceMeters">追加距离，单位米，必须是有限正数。</param>
+    /// <returns>确实延长返回 true；当前没有可延长的直线动作时返回 false。</returns>
+    /// <remarks>
+    /// <para>
+    /// 这是仿真层对**同一条连续位移**的目标延伸，不是新增一条排队指令。它只改变
+    /// <see cref="LinearMotionProfile"/> 看到的目标总距离，因此下一 tick 的加速度仍受
+    /// 原运动曲线约束，不会产生速度跳变。
+    /// </para>
+    /// <para>
+    /// 调用者必须先取得新增区域的通行权，再延长目标。本方法不处理路径、地图或交通，
+    /// 只回答「机器人能否继续走得更远」。
+    /// </para>
+    /// </remarks>
+    public bool ExtendCurrentMove(double additionalDistanceMeters)
+    {
+        if (!(additionalDistanceMeters > 0.0) || !double.IsFinite(additionalDistanceMeters))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(additionalDistanceMeters),
+                additionalDistanceMeters,
+                "追加距离必须是有限正数。");
+        }
+
+        if (_hasPendingCommand ||
+            ActiveMotion != ActiveMotion.Moving ||
+            LinearMotion.IsComplete)
+        {
+            return false;
+        }
+
+        _commandRemainingMeters += additionalDistanceMeters;
+        return true;
+    }
+
+    /// <summary>
+    /// 把当前直线指令的目标缩短到「以当前速度按设定减速度能够停车」的位置。
+    /// </summary>
+    /// <returns>确实存在正在执行的直线动作返回 true。</returns>
+    /// <remarks>
+    /// 与 <see cref="Stop"/> 不同，本方法不清零速度：下一 tick 会从当前速度开始，
+    /// 按运动学允许的减速度自然停车。这样键盘松键既不会继续跑完整个前视窗口，
+    /// 也不会产生速度瞬间归零的急刹。
+    /// </remarks>
+    public bool BeginControlledStop()
+    {
+        if (_hasPendingCommand ||
+            ActiveMotion != ActiveMotion.Moving ||
+            LinearMotion.IsComplete)
+        {
+            return false;
+        }
+
+        double stoppingDistance =
+            (LinearMotion.SpeedMps * LinearMotion.SpeedMps) /
+            (2.0 * LinearMotion.AccelerationMps2);
+        _commandRemainingMeters = Math.Min(
+            _commandRemainingMeters,
+            LinearMotion.TraveledMeters + stoppingDistance);
+        return true;
     }
 
     /// <summary>运行中调整运动参数。已走距离与当前速度保留。</summary>
@@ -231,6 +344,27 @@ public sealed class AgvRobot
     public void ReconfigureRotation(double angularSpeedDegPerSec) =>
         Rotation.Reconfigure(angularSpeedDegPerSec);
 
+    /// <summary>
+    /// 结束持续旋转：立即停在**当前真实角度**，不吸附到任何整角。
+    /// </summary>
+    /// <returns>确实打断了一次持续旋转返回 true。</returns>
+    public bool CancelContinuousTurn()
+    {
+        if (!Rotation.IsContinuous)
+        {
+            return false;
+        }
+
+        Rotation.Reset();
+
+        if (ActiveMotion == ActiveMotion.Turning)
+        {
+            ActiveMotion = ActiveMotion.None;
+        }
+
+        return true;
+    }
+
     /// <summary>紧急停止：丢弃当前指令，速度与转速归零，位姿保留。</summary>
     public void Stop()
     {
@@ -239,23 +373,52 @@ public sealed class AgvRobot
         LinearMotion.Reset();
         Rotation.Reset();
         _commandRemainingMeters = 0.0;
-        _commandDirection = 1.0;
         ActiveMotion = ActiveMotion.None;
     }
 
-    /// <summary>读取当前进度与位姿副本。任意线程可调用。</summary>
+    /// <summary>读取当前进度与位姿副本。</summary>
+    /// <remarks>
+    /// 当前 UI 与仿真推进同线程。以后接入独立仿真线程时，应由宿主发布整体快照，
+    /// 而不是让另一个线程零散读取这里的多个字段。
+    /// </remarks>
     public CommandProgress GetSnapshot()
     {
-        double progress = ActiveMotion switch
+        double progress;
+        bool progressKnown = true;
+
+        switch (ActiveMotion)
         {
-            ActiveMotion.Moving when _commandRemainingMeters > DistanceToleranceMeters =>
-                1.0 - (Math.Max(0.0, _commandRemainingMeters - LinearMotion.TraveledMeters) / _commandRemainingMeters),
-            _ => _hasPendingCommand ? 0.0 : 1.0,
-        };
+            case ActiveMotion.Moving when _commandRemainingMeters > DistanceToleranceMeters:
+                progress = 1.0 -
+                    (Math.Max(0.0, _commandRemainingMeters - LinearMotion.TraveledMeters) /
+                     _commandRemainingMeters);
+                break;
+
+            case ActiveMotion.Turning when !Rotation.IsContinuous:
+                double totalRadians = Math.Abs(Pose2D.ShortestDeltaRadians(
+                    Rotation.StartRadians,
+                    Rotation.TargetRadians));
+                progress = totalRadians <= 1e-9
+                    ? 1.0
+                    : 1.0 - (Math.Abs(Rotation.RemainingRadians) / totalRadians);
+                break;
+
+            case ActiveMotion.Turning:
+                // 持续旋转由按键/命令显式停止，没有确定的完成比例。
+                progress = 0.0;
+                progressKnown = false;
+                break;
+
+            case ActiveMotion.None:
+            default:
+                progress = _hasPendingCommand ? 0.0 : 1.0;
+                break;
+        }
 
         return new CommandProgress(
             Pose,
             _hasPendingCommand || ActiveMotion != ActiveMotion.None,
-            progress);
+            Math.Clamp(progress, 0.0, 1.0),
+            progressKnown);
     }
 }

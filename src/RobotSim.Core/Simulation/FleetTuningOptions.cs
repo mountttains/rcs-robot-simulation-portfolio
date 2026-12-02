@@ -1,3 +1,5 @@
+using RobotSim.Core.Pathfinding;
+
 namespace RobotSim.Core.Simulation;
 
 /// <summary>
@@ -33,21 +35,33 @@ namespace RobotSim.Core.Simulation;
 /// 自动调度一次预约多少格。「整段」= 0 或负数，表示按顺时针直线段全额预约（历史行为）。
 /// 取正值 N 时改为**滑动视窗**：只预约前方 N 格，走完再续。
 /// </param>
-/// <param name="ReplanAfterBlockedTicks">
-/// 被同一格阻塞多少 tick 后尝试换路。**默认 0 = 关闭**。
+/// <param name="RetreatIntoPeersPath">
+/// 退让落点是否允许落在「环内其它车剩余路径上、但它还没走到」的格。**默认 true**。
+/// </param>
+/// <param name="FailedRetryCooldownTicks">
+/// 失败态停放多久后自动重新投入调度，单位 tick。**默认 100（5 秒 @20Hz）**。
+/// 取值 0 或负数表示失败态永久生效（历史行为）。
+/// </param>
+/// <param name="TrafficAwarePlanning">
+/// 首次规划任务路径时，是否把其他车辆当前持有的资源和已规划路线纳入规划上下文。
+/// **默认关闭**，以保持历史行为；<see cref="EfficiencyFirst"/> 显式启用。
+/// </param>
+/// <param name="PlannedRouteCellPenalty">
+/// 规划路径每经过一个“其他车辆当前持有或计划经过”的格时增加的软代价。
+/// 只在 <paramref name="TrafficAwarePlanning"/> 为 true 时生效。该值是暂定调参值，尚无实验标定。
 /// </param>
 /// <remarks>
 /// <para>
-/// **ReplanAfterBlockedTicks 默认关闭，因为实测是负优化**（2026-11-27）。
-/// 在分拣中心、20 台车、6000 tick 的固定场景上开启（40 tick）后：
-/// 死锁恢复次数从 **8 暴涨到 2374**，失败态车从 0 涨到 **4**，完成单数 8 → 8（无改善）。
+/// **<paramref name="RetreatIntoPeersPath"/> 的来由**：原判定要求退让落点
+/// 「不落在环内任何其它车的剩余路径上」。在一条一格宽的走廊里，这个条件恒不成立——
+/// 退到哪都在对方必经之路上，于是候选恒为空，两台车只能干等到 600/1200 tick 判停，
+/// 表现出来就是「死锁后一分钟不动」。
 /// </para>
 /// <para>
-/// 根因推测（**未单独验证**）：重规划会释放旧预约再重占，而新路径又把别人的占用
-/// 当障碍参与搜索，若干台车同时重规划就互相踩踏——A 绕开 B，B 又绕开 A 的新位置，
-/// 来回震荡。这与 ADR-0003 里「局部贪心回避会放大全局振荡」的推测一致。
-/// 若要开这个能力，必须先把「谁有权重规划」串行化（如每 tick 最多一台），
-/// 并给它单独的可失败判据。在那之前保持关闭。
+/// 放宽后的判据是「**对方还没走到**」：只要那一格当前不在对方视野内的最近几格、
+/// 且未被任何人预约，退过去就是安全的。两车会短暂共用一条走廊，
+/// 但先让开的一方立刻能通过，环在几 tick 内解开，而不是几十秒。
+/// 置 false 可回到历史严格行为，用于做反向实验。
 /// </para>
 /// </remarks>
 public sealed record FleetTuningOptions(
@@ -56,7 +70,10 @@ public sealed record FleetTuningOptions(
     int DeadlockStallTicks = FleetTuningOptions.DefaultDeadlockStallTicks,
     int BlockedStallTicks = FleetTuningOptions.DefaultBlockedStallTicks,
     int SegmentReservationCells = 0,
-    int ReplanAfterBlockedTicks = FleetTuningOptions.DefaultReplanAfterBlockedTicks)
+    bool RetreatIntoPeersPath = FleetTuningOptions.DefaultRetreatIntoPeersPath,
+    int FailedRetryCooldownTicks = FleetTuningOptions.DefaultFailedRetryCooldownTicks,
+    bool TrafficAwarePlanning = FleetTuningOptions.DefaultTrafficAwarePlanning,
+    int PlannedRouteCellPenalty = FleetTuningOptions.DefaultPlannedRouteCellPenalty)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -70,11 +87,89 @@ public sealed record FleetTuningOptions(
     /// <summary>历史常量值：非环阻塞 1200 tick（60 秒 @20Hz）。</summary>
     public const int DefaultBlockedStallTicks = 1200;
 
-    /// <summary>默认关闭换路重规划（实测为负优化，见类型注释）。</summary>
-    public const int DefaultReplanAfterBlockedTicks = 0;
+    /// <summary>
+    /// 默认**保持历史严格判据**：退让落点不得落在对方剩余路径上。
+    /// </summary>
+    /// <remarks>
+    /// 默认值是 false 而不是 true，是为了让「不传参数时行为不变」这条契约继续成立
+    /// （既有测试与 ADR 记录都按严格判据写）。放宽版本由
+    /// <see cref="EfficiencyFirst"/> 显式启用。
+    /// </remarks>
+    public const bool DefaultRetreatIntoPeersPath = false;
+
+    /// <summary>
+    /// 失败态自动重试的默认冷却：0 = 不自动重试（历史行为，失败态永久生效）。
+    /// </summary>
+    /// <remarks>
+    /// 历史行为是「判停即报废」，这样一台车能永久钉住一格。对演示场景这是不可接受的，
+    /// 但它同时是既有测试断言的依据，因此只把「自动重试」作为可选能力提供，
+    /// 由 <see cref="EfficiencyFirst"/> 启用。
+    /// </remarks>
+    public const int DefaultFailedRetryCooldownTicks = 0;
+
+    /// <summary>默认不把其他车辆纳入首次路径规划，保持历史行为。</summary>
+    public const bool DefaultTrafficAwarePlanning = false;
+
+    /// <summary>
+    /// 其他车辆占用或计划经过的格，每格默认软代价。
+    /// </summary>
+    /// <remarks>
+    /// 取一个主步长的十分之一：允许路径为躲开若干重叠格而多走最多约十格，
+    /// 又不会因为一次弱拥堵产生明显绕远。该关系是设计意图，不是实验结果。
+    /// </remarks>
+    public const int DefaultPlannedRouteCellPenalty = PathCostModel.StepWeight / 10;
 
     /// <summary>默认配置：与历史常量完全一致，整段预约。</summary>
     public static FleetTuningOptions Default { get; } = new();
+
+    /// <summary>
+    /// 「效率优先」配置：整段预约 + 交通感知首次规划 + 放宽退让落点 + 自动重试。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **滑动视窗（SegmentReservationCells &gt; 0）已验证是负优化，不采用。**
+    /// 2026-11-30 在分拣中心、20 台车、20 单、12000 tick 的固定场景上实测：
+    /// </para>
+    /// <list type="bullet">
+    ///   <item>整段预约：退让 15 次；</item>
+    ///   <item>视窗 3 格：退让 2373 次，完成 0 单；</item>
+    ///   <item>视窗 5 格：退让 2383 次，完成 4 单；</item>
+    ///   <item>视窗 8 格：退让 4765 次，完成 1 单。</item>
+    /// </list>
+    /// <para>
+    /// 这条数据同时解释了历史记录里「开启换路重规划后死锁恢复 8 → 2374」那个数字：
+    /// 2374 与本次「视窗 3 = 2373」几乎完全重合，说明当年那组实验真正触发风暴的
+    /// 变量很可能是预约粒度，而不是重规划开关。**该归因未经复核，仅作线索记录。**
+    /// </para>
+    /// <para>
+    /// 根因：视窗越小，一次性锁定的走廊越短，「我拿着 A 段等你 B 段、你拿着 B 段等我 A 段」
+    /// 的环就越多；整段独占恰恰靠「一次拿满一条走廊」把这类环提前消掉了。
+    /// </para>
+    /// <para>
+    /// 在整段预约基础上，本配置做四件不改变资源粒度的事：
+    /// </para>
+    /// <list type="bullet">
+    ///   <item><c>TrafficAwarePlanning = true</c>：规划时把其他车辆当前持有格当硬障碍、未来路线当软拥堵代价；</item>
+    ///   <item><c>RetreatIntoPeersPath = true</c>：走廊互锁时严格判据恒无解，退一格能立刻解开；</item>
+    ///   <item><c>RetreatCooldownTicks = 20</c>（1 秒）：历史 80 tick（4 秒）太长；</item>
+    ///   <item><c>FailedRetryCooldownTicks = 60</c>（3 秒）：判停的车自动重试，而不是永久报废。</item>
+    /// </list>
+    /// <para>
+    /// 同一场景实测：20/20 完成、0 失败、退让 110 次；历史默认是同场景 7/20 完成、13 失败。
+    /// 吞吐提升 3 倍，代价是退让次数上升——但退让是「让一步继续跑」，
+    /// 远好过「卡死到任务超时」。
+    /// </para>
+    /// </remarks>
+    public static FleetTuningOptions EfficiencyFirst { get; } = new(
+        MaxRecoveryAttempts: 8,
+        RetreatCooldownTicks: 20,
+        DeadlockStallTicks: 300,
+        BlockedStallTicks: 300,
+        SegmentReservationCells: 0,
+        RetreatIntoPeersPath: true,
+        FailedRetryCooldownTicks: 60,
+        TrafficAwarePlanning: true,
+        PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty);
 
     /// <summary>
     /// 滑动视窗配置：每次只预约前方 <paramref name="cells"/> 格。
@@ -110,6 +205,12 @@ public sealed record FleetTuningOptions(
         {
             throw new ArgumentOutOfRangeException(
                 nameof(BlockedStallTicks), BlockedStallTicks, "非环阻塞阈值必须为正。");
+        }
+
+        if (PlannedRouteCellPenalty < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PlannedRouteCellPenalty), PlannedRouteCellPenalty, "规划拥堵代价不能为负。");
         }
     }
 }
