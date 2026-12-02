@@ -15,7 +15,8 @@ public readonly record struct ThroughputSnapshot(
     int FailedTasks,
     int CancelledTasks,
     double ThroughputPerMinute,
-    double? AverageCycleSeconds);
+    double? AverageCycleSeconds,
+    int AverageCycleSampleCount = 0);
 
 /// <summary>
 /// 产能统计器。
@@ -35,11 +36,12 @@ public sealed class ThroughputMetrics
 {
     private readonly HashSet<string> _countedTaskIds = new(StringComparer.Ordinal);
     private readonly List<double> _cycleSeconds = new();
+    private int _completedTasks;
     private int _failedTasks;
     private int _cancelledTasks;
 
     /// <summary>已完成任务数。</summary>
-    public int CompletedTasks => _cycleSeconds.Count;
+    public int CompletedTasks => _completedTasks;
 
     /// <summary>失败任务数。</summary>
     public int FailedTasks => _failedTasks;
@@ -60,15 +62,11 @@ public sealed class ThroughputMetrics
             return false;
         }
 
+        _completedTasks++;
+
         if (task.CycleSeconds is { } cycle && double.IsFinite(cycle) && cycle >= 0.0)
         {
             _cycleSeconds.Add(cycle);
-        }
-        else
-        {
-            // 没有周期数据也算完成，只是不参与平均周期。
-            // 不能因此拒绝计数：那会让吞吐量与界面上看到的状态不一致。
-            _cycleSeconds.Add(0.0);
         }
 
         return true;
@@ -121,7 +119,13 @@ public sealed class ThroughputMetrics
 
         double? averageCycle = _cycleSeconds.Count > 0 ? _cycleSeconds.Average() : null;
 
-        return new ThroughputSnapshot(CompletedTasks, _failedTasks, _cancelledTasks, perMinute, averageCycle);
+        return new ThroughputSnapshot(
+            CompletedTasks,
+            _failedTasks,
+            _cancelledTasks,
+            perMinute,
+            averageCycle,
+            _cycleSeconds.Count);
     }
 
     /// <summary>清空全部统计。用于换场地或重跑。</summary>
@@ -129,6 +133,7 @@ public sealed class ThroughputMetrics
     {
         _countedTaskIds.Clear();
         _cycleSeconds.Clear();
+        _completedTasks = 0;
         _failedTasks = 0;
         _cancelledTasks = 0;
     }
