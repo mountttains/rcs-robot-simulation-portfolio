@@ -32,8 +32,8 @@ public static class DijkstraPathfinder
     /// 在 <paramref name="map"/> 上规划 <paramref name="start"/> 到 <paramref name="goal"/> 的最短路径。
     /// </summary>
     /// <remarks>
-    /// 代价编码见 <see cref="PathCostModel"/>：$g = 步数 \times 4096 + 转向数$。
-    /// 排序键是 g 本身（不含启发），因此转向也会参与比较——这与 A* 的口径一致。
+    /// 代价编码见 <see cref="PathCostModel"/>：步数、转向与贴边按量级分离。
+    /// 排序键是完整 g 本身（不含启发），因此转向和贴边也会参与比较——这与 A* 的口径一致。
     /// </remarks>
     public static PathResult FindPath(GridMap map, GridPosition start, GridPosition goal) =>
         FindPath(map, start, goal, blocked: null);
@@ -51,9 +51,19 @@ public static class DijkstraPathfinder
         GridMap map,
         GridPosition start,
         GridPosition goal,
-        IReadOnlySet<GridPosition>? blocked)
+        IReadOnlySet<GridPosition>? blocked) =>
+        FindPath(new PathPlanningRequest(map, start, goal, BlockedCells: blocked));
+
+    /// <summary>按完整规划上下文执行 Dijkstra。</summary>
+    public static PathResult FindPath(PathPlanningRequest request)
     {
-        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Map);
+
+        GridMap map = request.Map;
+        GridPosition start = request.Start;
+        GridPosition goal = request.Goal;
+        IReadOnlySet<GridPosition>? blocked = request.BlockedCells;
 
         PathFailureReason validation = GridNeighbors.ValidateEndpoints(map, start, goal);
         if (validation != PathFailureReason.None)
@@ -64,12 +74,17 @@ public static class DijkstraPathfinder
         // 起点即终点：返回单节点路径，代价 0。这是合法结果，不能当成失败。
         if (start == goal)
         {
-            return PathResult.Succeeded(new[] { start }, expandedNodes: 1, elapsedMs: 0.0);
+            return PathResult.Succeeded(
+                new[] { start },
+                expandedNodes: 1,
+                elapsedMs: 0.0,
+                estimatedTravelSeconds: request.Motion is null ? null : 0.0);
         }
 
         long stamp = Stopwatch.GetTimestamp();
 
-        PathState origin = PathState.Origin(start);
+        int initialDirection = GridNeighbors.ResolveInitialDirection(request.InitialHeadingRadians);
+        var origin = new PathState(start, initialDirection);
 
         // gScore：起点到某状态的已知最短代价。不存在的状态视为无穷大。
         var gScore = new Dictionary<PathState, int> { [origin] = 0 };
@@ -83,15 +98,18 @@ public static class DijkstraPathfinder
         // 重复入队 + 弹出时判过期，代替 decrease-key。
         // 标准库没有可减键的二叉堆，与其自己实现一棵，不如承受少量冗余条目：
         // 每次松弛都入队一份新代价，弹出时若该代价已不是最优就丢弃。
-        var open = new PriorityQueue<PathState, int>();
-        open.Enqueue(origin, 0);
+        // 相同 g 的节点按入队序号稳定出队，避免等代价路径依赖 PriorityQueue 的偶然顺序。
+        var open = new PriorityQueue<PathState, (int Priority, long Sequence)>();
+        long enqueueSequence = 0;
+        open.Enqueue(origin, (0, enqueueSequence++));
 
         Span<GridPosition> neighbors = stackalloc GridPosition[GridNeighbors.MaxNeighborCount];
         int expandedNodes = 0;
 
-        while (open.TryDequeue(out PathState current, out int currentCost))
+        while (open.TryDequeue(out PathState current, out (int Priority, long Sequence) queued))
         {
             // 过期条目：这个状态后来以更小代价重新入队过。
+            int currentCost = queued.Priority;
             if (!gScore.TryGetValue(current, out int bestKnown) || currentCost > bestKnown)
             {
                 continue;
@@ -109,11 +127,25 @@ public static class DijkstraPathfinder
                 List<GridPosition> path = GridNeighbors.RebuildPathWithDirection(
                     start, goal, cameFrom, current.Incoming);
                 double elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
+                (int turnCount, int edgeCellCount) =
+                    GridNeighbors.AnalyzePath(map, path, initialDirection);
+                double? estimatedSeconds = PathExecutionEstimator.Estimate(
+                    map,
+                    path,
+                    request.InitialHeadingRadians,
+                    request.Motion);
 
                 // 路径回溯失败属于内部矛盾，按不可达处理而不是抛异常：
                 // 抛异常会让一次普通的规划失败炸掉整个仿真循环。
                 return path.Count > 0
-                    ? PathResult.Succeeded(path, expandedNodes, elapsed)
+                    ? PathResult.Succeeded(
+                        path,
+                        expandedNodes,
+                        elapsed,
+                        objectiveCost: bestKnown,
+                        turnCount: turnCount,
+                        edgeCellCount: edgeCellCount,
+                        estimatedTravelSeconds: estimatedSeconds)
                     : PathResult.Failed(PathFailureReason.Unreachable, expandedNodes, elapsed);
             }
 
@@ -143,7 +175,8 @@ public static class DijkstraPathfinder
                 int tentative = bestKnown
                     + PathCostModel.StepCost
                     + PathCostModel.TurnCost(current.Incoming, outgoing)
-                    + PathCostModel.EdgeCost(map, neighbor);
+                    + PathCostModel.EdgeCost(map, neighbor)
+                    + Math.Max(0, request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
 
                 if (gScore.TryGetValue(next, out int known) && tentative >= known)
                 {
@@ -152,7 +185,7 @@ public static class DijkstraPathfinder
 
                 gScore[next] = tentative;
                 cameFrom[next] = current;
-                open.Enqueue(next, tentative);
+                open.Enqueue(next, (tentative, enqueueSequence++));
             }
         }
 

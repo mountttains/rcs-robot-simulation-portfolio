@@ -3,7 +3,7 @@ using RobotSim.Core.Map;
 namespace RobotSim.Core.Traffic;
 
 /// <summary>
-/// 路口/瓶颈识别：把地图上的格分成「普通路段」与「必须预约的独占资源」。
+/// 路口/瓶颈识别：标记未来交通策略可以单独处理的候选路口资源。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -11,8 +11,9 @@ namespace RobotSim.Core.Traffic;
 /// **多方共享的资源**，不能靠各自谦让，必须有一处统一裁决。
 /// </para>
 /// <para>
-/// 判定标准：可通行邻格数 ≥ 3 即视为路口（丁字路口及十字路口）。
-/// 直道（2 个邻格）只需「先到先得」，用不着独占；把整张图都做成独占会让吞吐量塌掉。
+/// **当前成熟度：仅识别，未参与放行裁决。** 当前 <see cref="TrafficController"/>
+/// 对整段内每个格都做独占预约，因此本类不会额外改变通行结果。
+/// 判定标准为可通行邻格数 ≥ 3（丁字路口及十字路口）。
 /// </para>
 /// <para>
 /// 走廊/必经通道不在这里识别：那是**全局拓扑分析**，需要先算割点，
@@ -41,7 +42,7 @@ public sealed class IntersectionMap
     /// <summary>全部路口格。</summary>
     public IReadOnlyCollection<GridPosition> Intersections => _intersections;
 
-    /// <summary>某格是否为路口（需要独占预约）。</summary>
+    /// <summary>某格是否为路口候选资源。</summary>
     public bool IsIntersection(GridPosition cell) => _intersections.Contains(cell);
 
     /// <summary>某格的可通行邻格数量。</summary>

@@ -11,8 +11,8 @@ public enum ReservationOutcome
     /// <summary>目标格被他人占用，需要等待。</summary>
     BlockedByOccupancy = 1,
 
-    /// <summary>该机器人已有未释放的预约，必须先完成或放弃。</summary>
-    AlreadyHolding = 2,
+    /// <summary>换约与当前持有格完全不重叠，无法证明机器人仍在连续位置上。</summary>
+    DiscontinuousChange = 2,
 }
 
 /// <summary>一次通行申请的结果详情。</summary>
@@ -47,14 +47,18 @@ public readonly record struct ReservationResult(
 /// 死锁检测用 Wait-For 图：A 等 B 持有的格，就连一条 A→B 的边；
 /// 图中出现环即为死锁。检测到之后由上层决定谁退让，本类只负责把环报出来。
 /// </para>
+/// <para>
+/// **当前策略仍对整段中的每个格做独占预约。** 路口识别结果暂作诊断与未来策略输入，
+/// 不会单独改变放行结果；不得把「能识别路口」表述成「路口交通规则已生效」。
+/// </para>
 /// </remarks>
-public sealed class TrafficController
+public sealed class TrafficController : ITrafficPolicy
 {
     private readonly GridReservationTable _table = new();
     private readonly IntersectionMap _intersections;
 
-    /// <summary>等待关系：等待者 → 正在等谁。用于死锁检测。</summary>
-    private readonly Dictionary<string, string> _waitFor = new();
+    /// <summary>等待关系：等待者 → 当前阻止它前进的全部机器人。用于死锁检测。</summary>
+    private readonly Dictionary<string, HashSet<string>> _waitFor = new(StringComparer.Ordinal);
 
     /// <summary>各机器人当前持有的整段预约。</summary>
     private readonly Dictionary<string, List<GridPosition>> _holds = new();
@@ -90,6 +94,11 @@ public sealed class TrafficController
     /// <para>
     /// 关键约束：旧格在新申请**通过之前不得释放**。否则会出现「放开旧格 → 别人抢走 →
     /// 新格也拿不到」的中间态，机器人凭空失去立足点。
+    /// </para>
+    /// <para>
+    /// 换约还必须至少保留一个旧持有格。完全不重叠的申请返回
+    /// <see cref="ReservationOutcome.DiscontinuousChange"/>，表示无法从交通表证明
+    /// 机器人是连续移动到新位置的；需要换位时调用方必须先显式 <see cref="Release"/>。
     /// </para>
     /// </remarks>
     public ReservationResult TryReserve(string robotId, IReadOnlyList<GridPosition> segment) =>
@@ -138,20 +147,44 @@ public sealed class TrafficController
         var previous = previousHold is null
             ? new HashSet<GridPosition>()
             : new HashSet<GridPosition>(previousHold);
+        var requested = new HashSet<GridPosition>(segment);
+
+        // 除首次落位外，换约必须保留至少一个当前持有格。否则交通层会允许
+        //「持有 A → 直接拿 B → 释放 A」这种没有连续位置证明的跳变。
+        // 真正需要完全换位时，调用方必须先显式 Release，再重新预约。
+        if (previous.Count > 0 && !requested.Overlaps(previous))
+        {
+            return new ReservationResult(ReservationOutcome.DiscontinuousChange);
+        }
 
         // 先全量检查，确认没有任何冲突才落表。这保证「要么全拿，要么全不拿」。
+        HashSet<string>? blockers = null;
+        string? firstBlocker = null;
+        GridPosition? firstBlockingCell = null;
+
         foreach (GridPosition cell in segment)
         {
             string? owner = _table.GetOwner(cell);
             if (owner is not null && owner != robotId)
             {
-                if (recordWaitRelation)
-                {
-                    _waitFor[robotId] = owner;
-                }
-
-                return new ReservationResult(ReservationOutcome.BlockedByOccupancy, owner, cell);
+                blockers ??= new HashSet<string>(StringComparer.Ordinal);
+                blockers.Add(owner);
+                firstBlocker ??= owner;
+                firstBlockingCell ??= cell;
             }
+        }
+
+        if (blockers is not null)
+        {
+            if (recordWaitRelation)
+            {
+                _waitFor[robotId] = blockers;
+            }
+
+            return new ReservationResult(
+                ReservationOutcome.BlockedByOccupancy,
+                firstBlocker,
+                firstBlockingCell);
         }
 
         var granted = new List<GridPosition>(segment.Count);
@@ -164,7 +197,7 @@ public sealed class TrafficController
         // 换约：释放本次不再需要的旧格。必须放在全部新格落表之后。
         foreach (GridPosition cell in previous)
         {
-            if (!granted.Contains(cell))
+            if (!requested.Contains(cell))
             {
                 _table.Release(cell, robotId);
             }
@@ -232,7 +265,7 @@ public sealed class TrafficController
     }
 
     /// <summary>
-    /// 判定某格是否为需要独占预约的路口。
+    /// 查询某格是否为路口。当前仅作诊断，未改变整段逐格独占的放行规则。
     /// </summary>
     public bool RequiresExclusiveReservation(GridPosition cell) => _intersections.IsIntersection(cell);
 
@@ -245,17 +278,17 @@ public sealed class TrafficController
     /// </remarks>
     public IReadOnlyList<string> FindDeadlockCycle()
     {
-        var visiting = new HashSet<string>();
-        var visited = new HashSet<string>();
+        var state = new Dictionary<string, VisitState>(StringComparer.Ordinal);
+        var path = new List<string>();
 
         foreach (string start in _waitFor.Keys.OrderBy(k => k, StringComparer.Ordinal))
         {
-            if (visited.Contains(start))
+            if (state.ContainsKey(start))
             {
                 continue;
             }
 
-            List<string>? cycle = WalkForCycle(start, visiting, visited);
+            List<string>? cycle = WalkForCycle(start, state, path);
             if (cycle is not null)
             {
                 return cycle;
@@ -265,37 +298,54 @@ public sealed class TrafficController
         return Array.Empty<string>();
     }
 
-    private List<string>? WalkForCycle(string start, HashSet<string> visiting, HashSet<string> visited)
+    private List<string>? WalkForCycle(
+        string start,
+        Dictionary<string, VisitState> state,
+        List<string> path)
     {
-        var path = new List<string>();
-        string? current = start;
+        state[start] = VisitState.Visiting;
+        path.Add(start);
 
-        while (current is not null)
+        if (_waitFor.TryGetValue(start, out HashSet<string>? nextRobots))
         {
-            if (visiting.Contains(current))
+            foreach (string next in nextRobots.OrderBy(id => id, StringComparer.Ordinal))
             {
-                // 找到环：截取从环入口到当前的部分。
-                int index = path.IndexOf(current);
-                return index >= 0 ? path.GetRange(index, path.Count - index) : path;
-            }
+                VisitState nextState = state.TryGetValue(next, out VisitState known)
+                    ? known
+                    : VisitState.Unvisited;
 
-            if (visited.Contains(current) || !_waitFor.TryGetValue(current, out string? next))
-            {
-                break;
-            }
+                if (nextState == VisitState.Visiting)
+                {
+                    int index = path.IndexOf(next);
+                    return index >= 0
+                        ? path.GetRange(index, path.Count - index)
+                        : new List<string>(path);
+                }
 
-            visiting.Add(current);
-            path.Add(current);
-            current = next;
+                if (nextState == VisitState.Visited)
+                {
+                    continue;
+                }
+
+                List<string>? cycle = WalkForCycle(next, state, path);
+                if (cycle is not null)
+                {
+                    return cycle;
+                }
+            }
         }
 
-        foreach (string node in path)
-        {
-            visiting.Remove(node);
-            visited.Add(node);
-        }
+        path.RemoveAt(path.Count - 1);
+        state[start] = VisitState.Visited;
 
         return null;
+    }
+
+    private enum VisitState
+    {
+        Unvisited = 0,
+        Visiting = 1,
+        Visited = 2,
     }
 
     /// <summary>

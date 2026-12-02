@@ -33,6 +33,9 @@ internal static class GridNeighbors
     /// <summary>无入向：路径起点没有「从哪个方向来」。</summary>
     public const int NoDirection = -1;
 
+    /// <summary>起点朝向不在四个网格方向容差内。首段至少按一次转向计。</summary>
+    public const int ObliqueHeading = -2;
+
     /// <summary>
     /// 枚举可通行邻居，写入调用方提供的缓冲区并返回实际个数。
     /// </summary>
@@ -64,6 +67,76 @@ internal static class GridNeighbors
     /// <summary>曼哈顿距离。四邻接、单位边权下它可采纳且一致，用作 A* 的启发函数。</summary>
     public static int ManhattanDistance(GridPosition from, GridPosition to) =>
         Math.Abs(from.Row - to.Row) + Math.Abs(from.Column - to.Column);
+
+    /// <summary>统计一条合法四邻接路径的转向次数与进入贴边格次数。</summary>
+    /// <remarks>起点没有方向，因此首段不计转向；贴边统计与搜索代价一致，只统计进入的格。</remarks>
+    public static (int TurnCount, int EdgeCellCount) AnalyzePath(
+        GridMap map,
+        IReadOnlyList<GridPosition> path) =>
+        AnalyzePath(map, path, NoDirection);
+
+    /// <summary>统计路径转向与贴边；可把机器人当前朝向计入首段转向。</summary>
+    public static (int TurnCount, int EdgeCellCount) AnalyzePath(
+        GridMap map,
+        IReadOnlyList<GridPosition> path,
+        int initialDirection)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(path);
+
+        if (path.Count <= 1)
+        {
+            return (0, 0);
+        }
+
+        int turns = 0;
+        int edgeCells = 0;
+        int previousDirection = initialDirection;
+
+        for (int i = 1; i < path.Count; i++)
+        {
+            if (!TryGetDirection(path[i - 1], path[i], out int direction))
+            {
+                continue;
+            }
+
+            if (previousDirection == ObliqueHeading ||
+                (previousDirection != NoDirection && previousDirection != direction))
+            {
+                turns++;
+            }
+
+            previousDirection = direction;
+            if (PathCostModel.EdgeCost(map, path[i]) > 0)
+            {
+                edgeCells++;
+            }
+        }
+
+        return (turns, edgeCells);
+    }
+
+    /// <summary>把机器人当前绝对朝向映射为搜索入向；偏离网格方向时返回斜向标记。</summary>
+    /// <param name="headingRadians">θ 从 +X 起算，顺时针为正；null/NaN 表示不约束起点朝向。</param>
+    public static int ResolveInitialDirection(double? headingRadians)
+    {
+        if (headingRadians is not { } heading || !double.IsFinite(heading))
+        {
+            return NoDirection;
+        }
+
+        const double toleranceRadians = Math.PI / 180.0;
+        double quarterTurn = Math.PI / 2.0;
+        double nearestQuarter = Math.Round(heading / quarterTurn);
+
+        if (Math.Abs(heading - (nearestQuarter * quarterTurn)) > toleranceRadians)
+        {
+            return ObliqueHeading;
+        }
+
+        int index = (int)nearestQuarter;
+        return ((index % DirectionCount) + DirectionCount) % DirectionCount;
+    }
 
     /// <summary>
     /// 求「从 <paramref name="from"/> 走到相邻格 <paramref name="to"/>」这一步的方向序号。

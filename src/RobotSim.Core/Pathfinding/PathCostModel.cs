@@ -7,8 +7,9 @@ namespace RobotSim.Core.Pathfinding;
 /// </summary>
 /// <param name="Cell">当前所在格。</param>
 /// <param name="Incoming">
-/// 入向序号（<see cref="GridNeighbors.DirectionCount"/> 之一），
-/// 起点用 <see cref="GridNeighbors.NoDirection"/>。
+/// 入向序号（<see cref="GridNeighbors.DirectionCount"/> 之一）；
+/// 无起点约束用 <see cref="GridNeighbors.NoDirection"/>，
+/// 起点朝向不在网格方向容差内用 <see cref="GridNeighbors.ObliqueHeading"/>。
 /// </param>
 /// <remarks>
 /// <para>
@@ -37,8 +38,10 @@ public readonly record struct PathState(GridPosition Cell, int Incoming)
 /// <para>
 /// **编码方式**：$g = 步数 \times W_{step} + 转向数 \times W_{turn} + 贴边数 \times W_{edge}$。
 /// 因为任何路径的转向数与贴边数都不超过步数、而步数不超过地图格数，
-/// 只要 $W_{step}$ 大于 $W_{turn}$ 与 $W_{edge}$ 的最大总贡献，这个编码就等价于
-/// **先比步数、再比贴边与转向**的字典序。
+/// 在不提供动态格惩罚时，只要 $W_{step}$ 大于 $W_{turn}$ 与 $W_{edge}$ 的最大总贡献，
+/// 这个编码就等价于 **先比步数、再比贴边与转向**的字典序。
+/// 提供 `PathPlanningRequest.CellPenalties` 时，动态代价直接加到同一目标函数中，
+/// 权重足够大时允许用多走格数换取更低拥堵代价；调用方必须显式承担这一语义变化。
 /// </para>
 /// <para>
 /// **为什么必须这样编码而不是加一个小数**：整数比较没有浮点误差；
@@ -94,11 +97,15 @@ public static class PathCostModel
 
     /// <summary>在 <paramref name="incoming"/> 入向下走到相邻格，是否算一次转向。</summary>
     /// <remarks>
-    /// 起点（<see cref="GridNeighbors.NoDirection"/>）不算转向：
-    /// 开局朝向由调度指定，那一步不是「路径要求的拐弯」。
+    /// <see cref="GridNeighbors.NoDirection"/> 表示不提供起点朝向，因此首段不收费；
+    /// <see cref="GridNeighbors.ObliqueHeading"/> 表示已知机器人停在非网格方向，首段必然至少转一次。
     /// </remarks>
     public static int TurnCost(int incoming, int outgoing) =>
-        incoming == GridNeighbors.NoDirection || incoming == outgoing ? 0 : TurnWeight;
+        incoming == GridNeighbors.NoDirection
+            ? 0
+            : incoming == GridNeighbors.ObliqueHeading || incoming != outgoing
+                ? TurnWeight
+                : 0;
 
     /// <summary>
     /// 进入某格的贴边代价。格的四邻中若存在障碍或越界，就算贴边。

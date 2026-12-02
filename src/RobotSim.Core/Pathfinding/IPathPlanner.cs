@@ -1,0 +1,56 @@
+using RobotSim.Core.Map;
+
+namespace RobotSim.Core.Pathfinding;
+
+/// <summary>一次路径规划请求。地图是几何真值，其余字段描述本次决策上下文。</summary>
+/// <param name="InitialHeadingRadians">
+/// 机器人当前朝向。null 表示忽略起始朝向；非网格方向时首个路径段按一次转向计。
+/// </param>
+/// <param name="BlockedCells">硬冲突格，例如被其他机器人当前独占的资源。</param>
+/// <param name="CellPenalties">软代价增量，例如拥堵、等待倾向或区域权重。</param>
+/// <param name="Motion">用于估计执行时间的运动参数；null 时不做时间估计。</param>
+public sealed record PathPlanningRequest(
+    GridMap Map,
+    GridPosition Start,
+    GridPosition Goal,
+    double? InitialHeadingRadians = null,
+    IReadOnlySet<GridPosition>? BlockedCells = null,
+    IReadOnlyDictionary<GridPosition, int>? CellPenalties = null,
+    PathMotionParameters? Motion = null);
+
+/// <summary>路径执行时间估计所需的机器人运动参数。</summary>
+public readonly record struct PathMotionParameters(
+    double MaxSpeedMps,
+    double AccelerationMps2,
+    double AngularSpeedDegPerSec);
+
+/// <summary>
+/// 路径规划决策端口。仿真引擎只依赖该契约，不再把具体算法写死在推进逻辑中。
+/// </summary>
+public interface IPathPlanner
+{
+    /// <summary>当前实现的算法种类，供日志、实验记录与界面选择使用。</summary>
+    PathfindingAlgorithm Algorithm { get; }
+
+    /// <summary>按完整决策上下文规划一条四邻接格路径。</summary>
+    PathResult Plan(PathPlanningRequest request);
+}
+
+/// <summary>把现有静态 <see cref="Pathfinder"/> 适配为可注入规划端口。</summary>
+public sealed class PathfinderPlanner : IPathPlanner
+{
+    public PathfinderPlanner(PathfindingAlgorithm algorithm = PathfindingAlgorithm.AStar)
+    {
+        if (!Enum.IsDefined(algorithm))
+        {
+            throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。");
+        }
+
+        Algorithm = algorithm;
+    }
+
+    public PathfindingAlgorithm Algorithm { get; }
+
+    public PathResult Plan(PathPlanningRequest request) =>
+        Pathfinder.FindPath(request, Algorithm);
+}

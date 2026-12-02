@@ -20,9 +20,10 @@ namespace RobotSim.Core.Pathfinding;
 /// （真机不能边走边转），所以折角多 = 吞吐低，不只是观感问题。
 /// </para>
 /// <para>
-/// 代价编码见 <see cref="PathCostModel"/>：$g = 步数 \times 4096 + 转向数$，
-/// 等价于「先比步数、再比转向数」的字典序。对外 <see cref="PathResult.Cost"/> 仍按格数反推，
-/// 口径不变。
+/// 代价编码见 <see cref="PathCostModel"/>：步数、转向与贴边按量级分离，
+/// 等价于「先比步数、再比贴边与转向」的字典序。对外
+/// <see cref="PathResult.Cost"/> 仍保留最短步数口径，同时通过
+/// <see cref="PathResult.ObjectiveCost"/> 暴露搜索实际使用的目标代价。
 /// </para>
 /// </remarks>
 public static class AStarPathfinder
@@ -52,9 +53,19 @@ public static class AStarPathfinder
         GridMap map,
         GridPosition start,
         GridPosition goal,
-        IReadOnlySet<GridPosition>? blocked)
+        IReadOnlySet<GridPosition>? blocked) =>
+        FindPath(new PathPlanningRequest(map, start, goal, BlockedCells: blocked));
+
+    /// <summary>按完整规划上下文执行 A*。</summary>
+    public static PathResult FindPath(PathPlanningRequest request)
     {
-        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Map);
+
+        GridMap map = request.Map;
+        GridPosition start = request.Start;
+        GridPosition goal = request.Goal;
+        IReadOnlySet<GridPosition>? blocked = request.BlockedCells;
 
         PathFailureReason validation = GridNeighbors.ValidateEndpoints(map, start, goal);
         if (validation != PathFailureReason.None)
@@ -64,19 +75,27 @@ public static class AStarPathfinder
 
         if (start == goal)
         {
-            return PathResult.Succeeded(new[] { start }, expandedNodes: 1, elapsedMs: 0.0);
+            return PathResult.Succeeded(
+                new[] { start },
+                expandedNodes: 1,
+                elapsedMs: 0.0,
+                estimatedTravelSeconds: request.Motion is null ? null : 0.0);
         }
 
         long stamp = Stopwatch.GetTimestamp();
 
-        PathState origin = PathState.Origin(start);
+        int initialDirection = GridNeighbors.ResolveInitialDirection(request.InitialHeadingRadians);
+        var origin = new PathState(start, initialDirection);
 
         var gScore = new Dictionary<PathState, int> { [origin] = 0 };
         var cameFrom = new Dictionary<PathState, PathState>();
         var closed = new HashSet<PathState>();
 
-        var open = new PriorityQueue<PathState, int>();
-        open.Enqueue(origin, Heuristic(start, goal));
+        // 相同 f 的节点按入队序号稳定出队。PriorityQueue 本身不承诺稳定顺序，
+        // 等代价路径若依赖运行时排序会破坏「同场景同结果」。
+        var open = new PriorityQueue<PathState, (int Priority, long Sequence)>();
+        long enqueueSequence = 0;
+        open.Enqueue(origin, (Heuristic(start, goal), enqueueSequence++));
 
         Span<GridPosition> neighbors = stackalloc GridPosition[GridNeighbors.MaxNeighborCount];
         int expandedNodes = 0;
@@ -96,9 +115,23 @@ public static class AStarPathfinder
                 List<GridPosition> path = GridNeighbors.RebuildPathWithDirection(
                     start, goal, cameFrom, current.Incoming);
                 double elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
+                (int turnCount, int edgeCellCount) =
+                    GridNeighbors.AnalyzePath(map, path, initialDirection);
+                double? estimatedSeconds = PathExecutionEstimator.Estimate(
+                    map,
+                    path,
+                    request.InitialHeadingRadians,
+                    request.Motion);
 
                 return path.Count > 0
-                    ? PathResult.Succeeded(path, expandedNodes, elapsed)
+                    ? PathResult.Succeeded(
+                        path,
+                        expandedNodes,
+                        elapsed,
+                        objectiveCost: gScore[current],
+                        turnCount: turnCount,
+                        edgeCellCount: edgeCellCount,
+                        estimatedTravelSeconds: estimatedSeconds)
                     : PathResult.Failed(PathFailureReason.Unreachable, expandedNodes, elapsed);
             }
 
@@ -130,7 +163,8 @@ public static class AStarPathfinder
                 int tentativeG = currentG
                     + PathCostModel.StepCost
                     + PathCostModel.TurnCost(current.Incoming, outgoing)
-                    + PathCostModel.EdgeCost(map, neighbor);
+                    + PathCostModel.EdgeCost(map, neighbor)
+                    + Math.Max(0, request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
 
                 if (gScore.TryGetValue(next, out int knownG) && tentativeG >= knownG)
                 {
@@ -142,7 +176,7 @@ public static class AStarPathfinder
 
                 // 排序键是 f = g + h，不是 g。这一行正是 A* 与 Dijkstra 的实质差别。
                 int f = tentativeG + Heuristic(neighbor, goal);
-                open.Enqueue(next, f);
+                open.Enqueue(next, (f, enqueueSequence++));
             }
         }
 

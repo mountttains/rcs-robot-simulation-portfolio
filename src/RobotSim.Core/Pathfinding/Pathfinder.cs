@@ -24,6 +24,11 @@ public sealed record PathComparison(
     /// </remarks>
     public bool CostMatches => Dijkstra.Success == AStar.Success && Dijkstra.Cost == AStar.Cost;
 
+    /// <summary>两者在完整目标代价（步数、转向、贴边）下是否一致。</summary>
+    public bool ObjectiveCostMatches =>
+        Dijkstra.Success == AStar.Success &&
+        Dijkstra.ObjectiveCost == AStar.ObjectiveCost;
+
     /// <summary>A* 是否比 Dijkstra 扩展了更少的节点。仅作观察指标，不作为判据。</summary>
     /// <remarks>
     /// 不承诺每张图都更少：空旷地图上 h 几乎线性引导，但小图里常数开销可能抵消收益；
@@ -75,6 +80,21 @@ public static class Pathfinder
         {
             PathfindingAlgorithm.Dijkstra => DijkstraPathfinder.FindPath(map, start, goal, blocked),
             PathfindingAlgorithm.AStar => AStarPathfinder.FindPath(map, start, goal, blocked),
+            _ => throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。"),
+        };
+    }
+
+    /// <summary>按完整上下文与指定算法规划路径。</summary>
+    public static PathResult FindPath(
+        PathPlanningRequest request,
+        PathfindingAlgorithm algorithm = PathfindingAlgorithm.AStar)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        return algorithm switch
+        {
+            PathfindingAlgorithm.Dijkstra => DijkstraPathfinder.FindPath(request),
+            PathfindingAlgorithm.AStar => AStarPathfinder.FindPath(request),
             _ => throw new ArgumentOutOfRangeException(nameof(algorithm), algorithm, "未知的寻路算法。"),
         };
     }

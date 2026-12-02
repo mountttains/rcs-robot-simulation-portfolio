@@ -74,20 +74,4 @@ public sealed class GridReservationTable
     /// <summary>强制清空，用于场景重置。</summary>
     public void Clear() => _owners.Clear();
 
-    /// <summary>某台机器人当前占用的全部格。</summary>
-    public IReadOnlyCollection<GridPosition> GetCellsOwnedBy(string robotId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
-
-        var cells = new List<GridPosition>();
-        foreach ((GridPosition cell, string owner) in _owners)
-        {
-            if (owner == robotId)
-            {
-                cells.Add(cell);
-            }
-        }
-
-        return cells;
-    }
 }

@@ -31,6 +31,10 @@ public sealed record PathResult
         bool success,
         IReadOnlyList<GridPosition> cells,
         double cost,
+        int objectiveCost,
+        int turnCount,
+        int edgeCellCount,
+        double? estimatedTravelSeconds,
         int expandedNodes,
         double elapsedMs,
         PathFailureReason failureReason)
@@ -38,6 +42,10 @@ public sealed record PathResult
         Success = success;
         Cells = cells;
         Cost = cost;
+        ObjectiveCost = objectiveCost;
+        TurnCount = turnCount;
+        EdgeCellCount = edgeCellCount;
+        EstimatedTravelSeconds = estimatedTravelSeconds;
         ExpandedNodes = expandedNodes;
         ElapsedMs = elapsedMs;
         FailureReason = failureReason;
@@ -52,8 +60,23 @@ public sealed record PathResult
     /// </summary>
     public IReadOnlyList<GridPosition> Cells { get; }
 
-    /// <summary>路径总代价。四邻接下每步代价 1，因此等于「相邻对数」。</summary>
+    /// <summary>
+    /// 路径最短步数。四邻接下每步计 1，因此等于「相邻对数」；
+    /// 它不是包含转向和贴边的内部目标代价，后者见 <see cref="ObjectiveCost"/>。
+    /// </summary>
     public double Cost { get; }
+
+    /// <summary>按当前步数、转向和贴边权重编码后的内部目标代价。</summary>
+    public int ObjectiveCost { get; }
+
+    /// <summary>路径上的转向次数。</summary>
+    public int TurnCount { get; }
+
+    /// <summary>进入贴边格的次数。</summary>
+    public int EdgeCellCount { get; }
+
+    /// <summary>按请求中的运动参数得到的理想执行时间估计；没有运动参数时为 null。</summary>
+    public double? EstimatedTravelSeconds { get; }
 
     /// <summary>被弹出并展开的节点数，用于对比 Dijkstra 与 A* 的搜索效率。</summary>
     public int ExpandedNodes { get; }
@@ -70,12 +93,20 @@ public sealed record PathResult
     internal static PathResult Succeeded(
         IReadOnlyList<GridPosition> cells,
         int expandedNodes,
-        double elapsedMs) =>
+        double elapsedMs,
+        int objectiveCost = 0,
+        int turnCount = 0,
+        int edgeCellCount = 0,
+        double? estimatedTravelSeconds = null) =>
         new(
             success: true,
             cells,
             // 代价按路径段数算：n 个格之间有 n-1 段，每段代价 1。
             cost: Math.Max(cells.Count - 1, 0),
+            objectiveCost,
+            turnCount,
+            edgeCellCount,
+            estimatedTravelSeconds,
             expandedNodes,
             elapsedMs,
             PathFailureReason.None);
@@ -85,13 +116,28 @@ public sealed record PathResult
             success: false,
             Array.Empty<GridPosition>(),
             cost: 0.0,
+            objectiveCost: 0,
+            turnCount: 0,
+            edgeCellCount: 0,
+            estimatedTravelSeconds: null,
             expandedNodes,
             elapsedMs,
             reason);
 
     /// <summary>供断言与日志使用的单行描述。</summary>
-    public override string ToString() =>
-        Success
-            ? $"成功 {StepCount} 格 · 代价 {Cost:0} · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms"
-            : $"失败({FailureReason}) · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms";
+    public override string ToString()
+    {
+        if (!Success)
+        {
+            return $"失败({FailureReason}) · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms";
+        }
+
+        string estimate = EstimatedTravelSeconds is { } seconds
+            ? $" · 预计执行 {seconds:0.00} s"
+            : string.Empty;
+
+        return $"成功 {StepCount} 格 · 转向 {TurnCount} · 贴边 {EdgeCellCount} · " +
+               $"目标代价 {ObjectiveCost} · 扩展 {ExpandedNodes} 节点 · {ElapsedMs:0.00} ms" +
+               estimate;
+    }
 }
