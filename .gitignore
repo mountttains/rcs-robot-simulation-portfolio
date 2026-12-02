@@ -44,5 +44,9 @@ $RECYCLE.BIN/
 err.txt
 out.txt
 
+# PowerShell 误生成的空文件
+/$null
+/EXEC
+
 # 个人学习记录，不入库
 docs/08-input/0-学习记录笔记.md
