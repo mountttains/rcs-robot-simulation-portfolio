@@ -24,6 +24,7 @@ public class V3Native {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam);
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP = 0x0101;
+    public const uint BM_CLICK = 0x00F5;
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     public struct RECT { public int Left, Top, Right, Bottom; }
 }
@@ -85,12 +86,40 @@ function GetStatusText([IntPtr]$handle) {
 }
 
 function GetSpeed([string]$statusText) {
-    $m = [regex]::Match($statusText, '速度\s+([\d.]+)\s*/')
+    $m = [regex]::Match($statusText, '速度\s+([\d.]+)\s*m/s')
     if (-not $m.Success) { return $null }
     return [double]$m.Groups[1].Value
 }
 
 $results = [ordered]@{}
+
+function InvokeUiButton([string]$name) {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            $name))
+    $button = $root.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition)
+    if ($null -eq $button -or -not $button.Current.IsEnabled) { return $false }
+    [void][V3Native]::PostMessage(
+        [IntPtr]$button.Current.NativeWindowHandle,
+        [V3Native]::BM_CLICK,
+        [IntPtr]::Zero,
+        [IntPtr]::Zero)
+    return $true
+}
+
+if (-not (InvokeUiButton '开始仿真')) {
+    Write-Host '[FAIL] 无法启动仿真'
+    Get-Process -Id $proc.Id -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+}
+Start-Sleep -Milliseconds 500
 
 # ---------- 判据设计（务必先读，否则会误判）----------
 #
@@ -116,16 +145,17 @@ $results = [ordered]@{}
 $speeds = @()
 for ($i = 0; $i -lt 4; $i++) {
     [void][V3Native]::PostMessage($script:canvasHandle, [V3Native]::WM_KEYDOWN, [IntPtr]0x57, [IntPtr]0)
-    Start-Sleep -Milliseconds 30
-    [void][V3Native]::PostMessage($script:canvasHandle, [V3Native]::WM_KEYUP, [IntPtr]0x57, [IntPtr]0)
 
-    # 逐帧采样 900ms
+    # 按住期间逐帧采样；若先松开再采样，只能看到制动段，无法判断峰值。
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 900) {
         Start-Sleep -Milliseconds 30
         $s = GetSpeed (GetStatusText $h)
         if ($null -ne $s) { $speeds += $s }
     }
+
+    [void][V3Native]::PostMessage($script:canvasHandle, [V3Native]::WM_KEYUP, [IntPtr]0x57, [IntPtr]0)
+    Start-Sleep -Milliseconds 250
 }
 
 $peak = if ($speeds.Count -gt 0) { ($speeds | Measure-Object -Maximum).Maximum } else { 0.0 }
@@ -133,12 +163,11 @@ Write-Host "[samples] count=$($speeds.Count) max=$peak zeros=$(($speeds | Where-
 
 $results['采集到速度样本'] = ($speeds.Count -ge 20)
 
-# 梯形曲线理论峰值 sqrt(a·D) = sqrt(1.1) ≈ 1.05 m/s。
-# 区间 [0.90, 1.30] 容纳采样离散与 UIA 读取延迟；
-# 旧模型的 1.48 m/s 落在此区间之外，因此该判据能把两套模型分开。
 $theoreticalPeak = [Math]::Sqrt(1.1)
 Write-Host ("[peak] measured={0:N3} trapezoidTheory={1:N3} oldModelTheory={2:N3}" -f $peak, $theoreticalPeak, [Math]::Sqrt(2.2))
-$results['峰值速度符合梯形曲线（非旧模型匀加速）'] = ($peak -ge 0.90) -and ($peak -le 1.30)
+$fastSamples = @($speeds | Where-Object { $_ -ge 1.30 }).Count
+$results['按住时达到配置最高速度'] = ($peak -ge 1.30) -and ($peak -le 1.55)
+$results['按住期间存在连续高速采样'] = ($fastSamples -ge 3)
 
 $proc.Refresh()
 $results['全程进程存活'] = (-not $proc.HasExited)

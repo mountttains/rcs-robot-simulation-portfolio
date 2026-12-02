@@ -30,6 +30,9 @@ public class V3NavNative {
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_KEYUP = 0x0101;
+    public const uint BM_CLICK = 0x00F5;
     public static IntPtr MakeLParam(int x, int y) { return (IntPtr)((y << 16) | (x & 0xFFFF)); }
     public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
     public struct RECT { public int Left, Top, Right, Bottom; }
@@ -91,7 +94,7 @@ function GetStatusText([IntPtr]$handle) {
 }
 
 function GetSpeed([string]$statusText) {
-    $m = [regex]::Match($statusText, '速度\s+([\d.]+)\s*/')
+    $m = [regex]::Match($statusText, '速度\s+([\d.]+)\s*m/s')
     if (-not $m.Success) { return $null }
     return [double]$m.Groups[1].Value
 }
@@ -104,6 +107,34 @@ function GetCell([string]$statusText) {
 
 $results = [ordered]@{}
 
+function InvokeUiButton([string]$name) {
+    $uiRoot = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            $name))
+    $button = $uiRoot.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition)
+    if ($null -eq $button -or -not $button.Current.IsEnabled) { return $false }
+    [void][V3NavNative]::PostMessage(
+        [IntPtr]$button.Current.NativeWindowHandle,
+        [V3NavNative]::BM_CLICK,
+        [IntPtr]::Zero,
+        [IntPtr]::Zero)
+    return $true
+}
+
+if (-not (InvokeUiButton '开始仿真')) {
+    Write-Host '[FAIL] 无法启动仿真'
+    Get-Process -Id $proc.Id -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+}
+Start-Sleep -Milliseconds 500
+
 # 点地图右侧偏中位置：距起点约 10 格以上，同一条行上，无需转向。
 # 同一条行是关键——跨行会引入转向停车，那就不是「逐格停车」的判据了。
 $cr = New-Object V3NavNative+RECT
@@ -114,11 +145,14 @@ $clickX = [int]($cw * 0.72)
 $clickY = [int]($ch * 0.62)
 
 $lp = [V3NavNative]::MakeLParam($clickX, $clickY)
+[void][V3NavNative]::PostMessage($script:canvasHandle, [V3NavNative]::WM_KEYDOWN, [IntPtr]0x20, [IntPtr]0)
+Start-Sleep -Milliseconds 80
 [void][V3NavNative]::PostMessage($script:canvasHandle, [V3NavNative]::WM_MOUSEMOVE, [IntPtr]::Zero, $lp)
 Start-Sleep -Milliseconds 150
 [void][V3NavNative]::PostMessage($script:canvasHandle, [V3NavNative]::WM_LBUTTONDOWN, [IntPtr]1, $lp)
 Start-Sleep -Milliseconds 80
 [void][V3NavNative]::PostMessage($script:canvasHandle, [V3NavNative]::WM_LBUTTONUP, [IntPtr]::Zero, $lp)
+[void][V3NavNative]::PostMessage($script:canvasHandle, [V3NavNative]::WM_KEYUP, [IntPtr]0x20, [IntPtr]0)
 
 # 逐帧采样：记录速度与所在格
 $speeds = @()

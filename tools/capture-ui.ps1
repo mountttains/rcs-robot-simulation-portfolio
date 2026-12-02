@@ -12,7 +12,8 @@ Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public class ShotNative {
+public class CaptureUiNative {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
@@ -20,6 +21,8 @@ public class ShotNative {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
+
+[void][CaptureUiNative]::SetProcessDPIAware()
 
 $repo = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $repo 'src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe'
@@ -42,18 +45,18 @@ if ($proc.MainWindowHandle -eq [IntPtr]::Zero) {
 }
 
 $h = $proc.MainWindowHandle
-[void][ShotNative]::SetForegroundWindow($h)
+[void][CaptureUiNative]::SetForegroundWindow($h)
 Start-Sleep -Milliseconds $WaitMs
 
-$rect = New-Object ShotNative+RECT
-[void][ShotNative]::GetWindowRect($h, [ref]$rect)
+$rect = New-Object CaptureUiNative+RECT
+[void][CaptureUiNative]::GetWindowRect($h, [ref]$rect)
 $w = $rect.Right - $rect.Left
 $hh = $rect.Bottom - $rect.Top
 
 $bmp = New-Object System.Drawing.Bitmap $w, $hh
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $hdc = $g.GetHdc()
-[void][ShotNative]::PrintWindow($h, $hdc, 2)
+[void][CaptureUiNative]::PrintWindow($h, $hdc, 2)
 $g.ReleaseHdc($hdc)
 $g.Dispose()
 
@@ -61,7 +64,7 @@ $outPath = Join-Path $repo $OutFile
 $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
 
-$dpi = [ShotNative]::GetDpiForWindow($h)
+$dpi = [CaptureUiNative]::GetDpiForWindow($h)
 Write-Host "shot=$outPath size=${w}x${hh} dpi=$dpi"
 
 $proc.CloseMainWindow() | Out-Null
