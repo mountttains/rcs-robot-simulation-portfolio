@@ -1,4 +1,5 @@
 using RobotSim.Core.Map;
+using RobotSim.Core.Robots;
 using RobotSim.Core.Viewport;
 using RobotSim.WinForms.Controls;
 using SkiaSharp;
@@ -27,6 +28,12 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// <summary>障碍斜纹色，略深于填充色，让障碍看起来是「实体」而不是普通格子。</summary>
     private static readonly SKColor ObstacleStripe = SkiaPalette.Of(UiTheme.MapObstacleStripe);
 
+    /// <summary>设施外轮廓与内部梁线。比填充色深，但低于路径和机器人。</summary>
+    private static readonly SKColor ObstacleEdge = new(137, 146, 160);
+
+    /// <summary>连续设施外侧的短阴影，让货架与墙体从地面抬起来。</summary>
+    private static readonly SKColor ObstacleShadow = new(40, 48, 60, 24);
+
     /// <summary>
     /// 路径高亮色。
     /// </summary>
@@ -35,17 +42,21 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// 已经占满了整张图的彩度，路线再用饱和色会和「绿色=载货」直接撞色，
     /// 让人分不清哪是车、哪是路线。降为淡蓝灰后路线退成“背景信息”。
     /// </remarks>
-    private static readonly SKColor PathColor = new(120, 158, 196, 150);
+    private static readonly SKColor PathColor = new(120, 158, 196, 105);
 
     /// <summary>目的地标记色。同样降饱和，只保留“这块格子”的指向性。</summary>
     private static readonly SKColor GoalColor = new(196, 132, 120, 170);
 
     private readonly SKPaint _obstacleFillPaint;
     private readonly SKPaint _obstacleStripePaint;
+    private readonly SKPaint _obstacleEdgePaint;
+    private readonly SKPaint _obstacleShadowPaint;
     private readonly SKPaint _pathPaint;
     private readonly SKPaint _pathNodePaint;
     private readonly SKPaint _goalFillPaint;
     private readonly SKPaint _goalStrokePaint;
+    private GridMap? _cachedMap;
+    private IReadOnlyList<ObstacleGroup> _obstacleGroups = Array.Empty<ObstacleGroup>();
     private bool _disposed;
 
     public SkiaOverlayRenderer()
@@ -65,11 +76,26 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             IsAntialias = false,
         };
 
+        _obstacleEdgePaint = new SKPaint
+        {
+            Color = ObstacleEdge,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.0f,
+            IsAntialias = false,
+        };
+
+        _obstacleShadowPaint = new SKPaint
+        {
+            Color = ObstacleShadow,
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+
         _pathPaint = new SKPaint
         {
             Color = PathColor,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 2.0f,
+            StrokeWidth = 1.4f,
             IsAntialias = true,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
@@ -138,6 +164,8 @@ internal sealed class SkiaOverlayRenderer : IDisposable
 
         _obstacleFillPaint.Dispose();
         _obstacleStripePaint.Dispose();
+        _obstacleEdgePaint.Dispose();
+        _obstacleShadowPaint.Dispose();
         _pathPaint.Dispose();
         _pathNodePaint.Dispose();
         _goalFillPaint.Dispose();
@@ -165,21 +193,257 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             (float)view.WorldYToScreenY(center.YMeters));
     }
 
+    /// <summary>只绘制地图固定设施。每帧调用一次，避免每台车的路径重复重画障碍。</summary>
+    public void DrawMap(SKCanvas canvas, GridMap map, ViewTransform view)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        DrawObstacles(canvas, map, view);
+    }
+
+    /// <summary>只绘制机器人计划路径与目的地。</summary>
+    public void DrawPlan(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        IReadOnlyList<GridPosition>? pathCells,
+        GridPosition? goalCell)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        if (pathCells is { Count: > 0 })
+        {
+            DrawPath(canvas, map, view, pathCells);
+        }
+
+        if (goalCell is { } goal)
+        {
+            DrawGoal(canvas, map, view, goal);
+        }
+    }
+
+    /// <summary>
+    /// 绘制人工直连的真实运动段：从当前连续位姿到世界坐标目标的一条直线。
+    /// </summary>
+    /// <remarks>
+    /// 不能复用格路径绘制。格路径表达的是逐格路线，而直连执行器只下发一次
+    /// 朝向目标的位移；交通层的预约格还包含斜穿时用于车体保护、实际不经过的侧格。
+    /// </remarks>
+    public void DrawDirectRoute(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        Pose2D start,
+        WorldPosition target)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        var from = new SKPoint(
+            (float)view.WorldXToScreenX(start.XMeters),
+            (float)view.WorldYToScreenY(start.YMeters));
+        var to = new SKPoint(
+            (float)view.WorldXToScreenX(target.XMeters),
+            (float)view.WorldYToScreenY(target.YMeters));
+
+        canvas.DrawLine(from, to, _pathPaint);
+
+        if (map.TryGetCell(target, out GridPosition targetCell))
+        {
+            DrawGoal(canvas, map, view, targetCell);
+        }
+    }
+
     private void DrawObstacles(SKCanvas canvas, GridMap map, ViewTransform view)
     {
-        foreach (GridPosition obstacle in map.Obstacles)
+        foreach (ObstacleGroup group in GetObstacleGroups(map))
         {
-            SKRect rect = GetCellRect(map, view, obstacle);
+            // 先画偏移阴影，再画实心设施。连续格使用同一颜色且不描内部网格，
+            // 视觉上才会成为一块货架/墙体，而不是一组独立的灰色调试方块。
+            foreach (GridPosition cell in group.Cells)
+            {
+                SKRect shadowRect = GetCellRect(map, view, cell);
+                shadowRect.Offset(1.6f, 1.8f);
+                canvas.DrawRect(shadowRect, _obstacleShadowPaint);
+            }
 
-            // 缩得太小时格子不足 2px，画了也只是噪点，直接跳过。
-            if (rect.Width < 2.0f || rect.Height < 2.0f)
+            foreach (GridPosition cell in group.Cells)
+            {
+                SKRect rect = GetCellRect(map, view, cell);
+                if (rect.Width >= 2.0f && rect.Height >= 2.0f)
+                {
+                    canvas.DrawRect(rect, _obstacleFillPaint);
+                }
+            }
+
+            DrawFacilityEdges(canvas, map, view, group);
+            DrawFacilityDetails(canvas, map, view, group);
+        }
+    }
+
+    private IReadOnlyList<ObstacleGroup> GetObstacleGroups(GridMap map)
+    {
+        if (ReferenceEquals(_cachedMap, map))
+        {
+            return _obstacleGroups;
+        }
+
+        var remaining = new HashSet<GridPosition>(map.Obstacles);
+        var groups = new List<ObstacleGroup>();
+
+        foreach (GridPosition seed in remaining.OrderBy(cell => cell.Row).ThenBy(cell => cell.Column))
+        {
+            if (!remaining.Remove(seed))
             {
                 continue;
             }
 
-            canvas.DrawRect(rect, _obstacleFillPaint);
-            canvas.DrawLine(rect.Left, rect.Bottom, rect.Right, rect.Top, _obstacleStripePaint);
+            var cells = new List<GridPosition>();
+            var queue = new Queue<GridPosition>();
+            queue.Enqueue(seed);
+
+            while (queue.Count > 0)
+            {
+                GridPosition current = queue.Dequeue();
+                cells.Add(current);
+
+                foreach (GridPosition neighbor in new[]
+                         {
+                             new GridPosition(current.Row - 1, current.Column),
+                             new GridPosition(current.Row + 1, current.Column),
+                             new GridPosition(current.Row, current.Column - 1),
+                             new GridPosition(current.Row, current.Column + 1),
+                         })
+                {
+                    if (remaining.Remove(neighbor))
+                    {
+                        queue.Enqueue(neighbor);
+                    }
+                }
+            }
+
+            int minRow = cells.Min(cell => cell.Row);
+            int maxRow = cells.Max(cell => cell.Row);
+            int minColumn = cells.Min(cell => cell.Column);
+            int maxColumn = cells.Max(cell => cell.Column);
+            int width = maxColumn - minColumn + 1;
+            int height = maxRow - minRow + 1;
+            double density = cells.Count / (double)(width * height);
+
+            ObstacleKind kind =
+                height <= 2 && width >= 5 ? ObstacleKind.HorizontalRack :
+                width <= 2 && height >= 5 ? ObstacleKind.VerticalBarrier :
+                density < 0.55 && width >= 4 && height >= 4 ? ObstacleKind.WallFrame :
+                ObstacleKind.Block;
+
+            groups.Add(new ObstacleGroup(
+                cells,
+                minRow,
+                maxRow,
+                minColumn,
+                maxColumn,
+                kind));
         }
+
+        _cachedMap = map;
+        _obstacleGroups = groups;
+        return _obstacleGroups;
+    }
+
+    private void DrawFacilityEdges(SKCanvas canvas, GridMap map, ViewTransform view, ObstacleGroup group)
+    {
+        var cells = group.Cells.ToHashSet();
+
+        foreach (GridPosition cell in group.Cells)
+        {
+            SKRect rect = GetCellRect(map, view, cell);
+            if (rect.Width < 2f || rect.Height < 2f)
+            {
+                continue;
+            }
+
+            if (!cells.Contains(new GridPosition(cell.Row - 1, cell.Column)))
+            {
+                canvas.DrawLine(rect.Left, rect.Top, rect.Right, rect.Top, _obstacleEdgePaint);
+            }
+
+            if (!cells.Contains(new GridPosition(cell.Row + 1, cell.Column)))
+            {
+                canvas.DrawLine(rect.Left, rect.Bottom, rect.Right, rect.Bottom, _obstacleEdgePaint);
+            }
+
+            if (!cells.Contains(new GridPosition(cell.Row, cell.Column - 1)))
+            {
+                canvas.DrawLine(rect.Left, rect.Top, rect.Left, rect.Bottom, _obstacleEdgePaint);
+            }
+
+            if (!cells.Contains(new GridPosition(cell.Row, cell.Column + 1)))
+            {
+                canvas.DrawLine(rect.Right, rect.Top, rect.Right, rect.Bottom, _obstacleEdgePaint);
+            }
+        }
+    }
+
+    private void DrawFacilityDetails(SKCanvas canvas, GridMap map, ViewTransform view, ObstacleGroup group)
+    {
+        SKRect bounds = GetCellSpanRect(map, view, group);
+        if (bounds.Width < 12f || bounds.Height < 12f)
+        {
+            return;
+        }
+
+        switch (group.Kind)
+        {
+            case ObstacleKind.HorizontalRack:
+            {
+                float centerY = bounds.MidY;
+                canvas.DrawLine(bounds.Left + 2f, centerY, bounds.Right - 2f, centerY, _obstacleStripePaint);
+
+                float cellWidth = bounds.Width / (group.MaxColumn - group.MinColumn + 1);
+                for (float x = bounds.Left + (cellWidth * 2f); x < bounds.Right - 1f; x += cellWidth * 2f)
+                {
+                    canvas.DrawLine(x, bounds.Top + 2f, x, bounds.Bottom - 2f, _obstacleStripePaint);
+                }
+
+                break;
+            }
+
+            case ObstacleKind.VerticalBarrier:
+            {
+                float centerX = bounds.MidX;
+                canvas.DrawLine(centerX, bounds.Top + 2f, centerX, bounds.Bottom - 2f, _obstacleStripePaint);
+
+                float cellHeight = bounds.Height / (group.MaxRow - group.MinRow + 1);
+                for (float y = bounds.Top + (cellHeight * 3f); y < bounds.Bottom - 1f; y += cellHeight * 3f)
+                {
+                    canvas.DrawLine(bounds.Left + 2f, y, bounds.Right - 2f, y, _obstacleStripePaint);
+                }
+
+                break;
+            }
+
+            case ObstacleKind.WallFrame:
+            {
+                // U 形与回字形围挡内部再压一层浅边，强化“连续围挡”而不是散点障碍。
+                bounds.Inflate(-2f, -2f);
+                canvas.DrawRect(bounds, _obstacleStripePaint);
+                break;
+            }
+        }
+    }
+
+    private static SKRect GetCellSpanRect(GridMap map, ViewTransform view, ObstacleGroup group)
+    {
+        return new SKRect(
+            (float)view.WorldXToScreenX(group.MinColumn * map.CellSizeMeters),
+            (float)view.WorldYToScreenY(group.MinRow * map.CellSizeMeters),
+            (float)view.WorldXToScreenX((group.MaxColumn + 1) * map.CellSizeMeters),
+            (float)view.WorldYToScreenY((group.MaxRow + 1) * map.CellSizeMeters));
     }
 
     private void DrawPath(SKCanvas canvas, GridMap map, ViewTransform view, IReadOnlyList<GridPosition> cells)
@@ -217,4 +481,20 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         canvas.DrawRect(rect, _goalFillPaint);
         canvas.DrawRect(rect, _goalStrokePaint);
     }
+
+    private enum ObstacleKind
+    {
+        Block,
+        HorizontalRack,
+        VerticalBarrier,
+        WallFrame,
+    }
+
+    private sealed record ObstacleGroup(
+        IReadOnlyList<GridPosition> Cells,
+        int MinRow,
+        int MaxRow,
+        int MinColumn,
+        int MaxColumn,
+        ObstacleKind Kind);
 }

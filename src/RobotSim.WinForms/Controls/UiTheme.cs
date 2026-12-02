@@ -38,18 +38,27 @@ internal static class UiTheme
     /// <summary>正文文字 <c>--ink</c>。</summary>
     public static readonly Color TextPrimary = Color.FromArgb(27, 30, 35);
 
-    /// <summary>次要文字 <c>--ink-3</c>。</summary>
-    public static readonly Color TextMuted = Color.FromArgb(154, 162, 174);
+    /// <summary>次要文字 <c>--ink-3</c>。白底上的对比度保持在 4.5:1 以上。</summary>
+    public static readonly Color TextMuted = Color.FromArgb(104, 113, 126);
 
     // ---------- 强调与状态 ----------
     /// <summary>主强调色 <c>--brand</c>。橙红，用于主按钮、选中态、当前导航项。</summary>
-    public static readonly Color Accent = Color.FromArgb(224, 78, 44);
+    public static readonly Color Accent = Color.FromArgb(204, 64, 32);
 
     /// <summary>强调色的浅底 <c>--brand-soft</c>，用于选中导航项与分段控件选中块。</summary>
     public static readonly Color AccentSoft = Color.FromArgb(252, 239, 234);
 
     /// <summary>强调色的浅描边 <c>--brand-line</c>。</summary>
     public static readonly Color AccentLine = Color.FromArgb(245, 212, 201);
+
+    /// <summary>浅色背景上的强调文字。比填充色更深，避免小字号对比不足。</summary>
+    public static readonly Color AccentText = Color.FromArgb(180, 56, 32);
+
+    /// <summary>主按钮悬停色。比强调色略浅，避免悬停时整体过暗。</summary>
+    public static readonly Color AccentHover = Color.FromArgb(196, 62, 34);
+
+    /// <summary>主按钮按下色。只改变明度，不引入第二种强调色。</summary>
+    public static readonly Color AccentPressed = Color.FromArgb(180, 56, 32);
 
     /// <summary>机器人空闲色。与 <see cref="Accent"/> 拉开色相，避免与主按钮混淆。</summary>
     public static readonly Color StateIdle = Color.FromArgb(58, 116, 214);
@@ -81,6 +90,15 @@ internal static class UiTheme
     /// <summary>进度条槽与占位块用的浅灰。</summary>
     public static readonly Color TrackGray = Color.FromArgb(237, 239, 243);
 
+    /// <summary>浅色按钮的悬停底色。</summary>
+    public static readonly Color SurfaceHover = Color.FromArgb(248, 249, 251);
+
+    /// <summary>浅色按钮的按下底色。</summary>
+    public static readonly Color SurfacePressed = Color.FromArgb(242, 244, 247);
+
+    /// <summary>键盘焦点框颜色。</summary>
+    public static readonly Color FocusRing = Color.FromArgb(52, 112, 196);
+
     // ---------- 机器人状态色 ----------
     // 这四色是地图上唯一的「车在哪、在干什么」信号，因此单独成组而不是复用上面的语义色。
     // 语义色里的 StateIdle 是蓝、StateMoving 是绿、StateWarn 是橙、StateFault 是红，
@@ -103,19 +121,19 @@ internal static class UiTheme
     public static readonly Color MapBackground = Color.FromArgb(249, 250, 252);
 
     /// <summary>地图次要网格线 <c>--grid</c>。</summary>
-    public static readonly Color MapGrid = Color.FromArgb(237, 239, 243);
+    public static readonly Color MapGrid = Color.FromArgb(228, 233, 240);
 
     /// <summary>地图粗网格线 <c>--grid-bold</c>。</summary>
-    public static readonly Color MapGridBold = Color.FromArgb(228, 231, 236);
+    public static readonly Color MapGridBold = Color.FromArgb(210, 218, 228);
 
     /// <summary>地图外边框，比粗网格再深一档，用于框出场地范围。</summary>
-    public static readonly Color MapBorder = Color.FromArgb(196, 202, 212);
+    public static readonly Color MapBorder = Color.FromArgb(181, 188, 200);
 
     /// <summary>通道底纹 <c>--lane</c>。</summary>
-    public static readonly Color MapLane = Color.FromArgb(233, 244, 248);
+    public static readonly Color MapLane = Color.FromArgb(235, 245, 248);
 
     /// <summary>通道描边 <c>--lane-line</c>。</summary>
-    public static readonly Color MapLaneLine = Color.FromArgb(207, 228, 236);
+    public static readonly Color MapLaneLine = Color.FromArgb(199, 222, 232);
 
     /// <summary>通道水印文字。</summary>
     public static readonly Color MapLaneLabel = Color.FromArgb(127, 169, 187);
@@ -133,10 +151,10 @@ internal static class UiTheme
     public static readonly Color StandbyFill = Color.FromArgb(247, 248, 250);
 
     /// <summary>障碍格填充。用中性灰而非深色，让浅色界面里的障碍不抢视线。</summary>
-    public static readonly Color MapObstacle = Color.FromArgb(203, 208, 216);
+    public static readonly Color MapObstacle = Color.FromArgb(211, 215, 222);
 
     /// <summary>障碍格斜纹。</summary>
-    public static readonly Color MapObstacleStripe = Color.FromArgb(184, 190, 200);
+    public static readonly Color MapObstacleStripe = Color.FromArgb(169, 176, 187);
 
     /// <summary>格口空闲态填充。</summary>
     public static readonly Color ChuteIdleFill = Color.FromArgb(234, 245, 240);
@@ -154,20 +172,23 @@ internal static class UiTheme
     /// <summary>等宽字族，用于编号、时间戳、坐标。</summary>
     private const string MonoFontFamilyName = "Consolas";
 
+    /// <summary>品牌或页面级标题。</summary>
+    public static readonly Font FontPageTitle = new(FontFamilyName, 14F, FontStyle.Bold);
+
     /// <summary>卡片标题 / 区域标题。</summary>
-    public static readonly Font FontTitle = new(FontFamilyName, 9F, FontStyle.Bold);
+    public static readonly Font FontTitle = new(FontFamilyName, 10.5F, FontStyle.Bold);
 
     /// <summary>正文。</summary>
-    public static readonly Font FontBody = new(FontFamilyName, 9F, FontStyle.Regular);
+    public static readonly Font FontBody = new(FontFamilyName, 9.5F, FontStyle.Regular);
 
     /// <summary>小号辅助文字（表头、副标题、图例）。</summary>
-    public static readonly Font FontSmall = new(FontFamilyName, 8F, FontStyle.Regular);
+    public static readonly Font FontSmall = new(FontFamilyName, 9F, FontStyle.Regular);
 
     /// <summary>KPI 大号数值。</summary>
-    public static readonly Font FontMetric = new(FontFamilyName, 16F, FontStyle.Bold);
+    public static readonly Font FontMetric = new(FontFamilyName, 20F, FontStyle.Bold);
 
     /// <summary>等宽字体。用于编号与坐标。</summary>
-    public static readonly Font FontMono = new(MonoFontFamilyName, 8.5F, FontStyle.Regular);
+    public static readonly Font FontMono = new(MonoFontFamilyName, 9F, FontStyle.Regular);
 
     // ---------- DPI ----------
     /// <summary>

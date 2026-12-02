@@ -71,14 +71,10 @@ internal sealed class EventLogPanel : Panel
             _entries.RemoveAt(0);
         }
 
-        // 跟随最新：只有用户本来就在底部时才自动滚到底，
-        // 否则用户在往回翻的时候会被新事件强行拉走。
+        // 事件流始终展示最新一条。滚动只在没有新事件时用于查看历史；
+        // 下一条事件到达后会重新定位到底部。
         int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
-        bool atBottom = _scrollOffset >= Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
-        if (atBottom)
-        {
-            _scrollOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
-        }
+        _scrollOffset = CalculateMaxOffset(visibleRows);
 
         SyncScrollBar(visibleRows);
         Invalidate();
@@ -97,7 +93,10 @@ internal sealed class EventLogPanel : Panel
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        SyncScrollBar(Math.Max(ClientSize.Height / RowHeight, 1));
+
+        int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
+        _scrollOffset = CalculateMaxOffset(visibleRows);
+        SyncScrollBar(visibleRows);
         Invalidate();
     }
 
@@ -106,16 +105,20 @@ internal sealed class EventLogPanel : Panel
         base.OnMouseWheel(e);
 
         int visibleRows = Math.Max(ClientSize.Height / RowHeight, 1);
-        int maxOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        int maxOffset = CalculateMaxOffset(visibleRows);
         _scrollOffset = Math.Clamp(_scrollOffset - (e.Delta / 120 * RowHeight * 3), 0, maxOffset);
 
         SyncScrollBar(visibleRows);
         Invalidate();
     }
 
+    /// <summary>当前内容滚到底部时的像素偏移。行数按完整可见行计算，绘制不会露出半行。</summary>
+    private int CalculateMaxOffset(int visibleRows) =>
+        Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+
     private void SyncScrollBar(int visibleRows)
     {
-        int maxOffset = Math.Max(_entries.Count - visibleRows, 0) * RowHeight;
+        int maxOffset = CalculateMaxOffset(visibleRows);
         bool needed = maxOffset > 0;
 
         if (_scrollBar.Visible != needed)
@@ -130,12 +133,13 @@ internal sealed class EventLogPanel : Panel
 
         _scrollOffset = Math.Clamp(_scrollOffset, 0, maxOffset);
         _scrollBar.Minimum = 0;
-        _scrollBar.Maximum = maxOffset;
         _scrollBar.LargeChange = Math.Max(RowHeight * visibleRows, RowHeight);
 
-        // Value 的赋值必须先夹到 [Minimum, Maximum - LargeChange + 1]，否则会被静默改写。
-        int safeMax = Math.Max(_scrollBar.Maximum - _scrollBar.LargeChange + 1, _scrollBar.Minimum);
-        _scrollBar.Value = Math.Clamp(_scrollOffset, _scrollBar.Minimum, safeMax);
+        // WinForms 滚动条实际可到达的最大值会再减去 LargeChange - 1。
+        // 把 Maximum 设为「最大偏移 + 页长 - 1」，Value 才能准确落在底部；
+        // 若直接把 Maximum 设为最大偏移，底部数值会被二次夹小，画面停在旧内容。
+        _scrollBar.Maximum = maxOffset + _scrollBar.LargeChange - 1;
+        _scrollBar.Value = Math.Clamp(_scrollOffset, _scrollBar.Minimum, maxOffset);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -219,7 +223,7 @@ internal sealed class EventLogPanel : Panel
     {
         "故障" => UiTheme.StateFault,
         "警示" => UiTheme.StateWarn,
-        "任务" => UiTheme.Accent,
+        "任务" => UiTheme.AccentText,
         "协议" => Color.FromArgb(110, 82, 168),
         "运动" => UiTheme.StateMoving,
         _ => UiTheme.TextMuted,

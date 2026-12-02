@@ -23,12 +23,16 @@ internal sealed class SegmentedControl : Control
             ControlStyles.AllPaintingInWmPaint
             | ControlStyles.OptimizedDoubleBuffer
             | ControlStyles.ResizeRedraw
-            | ControlStyles.UserPaint,
+            | ControlStyles.UserPaint
+            | ControlStyles.Selectable,
             true);
 
         BackColor = UiTheme.Card;
         Font = UiTheme.FontBody;
         Height = UiTheme.Scale(HeightDesign);
+        TabStop = true;
+        AccessibleRole = AccessibleRole.Grouping;
+        AccessibleDescription = "使用左右方向键切换互斥选项。";
     }
 
     /// <summary>当前选中项索引。未选为 -1。</summary>
@@ -94,6 +98,7 @@ internal sealed class SegmentedControl : Control
         g.DrawPath(borderPen, outerPath);
 
         int left = 0;
+        Rectangle selectedRect = Rectangle.Empty;
         for (int i = 0; i < _options.Count; i++)
         {
             string option = _options[i];
@@ -107,6 +112,7 @@ internal sealed class SegmentedControl : Control
             {
                 using var brush = new SolidBrush(UiTheme.AccentSoft);
                 g.FillRectangle(brush, slot);
+                selectedRect = slot;
             }
             else if (hovered)
             {
@@ -121,7 +127,7 @@ internal sealed class SegmentedControl : Control
                 g.DrawLine(separator, left, 1, left, Height - 2);
             }
 
-            Color foreground = selected ? UiTheme.Accent : UiTheme.SectionTitle;
+            Color foreground = selected ? UiTheme.AccentText : UiTheme.SectionTitle;
             TextRenderer.DrawText(
                 g,
                 option,
@@ -132,6 +138,24 @@ internal sealed class SegmentedControl : Control
 
             left += width;
         }
+
+        if (Focused && ShowFocusCues && selectedRect.Width > 0)
+        {
+            using var focusPen = new Pen(UiTheme.FocusRing, 1.5f);
+            g.DrawRectangle(focusPen, Rectangle.Inflate(selectedRect, -3, -3));
+        }
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        Invalidate();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -173,6 +197,36 @@ internal sealed class SegmentedControl : Control
             return;
         }
 
+        Focus();
+        SelectIndexFromUser(index);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (_options.Count == 0)
+        {
+            return;
+        }
+
+        int target = e.KeyCode switch
+        {
+            Keys.Left or Keys.Up => Math.Max(_selectedIndex - 1, 0),
+            Keys.Right or Keys.Down => Math.Min(_selectedIndex + 1, _options.Count - 1),
+            Keys.Home => 0,
+            Keys.End => _options.Count - 1,
+            _ => -1,
+        };
+
+        if (target >= 0 && target != _selectedIndex)
+        {
+            SelectIndexFromUser(target);
+            e.Handled = true;
+        }
+    }
+
+    private void SelectIndexFromUser(int index)
+    {
         _selectedIndex = index;
         Invalidate();
         SelectionChanged?.Invoke(this, index);

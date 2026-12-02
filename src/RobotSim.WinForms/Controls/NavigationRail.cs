@@ -1,7 +1,16 @@
 namespace RobotSim.WinForms.Controls;
 
+internal enum NavigationIcon
+{
+    Monitor = 0,
+    Tasks = 1,
+    Analytics = 2,
+    Settings = 3,
+    Wes = 4,
+}
+
 /// <summary>
-/// 左侧图标导航栏。承载「当前在看哪一页」，是四个视图的唯一入口。
+/// 左侧图标导航栏。承载「当前在看哪一页」，是五个视图的唯一入口。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,7 +34,7 @@ internal sealed class NavigationRail : Panel
     /// 8pt 文字约 21px，加上间距已超过写死的值，导致文字下半截被裁。
     /// </remarks>
     private int ItemHeightDesign =>
-        Math.Max(UiTheme.Scale(54), GlyphHeight + CaptionHeight + UiTheme.Scale(18));
+        Math.Max(UiTheme.Scale(54), UiTheme.Scale(20) + CaptionHeight + UiTheme.Scale(18));
 
     /// <summary>导航项横向宽度（设计像素）。左右各留 6px 让选中态浅底不贴边。</summary>
     private const int ItemWidthDesign = 60;
@@ -42,14 +51,12 @@ internal sealed class NavigationRail : Panel
     private readonly int _logoSize;
     private int _hoverIndex = -1;
 
-    /// <summary>图标字形区的实际像素高度。</summary>
-    private static int GlyphHeight => TextRenderer.MeasureText("■", UiTheme.FontTitle).Height;
-
     /// <summary>文字区的实际像素高度。</summary>
     private static int CaptionHeight => TextRenderer.MeasureText("监控", UiTheme.FontSmall).Height;
 
     public NavigationRail()
     {
+        SetStyle(ControlStyles.Selectable, true);
         _itemHeight = ItemHeightDesign;
         _itemWidth = UiTheme.Scale(ItemWidthDesign);
         _logoSize = UiTheme.Scale(LogoSizeDesign);
@@ -57,6 +64,10 @@ internal sealed class NavigationRail : Panel
         DoubleBuffered = true;
         BackColor = UiTheme.Card;
         Width = UiTheme.Scale(RailWidthDesign);
+        TabStop = true;
+        AccessibleRole = AccessibleRole.PageTabList;
+        AccessibleName = "主导航";
+        AccessibleDescription = "监控、任务、统计、WES、设置；使用上下方向键切换页面。";
     }
 
     /// <summary>当前选中的导航项索引。未选中为 -1。</summary>
@@ -66,11 +77,11 @@ internal sealed class NavigationRail : Panel
     public event EventHandler<int>? SelectionChanged;
 
     /// <summary>添加一个导航项。返回其索引。</summary>
-    /// <param name="glyph">图标字形。用几何符号而不是位图，任意 DPI 下都不会糊。</param>
+    /// <param name="icon">线性图标类型。用 GDI+ 路径绘制，任意 DPI 下保持同一线宽。</param>
     /// <param name="caption">项下方的短文案。</param>
-    public int AddItem(string glyph, string caption)
+    public int AddItem(NavigationIcon icon, string caption)
     {
-        _items.Add(new Item(glyph, caption));
+        _items.Add(new Item(icon, caption));
         Invalidate();
         return _items.Count - 1;
     }
@@ -165,22 +176,24 @@ internal sealed class NavigationRail : Panel
                 g.FillRectangle(brush, bar);
             }
 
-            Color foreground = selected ? UiTheme.Accent : (hovered ? UiTheme.SectionTitle : UiTheme.TextMuted);
+            if (selected && Focused && ShowFocusCues)
+            {
+                using var focusPen = new Pen(UiTheme.FocusRing, 1.5f);
+                g.DrawRectangle(
+                    focusPen,
+                    Rectangle.Inflate(rect, -UiTheme.Scale(5), -UiTheme.Scale(5)));
+            }
+
+            Color foreground = selected ? UiTheme.AccentText : (hovered ? UiTheme.SectionTitle : UiTheme.TextMuted);
 
             // 图标在上、文字在下，两块高度均由实测字体高度给足，不用估算常量。
-            int glyphHeight = GlyphHeight;
+            int glyphHeight = UiTheme.Scale(22);
             int captionHeight = CaptionHeight;
             int contentHeight = glyphHeight + UiTheme.Scale(3) + captionHeight;
             int contentTop = rect.Top + Math.Max((rect.Height - contentHeight) / 2, 0);
 
             var glyphRect = new Rectangle(rect.Left, contentTop, rect.Width, glyphHeight);
-            TextRenderer.DrawText(
-                g,
-                item.Glyph,
-                UiTheme.FontTitle,
-                glyphRect,
-                foreground,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            DrawNavigationIcon(g, item.Icon, glyphRect, foreground);
 
             var captionRect = new Rectangle(rect.Left, glyphRect.Bottom + UiTheme.Scale(3), rect.Width, captionHeight);
             TextRenderer.DrawText(
@@ -190,6 +203,110 @@ internal sealed class NavigationRail : Panel
                 captionRect,
                 foreground,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    private static void DrawNavigationIcon(
+        Graphics g,
+        NavigationIcon icon,
+        Rectangle bounds,
+        Color color)
+    {
+        int size = UiTheme.Scale(18);
+        int left = bounds.Left + ((bounds.Width - size) / 2);
+        int top = bounds.Top + ((bounds.Height - size) / 2);
+        float width = Math.Max(1.6f, UiTheme.Scale(2) * 0.8f);
+
+        using var pen = new Pen(color, width)
+        {
+            StartCap = System.Drawing.Drawing2D.LineCap.Round,
+            EndCap = System.Drawing.Drawing2D.LineCap.Round,
+            LineJoin = System.Drawing.Drawing2D.LineJoin.Round,
+        };
+
+        switch (icon)
+        {
+            case NavigationIcon.Monitor:
+            {
+                var screen = new Rectangle(left, top + (size / 10), size, (size * 7) / 10);
+                g.DrawRectangle(pen, screen);
+                int center = screen.Left + (screen.Width / 2);
+                g.DrawLine(pen, center, screen.Bottom, center, top + (size * 9 / 10));
+                g.DrawLine(pen, center - (size / 4), top + (size * 9 / 10), center + (size / 4), top + (size * 9 / 10));
+                break;
+            }
+
+            case NavigationIcon.Tasks:
+            {
+                int rowGap = size / 3;
+                for (int i = 0; i < 3; i++)
+                {
+                    int y = top + (i * rowGap) + (rowGap / 2);
+                    g.DrawRectangle(pen, left, y - 1, 3, 3);
+                    g.DrawLine(pen, left + 6, y, left + size, y);
+                }
+
+                break;
+            }
+
+            case NavigationIcon.Analytics:
+            {
+                int baseline = top + size - 1;
+                int columnWidth = size / 4;
+                g.DrawLine(pen, left, baseline, left + size, baseline);
+                for (int i = 0; i < 3; i++)
+                {
+                    int height = (size * (4 + (i * 2))) / 10;
+                    int x = left + 2 + (i * columnWidth);
+                    g.DrawLine(pen, x, baseline - 2, x, baseline - height);
+                }
+
+                break;
+            }
+
+            case NavigationIcon.Wes:
+            {
+                int node = Math.Max(size / 6, 2);
+                int leftX = left + node;
+                int rightX = left + size - node;
+                int centerY = top + (size / 2);
+                g.DrawEllipse(pen, leftX - node, top + node, node * 2, node * 2);
+                g.DrawEllipse(
+                    pen,
+                    rightX - node,
+                    top + size - (node * 3),
+                    node * 2,
+                    node * 2);
+                g.DrawLine(pen, leftX + node, top + (node * 2), rightX - node, top + size - (node * 3));
+                break;
+            }
+
+            default:
+            {
+                int centerX = left + (size / 2);
+                int centerY = top + (size / 2);
+                int inner = Math.Max(size / 5, 3);
+                int gearRadius = Math.Max((size * 2) / 5, inner + 2);
+                int outer = size / 2;
+                g.DrawEllipse(pen, centerX - inner, centerY - inner, inner * 2, inner * 2);
+                g.DrawEllipse(
+                    pen,
+                    centerX - gearRadius,
+                    centerY - gearRadius,
+                    gearRadius * 2,
+                    gearRadius * 2);
+                for (int i = 0; i < 8; i++)
+                {
+                    double angle = Math.PI * 2 * i / 8.0;
+                    int x1 = centerX + (int)(Math.Cos(angle) * gearRadius);
+                    int y1 = centerY + (int)(Math.Sin(angle) * gearRadius);
+                    int x2 = centerX + (int)(Math.Cos(angle) * outer);
+                    int y2 = centerY + (int)(Math.Sin(angle) * outer);
+                    g.DrawLine(pen, x1, y1, x2, y2);
+                }
+
+                break;
+            }
         }
     }
 
@@ -229,8 +346,45 @@ internal sealed class NavigationRail : Panel
         int index = HitTest(e.Y);
         if (index >= 0)
         {
+            Focus();
             Select(index);
         }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (_items.Count == 0)
+        {
+            return;
+        }
+
+        int target = e.KeyCode switch
+        {
+            Keys.Up => Math.Max(SelectedIndex - 1, 0),
+            Keys.Down => Math.Min(SelectedIndex + 1, _items.Count - 1),
+            Keys.Home => 0,
+            Keys.End => _items.Count - 1,
+            _ => -1,
+        };
+
+        if (target >= 0 && target != SelectedIndex)
+        {
+            Select(target);
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        Invalidate();
     }
 
     /// <summary>把 y 坐标换算成导航项索引。不在任何项上时返回 -1。</summary>
@@ -267,5 +421,5 @@ internal sealed class NavigationRail : Panel
         return path;
     }
 
-    private readonly record struct Item(string Glyph, string Caption);
+    private readonly record struct Item(NavigationIcon Icon, string Caption);
 }

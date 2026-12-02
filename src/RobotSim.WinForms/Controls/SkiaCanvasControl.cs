@@ -1,5 +1,6 @@
 ﻿using System.Windows.Forms;
 using RobotSim.Core.Map;
+using RobotSim.Core.Dispatch;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
@@ -59,6 +60,16 @@ internal sealed class SkiaCanvasControl : SKControl
 
     /// <summary>当前处于按下状态的手动控制键。用于过滤系统自动重复，并在失焦时补发抬起。</summary>
     private readonly HashSet<ManualControlAction> _heldControlKeys = new();
+
+    /// <summary>
+    /// 当前处于按下状态的预设数字键。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="_heldControlKeys"/> 分开：那个表示「物理按键仍按着」，直接对应一个人的手指；
+    /// 这个只用来抑制「按住不放时系统连发 KeyDown 导致预设一路跳档」。
+    /// 两个语义挤进同一个集合时，一次抬手会把另一类状态一并清掉。
+    /// </remarks>
+    private readonly HashSet<MotionParameterKind> _heldPresetKeys = new();
     private IReadOnlyList<AgvSnapshot> _fleetRobots = Array.Empty<AgvSnapshot>();
 
     /// <summary>当前操作车辆编号。渲染时给它加选中框，让键盘生效对象在画布上可见。</summary>
@@ -82,6 +93,7 @@ internal sealed class SkiaCanvasControl : SKControl
     private ZoneMap _zones = ZoneMap.Empty;
     private IReadOnlyList<ZoneRect> _lanes = Array.Empty<ZoneRect>();
     private Func<GridPosition, bool>? _isChuteBusy;
+    private bool _showPaths = true;
 
     public SkiaCanvasControl()
     {
@@ -154,20 +166,35 @@ internal sealed class SkiaCanvasControl : SKControl
         Invalidate();
     }
 
+    /// <summary>控制规划路线和目的地覆盖层是否显示。场地与机器人图层不受影响。</summary>
+    public void SetPathsVisible(bool visible)
+    {
+        if (_showPaths == visible)
+        {
+            return;
+        }
+
+        _showPaths = visible;
+        Invalidate();
+    }
+
     /// <summary>视口/光标/点击相关状态变化时触发，供状态栏刷新显示。</summary>
     public event EventHandler? ViewChanged;
 
     /// <summary>鼠标停留单元格发生变化时触发。</summary>
     public event EventHandler<GridCellEventArgs>? HoveredCellChanged;
 
-    /// <summary>在地图上用「空格+左键」点击某格时触发。</summary>
+    /// <summary>在地图上用「空格+左键」点击某格时触发；具体走路径还是直连由界面模式决定。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
 
-    /// <summary>请求取消当前目的地时触发（右键或 Esc）。</summary>
-    public event EventHandler? CancelRequested;
+    /// <summary>请求取消当前目的地时触发（右键或 Esc），并携带明确来源。</summary>
+    public event EventHandler<CancelRequestedEventArgs>? CancelRequested;
 
     /// <summary>手动控制键按下/抬起。按住时长由调用方判定。</summary>
     public event EventHandler<ManualControlEventArgs>? ManualControlChanged;
+
+    /// <summary>键盘请求切换速度、加速度或角速度的预设值。</summary>
+    public event EventHandler<MotionParameterAdjustmentEventArgs>? MotionParameterAdjustmentRequested;
 
     /// <summary>当前显示的地图。</summary>
     public GridMap Map { get; private set; }
@@ -282,19 +309,42 @@ internal sealed class SkiaCanvasControl : SKControl
             _siteRenderer.Draw(canvas, Map, _view, _stations, _zones, _lanes, _isChuteBusy);
         }
 
-        _overlayRenderer.Draw(canvas, Map, _view, _pathCells, _goalCell);
+        _overlayRenderer.DrawMap(canvas, Map, _view);
+        if (_showPaths)
+        {
+            _overlayRenderer.DrawPlan(canvas, Map, _view, _pathCells, _goalCell);
+        }
 
         // 全车队路线：每台车的已预约格段各画一条，并标出自己的目的地。
         // 路线画在机器人之前、车站之后：路线是「计划」，不能让计划盖住「车现在在哪」。
         foreach ((string robotId, IReadOnlyList<GridPosition> path) in _robotPaths)
         {
-            if (path.Count == 0)
+            if (!_showPaths || path.Count == 0)
             {
                 continue;
             }
 
             GridPosition? goal = _robotGoals.TryGetValue(robotId, out GridPosition g) ? g : null;
-            _overlayRenderer.Draw(canvas, Map, _view, path, goal);
+            _overlayRenderer.DrawPlan(canvas, Map, _view, path, goal);
+        }
+
+        // 人工直连单独按真实起点与目标绘制直线；其预约格只表达交通占用，
+        // 不能拿来当运动轨迹，否则斜穿保护的侧格会把路线画成奇怪折返。
+        if (_showPaths)
+        {
+            foreach (AgvSnapshot agv in _fleetRobots)
+            {
+                if (agv.State == DispatchState.ManualDirect &&
+                    agv.ManualDirectTarget is { } target)
+                {
+                    _overlayRenderer.DrawDirectRoute(
+                        canvas,
+                        Map,
+                        _view,
+                        agv.Pose,
+                        target);
+                }
+            }
         }
 
         foreach (AgvSnapshot agv in _fleetRobots)
@@ -371,7 +421,9 @@ internal sealed class SkiaCanvasControl : SKControl
         // 而且它不落在任何一个格子上，不会被误读成「又设了一个新目的地」。
         if (e.Button == MouseButtons.Right)
         {
-            CancelRequested?.Invoke(this, EventArgs.Empty);
+            CancelRequested?.Invoke(
+                this,
+                new CancelRequestedEventArgs(ManualCancelSource.RightClick));
         }
     }
 
@@ -457,14 +509,40 @@ internal sealed class SkiaCanvasControl : SKControl
 
         if (e.KeyCode == Keys.Escape)
         {
-            CancelRequested?.Invoke(this, EventArgs.Empty);
+            CancelRequested?.Invoke(
+                this,
+                new CancelRequestedEventArgs(ManualCancelSource.Escape));
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            return;
+        }
+
+        // 数字键切预设参数：1 最高速度，2 加速度，3 角速度；加 Shift 反向循环。
+        // 只在画布有焦点时到达这里，因此输入框/下拉框里打数字不会被误当成调参。
+        //
+        // **只接受无修饰键与仅 Shift 两种形式**：Ctrl+数字、Alt+数字 属于系统或应用快捷键，
+        // 顺手把运动参数改掉等于在完全无关的操作里丢掉当前设定。
+        // 这类组合直接放过（不置 Handled），让上层照常处理自己的快捷键。
+        if (TryResolveMotionPresetKey(e, out MotionParameterKind presetParameter) &&
+            !e.Control && !e.Alt)
+        {
+            // 系统自动重复会在按住期间连发 KeyDown：只认第一次，否则按住一秒会跳好几档。
+            if (_heldPresetKeys.Add(presetParameter))
+            {
+                MotionParameterAdjustmentRequested?.Invoke(
+                    this,
+                    new MotionParameterAdjustmentEventArgs(
+                        presetParameter,
+                        e.Shift ? -1 : 1));
+            }
+
             e.Handled = true;
             e.SuppressKeyPress = true;
             return;
         }
 
         // 手动控制：W/↑ 前进，A/← 左转，D/→ 右转。
-        // 方向键不额外映射为平移，避免与「朝向」语义混淆。
+        // 短按最小角度、长按连续转向与松开吸附策略都由调用方决定。
         //
         // 按下只发一个事件，不在这里决定「转多少度」：按一下与按住必须区分，
         // 而「按住多久」只有调用方（带计时器）才知道。画布只负责翻译按键。
@@ -497,6 +575,16 @@ internal sealed class SkiaCanvasControl : SKControl
         }
     }
 
+    /// <summary>
+    /// 接收窗体在 <see cref="KeyPreview"/> 阶段转发的按键。
+    /// </summary>
+    /// <remarks>
+    /// 自绘 SKControl 在部分输入注入方式下能获得 WinForms 焦点，却不会成为 UIA
+    /// 的 focused element。把窗体收到的按键显式转进来，避免输入是否生效依赖
+    /// 自动化层能否识别这个自定义控件。
+    /// </remarks>
+    internal void ForwardKeyDownFromHost(KeyEventArgs e) => OnKeyDown(e);
+
     protected override void OnKeyUp(KeyEventArgs e)
     {
         ArgumentNullException.ThrowIfNull(e);
@@ -506,6 +594,17 @@ internal sealed class SkiaCanvasControl : SKControl
         if (e.KeyCode == Keys.Space)
         {
             _isPanModifierDown = false;
+            e.Handled = true;
+            return;
+        }
+
+        // 数字键抬手只做一件事：允许下一次按下再触发一次切换。
+        // 不按修饰键状态过滤——按下时可能带着 Shift、抬起时已经松开，过滤会漏清。
+        // 但必须「确实登记过」才当成自己的事件：Ctrl+数字 / Alt+数字 的 KeyDown 已经被放过，
+        // 这里的 KeyUp 也不能吞掉，否则上层快捷键只收到半边事件。
+        if (TryResolveMotionPresetKey(e, out MotionParameterKind releasedPreset) &&
+            _heldPresetKeys.Remove(releasedPreset))
+        {
             e.Handled = true;
             return;
         }
@@ -525,6 +624,56 @@ internal sealed class SkiaCanvasControl : SKControl
         }
     }
 
+    /// <summary>接收窗体转发的抬手事件，保证按住状态不会因焦点显示差异而卡死。</summary>
+    internal void ForwardKeyUpFromHost(KeyEventArgs e) => OnKeyUp(e);
+
+    /// <summary>
+    /// 处理只有字符事件的输入注入路径。
+    /// </summary>
+    /// <returns>字符是否被识别为画布快捷键。</returns>
+    /// <remarks>
+    /// 这条路径无法表达持续按住，所以对 W/A/D 发一次按下后立即补发抬起。
+    /// 真实键盘仍走 KeyDown/KeyUp，不会被这里重复触发。
+    /// </remarks>
+    internal bool ForwardCharacterFromHost(char keyChar)
+    {
+        char normalized = char.ToLowerInvariant(keyChar);
+        ManualControlAction? action = normalized switch
+        {
+            'w' => ManualControlAction.Forward,
+            'a' => ManualControlAction.TurnLeft,
+            'd' => ManualControlAction.TurnRight,
+            _ => null,
+        };
+
+        if (action is { } manualAction)
+        {
+            ManualControlChanged?.Invoke(
+                this,
+                new ManualControlEventArgs(manualAction, isPressed: true));
+            ManualControlChanged?.Invoke(
+                this,
+                new ManualControlEventArgs(manualAction, isPressed: false));
+            return true;
+        }
+
+        if (normalized is '1' or '2' or '3')
+        {
+            MotionParameterKind parameter = normalized switch
+            {
+                '1' => MotionParameterKind.MaxSpeed,
+                '2' => MotionParameterKind.Acceleration,
+                _ => MotionParameterKind.AngularSpeed,
+            };
+            MotionParameterAdjustmentRequested?.Invoke(
+                this,
+                new MotionParameterAdjustmentEventArgs(parameter, +1));
+            return true;
+        }
+
+        return false;
+    }
+
     protected override void OnLostFocus(EventArgs e)
     {
         base.OnLostFocus(e);
@@ -538,9 +687,12 @@ internal sealed class SkiaCanvasControl : SKControl
         ReleaseAllHeldControlKeys();
     }
 
-    /// <summary>把仍在按下状态的控制键全部补发一次抬起，避免视角切走后机器人一直前进。</summary>
+    /// <summary>把仍在按下状态的输入键全部复位：手动键补发一次抬起，预设键直接清空。</summary>
     private void ReleaseAllHeldControlKeys()
     {
+        // 预设键不需要补发事件：没有「按住生效」的副作用，清掉防重复标记就够。
+        _heldPresetKeys.Clear();
+
         if (_heldControlKeys.Count == 0)
         {
             return;
@@ -552,6 +704,37 @@ internal sealed class SkiaCanvasControl : SKControl
         }
 
         _heldControlKeys.Clear();
+    }
+
+    /// <summary>
+    /// 把数字键翻译为预设参数切换。1 = 最高速度，2 = 加速度，3 = 角速度。
+    /// </summary>
+    /// <remarks>
+    /// 不在这里判修饰键的合法性：Shift 的含义（反向循环）与「Ctrl/Alt 不应触发」
+    /// 都属于同一个调用点的判定，放在调用方一次判完，避免两个地方各判一半。
+    /// 用 <see cref="Keys.D1"/> 而不是字符比较，避免受键盘布局与小键盘影响。
+    /// </remarks>
+    private static bool TryResolveMotionPresetKey(KeyEventArgs e, out MotionParameterKind parameter)
+    {
+        parameter = default;
+
+        switch (e.KeyCode)
+        {
+            case Keys.D1:
+                parameter = MotionParameterKind.MaxSpeed;
+                return true;
+
+            case Keys.D2:
+                parameter = MotionParameterKind.Acceleration;
+                return true;
+
+            case Keys.D3:
+                parameter = MotionParameterKind.AngularSpeed;
+                return true;
+
+            default:
+                return false;
+        }
     }
 
     protected override void OnDoubleClick(EventArgs e)

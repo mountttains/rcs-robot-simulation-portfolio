@@ -1,4 +1,5 @@
 using RobotSim.Core.Sites;
+using RobotSim.Core.Map;
 using RobotSim.WinForms.Forms;
 
 namespace RobotSim.WinForms;
@@ -22,8 +23,20 @@ internal static class Program
         // 主要给截图工具用：模拟点击在不同窗口状态下容易落空，
         // 而「截图拍到的是哪一页」必须可靠，否则会对着错页面做评审。
         int? view = ParseViewIndex(args);
+        int? wesLoopbackPort = ParseWesLoopbackPort(args);
+        int? uiBlockOnStartMs = ParseUiBlockOnStartMs(args);
+        GridPosition? manualDirectCell = ParseManualDirectCell(args);
+        int? wesTcpEventPort = ParsePortOption(args, "--wes-tcp-events");
+        int? wesUdpObservationPort = ParsePortOption(args, "--wes-udp-observations");
 
-        Application.Run(new MainForm(venue, view));
+        Application.Run(new MainForm(
+            venue,
+            view,
+            wesLoopbackPort,
+            uiBlockOnStartMs,
+            manualDirectCell,
+            wesTcpEventPort,
+            wesUdpObservationPort));
     }
 
     private static string? ParseVenueId(string[] args)
@@ -54,9 +67,95 @@ internal static class Program
                 "monitor" => 0,
                 "tasks" => 1,
                 "stats" => 2,
-                "settings" => 3,
+                "wes" => 3,
+                "settings" => 4,
                 _ => null,
             };
+        }
+
+        return null;
+    }
+
+    /// <summary>解析 <c>--wes-loopback [port]</c>；未给端口时使用 5199。</summary>
+    private static int? ParseWesLoopbackPort(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (!string.Equals(
+                    args[i],
+                    "--wes-loopback",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (i + 1 < args.Length
+                && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
+                && int.TryParse(args[i + 1], out int port)
+                && port is > 0 and <= 65535)
+            {
+                return port;
+            }
+
+            return 5199;
+        }
+
+        return null;
+    }
+
+    /// <summary>Debug 窗口验证专用：开始运行后阻塞 UI 线程指定毫秒。</summary>
+    private static int? ParseUiBlockOnStartMs(string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(
+                    args[i],
+                    "--test-ui-block-on-start-ms",
+                    StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(args[i + 1], out int milliseconds)
+                && milliseconds is >= 0 and <= 10_000)
+            {
+                return milliseconds;
+            }
+        }
+
+        return null;
+    }
+
+    private static GridPosition? ParseManualDirectCell(string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (!string.Equals(
+                    args[i],
+                    "--test-manual-direct-cell",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string[] parts = args[i + 1].Split(',');
+            if (parts.Length == 2
+                && int.TryParse(parts[0], out int row)
+                && int.TryParse(parts[1], out int column))
+            {
+                return new GridPosition(row, column);
+            }
+        }
+
+        return null;
+    }
+
+    private static int? ParsePortOption(string[] args, string option)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], option, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(args[i + 1], out int port)
+                && port is > 0 and <= 65535)
+            {
+                return port;
+            }
         }
 
         return null;

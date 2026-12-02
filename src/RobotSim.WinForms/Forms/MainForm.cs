@@ -1,7 +1,8 @@
-using System.Diagnostics;
+using RobotSim.Core.Adapters.Wes;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
+using RobotSim.Core.Persistence;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
@@ -28,7 +29,7 @@ namespace RobotSim.WinForms.Forms;
 /// 因此画布与各分区一样直接挂在窗体上，地图区只靠上下两条标题/图例带做出边界。
 /// </para>
 /// <para>
-/// **四个视图不是四套控件树。** 监控页的控件与其余三页的容器并列挂在窗体上，
+/// **五个视图不是五套控件树。** 监控页的控件与其余四页的容器并列挂在窗体上，
 /// 靠 <see cref="Control.Visible"/> 互斥切换。这样切页不需要重建控件，
 /// 仿真定时器也不必因为切页而暂停——在任务页看任务推进时，车依然在跑。
 /// </para>
@@ -55,16 +56,24 @@ public sealed class MainForm : Form
     private const int SidePanelCollapsedWidthDesign = 12;
 
     /// <summary>顶栏高度设计像素。模板是 54px。</summary>
-    private const int TopBarHeightDesign = 54;
+    private const int TopBarHeightDesign = 60;
 
     /// <summary>地图图例条高度设计像素。</summary>
     private const int MapLegendHeightDesign = 30;
 
+    /// <summary>设置页宽屏双列布局的最小可用宽度（设计像素）。</summary>
+    private const int SettingsTwoColumnMinWidthDesign = 920;
+
     /// <summary>统计页分时产能的时间桶宽度（仿真秒）。</summary>
-    private const double ThroughputBucketSeconds = 30.0;
+    private const double ThroughputBucketSeconds =
+        MetricRegistry.DefaultThroughputBucketSeconds;
 
     /// <summary>分时产能保留的桶数。</summary>
-    private const int ThroughputBucketCount = 12;
+    private const int ThroughputBucketCount =
+        MetricRegistry.DefaultThroughputBucketCount;
+
+    /// <summary>手动演示默认车辆数。自动分拣演示仍可从设置页调整到场景允许的数量。</summary>
+    private const int ManualDemoRobotCount = 4;
 
     /// <summary>
     /// 运行记录区展示的行数。
@@ -73,18 +82,37 @@ public sealed class MainForm : Form
     /// 高度由行数 × 实测行高反推，不写死像素：记录是 9pt 正文，
     /// 144 DPI 下实测行高已近 24px，写死高度会要么装不下 5 行、要么把地图挤成一条。
     /// </remarks>
-    private const int EventVisibleRows = 5;
-
     /// <summary>事件流单行高度。由实测行高反推，与 <see cref="EventLogPanel"/> 内部行高同量级。</summary>
     private static int EventRowHeight =>
         Math.Max(TextRenderer.MeasureText("系统 12:00:00", UiTheme.FontBody).Height + UiTheme.Scale(6), UiTheme.Scale(20));
+
+    /// <summary>
+    /// 当前窗口高度下适合常驻的事件流行数。
+    /// </summary>
+    /// <remarks>
+    /// 高 DPI 下同一窗口可能只显示较少的设计像素高度。固定 5 行会把地图压得过矮，
+    /// 因此在低高度窗口减少到 3～4 行；完整历史仍可从同一区域滚动查看。
+    /// </remarks>
+    private int EventVisibleRows =>
+        ClientSize.Height < UiTheme.Scale(680) ? 3 :
+        ClientSize.Height < UiTheme.Scale(780) ? 4 :
+        5;
 
     // ---------------------------------------------------------------- 视图索引
 
     private const int ViewMonitor = 0;
     private const int ViewTasks = 1;
     private const int ViewStats = 2;
-    private const int ViewSettings = 3;
+    private const int ViewWes = 3;
+    private const int ViewSettings = 4;
+
+    private enum TaskFilter
+    {
+        All = 0,
+        Active = 1,
+        Completed = 2,
+        Exceptional = 3,
+    }
 
     // ---------------------------------------------------------------- 场景与时间
 
@@ -92,12 +120,7 @@ public sealed class MainForm : Form
     /// 当前场景。换场地时整份替换，而不是就地改写内部状态——
     /// 机器人、任务、预约表都绑定在旧地图的格坐标上，就地换图会留下一批指向不存在格子的状态。
     /// </summary>
-    private SortingScenario _scenario;
-
-    private readonly SimulationClock _clock =
-        new(RobotDefaults.SimulationStepSeconds, MaxCatchUpTicksPerLoop);
-
-    private long _lastTickTimestamp;
+    private SortingScenarioHost _host = null!;
 
     // ---------------------------------------------------------------- 外壳控件
 
@@ -114,21 +137,26 @@ public sealed class MainForm : Form
 
     // ---------------------------------------------------------------- 顶栏控件
 
-    private readonly Button _runButton = new();
-    private readonly Button _stopButton = new();
-    private readonly Button _createTaskButton = new();
-    private readonly Button _cancelTaskButton = new();
+    private readonly Label _brandTitle = new();
+    private readonly Label _brandSub = new();
+    private readonly UiButton _runButton = new();
+    private readonly UiButton _stepButton = new();
+    private readonly UiButton _stopButton = new();
+    private readonly UiButton _createTaskButton = new();
+    private readonly UiButton _cancelTaskButton = new();
     private readonly SegmentedControl _speedSegment = new();
+    private bool _compactTopBar;
 
     // ---------------------------------------------------------------- 监控页
 
     private readonly SkiaCanvasControl _canvas = new();
     private readonly CardPanel _mapCard = new("场地布局", string.Empty);
     private readonly SidePanel _sidePanel = new();
+    private readonly CardPanel _sidePanelCard = new("业务态势", string.Empty);
     private readonly MapLegend _mapLegend = new();
 
     /// <summary>侧栏折叠按钮。折叠后地图占满宽度，让地图成为视觉中心。</summary>
-    private readonly CollapseButton _sidePanelToggle = new() { TargetName = "车辆任务面板" };
+    private readonly CollapseButton _sidePanelToggle = new() { TargetName = "业务态势面板" };
 
     /// <summary>运行记录。挂在监控页底部，承载「刚才发生过什么」。</summary>
     private readonly CardPanel _eventCard = new("运行记录", "最近 500 条");
@@ -136,6 +164,24 @@ public sealed class MainForm : Form
 
     /// <summary>运行记录折叠按钮。事件流是「需要时再看」的信息，平时不该占地图高度。</summary>
     private readonly CollapseButton _eventToggle = new() { TargetName = "运行记录" };
+
+    /// <summary>地图标题栏中的目的地模式按钮。false 为路径导航，true 为人工直连。</summary>
+    private readonly UiButton _destinationModeButton = new();
+    private readonly UiButton _manualHeadingModeButton = new();
+    private readonly UiButton _mapLayerButton = new();
+    private readonly ContextMenuStrip _mapLayerMenu = new();
+    private readonly ToolStripMenuItem _layerZonesItem = new("业务区域") { CheckOnClick = true };
+    private readonly ToolStripMenuItem _layerStationsItem = new("站点与格口") { CheckOnClick = true };
+    private readonly ToolStripMenuItem _layerPathsItem = new("规划路线") { CheckOnClick = true };
+    private readonly ToolStripMenuItem _layerLanesItem = new("通道底纹") { CheckOnClick = true };
+
+    private bool _manualDirectDestinationMode;
+
+    /// <summary>
+    /// false 为格网朝向：A/D 每次转 45°，W 沿对齐后的格方向连续前进。
+    /// true 为自由朝向：A/D 按住连续转，W 沿真实角度连续前进。
+    /// </summary>
+    private bool _freeHeadingMode;
 
     /// <summary>侧栏是否已折叠。折叠时只留一条窄边，不整块隐藏——整块隐藏后就没入口再打开。</summary>
     private bool _sidePanelCollapsed;
@@ -148,48 +194,87 @@ public sealed class MainForm : Form
     private readonly Panel _taskView = new();
     private readonly TaskTable _taskTable = new();
     private readonly Label _throughputLabel = new();
+    private readonly Panel _taskToolbar = new();
+    private readonly SegmentedControl _taskFilterSegment = new();
+    private readonly TextBox _taskSearchInput = new();
+    private TaskFilter _taskFilter;
+    private string _taskSearchText = string.Empty;
 
     // ---------------------------------------------------------------- 统计页
 
     private readonly Panel _statsView = new();
-    private readonly KpiCard _statCompleted = new("已完成任务", "Done");
-    private readonly KpiCard _statFailed = new("失败任务", "Failed");
-    private readonly KpiCard _statCycle = new("平均周期", "Cycle");
-    private readonly KpiCard _statDeadlock = new("死锁恢复", "Recover");
+    private readonly KpiCard _statCompleted = new("已完成任务", "累计");
+    private readonly KpiCard _statFailed = new("失败任务", "异常");
+    private readonly KpiCard _statCycle = new("平均周期", "时长");
+    private readonly KpiCard _statDeadlock = new("死锁恢复", "自动");
     private readonly Panel _statKpiArea = new();
     private readonly BarChart _throughputChart = new();
     private readonly CardPanel _chuteFlowCard = new("格口分流", string.Empty);
+    private readonly UiButton _exportExperimentButton = new();
     private readonly SidePanel _chuteFlowList = new();
+    private readonly IExperimentRecordStore _experimentRecordStore =
+        new JsonExperimentRecordStore();
 
     // ---------------------------------------------------------------- 设置页
 
     private readonly Panel _settingsView = new();
-    private readonly TrackBar _speedTrackBar = new();
-    private readonly TrackBar _accelerationTrackBar = new();
-    private readonly TrackBar _angularSpeedTrackBar = new();
+    private readonly Panel _wesView = new();
+    private WesConsolePage _wesPage = null!;
+    private readonly UiSlider _speedTrackBar = new();
+    private readonly UiSlider _accelerationTrackBar = new();
+    private readonly UiSlider _angularSpeedTrackBar = new();
     private readonly Label _speedValueLabel = new();
     private readonly Label _accelerationValueLabel = new();
     private readonly Label _angularSpeedValueLabel = new();
-    private readonly CheckBox _autoIssueCheck = new();
-    private readonly CheckBox _showZoneCheck = new();
-    private readonly CheckBox _showLabelCheck = new();
+    private readonly UiSwitch _autoIssueCheck = new();
+    private readonly UiSwitch _showZoneCheck = new();
+    private readonly UiSwitch _showLabelCheck = new();
     private readonly SegmentedControl _venueSegment = new();
     private readonly Label _venueNote = new();
+    private readonly UiButton _openMapButton = new();
+    private readonly UiButton _saveMapButton = new();
+    private readonly List<ShowcaseVenue> _venues = new(ShowcaseVenue.All);
+    private string? _currentMapPath;
 
     // ---------------------------------------------------------------- 车队卡片
 
-    private readonly Button _addRobotButton = new();
-    private readonly Button _removeRobotButton = new();
     private readonly Label _fleetNote = new();
-    private readonly TrackBar _robotCountTrackBar = new();
-    private readonly Label _robotCountValueLabel = new();
+    private readonly UiSlider _robotCountTrackBar = new();
+    private readonly NumericUpDown _robotCountInput = new();
 
-    /// <summary>车数滑杆上限。</summary>
+    /// <summary>
+    /// 车数上限。滑杆与数字框共用这一个值。
+    /// </summary>
     /// <remarks>
     /// 取 60：分拣中心 30×30 约 700 余可通行格，60 台仍能散开；
     /// 再多就只剩「车贴车」，调度行为反而看不出来。
     /// </remarks>
     private const int MaxRobotCount = 60;
+
+    /// <summary>
+    /// 正在由代码回填车数控件。为 true 时控件事件不得反向触发 <see cref="ApplyRobotCount"/>。
+    /// </summary>
+    /// <remarks>
+    /// 没有这道闸门时会形成闭环：ApplyRobotCount → SyncRobotCountControls → 控件值变化
+    /// → ValueChanged → ApplyRobotCount，增车阶段每加一台就重入一次。
+    /// </remarks>
+    private bool _syncingRobotCount;
+
+    /// <summary>
+    /// 数字框的去抖定时器。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **必须有**：<see cref="NumericUpDown.ValueChanged"/> 在键入过程中逐字符触发。
+    /// 想从 20 改成 35 时，打出 "3" 的那一瞬就已经触发一次「改成 3 台」——
+    /// 车队会被真的删掉 17 台再加回来，途中还释放了一批任务。
+    /// </para>
+    /// <para>
+    /// 去抖窗口取 400 ms：正常连续键入的字符间隔远小于它，而上/下按钮每点一次
+    /// 都会重新计时，连点也能合并成一次调整。
+    /// </para>
+    /// </remarks>
+    private readonly System.Windows.Forms.Timer _robotCountDebounce = new() { Interval = 400 };
 
     /// <summary>
     /// 三个显示开关的当前取值。以字段为准，不以 <see cref="CheckBox.Checked"/> 为准。
@@ -204,12 +289,21 @@ public sealed class MainForm : Form
 
     private bool _showStations = true;
 
+    /// <summary>规划路线是否显示。路径是高频临时信息，允许从地图标题栏直接切换。</summary>
+    private bool _showPaths = true;
+
+    /// <summary>主通道底纹默认关闭，避免浅蓝色块覆盖 30×30 栅格。</summary>
+    private bool _showLanes;
+
     // ---------------------------------------------------------------- 运行状态
 
     private int _activeView = ViewMonitor;
     private int _speedMultiplier = 1;
-    private bool _isPaused;
+    private SimulationRunControl _runControl => _host.RunControl;
+    private bool _lastForwardedKeyDownWasProcessKey;
     private string? _selectedTaskId;
+    private Exception? _reportedHostFault;
+    private InvariantViolation? _reportedInvariantViolation;
 
     /// <summary>
     /// 当前操作车辆。键盘键控、空格+左键设目的地都作用于它。
@@ -221,33 +315,37 @@ public sealed class MainForm : Form
     /// </remarks>
     private string? _activeRobotId;
 
-    /// <summary>当前按住的手动控制键。只影响当前操作车辆。</summary>
-    private readonly HashSet<ManualControlAction> _heldManualActions = new();
+    /// <summary>
+    /// 手动键的物理按住集合与唯一生效动作。输入生命周期由 Core 类型独立测试。
+    /// </summary>
+    private readonly ManualControlInputState _manualInputState = new();
+    private readonly ManualCommandGate _manualCommandGate = new();
 
-    /// <summary>手动转向单步角度，单位度。按一下 A/D 转这个角度。</summary>
-    /// <remarks>
-    /// 取 15°：角速度滑杆调到 30°/s 时，按住 1 秒正好转 30°（两拍）。
-    /// 要求更细可调小，但低于 5° 后自动重复的频率会高到产生覆盖重置。
-    /// </remarks>
-    private const double ManualTurnStepDegrees = 15.0;
+    /// <summary>本次连续转向开始前的真实朝向，用于短按补足最小转角。</summary>
+    private double? _manualTurnStartHeadingDegrees;
 
     /// <summary>
     /// 手动前进时单次下发的行程时长，单位秒。乘以当前最高速度得到该次位移长度。
     /// </summary>
     /// <remarks>
-    /// 取 0.4s：1.5 m/s 时约 0.6 m，略多于一格（0.55 m），
-    /// 于是「按一下刚好走一格出头」，按住则一段接一段。
+    /// 自由模式按当前速度估算起步段；格网模式不使用本值，而是明确走一个相邻格。
     /// </remarks>
     private const double ManualForwardRunSeconds = 0.4;
 
+    /// <summary>
+    /// 按住前进时始终保持的前方已预约行程，单位秒。
+    /// </summary>
+    /// <remarks>
+    /// 不是一次按压的总时长，而是滚动前视窗口。松键时目标会按当前速度
+    /// 和制动能力立即收束，不会继续走完整个窗口。
+    /// </remarks>
+    private const double ManualForwardLookaheadSeconds = 0.8;
+
+    /// <summary>短按最小转角与格网朝向吸附步长。</summary>
+    private const double MinimumTurnDegrees = 15.0;
+
     /// <summary>正在倾倒的格口站点编号集合。由 <see cref="RefreshFleet"/> 维护，供渲染查询。</summary>
     private readonly HashSet<string> _busyChutes = new(StringComparer.Ordinal);
-
-    /// <summary>分时产能桶：每个桶记录该时间段内完成的任务数。</summary>
-    private readonly int[] _bucketCounts = new int[ThroughputBucketCount];
-
-    /// <summary>已计入分时桶的任务编号，避免重复计数。</summary>
-    private readonly HashSet<string> _bucketedTaskIds = new(StringComparer.Ordinal);
 
     /// <summary>上一次写入事件流的状态标记，避免 30FPS 刷屏。</summary>
     private string? _lastFleetMarker;
@@ -259,7 +357,7 @@ public sealed class MainForm : Form
 
     /// <summary>以指定场地启动。场地切换后可用 <see cref="SwitchVenue"/> 换到其它场地。</summary>
     public MainForm(ShowcaseVenue venue)
-        : this(venue, initialView: null)
+        : this(venue, initialView: null, wesLoopbackPort: null)
     {
     }
 
@@ -269,17 +367,78 @@ public sealed class MainForm : Form
     /// 而「当前是哪个视图」必须确定，否则会对着错页面做评审。
     /// </param>
     public MainForm(ShowcaseVenue venue, int? initialView)
+        : this(venue, initialView, wesLoopbackPort: null)
+    {
+    }
+
+    /// <summary>以指定场地、初始视图和可选 WES 开发回环端口启动。</summary>
+    public MainForm(ShowcaseVenue venue, int? initialView, int? wesLoopbackPort)
+        : this(venue, initialView, wesLoopbackPort, testUiBlockOnStartMs: null)
+    {
+    }
+
+    /// <summary>以指定场地、初始视图、WES 端口和 Debug UI 阻塞测试参数启动。</summary>
+    public MainForm(
+        ShowcaseVenue venue,
+        int? initialView,
+        int? wesLoopbackPort,
+        int? testUiBlockOnStartMs)
+        : this(
+            venue,
+            initialView,
+            wesLoopbackPort,
+            testUiBlockOnStartMs,
+            testManualDirectCell: null)
+    {
+    }
+
+    public MainForm(
+        ShowcaseVenue venue,
+        int? initialView,
+        int? wesLoopbackPort,
+        int? testUiBlockOnStartMs,
+        GridPosition? testManualDirectCell)
+        : this(
+            venue,
+            initialView,
+            wesLoopbackPort,
+            testUiBlockOnStartMs,
+            testManualDirectCell,
+            wesTcpEventPort: null,
+            wesUdpObservationPort: null)
+    {
+    }
+
+    public MainForm(
+        ShowcaseVenue venue,
+        int? initialView,
+        int? wesLoopbackPort,
+        int? testUiBlockOnStartMs,
+        GridPosition? testManualDirectCell,
+        int? wesTcpEventPort,
+        int? wesUdpObservationPort)
     {
         ArgumentNullException.ThrowIfNull(venue);
 
-        _scenario = new SortingScenario(venue);
+        _wesLoopbackPort = wesLoopbackPort;
+        _testUiBlockOnStartMs = testUiBlockOnStartMs;
+        _testManualDirectCell = testManualDirectCell;
+        _wesTcpEventPort = wesTcpEventPort;
+        _wesUdpObservationPort = wesUdpObservationPort;
+        var scenario = new SortingScenario(venue, ManualDemoRobotCount);
+        _host = new SortingScenarioHost(scenario);
+        _wesSession = new WesDevelopmentLoopbackSession(() => _host);
+
+        // 场景装载完成不等于开始运行。默认进入手动演示：车辆已就位，但既不推进时钟，
+        // 也不自动补单，操作者必须先点击「开始仿真」。
+        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
 
         Text = "RCS 分拣调度仿真";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(UiTheme.Scale(1180), UiTheme.Scale(720));
-        ClientSize = new Size(UiTheme.Scale(1440), UiTheme.Scale(900));
+        ConfigureInitialWindowBounds();
         BackColor = UiTheme.Shell;
         DoubleBuffered = true;
+        KeyPreview = true;
 
         BuildShell();
         BuildTopBar();
@@ -287,22 +446,89 @@ public sealed class MainForm : Form
         BuildTaskView();
         BuildStatsView();
         BuildSettingsView();
+        BuildWesView();
 
         AssembleControls();
+        Resize += (_, _) => ApplyResponsiveLayout();
         WireEvents();
 
         SwitchView(initialView ?? ViewMonitor);
         SyncVenueSelection();
-        RefreshEverything(_scenario.Fleet.GetSnapshot());
+        RefreshEverything(_host.Snapshot);
         AppendStartupLog();
+        ApplyResponsiveLayout();
     }
+
+    /// <summary>
+    /// 以当前显示器工作区约束初始窗口和最小窗口尺寸。
+    /// </summary>
+    /// <remarks>
+    /// 设计稿按 1440×900 设计像素绘制，但 150% DPI 下会被换算成 2160×1350 物理像素，
+    /// 大于常见的 1707×1019 工作区。若仍直接使用设计尺寸，窗口右侧操作区和底部状态区
+    /// 会落到屏幕之外。这里保留设计稿作为“期望尺寸”，再用当前工作区做上限，
+    /// 让界面先在真实可用空间内完整显示。
+    /// </remarks>
+    private void ConfigureInitialWindowBounds()
+    {
+        Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
+
+        int maxClientWidth = Math.Max(work.Width - UiTheme.Scale(30), UiTheme.Scale(720));
+        int maxClientHeight = Math.Max(work.Height - UiTheme.Scale(60), UiTheme.Scale(460));
+
+        // MinimumSize 是外框尺寸；最小设计宽度取 920，仍能完整容纳顶栏操作组。
+        MinimumSize = new Size(
+            Math.Min(UiTheme.Scale(920), work.Width - UiTheme.Scale(12)),
+            Math.Min(UiTheme.Scale(580), work.Height - UiTheme.Scale(40)));
+
+        ClientSize = new Size(
+            Math.Min(UiTheme.Scale(1440), maxClientWidth),
+            Math.Min(UiTheme.Scale(900), maxClientHeight));
+    }
+
+    /// <summary>
+    /// 根据当前客户区尺寸调整监控页和顶栏，避免固定设计尺寸在窄窗口中挤出边界。
+    /// </summary>
+    private void ApplyResponsiveLayout()
+    {
+        if (ClientSize.Width <= 0 || ClientSize.Height <= 0)
+        {
+            return;
+        }
+
+        if (!_sidePanelCollapsed)
+        {
+            _sidePanelCard.Width = ResolveSidePanelWidth();
+        }
+
+        if (!_eventCollapsed)
+        {
+            _eventCard.Height = CalculateEventCardHeight();
+        }
+
+        LayoutTopBar();
+        UpdateHintText();
+    }
+
+    /// <summary>右侧业务面板在窄窗口中收窄，但始终保留可读的两行文本宽度。</summary>
+    private int ResolveSidePanelWidth()
+    {
+        int available = Math.Max(ClientSize.Width - _rail.Width, UiTheme.Scale(640));
+        int adaptive = (int)(available * 0.25);
+        return Math.Clamp(
+            adaptive,
+            UiTheme.Scale(SidePanelWidthDesign - 36),
+            UiTheme.Scale(SidePanelWidthDesign + 24));
+    }
+
+    private int CalculateEventCardHeight() =>
+        CardPanel.MinimumHeaderHeight + (EventRowHeight * EventVisibleRows) + UiTheme.Scale(10);
 
     /// <summary>把场地分段控件的选中项同步成当前场景的场地，避免设置页显示的与实际跑的不一致。</summary>
     private void SyncVenueSelection()
     {
-        for (int i = 0; i < ShowcaseVenue.All.Count; i++)
+        for (int i = 0; i < _venues.Count; i++)
         {
-            if (ReferenceEquals(ShowcaseVenue.All[i], _scenario.Venue))
+            if (ReferenceEquals(_venues[i], _host.Venue))
             {
                 _venueSegment.SetSelectedIndex(i);
                 return;
@@ -318,15 +544,27 @@ public sealed class MainForm : Form
         _canvas.Focus();
         UpdateHintText();
 
-        // 起表必须在启动定时器之前：否则第一轮会拿「进程启动到窗口显示」这段
-        // 未定义间隔当经过时间，直接顶到单轮上限并记一笔丢弃。
-        _lastTickTimestamp = Stopwatch.GetTimestamp();
         _simulationTimer.Start();
+        if (_wesLoopbackPort is not null
+            || _wesTcpEventPort is not null
+            || _wesUdpObservationPort is not null)
+        {
+            _ = StartWesEndpointsAsync();
+        }
+
+#if DEBUG
+        if (_testManualDirectCell is { } directCell)
+        {
+            _ = RunManualDirectSmokeAsync(directCell);
+        }
+#endif
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _wesSession.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _simulationTimer.Stop();
+        _robotCountDebounce.Stop();
         base.OnFormClosing(e);
     }
 
@@ -335,12 +573,54 @@ public sealed class MainForm : Form
         if (disposing)
         {
             _simulationTimer.Dispose();
+            _robotCountDebounce.Dispose();
+            _host.Dispose();
         }
 
         base.Dispose(disposing);
     }
 
     private readonly System.Windows.Forms.Timer _simulationTimer = new();
+    private readonly int? _wesLoopbackPort;
+    private readonly int? _testUiBlockOnStartMs;
+    private readonly GridPosition? _testManualDirectCell;
+    private readonly int? _wesTcpEventPort;
+    private readonly int? _wesUdpObservationPort;
+    private readonly WesDevelopmentLoopbackSession _wesSession;
+
+    private async Task StartWesEndpointsAsync()
+    {
+        try
+        {
+            _wesPage.ConfigurePorts(
+                _wesLoopbackPort,
+                _wesTcpEventPort,
+                _wesUdpObservationPort);
+            await _wesSession.StartAsync(
+                new WesLoopbackEndpointOptions(
+                    _wesLoopbackPort,
+                    _wesTcpEventPort,
+                    _wesUdpObservationPort));
+            _eventLog.Append(
+                "系统",
+                "WES DevelopmentLoopback 已启动 · 可在 WES 页面查看状态并运行自检");
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"WES 开发回环启动失败 · {ex.Message}");
+        }
+    }
+
+#if DEBUG
+    private async Task RunManualDirectSmokeAsync(GridPosition target)
+    {
+        StartSimulationRun();
+        SetManualDirectDestinationMode(true);
+        await HandleCellClickedCoreAsync(new GridCellEventArgs(
+            target,
+            _host.Map.GetCellCenter(target)));
+    }
+#endif
 
     // ---------------------------------------------------------------- 布局装配
 
@@ -350,10 +630,11 @@ public sealed class MainForm : Form
         // (0,0) 的普通控件，会被后停靠的顶栏直接盖住——表现就是“左边区域什么都没了”。
         _rail.Dock = DockStyle.Left;
 
-        _rail.AddItem("◱", "监控");
-        _rail.AddItem("☰", "任务");
-        _rail.AddItem("◤", "统计");
-        _rail.AddItem("⚙", "设置");
+        _rail.AddItem(NavigationIcon.Monitor, "监控");
+        _rail.AddItem(NavigationIcon.Tasks, "任务");
+        _rail.AddItem(NavigationIcon.Analytics, "统计");
+        _rail.AddItem(NavigationIcon.Wes, "WES");
+        _rail.AddItem(NavigationIcon.Settings, "设置");
         _rail.SelectionChanged += (_, index) => SwitchView(index);
 
         _statusBar.SizingGrip = false;
@@ -410,74 +691,118 @@ public sealed class MainForm : Form
 
         // 左段：品牌。用绝对定位而不是 Dock，因为顶栏里混排了固定宽度与弹性段，
         // Dock 会让弹性段把固定段挤扁。
-        var brandTitle = new Label
-        {
-            Text = "分拣中心 · RCS 调度仿真",
-            Font = UiTheme.FontTitle,
-            ForeColor = UiTheme.TextPrimary,
-            BackColor = Color.Transparent,
-            AutoSize = false,
-            TextAlign = ContentAlignment.BottomLeft,
-        };
+        UpdateBrandForVenue();
+        _brandTitle.Font = UiTheme.FontPageTitle;
+        _brandTitle.ForeColor = UiTheme.TextPrimary;
+        _brandTitle.BackColor = Color.Transparent;
+        _brandTitle.AutoSize = false;
+        _brandTitle.AutoEllipsis = true;
+        _brandTitle.TextAlign = ContentAlignment.BottomLeft;
 
-        var brandSub = new Label
-        {
-            Text = "Sorting Center Simulation",
-            Font = UiTheme.FontSmall,
-            ForeColor = UiTheme.TextMuted,
-            BackColor = Color.Transparent,
-            AutoSize = false,
-            TextAlign = ContentAlignment.TopLeft,
-        };
+        _brandSub.Text = "Warehouse Control Simulation";
+        _brandSub.Font = UiTheme.FontSmall;
+        _brandSub.ForeColor = UiTheme.TextMuted;
+        _brandSub.BackColor = Color.Transparent;
+        _brandSub.AutoSize = false;
+        _brandSub.TextAlign = ContentAlignment.TopLeft;
 
         StylePrimaryButton(_runButton, "开始仿真", 84);
-        StyleGhostButton(_stopButton, "停止", 60);
-        StyleGhostButton(_createTaskButton, "创建任务", 84);
-        StyleGhostButton(_cancelTaskButton, "取消任务", 84);
+        StyleGhostButton(_stepButton, "单步", 54);
+        StyleDangerButton(_stopButton, "停止", 60);
+        _stepButton.AccessibleName = "单步推进一个固定tick";
 
         _speedSegment.SetOptions("1×", "2×", "4×");
         _speedSegment.SetSelectedIndex(0);
-        _speedSegment.SelectionChanged += (_, index) => _speedMultiplier = index switch
+        _speedSegment.AccessibleName = "仿真倍速";
+        _speedSegment.SelectionChanged += (_, index) =>
+        {
+            _speedMultiplier = index switch
         {
             1 => 2,
             2 => 4,
             _ => 1,
         };
+            _host.SetSpeedMultiplier(_speedMultiplier);
+        };
 
-        _topBar.Controls.Add(brandTitle);
-        _topBar.Controls.Add(brandSub);
+        _topBar.Controls.Add(_brandTitle);
+        _topBar.Controls.Add(_brandSub);
         _topBar.Controls.Add(_runButton);
+        _topBar.Controls.Add(_stepButton);
         _topBar.Controls.Add(_stopButton);
-        _topBar.Controls.Add(_createTaskButton);
-        _topBar.Controls.Add(_cancelTaskButton);
         _topBar.Controls.Add(_speedSegment);
 
         // 位置在 Resize 里算：DPI 与窗口宽度都会变，写死会错位。
-        _topBar.Resize += (_, _) => LayoutTopBar(brandTitle, brandSub);
+        _topBar.Resize += (_, _) => LayoutTopBar();
     }
 
-    private void LayoutTopBar(Label brandTitle, Label brandSub)
+    /// <summary>
+    /// 按实际宽度重排顶栏。宽度不足时缩短品牌区并隐藏英文副标题，
+    /// 操作按钮保持完整文案和可点击宽度。
+    /// </summary>
+    private void LayoutTopBar()
     {
+        if (_topBar.Width <= 0)
+        {
+            return;
+        }
+
         int padding = UiTheme.Scale(20);
         int gap = UiTheme.Scale(10);
-
-        int brandWidth = UiTheme.Scale(230);
         int centerY = _topBar.Height / 2;
-        int lineHeight = UiTheme.Scale(18);
+        int lineHeight = Math.Max(
+            TextRenderer.MeasureText("国", _brandTitle.Font).Height,
+            UiTheme.Scale(18));
+        bool compact = _topBar.Width < UiTheme.Scale(1080);
 
-        brandTitle.SetBounds(padding, centerY - lineHeight, brandWidth, lineHeight);
-        brandSub.SetBounds(padding, centerY, brandWidth, lineHeight);
+        if (_compactTopBar != compact)
+        {
+            _compactTopBar = compact;
+            _brandSub.Visible = !compact;
+        }
 
-        // 右侧按钮从右往左排：倍速 → 取消任务 → 创建任务 → 停止 → 开始。
+        string brandText = compact
+            ? _host.Venue.Name
+            : $"{_host.Venue.Name} · RCS 调度仿真";
+        if (_brandTitle.Text != brandText)
+        {
+            _brandTitle.Text = brandText;
+        }
+
+        int actionsWidth =
+            _runButton.Width + gap +
+            _stepButton.Width + gap +
+            _stopButton.Width + gap +
+            _speedSegment.Width;
+        int brandAvailable = _topBar.Width - (padding * 2) - (gap * 2) - actionsWidth;
+        int measuredBrandWidth =
+            TextRenderer.MeasureText(_brandTitle.Text, _brandTitle.Font).Width + UiTheme.Scale(4);
+        int preferredBrandWidth = Math.Max(
+            UiTheme.Scale(compact ? 150 : 300),
+            measuredBrandWidth);
+        int brandWidth = Math.Max(Math.Min(preferredBrandWidth, brandAvailable), UiTheme.Scale(100));
+
+        if (compact)
+        {
+            _brandTitle.TextAlign = ContentAlignment.MiddleLeft;
+            _brandTitle.SetBounds(padding, centerY - (lineHeight / 2), brandWidth, lineHeight);
+        }
+        else
+        {
+            _brandTitle.TextAlign = ContentAlignment.BottomLeft;
+            _brandTitle.SetBounds(padding, centerY - lineHeight, brandWidth, lineHeight);
+            _brandSub.SetBounds(padding, centerY, brandWidth, lineHeight);
+        }
+
+        // 运行生命周期是顶栏的唯一操作组：倍速 → 停止 → 开始/暂停/继续。
+        // 任务创建和取消属于业务层，放在任务页，不占用仿真控制的位置。
         int right = _topBar.Width - padding;
 
         right = PlaceRight(_speedSegment, right);
         right -= gap;
-        right = PlaceRight(_cancelTaskButton, right);
-        right -= gap;
-        right = PlaceRight(_createTaskButton, right);
-        right -= gap;
         right = PlaceRight(_stopButton, right);
+        right -= gap;
+        right = PlaceRight(_stepButton, right);
         right -= gap;
         _ = PlaceRight(_runButton, right);
     }
@@ -504,8 +829,11 @@ public sealed class MainForm : Form
         // 去掉了：其中三个与右侧面板、底部状态栏的数值重复，剩下的产能也不需要常驻，
         // 整条 KPI 带只会把地图往下推、挤掉视觉重心。要到统计口径请到「统计」页。
 
-        _sidePanel.Dock = DockStyle.Right;
-        _sidePanel.Width = UiTheme.Scale(SidePanelWidthDesign);
+        _sidePanelCard.Dock = DockStyle.Right;
+        _sidePanelCard.Width = ResolveSidePanelWidth();
+        _sidePanelCard.Body.Padding = Padding.Empty;
+        _sidePanel.Dock = DockStyle.Fill;
+        _sidePanelCard.AddContent(_sidePanel);
         _sidePanel.AddTab("车辆");
         _sidePanel.AddTab("任务");
         _sidePanel.AddTab("格口");
@@ -513,7 +841,7 @@ public sealed class MainForm : Form
         {
             // 切页需要一套完整的视觉状态才能给车辆列表上色，因此走整条刷新链，
             // 而不是只调 RefreshSidePanel——只调它就拿不到 visualStates。
-            RefreshEverything(_scenario.Fleet.GetSnapshot());
+            RefreshEverything(_host.Snapshot);
         };
 
         _sidePanel.RowClicked += (_, key) =>
@@ -530,24 +858,46 @@ public sealed class MainForm : Form
             _sidePanelCollapsed = collapsed;
             ApplySidePanelCollapsed();
         };
+
+        StyleGhostButton(_manualHeadingModeButton, string.Empty, 126);
+        _manualHeadingModeButton.Click += (_, _) =>
+            SetFreeHeadingMode(!_freeHeadingMode);
+        UpdateManualHeadingModeButton();
+        _mapCard.AddHeaderControl(_manualHeadingModeButton);
+
+        StyleGhostButton(_destinationModeButton, string.Empty, 126);
+        _destinationModeButton.Click += (_, _) =>
+            SetManualDirectDestinationMode(!_manualDirectDestinationMode);
+        UpdateDestinationModeButton();
+        _mapCard.AddHeaderControl(_destinationModeButton);
+
+        StyleGhostButton(_mapLayerButton, "图层 ▾", 68);
+        _mapLayerButton.Variant = UiButtonVariant.Quiet;
+        _mapLayerButton.AccessibleName = "地图图层";
+        BuildMapLayerMenu();
+        _mapLayerButton.Click += (_, _) => _mapLayerMenu.Show(
+            _mapLayerButton,
+            new Point(0, _mapLayerButton.Height));
+        _mapCard.AddHeaderControl(_mapLayerButton);
         _mapCard.AddHeaderControl(_sidePanelToggle);
 
         _mapLegend.Dock = DockStyle.Bottom;
         _mapLegend.SetItems(new[]
         {
-            new MapLegend.Item("空闲", UiTheme.AgvIdle, false),
-            new MapLegend.Item("载货 · 任务中", UiTheme.AgvCarrying, false),
-            new MapLegend.Item("卸货", UiTheme.AgvDropping, false),
-            new MapLegend.Item("死锁", UiTheme.AgvDeadlocked, false),
-            new MapLegend.Item("格口空间", UiTheme.ChuteIdleFill, true),
-            new MapLegend.Item("格口倾倒中", UiTheme.AgvDropping, true),
+            new MapLegend.Item("空闲", UiTheme.AgvIdle, false, "空闲"),
+            new MapLegend.Item("载货 · 任务中", UiTheme.AgvCarrying, false, "载货"),
+            new MapLegend.Item("卸货", UiTheme.AgvDropping, false, "卸货"),
+            new MapLegend.Item("死锁", UiTheme.AgvDeadlocked, false, "死锁"),
+            new MapLegend.Item("格口空间", UiTheme.ChuteIdleFill, true, "格口"),
+            new MapLegend.Item("格口倾倒中", UiTheme.AgvDropping, true, "倾倒"),
+            new MapLegend.Item("设施 / 墙体", UiTheme.MapObstacle, true, "设施"),
         });
-        _mapLegend.SetHint("车头短线指示朝向 · 空格+左键设目的地 · 左键拖动平移");
+        _mapLegend.SetHint("圆内朝向线指示车头 · 空格+左键按标题栏模式设目的地 · 左键拖动平移");
 
         // 运行记录：固定高度，与地图同处左列。地图占剩余空间，高度不足时先压地图不压记录。
         // 高度按「表头 + N 行实测行高」反推，写死像素在 144 DPI 下必然算错。
         _eventCard.Dock = DockStyle.Bottom;
-        _eventCard.Height = CardPanel.MinimumHeaderHeight + (EventRowHeight * EventVisibleRows) + UiTheme.Scale(10);
+        _eventCard.Height = CalculateEventCardHeight();
         _eventLog.Dock = DockStyle.Fill;
         _eventLog.BackColor = UiTheme.Card;
         _eventCard.AddContent(_eventLog);
@@ -561,7 +911,7 @@ public sealed class MainForm : Form
         _eventCard.AddHeaderControl(_eventToggle);
 
         _canvas.Dock = DockStyle.Fill;
-        _canvas.SetMap(_scenario.Map);
+        _canvas.SetMap(_host.Map);
         ApplySiteLayers();
 
         _mapCard.Title = "场地布局";
@@ -575,9 +925,29 @@ public sealed class MainForm : Form
     /// </remarks>
     private void ApplySidePanelCollapsed()
     {
-        _sidePanel.Width = UiTheme.Scale(_sidePanelCollapsed ? SidePanelCollapsedWidthDesign : SidePanelWidthDesign);
-        _sidePanel.Visible = true;
+        _sidePanelCard.Width = _sidePanelCollapsed
+            ? UiTheme.Scale(SidePanelCollapsedWidthDesign)
+            : ResolveSidePanelWidth();
+        _sidePanel.Visible = !_sidePanelCollapsed;
+        _sidePanelCard.Visible = true;
         _canvas.Focus();
+    }
+
+    /// <summary>品牌标题跟随当前场地，避免切换场地后仍显示“分拣中心”。</summary>
+    private void UpdateBrandForVenue()
+    {
+        _brandTitle.Text = _compactTopBar
+            ? _host.Venue.Name
+            : $"{_host.Venue.Name} · RCS 调度仿真";
+        _brandSub.Text = _host.Venue.Id switch
+        {
+            "sorting-center" => "Sorting Center Simulation",
+            "gateway" => "Gateway Flow Simulation",
+            "rack-aisle" => "Rack Aisle Simulation",
+            "loop" => "Loop Traffic Simulation",
+            _ => "Warehouse Control Simulation",
+        };
+        Text = $"RCS 调度仿真 · {_host.Venue.Name}";
     }
 
     /// <summary>按折叠状态调整运行记录高度：折叠时只保留标题条。</summary>
@@ -585,7 +955,7 @@ public sealed class MainForm : Form
     {
         _eventCard.Height = _eventCollapsed
             ? CardPanel.MinimumHeaderHeight
-            : CardPanel.MinimumHeaderHeight + (EventRowHeight * EventVisibleRows) + UiTheme.Scale(10);
+            : CalculateEventCardHeight();
 
         _eventLog.Visible = !_eventCollapsed;
         _canvas.Focus();
@@ -594,8 +964,8 @@ public sealed class MainForm : Form
     private void UpdateMapCardMeta()
     {
         _mapCard.Meta =
-            $"{_scenario.Venue.Name} · {_scenario.Map.Rows} × {_scenario.Map.Columns} 格 · " +
-            $"单格 {_scenario.Map.CellSizeMeters:0.00} m";
+            $"{_host.Venue.Name} · {_host.Map.Rows} × {_host.Map.Columns} 格 · " +
+            $"单格 {_host.Map.CellSizeMeters:0.00} m";
     }
 
     /// <summary>
@@ -608,15 +978,108 @@ public sealed class MainForm : Form
     private void ApplySiteLayers()
     {
         _canvas.SetSiteLayers(
-            _showStations ? _scenario.Stations : StationMap.Empty,
-            _showZones ? _scenario.Zones : ZoneMap.Empty,
-            Array.Empty<ZoneRect>(),
+            _showStations ? _host.Stations : StationMap.Empty,
+            _showZones ? _host.Zones : ZoneMap.Empty,
+            _showLanes ? _host.Venue.Lanes : Array.Empty<ZoneRect>(),
             IsChuteBusy);
+    }
+
+    private void BuildMapLayerMenu()
+    {
+        _mapLayerMenu.ShowImageMargin = false;
+        _mapLayerMenu.ShowCheckMargin = true;
+        _mapLayerMenu.BackColor = UiTheme.Card;
+        _mapLayerMenu.Font = UiTheme.FontBody;
+        _mapLayerMenu.Renderer = new ToolStripProfessionalRenderer(new MapLayerMenuColors());
+        _mapLayerMenu.Items.AddRange(new ToolStripItem[]
+        {
+            _layerZonesItem,
+            _layerStationsItem,
+            _layerPathsItem,
+            _layerLanesItem,
+        });
+
+        _layerZonesItem.Click += (_, _) => SetZonesVisible(_layerZonesItem.Checked);
+        _layerStationsItem.Click += (_, _) => SetStationsVisible(_layerStationsItem.Checked);
+        _layerPathsItem.Click += (_, _) => SetPathsVisible(_layerPathsItem.Checked);
+        _layerLanesItem.Click += (_, _) => SetLanesVisible(_layerLanesItem.Checked);
+        SyncLayerVisibilityControls();
+    }
+
+    private void SyncLayerVisibilityControls()
+    {
+        _layerZonesItem.Checked = _showZones;
+        _layerStationsItem.Checked = _showStations;
+        _layerPathsItem.Checked = _showPaths;
+        _layerLanesItem.Checked = _showLanes;
+
+        _showZoneCheck.Checked = _showZones;
+        _showLabelCheck.Checked = _showStations;
+    }
+
+    private void SetZonesVisible(bool visible)
+    {
+        if (_showZones == visible)
+        {
+            SyncLayerVisibilityControls();
+            return;
+        }
+
+        _showZones = visible;
+        SyncLayerVisibilityControls();
+        ApplySiteLayers();
+        _eventLog.Append("参数", _showZones ? "业务区域框已显示" : "业务区域框已隐藏");
+        _canvas.Focus();
+    }
+
+    private void SetStationsVisible(bool visible)
+    {
+        if (_showStations == visible)
+        {
+            SyncLayerVisibilityControls();
+            return;
+        }
+
+        _showStations = visible;
+        SyncLayerVisibilityControls();
+        ApplySiteLayers();
+        _eventLog.Append("参数", _showStations ? "站点图层已显示" : "站点图层已隐藏");
+        _canvas.Focus();
+    }
+
+    private void SetPathsVisible(bool visible)
+    {
+        if (_showPaths == visible)
+        {
+            SyncLayerVisibilityControls();
+            return;
+        }
+
+        _showPaths = visible;
+        SyncLayerVisibilityControls();
+        _canvas.SetPathsVisible(_showPaths);
+        _eventLog.Append("参数", _showPaths ? "规划路线已显示" : "规划路线已隐藏");
+        _canvas.Focus();
+    }
+
+    private void SetLanesVisible(bool visible)
+    {
+        if (_showLanes == visible)
+        {
+            SyncLayerVisibilityControls();
+            return;
+        }
+
+        _showLanes = visible;
+        SyncLayerVisibilityControls();
+        ApplySiteLayers();
+        _eventLog.Append("参数", _showLanes ? "主通道底纹已显示" : "主通道底纹已隐藏");
+        _canvas.Focus();
     }
 
     /// <summary>某格口当前是否有车在倾倒。供渲染层查询，每次重绘调用。</summary>
     private bool IsChuteBusy(GridPosition cell) =>
-        _scenario.Stations.FindByCell(cell) is { Kind: StationKind.Drop } station
+        _host.Stations.FindByCell(cell) is { Kind: StationKind.Drop } station
         && _busyChutes.Contains(station.Id);
 
     private void BuildTaskView()
@@ -666,18 +1129,85 @@ public sealed class MainForm : Form
         throughputCard.Body.Padding = Padding.Empty;
         container.Controls.Add(throughputCard, 0, 0);
 
-        var tableCard = new CardPanel("任务列表", "点击行可选中，再按顶栏「取消任务」")
+        var tableCard = new CardPanel("任务列表", "点击行可选中，再取消任务")
         {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
         };
 
+        _taskToolbar.Dock = DockStyle.Top;
+        _taskToolbar.Height = UiTheme.Scale(46);
+        _taskToolbar.BackColor = UiTheme.Card;
+        _taskToolbar.Padding = new Padding(
+            UiTheme.Scale(12),
+            UiTheme.Scale(8),
+            UiTheme.Scale(12),
+            UiTheme.Scale(6));
+
+        _taskFilterSegment.SetOptions("全部", "执行中", "已完成", "异常");
+        _taskFilterSegment.SetSelectedIndex(0);
+        _taskFilterSegment.AccessibleName = "任务状态筛选";
+        _taskFilterSegment.Top = UiTheme.Scale(8);
+        _taskFilterSegment.Left = UiTheme.Scale(12);
+
+        _taskSearchInput.Font = UiTheme.FontBody;
+        _taskSearchInput.ForeColor = UiTheme.TextPrimary;
+        _taskSearchInput.BackColor = UiTheme.Card;
+        _taskSearchInput.BorderStyle = BorderStyle.FixedSingle;
+        _taskSearchInput.PlaceholderText = "搜索任务号、站点或车辆";
+        _taskSearchInput.AccessibleName = "搜索任务";
+        _taskSearchInput.Height = UiTheme.Scale(28);
+        _taskSearchInput.Width = UiTheme.Scale(240);
+        _taskSearchInput.Top = UiTheme.Scale(7);
+
+        StyleGhostButton(_createTaskButton, "派发下一单", 100);
+        StyleGhostButton(_cancelTaskButton, "取消所选任务", 108);
+        _createTaskButton.AccessibleName = "派发下一单";
+        _cancelTaskButton.AccessibleName = "取消所选任务";
+
+        _taskToolbar.Controls.Add(_taskFilterSegment);
+        _taskToolbar.Controls.Add(_createTaskButton);
+        _taskToolbar.Controls.Add(_cancelTaskButton);
+        _taskToolbar.Controls.Add(_taskSearchInput);
+        _taskToolbar.Resize += (_, _) => LayoutTaskToolbar();
+
         _taskTable.Dock = DockStyle.Fill;
         tableCard.AddContent(_taskTable);
+        tableCard.AddContent(_taskToolbar);
         tableCard.Body.Padding = new Padding(0, 0, 0, 0);
         container.Controls.Add(tableCard, 0, 1);
 
         _taskView.Controls.Add(container);
+        LayoutTaskToolbar();
+    }
+
+    /// <summary>任务工具条按可用宽度重排，右侧始终为滚动表格和卡片边框留出安全距离。</summary>
+    private void LayoutTaskToolbar()
+    {
+        if (_taskToolbar.ClientSize.Width <= 0)
+        {
+            return;
+        }
+
+        int rightInset = UiTheme.Scale(18);
+        int filterRight = _taskFilterSegment.Right;
+        int actionGap = UiTheme.Scale(8);
+        int actionLeft = filterRight + UiTheme.Scale(12);
+        int actionTop = Math.Max((_taskToolbar.ClientSize.Height - _createTaskButton.Height) / 2, 0);
+
+        _createTaskButton.Left = actionLeft;
+        _createTaskButton.Top = actionTop;
+        _cancelTaskButton.Left = _createTaskButton.Right + actionGap;
+        _cancelTaskButton.Top = actionTop;
+
+        int actionsRight = _cancelTaskButton.Right;
+        int available = Math.Max(
+            _taskToolbar.ClientSize.Width - actionsRight - UiTheme.Scale(24) - rightInset,
+            UiTheme.Scale(120));
+        _taskSearchInput.Width = Math.Min(UiTheme.Scale(240), available);
+        _taskSearchInput.Left = Math.Max(
+            _taskToolbar.ClientSize.Width - _taskSearchInput.Width - rightInset,
+            actionsRight + UiTheme.Scale(12));
     }
 
     private void BuildStatsView()
@@ -748,8 +1278,11 @@ public sealed class MainForm : Form
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, UiTheme.Scale(10), 0),
         };
+        StyleGhostButton(_exportExperimentButton, "导出实验", 92);
+        chartCard.AddHeaderControl(_exportExperimentButton);
         _throughputChart.Dock = DockStyle.Fill;
-        _throughputChart.SetEmptyText("暂无完成记录 · 任务完成后此处出现分时产能");
+        _throughputChart.SetEmptyText(
+            "暂无完成记录\r\n完成任务后，这里会按 30 秒仿真时间为区间显示产能");
         chartCard.AddContent(_throughputChart);
         body.Controls.Add(chartCard, 0, 0);
 
@@ -763,6 +1296,17 @@ public sealed class MainForm : Form
 
         container.Controls.Add(body, 0, 1);
         _statsView.Controls.Add(container);
+    }
+
+    private void BuildWesView()
+    {
+        _wesView.Dock = DockStyle.Fill;
+        _wesView.BackColor = UiTheme.Shell;
+        _wesPage = new WesConsolePage(_wesSession)
+        {
+            Dock = DockStyle.Fill,
+        };
+        _wesView.Controls.Add(_wesPage);
     }
 
     private void BuildSettingsView()
@@ -839,10 +1383,36 @@ public sealed class MainForm : Form
 
         int cardGap = UiTheme.Scale(12);
         int y = _settingsView.Padding.Top;
+        int left = _settingsView.Padding.Left;
 
-        foreach (CardPanel card in _settingsCards)
+        // 第一张场地卡横跨整行；其余设置按可用宽度选择单列或双列。
+        // 宽屏仍纵向堆会留下大块无意义留白，也让滑杆过长、读数离轨道过远。
+        CardPanel venueCard = _settingsCards[0];
+        venueCard.SetBounds(left, y, available, CardHeight(venueCard));
+        y = venueCard.Bottom + cardGap;
+
+        bool twoColumns = available >= UiTheme.Scale(SettingsTwoColumnMinWidthDesign);
+        if (twoColumns)
         {
-            card.SetBounds(_settingsView.Padding.Left, y, available, CardHeight(card));
+            int columnGap = UiTheme.Scale(12);
+            int columnWidth = Math.Max((available - columnGap) / 2, UiTheme.Scale(360));
+
+            CardPanel fleetCard = _settingsCards[1];
+            CardPanel motionCard = _settingsCards[2];
+            int rowHeight = Math.Max(CardHeight(fleetCard), CardHeight(motionCard));
+            fleetCard.SetBounds(left, y, columnWidth, rowHeight);
+            motionCard.SetBounds(left + columnWidth + columnGap, y, columnWidth, rowHeight);
+            y += rowHeight + cardGap;
+
+            CardPanel displayCard = _settingsCards[3];
+            displayCard.SetBounds(left, y, available, CardHeight(displayCard));
+            return;
+        }
+
+        for (int i = 1; i < _settingsCards.Length; i++)
+        {
+            CardPanel card = _settingsCards[i];
+            card.SetBounds(left, y, available, CardHeight(card));
             y = card.Bottom + cardGap;
         }
     }
@@ -900,12 +1470,13 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        _venueSegment.SetOptions(ShowcaseVenue.All.Select(v => v.Name).ToArray());
+        _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+        _venueSegment.AccessibleName = "场地切换";
         _venueSegment.Margin = new Padding(0, 0, 0, UiTheme.Scale(8));
 
         // 场地说明按容器宽度自动换行，不写死宽度：
         // 写死 760 设计像素时，窗口变窄会溢出到卡片外，窗口变宽又留一大片空白。
-        _venueNote.Text = ShowcaseVenue.All[0].Description;
+        _venueNote.Text = _venues[0].Description;
         _venueNote.Font = UiTheme.FontSmall;
         _venueNote.ForeColor = UiTheme.TextMuted;
         _venueNote.BackColor = UiTheme.Card;
@@ -916,11 +1487,32 @@ public sealed class MainForm : Form
         layout.Controls.Add(_venueSegment);
         layout.Controls.Add(_venueNote);
 
-        // 容器高度 = 内边距 + 分段控件 + 说明文字（含外边距）。
+        var mapActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, 0, 0, UiTheme.Scale(4)),
+            Padding = Padding.Empty,
+        };
+        StyleGhostButton(_openMapButton, "打开地图", 88);
+        StyleGhostButton(_saveMapButton, "保存地图", 88);
+        _openMapButton.AccessibleName = "打开地图文件";
+        _saveMapButton.AccessibleName = "保存当前地图文件";
+        _openMapButton.Margin = new Padding(0, 0, UiTheme.Scale(8), 0);
+        _saveMapButton.Margin = Padding.Empty;
+        mapActions.Controls.Add(_openMapButton);
+        mapActions.Controls.Add(_saveMapButton);
+        mapActions.Height = _openMapButton.Height + UiTheme.Scale(4);
+        layout.Controls.Add(mapActions);
+
+        // 容器高度 = 内边距 + 分段控件 + 说明文字 + 文件操作（含外边距）。
         // FlowLayoutPanel 不设 AutoSize 时必须自己算，不然卡片内容区会把它压扁。
         layout.Height = layout.Padding.Vertical +
             _venueSegment.Height + _venueSegment.Margin.Vertical +
-            _venueNote.Height + _venueNote.Margin.Vertical;
+            _venueNote.Height + _venueNote.Margin.Vertical +
+            mapActions.Height + mapActions.Margin.Vertical;
 
         // 说明文字随卡片宽度伸缩：FlowLayoutPanel 不会自动让子控件填满宽度，
         // 必须在这里显式同步，否则换行位置永远是按初始宽度算的，窗口放大后右侧留白。
@@ -943,58 +1535,193 @@ public sealed class MainForm : Form
     /// <remarks>
     /// **不能只换地图而不换场景。** 机器人、任务、预约表都绑定在旧地图的格坐标上，
     /// 只调 <c>SetMap</c> 会让机器人继续站在一个已经不存在的格子里，
-    /// 表现为「车停在墙里」或「车消失」。因此这里整份替换 <see cref="_scenario"/>。
+    /// 表现为「车停在墙里」或「车消失」。因此这里整份替换场景宿主。
     /// </remarks>
     private void SwitchVenue(ShowcaseVenue venue)
     {
-        if (ReferenceEquals(venue, _scenario.Venue))
+        if (ReferenceEquals(venue, _host.Venue))
         {
             return;
         }
 
-        _scenario.StopAll();
+        ResetScenarioForNewRun(venue);
+        _eventLog.Append("系统", $"切换场地 · {venue.Name} · {venue.Description}");
 
-        _scenario = new SortingScenario(
+        _canvas.Focus();
+    }
+
+    /// <summary>打开版本化地图文件；只有完整解析、装配和场景构造全部成功后才替换当前场景。</summary>
+    private void OpenMapFile()
+    {
+        string? path = MapFilePathDialog.Prompt(
+            this,
+            MapFileDialogMode.Open,
+            _currentMapPath);
+        if (path is null)
+        {
+            return;
+        }
+
+        MapLoadResult loaded = MapFileService.Load(path);
+        if (!loaded.Success)
+        {
+            ReportMapFileFailure("地图文件未加载", loaded.Problems);
+            return;
+        }
+
+        ShowcaseVenue venue;
+        try
+        {
+            venue = ShowcaseVenue.CreateLoaded(
+                CreateLoadedVenueId(path),
+                loaded.Name,
+                loaded.Map!,
+                loaded.Stations!,
+                loaded.Zones!);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            ReportMapFileFailure("地图不能装配为场景", new[] { ex.Message });
+            return;
+        }
+
+        try
+        {
+            _venues.Add(venue);
+            _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+            _currentMapPath = path;
+            ResetScenarioForNewRun(venue);
+        }
+        catch (Exception ex)
+        {
+            _venues.Remove(venue);
+            _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+            SyncVenueSelection();
+            ReportMapFileFailure("地图场景启动失败", new[] { ex.Message });
+            return;
+        }
+
+        _eventLog.Append(
+            "地图",
+            $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
+            $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
+            $"障碍 {loaded.Map.ObstacleCount} · 站点 {loaded.Stations!.Count} · 区域 {loaded.Zones!.Count}");
+        _canvas.Focus();
+    }
+
+    /// <summary>把当前只读场景事实原子保存为 v2 地图文件。</summary>
+    private void SaveMapFile()
+    {
+        string initialPath = _currentMapPath
+            ?? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                $"{_host.Venue.Id}.json");
+        string? path = MapFilePathDialog.Prompt(
+            this,
+            MapFileDialogMode.Save,
+            initialPath);
+        if (path is null)
+        {
+            return;
+        }
+
+        try
+        {
+            MapFileService.Save(
+                path,
+                _host.Map,
+                _host.Stations,
+                _host.Venue.Name,
+                _host.Zones);
+            _currentMapPath = path;
+            _eventLog.Append("地图", $"已保存 · {path}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ReportMapFileFailure("地图保存失败", new[] { ex.Message });
+        }
+    }
+
+    private string CreateLoadedVenueId(string path)
+    {
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string baseId = string.IsNullOrWhiteSpace(stem) ? "custom" : $"file-{stem}";
+        string candidate = baseId;
+        int suffix = 2;
+        while (_venues.Any(v => string.Equals(v.Id, candidate, StringComparison.Ordinal)))
+        {
+            candidate = $"{baseId}-{suffix++}";
+        }
+
+        return candidate;
+    }
+
+    private void ReportMapFileFailure(string title, IReadOnlyList<string> problems)
+    {
+        string detail = string.Join(Environment.NewLine, problems);
+        _eventLog.Append("地图", $"{title} · {detail}");
+        MessageBox.Show(
+            this,
+            detail,
+            title,
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+    }
+
+    /// <summary>
+    /// 重建场景并把运行生命周期归零。开始新运行和切换场地共用这一条路径，
+    /// 避免某条入口忘了清理任务、预约表、统计桶或手动输入状态。
+    /// </summary>
+    private void ResetScenarioForNewRun(ShowcaseVenue venue)
+    {
+        ClearManualInputState(ActiveRobotId);
+
+        int robotCount = Math.Clamp(
+            _robotCountTrackBar.Value,
+            1,
+            MaxRobotCount);
+
+        var scenario = new SortingScenario(
             venue,
-            SortingScenario.DefaultRobotCount,
+            robotCount,
             _accelerationTrackBar.Value / 10.0,
             _angularSpeedTrackBar.Value);
 
-        _scenario.AutoIssueEnabled = _autoIssueCheck.Checked && !_isPaused;
-        _scenario.ReconfigureMotion(_speedTrackBar.Value / 10.0, _accelerationTrackBar.Value / 10.0);
+        // 先完成新场景构造，再释放旧宿主：构造失败时旧场景仍可继续使用。
+        _host.Dispose();
+        _host = new SortingScenarioHost(scenario);
+        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        double initialSpeed = _speedTrackBar.Value / 10.0;
+        double initialAcceleration = _accelerationTrackBar.Value / 10.0;
+        _host.Post(
+            scenario => scenario.ReconfigureMotion(initialSpeed, initialAcceleration));
 
-        // 全部缓存归零：分时产能桶、已完成计数、选中任务、事件流都指向旧场地。
-        Array.Clear(_bucketCounts);
-        _bucketedTaskIds.Clear();
+        _runControl.ResetForNewScene();
+
+        // 全部缓存归零：分时产能桶、已完成计数、选中任务、事件流都指向旧场景。
         _busyChutes.Clear();
         _selectedTaskId = null;
         _lastFleetMarker = null;
         _eventLog.Clear();
 
-        _canvas.SetMap(_scenario.Map);
+        _canvas.SetMap(_host.Map);
         ApplySiteLayers();
+        UpdateBrandForVenue();
         UpdateMapCardMeta();
-
         _venueNote.Text = venue.Description;
         SyncVenueSelection();
 
-        FleetSnapshot snapshot = _scenario.Fleet.GetSnapshot();
-        RefreshEverything(snapshot);
+        RefreshEverything(_host.Snapshot);
+        UpdateRunControlState();
 
-        _eventLog.Append("系统", $"切换场地 · {venue.Name} · {venue.Description}");
         _eventLog.Append(
             "系统",
-            $"场地 {venue.Map.Rows}×{venue.Map.Columns} · 障碍 {venue.Map.ObstacleCount} 格 · " +
-            $"上料 {_scenario.Stations.GetByKind(StationKind.Pickup).Count} 个 · " +
-            $"格口 {_scenario.Stations.GetByKind(StationKind.Drop).Count} 个 · " +
-            $"车辆 {_scenario.Fleet.Robots.Count} 台");
-
-        _canvas.Focus();
+            $"场景已装载 · 车辆 {_host.Snapshot.Fleet.Robots.Count} 台 · 尚未开始运行");
     }
 
     private CardPanel BuildFleetSettingsCard()
     {
-        var card = new CardPanel("车队", "拖动滑杆或按按钮随时增减；运行中也能改")
+        var card = new CardPanel("车队", "拖动滑杆或直接输入车辆数；运行中也能改")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(10)),
@@ -1011,34 +1738,13 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        StyleGhostButton(_addRobotButton, "添加机器人", 108);
-        StyleGhostButton(_removeRobotButton, "移除当前车辆", 108);
-
-        _addRobotButton.Margin = new Padding(0, 0, UiTheme.Scale(8), UiTheme.Scale(8));
-        _removeRobotButton.Margin = new Padding(0, 0, 0, UiTheme.Scale(8));
-
-        var buttonRow = new FlowLayoutPanel
-        {
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            AutoSize = false,
-            BackColor = UiTheme.Card,
-            Height = _addRobotButton.Height + UiTheme.Scale(8),
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-        };
-
-        buttonRow.Controls.Add(_addRobotButton);
-        buttonRow.Controls.Add(_removeRobotButton);
-
-        // 车数滑杆：一次拖到目标台数，比连点按钮快得多。
-        // 上限取 60：分拣中心 30×30 约 700 余可通行格，60 台仍能散开，
-        // 再多就只剩「车贴车」而看不出调度行为。
+        // 车辆数只有两种等价入口：滑杆用于快速调整，数字框用于精确输入。
+        // 不再保留“添加”“移除当前车辆”按钮，避免同一个数量状态存在三套入口。
         var countRow = new TableLayoutPanel
         {
             ColumnCount = 3,
             RowCount = 1,
-            Height = UiTheme.Scale(40),
+            Height = UiTheme.Scale(44),
             BackColor = UiTheme.Card,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(6)),
             Padding = Padding.Empty,
@@ -1046,13 +1752,20 @@ public sealed class MainForm : Form
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(64)));
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(72)));
+        countRow.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(44)));
 
-        ConfigureTrackBar(_robotCountTrackBar, 1, MaxRobotCount, SortingScenario.DefaultRobotCount, 5);
-        ConfigureValueLabel(_robotCountValueLabel);
+        ConfigureTrackBar(
+            _robotCountTrackBar,
+            1,
+            MaxRobotCount,
+            ManualDemoRobotCount,
+            5,
+            "车辆数量");
+        ConfigureRobotCountInput(_robotCountInput, ManualDemoRobotCount);
 
         countRow.Controls.Add(CreateCaption("车辆数"), 0, 0);
         countRow.Controls.Add(_robotCountTrackBar, 1, 0);
-        countRow.Controls.Add(_robotCountValueLabel, 2, 0);
+        countRow.Controls.Add(_robotCountInput, 2, 0);
 
         _fleetNote.Text = "当前操作车辆：—";
         _fleetNote.Font = UiTheme.FontSmall;
@@ -1064,25 +1777,42 @@ public sealed class MainForm : Form
         _fleetNote.Margin = Padding.Empty;
 
         stack.Controls.Add(countRow);
-        stack.Controls.Add(buttonRow);
         stack.Controls.Add(_fleetNote);
 
         // 高度显式累加：Dock 之后 AutoSize 不参与尺寸计算，见 BuildDisplaySettingsCard 的同一条注解。
         stack.Height = stack.Padding.Vertical +
             countRow.Height + countRow.Margin.Vertical +
-            buttonRow.Height + buttonRow.Margin.Vertical +
             _fleetNote.Height + _fleetNote.Margin.Vertical;
 
-        stack.Resize += (_, _) =>
+        // FlowLayoutPanel 在 TopDown 方向不会把子控件拉宽到容器宽度，
+        // 因此显式同步数量行与车辆说明的宽度，避免滑杆被压成短条。
+        void SyncRowWidths()
         {
             int available = stack.ClientSize.Width - stack.Padding.Horizontal;
-            if (available > 0 && _fleetNote.Width != available)
+            if (available <= 0)
+            {
+                return;
+            }
+
+            if (countRow.Width != available)
+            {
+                countRow.Width = available;
+            }
+
+            if (_fleetNote.Width != available)
             {
                 _fleetNote.Width = available;
             }
-        };
+        }
+
+        stack.Resize += (_, _) => SyncRowWidths();
 
         card.AddContent(stack);
+
+        // 主动同步一次：首次显示时 Resize 未必在可见前触发，
+        // 而控件宽度若还停在默认值上，用户第一眼看到的就是错位的布局。
+        SyncRowWidths();
+
         return card;
     }
 
@@ -1098,7 +1828,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Top,
             ColumnCount = 3,
-            RowCount = 3,
+            RowCount = 4,
             BackColor = UiTheme.Card,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -1114,17 +1844,18 @@ public sealed class MainForm : Form
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(44)));
         }
 
-        layout.Height = UiTheme.Scale(44) * 3;
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(28)));
+        layout.Height = (UiTheme.Scale(44) * 3) + UiTheme.Scale(28);
 
         ConfigureTrackBar(_speedTrackBar,
             (int)(MinSpeedMps * 10), (int)(MaxSpeedLimitMps * 10),
-            (int)(RobotDefaults.MaxSpeedMps * 10), 5);
+            (int)(RobotDefaults.MaxSpeedMps * 10), 5, "最高速度");
         ConfigureTrackBar(_accelerationTrackBar,
             (int)(MinAccelerationMps2 * 10), (int)(MaxAccelerationLimitMps2 * 10),
-            (int)(SortingScenario.DefaultAccelerationMps2 * 10), 10);
+            (int)(SortingScenario.DefaultAccelerationMps2 * 10), 10, "加速度");
         ConfigureTrackBar(_angularSpeedTrackBar,
             (int)MinAngularSpeedDegPerSec, (int)MaxAngularSpeedDegPerSec,
-            (int)SortingScenario.DefaultAngularSpeedDegPerSec, 30);
+            (int)SortingScenario.DefaultAngularSpeedDegPerSec, 30, "角速度");
 
         ConfigureValueLabel(_speedValueLabel);
         ConfigureValueLabel(_accelerationValueLabel);
@@ -1142,6 +1873,20 @@ public sealed class MainForm : Form
         layout.Controls.Add(_angularSpeedTrackBar, 1, 2);
         layout.Controls.Add(_angularSpeedValueLabel, 2, 2);
 
+        var hotkeyHint = new Label
+        {
+            Text = "键盘：1 循环最高速度预设 · 2 加速度 · 3 角速度（Shift+数字 反向循环）",
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Font = UiTheme.FontSmall,
+            ForeColor = UiTheme.TextMuted,
+            BackColor = UiTheme.Card,
+            Margin = Padding.Empty,
+        };
+        layout.Controls.Add(hotkeyHint, 0, 3);
+        layout.SetColumnSpan(hotkeyHint, 3);
+
         card.AddContent(layout);
         UpdateMotionValueLabels();
         return card;
@@ -1149,7 +1894,7 @@ public sealed class MainForm : Form
 
     private CardPanel BuildDisplaySettingsCard()
     {
-        var card = new CardPanel("任务与显示", "自动补单关闭后只跑队列里已有的任务")
+        var card = new CardPanel("演示模式与显示", "默认手动演示；开启自动补单后用于自动分拣演示")
         {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
@@ -1169,19 +1914,20 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        ConfigureCheckBox(_autoIssueCheck, "自动补单", isChecked: true);
+        ConfigureCheckBox(_autoIssueCheck, "自动补单（自动分拣演示）", isChecked: false);
         ConfigureCheckBox(_showZoneCheck, "显示业务区域框", _showZones);
         ConfigureCheckBox(_showLabelCheck, "显示上料站与格口", _showStations);
 
         var note = new Label
         {
-            Text = "区域与通道当前只用于展示，不参与寻路代价、限速或禁入。\r\n" +
+            Text = "关闭自动补单时，程序装载场景但不会派发任务，直接控制车辆即可。\r\n" +
+                   "区域与通道当前只用于展示，不参与寻路代价、限速或禁入。\r\n" +
                    "格口容量与电量模型尚未实现，统计页对应指标不显示推算值。",
             Font = UiTheme.FontSmall,
             ForeColor = UiTheme.TextMuted,
             BackColor = UiTheme.Card,
             AutoSize = false,
-            Height = TextRenderer.MeasureText("国", UiTheme.FontSmall).Height * 2 + UiTheme.Scale(16),
+            Height = TextRenderer.MeasureText("国", UiTheme.FontSmall).Height * 3 + UiTheme.Scale(16),
             Padding = new Padding(0, UiTheme.Scale(10), 0, 0),
             Margin = Padding.Empty,
         };
@@ -1194,7 +1940,7 @@ public sealed class MainForm : Form
         // 高度显式累加：FlowLayoutPanel 设了 Dock 之后 AutoSize 不参与尺寸计算，
         // 光靠 AutoSize 会得到一个不确定的高度，卡片据此算行高就会偏。
         stack.Height = stack.Padding.Vertical + note.Height + note.Margin.Vertical;
-        foreach (CheckBox box in new[] { _autoIssueCheck, _showZoneCheck, _showLabelCheck })
+        foreach (UiSwitch box in new[] { _autoIssueCheck, _showZoneCheck, _showLabelCheck })
         {
             stack.Height += box.Height + box.Margin.Vertical;
         }
@@ -1213,21 +1959,24 @@ public sealed class MainForm : Form
         return card;
     }
 
-    private static void ConfigureTrackBar(TrackBar bar, int min, int max, int value, int tickFrequency)
+    private static void ConfigureTrackBar(
+        UiSlider bar,
+        int min,
+        int max,
+        int value,
+        int tickFrequency,
+        string accessibleName)
     {
+        bar.AccessibleName = accessibleName;
         bar.Minimum = min;
         bar.Maximum = max;
 
-        // 不画刻度点：TrackBar 的 TickFrequency 控制的是刻度间距，
-        // 取值偏小会在整条轨道上铺满小点（截图里那排密点就是这么来的），
-        // 而滑块本身已经由右侧数值标签给出精确读数，不需要刻度辅助。
-        bar.TickStyle = TickStyle.None;
         bar.TickFrequency = Math.Max(tickFrequency, 1);
 
         bar.SmallChange = 1;
         bar.LargeChange = Math.Max((max - min) / 10, 1);
         bar.AutoSize = false;
-        bar.Height = UiTheme.Scale(26);
+        bar.Height = UiTheme.Scale(28);
         bar.Dock = DockStyle.Fill;
         bar.Margin = new Padding(0, UiTheme.Scale(9), UiTheme.Scale(8), UiTheme.Scale(9));
         bar.Value = Math.Clamp(value, min, max);
@@ -1244,20 +1993,59 @@ public sealed class MainForm : Form
         label.Margin = Padding.Empty;
     }
 
-    private static void ConfigureCheckBox(CheckBox box, string text, bool isChecked)
+    /// <summary>
+    /// 车数数字框：滑杆之外的精确输入通道。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 上限与滑杆共用 <see cref="MaxRobotCount"/>。步长取 1：加减按钮点一次正好一台，
+    /// 与「20 加减要一直按」这个诉求对齐（用户抱怨的是滑杆没有步进按钮，
+    /// 而不是缺一个能一次跳 5 台的按钮）。
+    /// </para>
+    /// <para>
+    /// 不在这里绑事件：事件接线统一放在 <c>WireEvents</c>，否则控件构造与行为分离，
+    /// 排查「点了没反应」时要满文件找。
+    /// </para>
+    /// </remarks>
+    private static void ConfigureRobotCountInput(NumericUpDown input, int value)
+    {
+        input.Minimum = 1;
+        input.Maximum = MaxRobotCount;
+        input.Increment = 1;
+        input.Value = Math.Clamp(value, 1, MaxRobotCount);
+        input.Font = UiTheme.FontBody;
+        input.AccessibleName = "车辆数量输入";
+        input.AccessibleDescription = "直接输入目标车辆数，停止输入后应用。";
+        input.ForeColor = UiTheme.TextPrimary;
+        input.BackColor = UiTheme.Card;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.TextAlign = HorizontalAlignment.Center;
+        input.AutoSize = false;
+        input.Dock = DockStyle.Fill;
+
+        // 车辆数只接受“直接键入”和滑杆调整；隐藏原生上下箭头，避免再出现 ±1 入口。
+        if (input.Controls.Count > 0)
+        {
+            input.Controls[0].Visible = false;
+        }
+
+        // 上下外边距与滑杆一致：两者同一行，居中线要能对上。
+        input.Margin = new Padding(0, UiTheme.Scale(9), UiTheme.Scale(8), UiTheme.Scale(9));
+    }
+
+    private static void ConfigureCheckBox(UiSwitch box, string text, bool isChecked)
     {
         box.Text = text;
+        box.AccessibleName = text;
         box.Checked = isChecked;
 
         // 宽高按实测文字给足：写死 300×32 时，144 DPI 下 9pt 正文实测行高约 24px，
         // 「显示上料站与格口」这类较长文案会顶破控件边界，表现为文字被裁一半。
-        box.AutoSize = false;
         box.Width = TextRenderer.MeasureText(text, UiTheme.FontBody).Width + UiTheme.Scale(40);
         box.Height = TextRenderer.MeasureText(text, UiTheme.FontBody).Height + UiTheme.Scale(12);
         box.Font = UiTheme.FontBody;
         box.ForeColor = UiTheme.TextPrimary;
         box.BackColor = UiTheme.Card;
-        box.FlatStyle = FlatStyle.System;
         box.Margin = new Padding(0, 0, 0, UiTheme.Scale(4));
     }
 
@@ -1294,13 +2082,14 @@ public sealed class MainForm : Form
         Controls.Add(_canvas);
         Controls.Add(_taskView);
         Controls.Add(_statsView);
+        Controls.Add(_wesView);
         Controls.Add(_settingsView);
 
         // 监控页的外围带
         Controls.Add(_mapCard);
         Controls.Add(_eventCard);
         Controls.Add(_mapLegend);
-        Controls.Add(_sidePanel);
+        Controls.Add(_sidePanelCard);
 
         // 外壳
         Controls.Add(_rail);
@@ -1309,6 +2098,7 @@ public sealed class MainForm : Form
 
         _taskView.Visible = false;
         _statsView.Visible = false;
+        _wesView.Visible = false;
         _settingsView.Visible = false;
     }
 
@@ -1316,31 +2106,108 @@ public sealed class MainForm : Form
 
     private void WireEvents()
     {
+        KeyDown += ForwardKeyDownToCanvas;
+        KeyPress += ForwardKeyPressToCanvas;
+        KeyUp += ForwardKeyUpToCanvas;
+
         _canvas.ViewChanged += (_, _) => UpdateViewStatus();
         _canvas.HoveredCellChanged += (_, e) => UpdateCursorStatus(e);
         _canvas.CellClicked += (_, e) => HandleCellClicked(e);
-        _canvas.CancelRequested += (_, _) => CancelAllDestinations();
+        _canvas.CancelRequested += (_, e) => CancelAllDestinations(e.Source);
 
         _canvas.ManualControlChanged += (_, e) => HandleManualControl(e);
-        _addRobotButton.Click += (_, _) => AddRobot();
-        _removeRobotButton.Click += (_, _) => RemoveActiveRobot();
-
+        _canvas.MotionParameterAdjustmentRequested += (_, e) => AdjustMotionParameter(e);
         // 滑杆只在用户松手后生效（MouseUp / KeyUp），拖动过程中不逐步增减：
         // 一次拖动会经过十几个中间值，逐步增减会让车队在一帧内反复重建。
-        _robotCountTrackBar.MouseUp += (_, _) => ApplyRobotCount(_robotCountTrackBar.Value);
-        _robotCountTrackBar.KeyUp += (_, _) => ApplyRobotCount(_robotCountTrackBar.Value);
-        _robotCountTrackBar.ValueChanged += (_, _) =>
-            _robotCountValueLabel.Text = $"{_robotCountTrackBar.Value} 台";
+        // 不再把焦点抢回画布：抢焦点会让「按住方向键微调」在校验失败后直接失效
+        // （焦点跳到画布，后续方向键变成控车）。焦点处理交给 ApplyRobotCount 的
+        // keepFocus 参数按来源决定。
+        _robotCountTrackBar.MouseUp += (_, _) => ApplyRobotCount(_robotCountTrackBar.Value, keepFocus: false);
+        _robotCountTrackBar.KeyUp += (_, _) => ApplyRobotCount(_robotCountTrackBar.Value, keepFocus: true);
+
+        // 数字框：ValueChanged 在键入过程中会逐字符触发（打 "35" 时中间会出现 "3"），
+        // 直接应用会把车队一路删到 3 台再补回来。因此统一走去抖：
+        // 停止输入 400 ms 后才真正调整，上/下按钮连点也会合并成一次。
+        _robotCountInput.ValueChanged += (_, _) =>
+        {
+            if (_syncingRobotCount)
+            {
+                return;
+            }
+
+            _robotCountDebounce.Stop();
+            _robotCountDebounce.Start();
+        };
+
+        _robotCountDebounce.Tick += (_, _) =>
+        {
+            _robotCountDebounce.Stop();
+
+            if (_syncingRobotCount || IsDisposed)
+            {
+                return;
+            }
+
+            ApplyRobotCount((int)_robotCountInput.Value, keepFocus: true);
+        };
+
+        // 回车与离开焦点都立刻结算，不等满 400 ms：用户已经用动作宣告输入结束。
+        _robotCountInput.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                _robotCountDebounce.Stop();
+                ApplyRobotCount((int)_robotCountInput.Value, keepFocus: true);
+            }
+        };
+
+        _robotCountInput.LostFocus += (_, _) =>
+        {
+            if (!_robotCountDebounce.Enabled)
+            {
+                return;
+            }
+
+            _robotCountDebounce.Stop();
+            ApplyRobotCount((int)_robotCountInput.Value, keepFocus: true);
+        };
 
         _simulationTimer.Interval = RenderIntervalMs;
         _simulationTimer.Tick += (_, _) => AdvanceSimulation();
 
         _runButton.Click += (_, _) => ToggleRun();
-        _stopButton.Click += (_, _) => StopAll();
+        _stepButton.Click += (_, _) => StepSimulationRun();
+        _stopButton.Click += (_, _) => StopSimulationRun();
         _createTaskButton.Click += (_, _) => CreateTask();
         _cancelTaskButton.Click += (_, _) => CancelSelectedTask();
+        _exportExperimentButton.Click += (_, _) => ExportExperiment();
+        _openMapButton.Click += (_, _) => OpenMapFile();
+        _saveMapButton.Click += (_, _) => SaveMapFile();
 
-        _taskTable.TaskSelected += (_, taskId) => _selectedTaskId = taskId;
+        _taskTable.TaskSelected += (_, taskId) =>
+        {
+            _selectedTaskId = taskId;
+            UpdateCancelTaskState();
+        };
+
+        _taskFilterSegment.SelectionChanged += (_, index) =>
+        {
+            _taskFilter = index switch
+            {
+                1 => TaskFilter.Active,
+                2 => TaskFilter.Completed,
+                3 => TaskFilter.Exceptional,
+                _ => TaskFilter.All,
+            };
+            RefreshTaskTable(_host.Snapshot);
+        };
+
+        _taskSearchInput.TextChanged += (_, _) =>
+        {
+            _taskSearchText = _taskSearchInput.Text.Trim();
+            RefreshTaskTable(_host.Snapshot);
+        };
 
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
@@ -1348,32 +2215,102 @@ public sealed class MainForm : Form
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
         {
-            _scenario.AutoIssueEnabled = _autoIssueCheck.Checked;
-            _eventLog.Append("参数", _autoIssueCheck.Checked ? "自动补单已开启" : "自动补单已关闭");
+            if (_runControl.CanAdvance)
+            {
+                _host.Post(
+                    scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
+            }
+
+            _eventLog.Append(
+                "参数",
+                _autoIssueCheck.Checked
+                    ? "自动补单已开启 · 自动分拣演示模式"
+                    : "自动补单已关闭 · 手动控制模式");
         };
 
-        _showZoneCheck.CheckedChanged += (_, _) =>
+        _showZoneCheck.CheckedChanged += (_, _) => SetZonesVisible(_showZoneCheck.Checked);
+        _showLabelCheck.CheckedChanged += (_, _) => SetStationsVisible(_showLabelCheck.Checked);
+
+        _venueSegment.SelectionChanged += (_, index) => SwitchVenue(_venues[index]);
+    }
+
+    /// <summary>监控页只有画布持有焦点时，窗体才转发控制键。</summary>
+    private void ForwardKeyDownToCanvas(object? sender, KeyEventArgs e)
+    {
+        _lastForwardedKeyDownWasProcessKey = e.KeyCode == Keys.ProcessKey;
+
+        if (!ShouldForwardKeyToCanvas())
         {
-            _showZones = _showZoneCheck.Checked;
-            ApplySiteLayers();
-            _eventLog.Append("参数", _showZones ? "业务区域框已显示" : "业务区域框已隐藏");
-        };
+            return;
+        }
 
-        _showLabelCheck.CheckedChanged += (_, _) =>
+        _canvas.ForwardKeyDownFromHost(e);
+        if (e.Handled)
         {
-            _showStations = _showLabelCheck.Checked;
-            ApplySiteLayers();
-            _eventLog.Append("参数", _showStations ? "站点图层已显示" : "站点图层已隐藏");
-        };
+            e.SuppressKeyPress = true;
+        }
+    }
 
-        _venueSegment.SelectionChanged += (_, index) => SwitchVenue(ShowcaseVenue.All[index]);
+    /// <summary>
+    /// 某些输入注入路径只把字符送到 <see cref="KeyPress"/>，KeyDown 只暴露
+    /// <see cref="Keys.ProcessKey"/>。此时用字符补一条“按下并松开”的短动作。
+    /// 真实键盘正常产生具名 KeyCode 时不会走这里，避免一次按键触发两遍。
+    /// </summary>
+    private void ForwardKeyPressToCanvas(object? sender, KeyPressEventArgs e)
+    {
+        bool shouldForward = _lastForwardedKeyDownWasProcessKey;
+        _lastForwardedKeyDownWasProcessKey = false;
+
+        if (!shouldForward || !ShouldForwardKeyToCanvas())
+        {
+            return;
+        }
+
+        if (_canvas.ForwardCharacterFromHost(e.KeyChar))
+        {
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>抬手必须与按下经过同一路由，否则按住集合会残留。</summary>
+    private void ForwardKeyUpToCanvas(object? sender, KeyEventArgs e)
+    {
+        if (!ShouldForwardKeyToCanvas())
+        {
+            return;
+        }
+
+        _canvas.ForwardKeyUpFromHost(e);
+        if (e.Handled)
+        {
+            e.SuppressKeyPress = true;
+        }
+    }
+
+    /// <summary>
+    /// 监控页的可编辑参数控件占用键盘时不得转发；其余区域以地图控制为准。
+    /// 自定义 Skia 控件不一定能成为 UIA 的 focused element，不能再要求引用相等。
+    /// </summary>
+    private bool ShouldForwardKeyToCanvas()
+    {
+        if (_activeView != ViewMonitor)
+        {
+            return false;
+        }
+
+        return ActiveControl is not TextBoxBase
+            and not NumericUpDown
+            and not UiSlider
+            and not UiButton
+            and not SegmentedControl
+            and not CollapseButton;
     }
 
     // ---------------------------------------------------------------- 视图切换
 
     private void SwitchView(int index)
     {
-        if (index < 0 || index > ViewSettings)
+        if (index < 0 || index > ViewWes)
         {
             return;
         }
@@ -1382,13 +2319,14 @@ public sealed class MainForm : Form
 
         bool monitor = index == ViewMonitor;
         _canvas.Visible = monitor;
-        _sidePanel.Visible = monitor;
+        _sidePanelCard.Visible = monitor;
         _mapCard.Visible = monitor;
         _mapLegend.Visible = monitor;
         _eventCard.Visible = monitor;
 
         _taskView.Visible = index == ViewTasks;
         _statsView.Visible = index == ViewStats;
+        _wesView.Visible = index == ViewWes;
         _settingsView.Visible = index == ViewSettings;
 
         _rail.Select(index);
@@ -1401,65 +2339,291 @@ public sealed class MainForm : Form
 
         if (index == ViewStats)
         {
-            RefreshStats(_scenario.Fleet.GetSnapshot());
+            RefreshStats(_host.Snapshot);
         }
     }
 
     private void ToggleRun()
     {
-        _isPaused = !_isPaused;
-        _scenario.AutoIssueEnabled = !_isPaused && _autoIssueCheck.Checked;
+        switch (_runControl.State)
+        {
+            case SimulationRunState.Stopped:
+                StartSimulationRun();
+                break;
 
-        UpdateRunButton();
-        _eventLog.Append("系统", _isPaused ? "仿真已暂停 · 车辆就地停驻" : "仿真已继续");
+            case SimulationRunState.Running:
+                PauseSimulationRun();
+                break;
+
+            case SimulationRunState.Paused:
+                ResumeSimulationRun();
+                break;
+
+            case SimulationRunState.Faulted:
+                ResetFaultedSimulation();
+                break;
+        }
+
         _canvas.Focus();
     }
 
-    private void UpdateRunButton()
+    /// <summary>从 Stopped 开始运行；若刚从一次已结束运行停止，则先重建场景。</summary>
+    private void StartSimulationRun()
     {
-        _runButton.Text = _isPaused ? "继续仿真" : "暂停仿真";
-        _runButton.BackColor = _isPaused ? UiTheme.Accent : UiTheme.Mix(UiTheme.Accent, UiTheme.Card, 0.12);
+        if (!_runControl.IsStopped)
+        {
+            return;
+        }
+
+        if (_runControl.RequiresNewScene)
+        {
+            ResetScenarioForNewRun(_host.Venue);
+        }
+
+        if (!_runControl.TryStartNewRun())
+        {
+            return;
+        }
+
+        _host.Post(
+            scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
+        UpdateRunControlState();
+        RefreshEverything(_host.Snapshot);
+
+        _eventLog.Append(
+            "系统",
+            _autoIssueCheck.Checked
+                ? "仿真开始 · 自动分拣演示"
+                : "仿真开始 · 手动控制演示");
+
+#if DEBUG
+        if (_testUiBlockOnStartMs is { } blockMilliseconds
+            && blockMilliseconds > 0)
+        {
+            Thread.Sleep(blockMilliseconds);
+        }
+#endif
     }
 
-    private void StopAll()
+    /// <summary>临时冻结本次运行，保留任务、路径、位姿与指标；继续后回到同一现场。</summary>
+    private void PauseSimulationRun()
     {
-        _scenario.StopAll();
+        ClearManualInputState(ActiveRobotId);
+        if (!_runControl.TryPause())
+        {
+            return;
+        }
+
+        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        UpdateRunControlState();
+        RefreshEverything(_host.Snapshot);
+        _eventLog.Append("系统", "仿真已暂停 · 当前快照保留，可继续");
+    }
+
+    /// <summary>从暂停恢复同一次运行，不重建场景，也不重新装载任务。</summary>
+    private void ResumeSimulationRun()
+    {
+        if (!_runControl.TryResume())
+        {
+            return;
+        }
+
+        _host.Post(
+            scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
+        UpdateRunControlState();
+        RefreshEverything(_host.Snapshot);
+        _eventLog.Append("系统", "仿真已继续");
+    }
+
+    /// <summary>在暂停点单步推进恰好一个固定 tick，完成后仍停在暂停态。</summary>
+    private void StepSimulationRun()
+    {
+        if (!_runControl.TryStep())
+        {
+            _eventLog.Append(
+                "警示",
+                $"单步被拒绝 · {_runControl.LastRejectionReason ?? "当前状态不支持单步"}");
+            return;
+        }
+
+        UpdateRunControlState();
+        _eventLog.Append("系统", "单步 · 推进一个固定 tick");
+        _canvas.Focus();
+    }
+
+    /// <summary>人工确认故障后重建场景；不允许从 Faulted 直接恢复推进。</summary>
+    private void ResetFaultedSimulation()
+    {
+        if (!_runControl.TryResetFromFault())
+        {
+            return;
+        }
+
+        _reportedHostFault = null;
+        _reportedInvariantViolation = null;
+        ResetScenarioForNewRun(_host.Venue);
+        _eventLog.Append("系统", "故障已人工复位 · 场景已重建 · 尚未开始运行");
+        _canvas.Focus();
+    }
+
+    /// <summary>结束本次运行，保留最终快照供查看；下一次开始会重建场景。</summary>
+    private void StopSimulationRun()
+    {
+        if (!_runControl.TryStop())
+        {
+            return;
+        }
+
+        ClearManualInputState(ActiveRobotId);
+        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        UpdateRunControlState();
+
+        // 停止不调用 Fleet.StopAll：那会改写最终目标与路径，反而破坏刚刚结束的运行现场。
+        RefreshEverything(_host.Snapshot);
+        _eventLog.Append("系统", "停止请求已提交 · 当前拍结束后停止并保留最终快照");
+        _canvas.Focus();
+    }
+
+    private void UpdateRunControlState()
+    {
+        switch (_runControl.State)
+        {
+            case SimulationRunState.Stopped:
+                _runButton.Text = "开始仿真";
+                _runButton.Variant = UiButtonVariant.Primary;
+                break;
+
+            case SimulationRunState.Running:
+                _runButton.Text = "暂停仿真";
+                _runButton.Variant = UiButtonVariant.Secondary;
+                break;
+
+            case SimulationRunState.Paused:
+                _runButton.Text = "继续仿真";
+                _runButton.Variant = UiButtonVariant.Primary;
+                break;
+
+            case SimulationRunState.Stepping:
+                _runButton.Text = "单步中";
+                _runButton.Variant = UiButtonVariant.Secondary;
+                break;
+
+            case SimulationRunState.Stopping:
+                _runButton.Text = "停止中";
+                _runButton.Variant = UiButtonVariant.Secondary;
+                break;
+
+            case SimulationRunState.Faulted:
+                _runButton.Text = "故障";
+                _runButton.Variant = UiButtonVariant.Danger;
+                break;
+        }
+
+        bool stableOperational = _runControl.State is
+            SimulationRunState.Running or SimulationRunState.Paused;
+        bool canRequestStop = _runControl.State is
+            SimulationRunState.Running or
+            SimulationRunState.Paused or
+            SimulationRunState.Stepping;
+        _runButton.Enabled = _runControl.State is
+            SimulationRunState.Stopped or
+            SimulationRunState.Running or
+            SimulationRunState.Paused or
+            SimulationRunState.Faulted;
+        _stepButton.Enabled = _runControl.State == SimulationRunState.Paused;
+        _stopButton.Enabled = canRequestStop;
+        _createTaskButton.Enabled = stableOperational;
+        UpdateCancelTaskState();
+    }
+
+    private async void CancelAllDestinations(ManualCancelSource source)
+    {
+        if (_runControl.IsStopped)
+        {
+            return;
+        }
+
+        CancelManualDestinationsCommand command =
+            ManualControlCommandAdapter.CreateCancel(source);
+        ClearManualInputState(ActiveRobotId);
+        ManualTakeoverDecision takeover = default;
+        SimulationCommandTicket<bool> ticket = _host.Submit(
+            scenario => scenario.TryStopAllForManualTakeover(out takeover));
+        bool stopped;
+        try
+        {
+            stopped = await ticket.Task;
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"取消目的地命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return;
+        }
+
+        if (!stopped)
+        {
+            ReportManualTakeoverDenied("取消全部目的地", takeover);
+            _canvas.Focus();
+            return;
+        }
+
         _canvas.UpdatePathOverlay(null, null);
-        _eventLog.Append("系统", "停止 · 全部车辆目标已清除，位姿保留");
+        _eventLog.Append(
+            "系统",
+            $"已取消全部目的地（{DescribeCancelSource(command.Source)}）");
         _canvas.Focus();
     }
 
-    private void CancelAllDestinations()
+    private static string DescribeCancelSource(ManualCancelSource source) => source switch
     {
-        _scenario.StopAll();
-        _canvas.UpdatePathOverlay(null, null);
-        _eventLog.Append("系统", "已取消全部目的地");
-        _canvas.Focus();
-    }
+        ManualCancelSource.Escape => "Esc",
+        ManualCancelSource.RightClick => "右键",
+        _ => source.ToString(),
+    };
 
     // ---------------------------------------------------------------- 手工操作
 
-    private void CreateTask()
+    private async void CreateTask()
     {
-        try
+        if (!RequireActiveRunForBusinessCommand("派发任务"))
         {
-            string taskId = _scenario.IssueManualTask();
-            _eventLog.Append("任务", $"{taskId} 创建 · 等待派车");
-        }
-        catch (ArgumentException ex)
-        {
-            _eventLog.Append("警示", $"创建任务被拒绝 · {ex.Message}");
-        }
-        catch (InvalidOperationException ex)
-        {
-            _eventLog.Append("警示", $"创建任务被拒绝 · {ex.Message}");
+            return;
         }
 
+        string? taskId = null;
+        SimulationCommandTicket<SortingCommandResult> ticket =
+            _host.Submit(scenario => scenario.TryIssueManualTask(out taskId));
+        SortingCommandResult result;
+        try
+        {
+            result = await ticket.Task;
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"派发任务命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return;
+        }
+
+        if (result.IsAccepted)
+        {
+            _eventLog.Append("任务", $"{taskId} 创建 · 等待派车");
+        }
+        else
+        {
+            _eventLog.Append("警示", $"创建任务被拒绝 · {result.Reason}");
+        }
+
+        RefreshEverything(_host.Snapshot);
         _canvas.Focus();
     }
 
-    private void CancelSelectedTask()
+    private async void CancelSelectedTask()
     {
+        if (!RequireActiveRunForBusinessCommand("取消任务"))
+        {
+            return;
+        }
+
         string? taskId = _selectedTaskId;
 
         if (taskId is null)
@@ -1468,37 +2632,223 @@ public sealed class MainForm : Form
             return;
         }
 
-        bool cancelled = _scenario.CancelTask(taskId);
+        SimulationCommandTicket<SortingCommandResult> ticket =
+            _host.Submit(scenario => scenario.TryCancelTask(taskId));
+        SortingCommandResult result;
+        try
+        {
+            result = await ticket.Task;
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"取消任务命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return;
+        }
+
         _eventLog.Append(
-            cancelled ? "任务" : "警示",
-            cancelled ? $"{taskId} 已取消 · 车辆释放" : $"{taskId} 无法取消 · 已终态");
+            result.IsAccepted ? "任务" : "警示",
+            result.IsAccepted
+                ? $"{taskId} 已取消 · 车辆释放"
+                : $"{taskId} 无法取消 · {result.Reason}");
+        RefreshEverything(_host.Snapshot);
     }
 
-    /// <summary>
-    /// 人工点目的地：优先走**直线直连**（快速复位），走不通再退回自动逐格导航。
-    /// </summary>
+    private async void ExportExperiment()
+    {
+        ExperimentExportRequest? request = ExperimentExportDialog.Prompt(this);
+        if (request is null)
+        {
+            return;
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出实验记录",
+            Filter = "实验记录 (*.json)|*.json",
+            DefaultExt = "json",
+            AddExtension = true,
+            FileName = $"{request.ExperimentId}-{DateTime.Now:yyyyMMdd-HHmmss}.json",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        SortingRuntimeSnapshot snapshot = _host.Snapshot;
+        ExperimentManifest manifest = ExperimentRecordExporter.CreateManifest(
+            snapshot,
+            request.ExperimentId,
+            request.LinkedAdrIds,
+            request.Notes);
+
+        try
+        {
+            await _experimentRecordStore.SaveAsync(
+                dialog.FileName,
+                manifest,
+                snapshot);
+            _eventLog.Append(
+                "导出",
+                $"{manifest.ExperimentId} 已保存 · {dialog.FileName} · tick {snapshot.Fleet.TickCount}");
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"实验记录导出失败 · {ex.Message}");
+        }
+    }
+
+    /// <summary>切换目的地点击使用的通道，并立即把当前模式写回按钮文字与事件流。</summary>
+    private void SetManualDirectDestinationMode(bool enabled)
+    {
+        _manualDirectDestinationMode = enabled;
+        UpdateDestinationModeButton();
+        _eventLog.Append(
+            "输入",
+            enabled
+                ? "目的地模式：人工直连（直线通畅才执行，失败不自动改走路径）"
+                : "目的地模式：路径导航（A* 逐格路径）");
+        _canvas.Focus();
+    }
+
+    private void SetFreeHeadingMode(bool enabled)
+    {
+        if (_freeHeadingMode == enabled)
+        {
+            return;
+        }
+
+        string? robotId = ActiveRobotId;
+        bool hadManualAction = _manualInputState.ActiveAction is not null;
+        ClearManualInputState(robotId);
+
+        // 模式切换必须断开已经承诺的手动动作，避免旧模式的前视或连续转向
+        // 在新模式下继续生效。自动路径和任务不因这个纯输入策略切换而停止。
+        if (hadManualAction &&
+            robotId is not null &&
+            _host.Snapshot.Fleet.Robots.Any(r => r.RobotId == robotId))
+        {
+            _host.Post(scenario => scenario.Fleet.StopRobot(robotId));
+        }
+
+        _freeHeadingMode = enabled;
+        UpdateManualHeadingModeButton();
+
+        if (!enabled)
+        {
+            SnapManualHeadingToGrid(robotId);
+        }
+
+        _eventLog.Append(
+            "输入",
+            enabled
+                ? "操控模式：自由朝向（A/D 按住连续转向、短按最少 15°，W 沿真实角度连续前进）"
+                : "操控模式：格网朝向（A/D 按住连续转向、短按最少 15°，松开吸附 15°，W 连续跨格）");
+        _canvas.Focus();
+    }
+
+    private void UpdateManualHeadingModeButton()
+    {
+        _manualHeadingModeButton.Text = _freeHeadingMode
+            ? "操控：自由朝向"
+            : "操控：格网朝向";
+    }
+
+    private async void SnapManualHeadingToGrid(string? robotId)
+    {
+        if (robotId is null || !_runControl.CanAdvance)
+        {
+            return;
+        }
+
+        AgvSnapshot? robot =
+            _host.Snapshot.Fleet.Robots.FirstOrDefault(r => r.RobotId == robotId);
+        if (robot is not { State: DispatchState.Idle })
+        {
+            return;
+        }
+
+        if (TryGetNearestHeadingDelta(
+                robotId,
+                MinimumTurnDegrees,
+                toleranceDegrees: 0.1,
+                out double turnDegrees))
+        {
+            return;
+        }
+
+        SimulationCommandTicket<bool> ticket =
+            _host.Submit(scenario => scenario.TryPutManualCommand(
+                robotId,
+                new RobotCommand.Turn(turnDegrees),
+                out _,
+                out _));
+        if (!await AwaitBoolCommandAsync(ticket, "朝向吸附"))
+        {
+            return;
+        }
+
+        _eventLog.Append(
+            "输入",
+            $"{robotId} · 朝向吸附到最近 15°（{turnDegrees:+0.0;-0.0;0.0}°）");
+    }
+
+    /// <summary>判断当前朝向是否落在指定角度栅格上，并返回最近栅格的修正角。</summary>
+    private bool TryGetNearestHeadingDelta(
+        string robotId,
+        double stepDegrees,
+        double toleranceDegrees,
+        out double turnDegrees)
+    {
+        double currentDegrees = Pose2D.ToNormalizedDegrees(CurrentTheta(robotId));
+        double targetDegrees = Math.Round(
+            currentDegrees / stepDegrees,
+            MidpointRounding.AwayFromZero) * stepDegrees;
+        turnDegrees = Pose2D.ShortestDeltaRadians(
+            currentDegrees * Math.PI / 180.0,
+            targetDegrees * Math.PI / 180.0) * 180.0 / Math.PI;
+        return Math.Abs(turnDegrees) <= toleranceDegrees;
+    }
+
+    private void UpdateDestinationModeButton()
+    {
+        _destinationModeButton.Text = _manualDirectDestinationMode
+            ? "目的地：人工直连"
+            : "目的地：路径导航";
+    }
+
+    /// <summary>按顶部显式选择的模式，把一次目的地点击交给路径规划或人工直连。</summary>
     /// <remarks>
+    /// <para>触发条件是「空格 + 左键」，普通左键留给拖动平移。</para>
     /// <para>
-    /// 触发条件是「空格 + 左键」，普通左键留给拖动平移。
-    /// </para>
-    /// <para>
-    /// **为什么先试直连**：这是人工介入的主要用途——某台车卡住、偏了目标、
-    /// 或需要迅速把它摆开让出通道。此时让它按格子绕路既慢又不合直觉，
-    /// 而沿直线开过去就是操作者心里想的那件事。
-    /// </para>
-    /// <para>
-    /// **为什么直连失败要自动退回逐格导航**：直连要求「沿途所有格空闲」，
-    /// 而在繁忙场景里这个条件经常不成立。此时直接拒绝会让用户觉得点了没反应；
-    /// 退回自动调度至少能保证车最终到达，只是可能绕路。
-    /// 事件流会写清走了哪条通道，操作者能看出差别。
-    /// </para>
-    /// <para>
-    /// **自动调度本身完全不受影响**：直连只在这条人工通道上发生，
-    /// 所有由调度器派发的行驶仍然逐格走 A* 路径。
+    /// 目的地模式不能「先直连、失败再偷偷改走路径」：同一次点击最终走哪条通道
+    /// 必须只由操作者当前选择的模式决定。否则直线是否碰到墙或车辆会让同一手势
+    /// 产生两种完全不同的运动，操作者无法建立稳定预期，也无法判断路径规划是否真的被调用。
     /// </para>
     /// </remarks>
-    private void HandleCellClicked(GridCellEventArgs e)
+    private async void HandleCellClicked(GridCellEventArgs e)
     {
+        if (!_manualCommandGate.TryEnter(ManualCommandChannel.Destination))
+        {
+            return;
+        }
+
+        try
+        {
+            await HandleCellClickedCoreAsync(e);
+        }
+        finally
+        {
+            _manualCommandGate.Exit(ManualCommandChannel.Destination);
+        }
+    }
+
+    private async Task HandleCellClickedCoreAsync(GridCellEventArgs e)
+    {
+        if (!RequireRunningForManualControl("设置目的地"))
+        {
+            return;
+        }
+
         if (e.Cell is not { } cell)
         {
             return;
@@ -1510,113 +2860,60 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (!_scenario.Map.IsWalkable(cell))
+        if (!_host.Map.IsWalkable(cell))
         {
             _canvas.UpdatePathOverlay(null, null);
             _eventLog.Append("警示", $"目的地 {cell.Row}行{cell.Column}列 不可通行，已拒绝");
             return;
         }
 
-        // 先试人工直连（直线开过去）。
-        if (_scenario.Fleet.StartManualDirectMove(robotId, cell, out string? blockedReason))
+        ManualDestinationMode mode = _manualDirectDestinationMode
+            ? ManualDestinationMode.Direct
+            : ManualDestinationMode.PathNavigation;
+        SetManualDestinationCommand command =
+            ManualControlCommandAdapter.CreateDestination(robotId, mode, cell);
+        string operation = mode == ManualDestinationMode.Direct
+            ? "人工直连"
+            : "路径导航";
+
+        ManualDestinationCommandResult result = default;
+        SimulationCommandTicket<bool> ticket = _host.Submit(scenario =>
         {
-            _canvas.UpdatePathOverlay(null, cell);
-            _eventLog.Append("输入", $"{robotId} 人工直连 → {cell.Row}行{cell.Column}列");
-            _canvas.Focus();
-            return;
-        }
-
-        // 直连不可行（沿途有车/障碍、或车正在运动）：退回自动逐格导航。
-        _scenario.Fleet.SetGoal(robotId, cell);
-        _canvas.UpdatePathOverlay(null, cell);
-        _eventLog.Append(
-            "任务",
-            $"{robotId} 逐格导航 → {cell.Row}行{cell.Column}列（直连不可用：{blockedReason}）");
-        _canvas.Focus();
-    }
-
-    /// <summary>
-    /// 添加一台机器人：落在最近的空闲待命格（无空位退到全图空格），自动编号并切换为当前操作车辆。
-    /// </summary>
-    /// <remarks>
-    /// 加车失败的唯一现实原因是场地坐满了。这类失败必须写进事件流——静默失败会让用户
-    /// 反复点按钮却不知道为什么没反应。
-    /// </remarks>
-    private void AddRobot()
-    {
-        try
+            result = scenario.TryApplyManualDestinationCommand(command);
+            return result.IsAccepted;
+        });
+        bool accepted = await AwaitBoolCommandAsync(ticket, operation);
+        if (!accepted)
         {
-            string robotId = _scenario.AddRobot();
-            _activeRobotId = robotId;
-
-            FleetSnapshot snapshot = _scenario.Fleet.GetSnapshot();
-            RefreshEverything(snapshot);
-            SyncRobotCountControls(snapshot.Robots.Count);
-
-            AgvSnapshot? added = snapshot.Robots.FirstOrDefault(r => r.RobotId == robotId);
-            string where = added is { } a ? $"（{a.Cell.Row}行{a.Cell.Column}列）" : string.Empty;
-
-            _eventLog.Append("系统", $"已添加 {robotId}{where} · 车队共 {snapshot.Robots.Count} 台");
-            _canvas.Focus();
-        }
-        catch (ArgumentException ex)
-        {
-            _eventLog.Append("警示", $"添加机器人被拒绝 · {ex.Message}");
-        }
-        catch (InvalidOperationException ex)
-        {
-            _eventLog.Append("警示", $"添加机器人被拒绝 · {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// 移除当前操作车辆。若有任务在身，任务会被标为失败而不是静默丢弃。
-    /// </summary>
-    /// <remarks>
-    /// 移除后把当前操作车辆让给剩余车的编号最小者：不让它悬空，否则下次按键
-    /// 会落到一个已被删掉的编号上，表现为「按键没反应」。
-    /// </remarks>
-    private void RemoveActiveRobot()
-    {
-        string? robotId = ActiveRobotId;
-        if (robotId is null)
-        {
-            _eventLog.Append("警示", "移除被拒绝 · 车队为空");
-            return;
-        }
-
-        if (_scenario.Fleet.Robots.Count <= 1)
-        {
-            _eventLog.Append("警示", "移除被拒绝 · 至少保留一台车");
-            return;
-        }
-
-        try
-        {
-            bool removed = _scenario.RemoveRobot(robotId);
-            if (!removed)
+            if (!result.Takeover.IsAllowed)
             {
-                _eventLog.Append("警示", $"移除被拒绝 · 未找到 {robotId}");
+                ReportManualTakeoverDenied(operation, result.Takeover);
+                _canvas.Focus();
                 return;
             }
 
-            _activeRobotId = _scenario.Fleet.Robots.FirstOrDefault()?.RobotId;
+            if (mode == ManualDestinationMode.Direct)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"{robotId} 人工直连被拒绝 · {result.BlockedReason}；切换为「路径导航」可尝试绕行");
+            }
+            else
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"{robotId} 路径导航被拒绝 · {result.BlockedReason ?? "应用层未受理"}");
+            }
 
-            FleetSnapshot snapshot = _scenario.Fleet.GetSnapshot();
-            RefreshEverything(snapshot);
-            SyncRobotCountControls(snapshot.Robots.Count);
-
-            _eventLog.Append("系统", $"已移除 {robotId} · 车队剩 {snapshot.Robots.Count} 台");
             _canvas.Focus();
+            return;
         }
-        catch (ArgumentException ex)
-        {
-            _eventLog.Append("警示", $"移除被拒绝 · {ex.Message}");
-        }
-        catch (InvalidOperationException ex)
-        {
-            _eventLog.Append("警示", $"移除被拒绝 · {ex.Message}");
-        }
+
+        _canvas.UpdatePathOverlay(null, cell);
+        _eventLog.Append(
+            mode == ManualDestinationMode.Direct ? "输入" : "任务",
+            $"{robotId} {operation} → {cell.Row}行{cell.Column}列");
+        _canvas.Focus();
     }
 
     /// <summary>
@@ -1631,43 +2928,83 @@ public sealed class MainForm : Form
     /// 减车**保留至少一台**：空车队会让键盘与点目的地都无处可落。
     /// </para>
     /// </remarks>
-    private void ApplyRobotCount(int targetCount)
+    /// <param name="targetCount">目标台数，内部会夹到滑杆上限与下限 1 之间。</param>
+    /// <param name="keepFocus">
+    /// 为 true 时不把焦点抢回画布。滑杆键盘微调与数字框输入都要保住焦点，
+    /// 否则按一次方向键/敲一个数字就被打断，微调实际不可用。
+    /// 滑杆拖拽（MouseUp）仍然回画布，因为那时用户的注意力已经转回地图。
+    /// </param>
+    private async void ApplyRobotCount(int targetCount, bool keepFocus)
     {
-        int current = _scenario.Fleet.Robots.Count;
+        targetCount = Math.Clamp(targetCount, 1, MaxRobotCount);
+
+        int current = _host.Snapshot.Fleet.Robots.Count;
         if (targetCount == current)
         {
+            // 数量没变也可能是因为输入超出上限被夹回来：控件要如实反映真实值。
+            SyncRobotCountControls(current);
             return;
         }
 
         int added = 0;
         int removed = 0;
 
-        while (_scenario.Fleet.Robots.Count < targetCount)
+        while (_host.Snapshot.Fleet.Robots.Count < targetCount)
         {
+            string? robotId = null;
+            string? failureReason = null;
+            SimulationCommandTicket<bool> addTicket = _host.Submit(
+                scenario => scenario.TryAddRobot(out robotId, out failureReason));
+            bool addedRobot;
             try
             {
-                string robotId = _scenario.AddRobot();
-                _activeRobotId = robotId;
-                added++;
+                addedRobot = await addTicket.Task;
             }
-            catch (InvalidOperationException)
+            catch (Exception ex)
             {
-                // 场地已满：停在当前数量，如实告知而不是静默截断。
-                _eventLog.Append("警示", $"场地已无可用的空闲格，车队停在 {_scenario.Fleet.Robots.Count} 台");
+                _eventLog.Append("故障", $"增车命令 {addTicket.CommandId} 失败 · {ex.Message}");
                 break;
             }
+
+            if (!addedRobot)
+            {
+                // 场地已满：停在当前数量，如实告知而不是静默截断。
+                _eventLog.Append(
+                    "警示",
+                    $"{failureReason} 车队停在 {_host.Snapshot.Fleet.Robots.Count} 台");
+                break;
+            }
+
+            _activeRobotId = robotId;
+            added++;
         }
 
-        while (_scenario.Fleet.Robots.Count > targetCount && _scenario.Fleet.Robots.Count > 1)
+        while (_host.Snapshot.Fleet.Robots.Count > targetCount &&
+               _host.Snapshot.Fleet.Robots.Count > 1)
         {
             // 从编号最大的开始撤。
-            string victim = _scenario.Fleet.Robots
+            string victim = _host.Snapshot.Fleet.Robots
                 .OrderByDescending(r => r.RobotId, StringComparer.Ordinal)
                 .First()
                 .RobotId;
 
-            if (!_scenario.RemoveRobot(victim))
+            string? failureReason = null;
+            SimulationCommandTicket<bool> removeTicket = _host.Submit(
+                scenario => scenario.TryRemoveRobot(victim, out failureReason));
+            bool removedRobot;
+            try
             {
+                removedRobot = await removeTicket.Task;
+            }
+            catch (Exception ex)
+            {
+                _eventLog.Append("故障", $"撤车命令 {removeTicket.CommandId} 失败 · {ex.Message}");
+                break;
+            }
+
+            if (!removedRobot)
+            {
+                _eventLog.Append("警示", failureReason ?? $"机器人 {victim} 无法移除");
                 break;
             }
 
@@ -1677,33 +3014,55 @@ public sealed class MainForm : Form
         // 当前操作车辆可能已被撤掉，重新兜底一次。
         if (ActiveRobotId is null)
         {
-            _activeRobotId = _scenario.Fleet.Robots.FirstOrDefault()?.RobotId;
+            _activeRobotId = _host.Snapshot.Fleet.Robots
+                .Select(robot => robot.RobotId)
+                .FirstOrDefault();
         }
 
-        FleetSnapshot snapshot = _scenario.Fleet.GetSnapshot();
-        RefreshEverything(snapshot);
+        FleetSnapshot snapshot = _host.Snapshot.Fleet;
+        RefreshEverything(_host.Snapshot);
 
-        // 滑杆回填到实际数量：目标值与现实不符时（场地满、至少留一台）必须让控件说实话。
+        // 控件回填到实际数量：目标值与现实不符时（场地满、至少留一台）必须让控件说实话。
         SyncRobotCountControls(snapshot.Robots.Count);
 
         _eventLog.Append("系统", $"车队调整 · 增 {added} 撤 {removed} · 现有 {snapshot.Robots.Count} 台");
-        _canvas.Focus();
+        if (!keepFocus)
+        {
+            _canvas.Focus();
+        }
     }
 
-    /// <summary>把车数滑杆与读数同步到给定数量。</summary>
+    /// <summary>把车数滑杆与数字框同步到给定数量。</summary>
     /// <remarks>
-    /// 三个入口（滑杆、加车按钮、拨车按钮）共用这一个同步点，否则控件显示与实际车队会分叉。
+    /// 三个入口（滑杆、数字框、加减车按钮）共用这一个同步点，否则控件显示与实际车队会分叉。
+    /// 回填期间置 <see cref="_syncingRobotCount"/>，避免数字框的 ValueChanged 反向重入。
     /// </remarks>
     private void SyncRobotCountControls(int count)
     {
         int clamped = Math.Clamp(count, _robotCountTrackBar.Minimum, _robotCountTrackBar.Maximum);
 
-        if (_robotCountTrackBar.Value != clamped)
-        {
-            _robotCountTrackBar.Value = clamped;
-        }
+        // 控件已经改为实际值：之前排队的去抖调整已经没有意义，且会把用户
+        // 刚被夹回来的输入再应用一遍（例如输入 99 被夹到 60，去抖再到就又想加）。
+        _robotCountDebounce.Stop();
 
-        _robotCountValueLabel.Text = $"{count} 台";
+        _syncingRobotCount = true;
+        try
+        {
+            if (_robotCountTrackBar.Value != clamped)
+            {
+                _robotCountTrackBar.Value = clamped;
+            }
+
+            decimal target = Math.Clamp(count, (int)_robotCountInput.Minimum, (int)_robotCountInput.Maximum);
+            if (_robotCountInput.Value != target)
+            {
+                _robotCountInput.Value = target;
+            }
+        }
+        finally
+        {
+            _syncingRobotCount = false;
+        }
     }
 
     /// <summary>把某台车设为当前操作车辆。由侧栏车辆行点击触发。</summary>
@@ -1713,15 +3072,59 @@ public sealed class MainForm : Form
     /// </remarks>
     private void SelectRobot(string robotId)
     {
-        if (!_scenario.Fleet.Robots.Any(r => r.RobotId == robotId))
+        if (!_host.Snapshot.Fleet.Robots.Any(r => r.RobotId == robotId))
         {
             return;
         }
 
+        // 换操作对象前断开旧车的手动动作：否则那台车会带着「按住转向」继续转，
+        // 而后续按键已经作用到新车上。
+        if (!string.Equals(ActiveRobotId, robotId, StringComparison.Ordinal))
+        {
+            ClearManualInputState(ActiveRobotId);
+        }
+
         _activeRobotId = robotId;
-        RefreshEverything(_scenario.Fleet.GetSnapshot());
+        RefreshEverything(_host.Snapshot);
         _eventLog.Append("输入", $"当前操作车辆切换为 {robotId}");
         _canvas.Focus();
+    }
+
+    /// <summary>
+    /// 清空手动输入状态：当前生效动作与物理按住集合，并断开当前生效动作的真实运动。
+    /// </summary>
+    /// <param name="robotId">
+    /// 仍在生效动作所作用的机器人；传 null 表示不需要断开运动（车已停、或场景已重建）。
+    /// </param>
+    /// <remarks>
+    /// **必须断开真实运动而不只是清集合**：持续转向在 Core 内部自行推进、没有终点，
+    /// 只清界面状态会让被切走的那台车一直转下去，而操作者已经拿不到它的松手事件。
+    /// 只断手动动作，不调 <c>StopRobot</c>：后者会顺带清掉目标与预约，对场景重建场景是多余破坏。
+    /// </remarks>
+    private void ClearManualInputState(string? robotId)
+    {
+        // 存在性守卫：移除车辆时这个调用发生在删车之前，而换场地时会传入旧车队的编号，
+        // 两种情形都不该因为「找不到机器人」而把上层操作打断。
+        bool robotExists = robotId is not null &&
+                           _host.Snapshot.Fleet.Robots.Any(
+                               r => string.Equals(r.RobotId, robotId, StringComparison.Ordinal));
+
+        if (robotExists && _manualInputState.ActiveAction is { } action)
+        {
+            if (action == ManualControlAction.Forward)
+            {
+                _host.Post(
+                    scenario => scenario.Fleet.ReleaseManualForwardLookahead(robotId!));
+            }
+            else
+            {
+                _host.Post(
+                    scenario => scenario.Fleet.EndManualTurn(robotId!, out _));
+            }
+        }
+
+        _manualInputState.ReleaseAll();
+        _manualTurnStartHeadingDegrees = null;
     }
 
     /// <summary>刷新车队卡片上的「当前操作车辆」提示。</summary>
@@ -1741,12 +3144,15 @@ public sealed class MainForm : Form
     {
         get
         {
-            if (_activeRobotId is { } id && _scenario.Fleet.Robots.Any(r => r.RobotId == id))
+            if (_activeRobotId is { } id &&
+                _host.Snapshot.Fleet.Robots.Any(r => r.RobotId == id))
             {
                 return id;
             }
 
-            return _scenario.Fleet.Robots.FirstOrDefault()?.RobotId;
+            return _host.Snapshot.Fleet.Robots
+                .Select(robot => robot.RobotId)
+                .FirstOrDefault();
         }
     }
 
@@ -1757,131 +3163,500 @@ public sealed class MainForm : Form
     /// </summary>
     /// <remarks>
     /// <para>
-    /// **速度控制（rate control）**：按一下给一个最小步长，按住则在上一条指令执行完之后
-    /// 继续追加同样的一步。有效角速度 = 步长 ÷ 该步耗时，而步耗时由角速度滑杆决定，
-    /// 因此把滑杆调到 30°/s、步长 15° 时，按住 1 秒正好转 30°。
+    /// **转向是「按住连续旋转、松开停在真实角度」**，不是「按一次转固定角度」。
+    /// 按下时向 Core 登记一次持续旋转（<c>BeginManualTurn</c>），按住期间一个 tick 都不再
+    /// 下发指令；松开时打断旋转，车就停在那一刻的真实角度上。整角吸附（45°/90°）
+    /// 只可能发生在自动路径的段首对齐，不会发生在手动转向里。
     /// </para>
     /// <para>
-    /// **为什么必须等上一条执行完**：单槽覆盖语义下每条新指令都会 <c>Rotation.Reset()</c> /
-    /// <c>LinearMotion.Reset()</c>。若按住期间每帧都下发，转向会被反复重置在原地抖动，
-    /// 前进则永远停在初速。这是本项目最容易踩的一个坑，注释留在
-    /// <see cref="RobotCommand"/> 与 <see cref="AgvRobot.PutCommand"/> 两处。
+    /// **为什么不能按住期间反复下发**：单槽覆盖语义下每条新指令都会
+    /// <c>Rotation.Reset()</c> / <c>LinearMotion.Reset()</c>。若按键期间每帧都下发，
+    /// 转向会被反复重置在原地抖动，前进则永远停在初速。
+    /// 这也是持续旋转必须由 Core 提供、而不是靠界面「转一小步再转一小步」拼出来的原因。
     /// </para>
     /// <para>
-    /// 松开转向时立刻 <see cref="FleetSimulation.StopRobot"/>：不这么做，车会把已下发的
-    /// 剩余角度转完，手感变成「按一下等它自己转完」。前进不打断——它下发的是整段预约内的
-    /// 一条位移，让车自然减速停下比突然清零更接近真机。
+    /// **多键互斥：先按生效，松开后允许下一动作。** 本阶段不支持边走边转。
+    /// 早前采用「最新按下动作生效」，问题不在语义而在状态：它把旧键从物理键集合里删掉，
+    /// 画布仍以为旧键按着，于是松开新键后旧键既不会恢复、它的抬手事件又永远不来。
+    /// 现在改为「第一个按下的键独占，直到它松开」，其间其它 W/A/D 一律忽略并写一条提示。
     /// </para>
     /// </remarks>
-    private void HandleManualControl(ManualControlEventArgs e)
+    private async void HandleManualControl(ManualControlEventArgs e)
     {
+        if (e.IsPressed)
+        {
+            await HandleManualControlPressed(e.Action);
+            return;
+        }
+
+        await HandleManualControlReleased(e.Action);
+    }
+
+    private async Task HandleManualControlPressed(ManualControlAction action)
+    {
+        if (!RequireRunningForManualControl(DescribeManualAction(action)))
+        {
+            return;
+        }
+
+        ManualInputPressResult pressResult = _manualInputState.TryPress(action);
+        if (pressResult == ManualInputPressResult.Duplicate)
+        {
+            return;
+        }
+
         string? robotId = ActiveRobotId;
         if (robotId is null)
         {
             return;
         }
 
-        if (e.IsPressed)
+        // 已有动作在生效：新输入被忽略。**不删旧键、不停旧动作**，
+        // 操作者松开当前键之后，新按下的键才需要重新按一次才生效。
+        if (pressResult == ManualInputPressResult.BlockedByActiveAction)
         {
-            if (!_heldManualActions.Add(e.Action))
+            ManualControlAction active = _manualInputState.ActiveAction!.Value;
+            _eventLog.Append(
+                "输入",
+                $"{robotId} · {DescribeManualAction(action)} 被忽略：当前手动动作（{DescribeManualAction(active)}）进行中，请先松开当前键");
+            return;
+        }
+
+        if (!await TryApplyManualStep(robotId, action))
+        {
+            // 本次动作没有成立（最常见的是前进被障碍挡住）。
+            // 物理键仍记为按下，用于等待对应 KeyUp；但不能再占用“当前生效动作”，
+            // 否则 RepeatHeldManualActions 会每帧重试并刷日志，同时挡住 A/D 转向脱困。
+            _manualInputState.Deactivate(action);
+        }
+    }
+
+    private async Task HandleManualControlReleased(ManualControlAction action)
+    {
+        if (!_manualInputState.TryRelease(action, out bool wasActive))
+        {
+            return;
+        }
+
+        // 被忽略的键抬手：只清物理状态，不碰机器人（它本来就没启动过任何东西）。
+        if (!wasActive)
+        {
+            return;
+        }
+
+        double? turnStartHeading = _manualTurnStartHeadingDegrees;
+        _manualTurnStartHeadingDegrees = null;
+
+        string? robotId = ActiveRobotId;
+        if (robotId is null)
+        {
+            return;
+        }
+
+        if (action == ManualControlAction.Forward)
+        {
+            // 两种朝向模式都保留当前速度，并把目标缩短到物理可停距离。
+            // 朝向模式只决定角约束，不能改变停车动力学。
+            SimulationCommandTicket<bool> brakeTicket = _host.Submit(
+                scenario => scenario.Fleet.RequestManualForwardBrake(robotId));
+            if (await AwaitBoolCommandAsync(brakeTicket, "前进制动"))
+            {
+                _eventLog.Append("输入", $"{robotId} · 前进 松开，开始按制动力平滑停车");
+            }
+
+            return;
+        }
+
+        // 转向松开立即停止。自由模式保留真实角度；格网模式再吸附到最近的
+        // 15° 输入栅格，既保留长按连续转向，又保证后续 W 的朝向可预测。
+        double turnedDegrees = 0.0;
+        SimulationCommandTicket<bool> endTurnTicket = _host.Submit(
+            scenario => scenario.Fleet.EndManualTurn(robotId, out turnedDegrees));
+        if (await AwaitBoolCommandAsync(endTurnTicket, "结束转向"))
+        {
+            _eventLog.Append(
+                "输入",
+                $"{robotId} · {DescribeManualAction(action)} 松开，" +
+                $"已转 {Math.Abs(turnedDegrees):0.0}°");
+
+            if (turnStartHeading is { } startHeading)
+            {
+                await CompleteManualTurn(
+                    robotId,
+                    action,
+                    startHeading,
+                    turnedDegrees);
+            }
+        }
+    }
+
+    /// <summary>只负责把应用层拒绝结果写进事件流，不承担任务规则判断。</summary>
+    private void ReportManualTakeoverDenied(
+        string attempt,
+        ManualTakeoverDecision takeover)
+    {
+        if (takeover.IsAllowed)
+        {
+            return;
+        }
+
+        string robotId = takeover.BlockingRobotId ?? "—";
+        string taskId = takeover.BlockingTaskId ?? "—";
+        string state = takeover.BlockingTaskState is { } taskState
+            ? TaskStateText.Describe(taskState)
+            : "执行中";
+
+        _eventLog.Append(
+            "警示",
+            $"{robotId} · {attempt} 被拒绝：任务执行中，请先取消任务（{taskId} {state}）");
+    }
+
+    private async Task<bool> AwaitBoolCommandAsync(
+        SimulationCommandTicket<bool> ticket,
+        string operation)
+    {
+        try
+        {
+            return await ticket.Task;
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"{operation}命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>手动运动与目的地改派只在 Running 下生效，Paused 和 Stopped 都显式拒绝。</summary>
+    private bool RequireRunningForManualControl(string attempt)
+    {
+        if (_runControl.State == SimulationRunState.Running)
+        {
+            return true;
+        }
+
+        _eventLog.Append(
+            "警示",
+            $"{attempt} 被拒绝：请先开始或继续仿真");
+        return false;
+    }
+
+    /// <summary>任务命令只在一次活动运行中受理；暂停时允许取消，但不允许继续推进任务。</summary>
+    private bool RequireActiveRunForBusinessCommand(string attempt)
+    {
+        if (_runControl.IsActive)
+        {
+            return true;
+        }
+
+        _eventLog.Append(
+            "警示",
+            $"{attempt} 被拒绝：本次运行尚未开始");
+        return false;
+    }
+
+    /// <summary>读取当前操作车辆的真实朝向（弧度）。取不到时返回 0。</summary>
+    private double CurrentTheta(string robotId) =>
+        _host.Snapshot.Fleet.Robots.FirstOrDefault(r => r.RobotId == robotId) is { } robot
+            ? robot.Pose.ThetaRadians
+            : 0.0;
+
+    /// <summary>按住期间的追加动作。前进走滚动前视，转向由 Core 持续旋转自行推进。</summary>
+    /// <remarks>
+    /// 转向**不在这里续发**：持续旋转在 Core 内部按角速度推进，界面每帧再下发只会重置它。
+    /// 这里只负责前进的起步与前视续约。
+    /// </remarks>
+    private async void RepeatHeldManualActions()
+    {
+        // 判据用「当前生效动作」而不是「有键按着」：被忽略的其它键同样按着，
+        // 用它当开关会让一个从未启动的动作每帧把车推一下。
+        if (_manualInputState.ActiveAction != ManualControlAction.Forward)
+        {
+            return;
+        }
+
+        string? robotId = ActiveRobotId;
+        if (robotId is null)
+        {
+            return;
+        }
+
+        AgvSnapshot? robot =
+            _host.Snapshot.Fleet.Robots.FirstOrDefault(r => r.RobotId == robotId);
+        if (robot is null)
+        {
+            return;
+        }
+
+        // 按住期间任务被派下来（手动作刚走完、状态回到空闲的那个窗口）：
+        // 继续续约就会把刚下达的目标清掉，任务重新陷入无进展超时。
+        // 这里静静释放按键状态，并保留任务不动。
+        ManualTakeoverDecision takeover =
+            _host.EvaluateManualTakeover(robotId);
+        if (!takeover.IsAllowed)
+        {
+            _host.Post(
+                scenario => scenario.Fleet.ReleaseManualForwardLookahead(robotId));
+            _manualInputState.ReleaseAll();
+
+            string state = takeover.BlockingTaskState is { } taskState
+                ? TaskStateText.Describe(taskState)
+                : "执行中";
+            _eventLog.Append(
+                "警示",
+                $"{robotId} · 前进 已停止：任务执行中，请先取消任务（{takeover.BlockingTaskId} {state}）");
+            return;
+        }
+
+        // 已经登记了前视窗口：续约由仿真 tick 负责，界面不再每帧调用。
+        // 一帧可能推进多个 tick，按帧续约会漏拍，车照样走完视窗停在格心。
+        if (robot.Value.HasManualForwardLookahead)
+        {
+            return;
+        }
+
+        if (robot.Value.State == DispatchState.Idle)
+        {
+            // 停稳且没有窗口：这是点按走完（或上一次被挡后松键），重新起步。
+            await ApplyManualForward(robotId);
+            return;
+        }
+
+        // 起步段已经在走、还没登记窗口：登记一次即可，之后交给 tick 自动续约。
+        // 按下当帧不登记，是为了让「按一下就松」保持单格语义。
+        double lookahead = Math.Max(
+            _host.Map.CellSizeMeters,
+            (_speedTrackBar.Value / 10.0) * ManualForwardLookaheadSeconds);
+        _host.Post(
+            scenario => scenario.Fleet.MaintainManualForwardLookahead(
+                robotId,
+                lookahead,
+                out _));
+    }
+
+    private async Task<bool> TryApplyManualStep(string robotId, ManualControlAction action)
+    {
+        if (action == ManualControlAction.Forward)
+        {
+            return await ApplyManualForward(robotId);
+        }
+
+        return await ApplyManualTurn(robotId, action);
+    }
+
+    /// <summary>前进：按当前最高速度估一段行程，交给 Core 沿真实朝向扫格并整段预约。</summary>
+    /// <remarks>
+    /// 任意朝向都能前进，因此这里**不再有「车头未对准格方向」这条拒绝分支**。
+    /// 被拒绝只剩两种现实原因：前方不可通行格，或前方格被别的车占着。
+    /// </remarks>
+    private async Task<bool> ApplyManualForward(string robotId)
+    {
+        if (!_manualCommandGate.TryEnter(ManualCommandChannel.Forward))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await ApplyManualForwardCoreAsync(robotId);
+        }
+        finally
+        {
+            _manualCommandGate.Exit(ManualCommandChannel.Forward);
+        }
+    }
+
+    private async Task<bool> ApplyManualForwardCoreAsync(string robotId)
+    {
+        double speed = _speedTrackBar.Value / 10.0;
+
+        if (!_freeHeadingMode)
+        {
+            if (!TryGetNearestHeadingDelta(
+                    robotId,
+                    MinimumTurnDegrees,
+                    toleranceDegrees: 0.1,
+                    out double turnDegrees))
+            {
+                ManualTakeoverDecision alignmentTakeover = default;
+                SimulationCommandTicket<bool> alignmentTicket = _host.Submit(
+                    scenario => scenario.TryPutManualCommand(
+                        robotId,
+                        new RobotCommand.Turn(turnDegrees),
+                        out alignmentTakeover,
+                        out _));
+                bool aligned = await AwaitBoolCommandAsync(alignmentTicket, "前进对齐");
+                if (aligned)
+                {
+                    _eventLog.Append(
+                        "输入",
+                        $"{robotId} · 前进前自动对齐 15° 栅格（{turnDegrees:+0.0;-0.0;0.0}°）" +
+                        "；继续按住 W 将在对齐后连续前进");
+                    return true;
+                }
+
+                if (!alignmentTakeover.IsAllowed)
+                {
+                    ReportManualTakeoverDenied("前进", alignmentTakeover);
+                }
+
+                return false;
+            }
+        }
+
+        // 两种模式使用同一条连续位移语义：起步按当前速度估算，
+        // 按住后通过滚动前视跨格延伸，松键由受控制动收束。
+        double maxDistance = speed * ManualForwardRunSeconds;
+
+        ManualTakeoverDecision forwardTakeover = default;
+        double grantedMeters = 0.0;
+        SimulationCommandTicket<bool> forwardTicket = _host.Submit(
+            scenario => scenario.TryPutManualForwardRun(
+                robotId,
+                maxDistance,
+                out forwardTakeover,
+                out grantedMeters));
+        bool started = await AwaitBoolCommandAsync(forwardTicket, "前进");
+        if (started)
+        {
+            _eventLog.Append("输入", $"{robotId} · 前进 {grantedMeters:0.00} m");
+            return true;
+        }
+
+        if (!forwardTakeover.IsAllowed)
+        {
+            ReportManualTakeoverDenied("前进", forwardTakeover);
+            return false;
+        }
+
+        _eventLog.Append("警示", $"{robotId} · 前方被障碍或车辆挡住，前进被拒绝");
+        return false;
+    }
+
+    /// <summary>开始按住转向。角度不在这里决定，由按压时长与当前角速度共同决定。</summary>
+    private async Task<bool> ApplyManualTurn(string robotId, ManualControlAction action)
+    {
+        if (!_manualCommandGate.TryEnter(ManualCommandChannel.Turn))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await ApplyManualTurnCoreAsync(robotId, action);
+        }
+        finally
+        {
+            _manualCommandGate.Exit(ManualCommandChannel.Turn);
+        }
+    }
+
+    private async Task<bool> ApplyManualTurnCoreAsync(
+        string robotId,
+        ManualControlAction action)
+    {
+        int direction = action switch
+        {
+            ManualControlAction.TurnLeft => -1,
+            ManualControlAction.TurnRight => 1,
+            _ => 0,
+        };
+
+        if (direction == 0)
+        {
+            return false;
+        }
+
+        _manualTurnStartHeadingDegrees = Pose2D.ToNormalizedDegrees(CurrentTheta(robotId));
+        ManualTakeoverDecision takeover = default;
+        SimulationCommandTicket<bool> turnTicket = _host.Submit(
+            scenario => scenario.TryBeginManualTurn(robotId, direction, out takeover));
+        bool started = await AwaitBoolCommandAsync(turnTicket, "转向");
+        if (started)
+        {
+            _eventLog.Append(
+                "输入",
+                $"{robotId} · {(direction < 0 ? "左转" : "右转")} 按住中（{_angularSpeedTrackBar.Value}°/s）");
+            return true;
+        }
+
+        if (!takeover.IsAllowed)
+        {
+            ReportManualTakeoverDenied("转向", takeover);
+        }
+
+        _manualTurnStartHeadingDegrees = null;
+        return false;
+    }
+
+    private async Task CompleteManualTurn(
+        string robotId,
+        ManualControlAction action,
+        double startHeadingDegrees,
+        double turnedDegrees)
+    {
+        int direction = action == ManualControlAction.TurnLeft ? -1 : 1;
+        double currentDegrees = Pose2D.ToNormalizedDegrees(CurrentTheta(robotId));
+        double targetDegrees;
+
+        if (_freeHeadingMode)
+        {
+            if (Math.Abs(turnedDegrees) >= MinimumTurnDegrees - 1e-6)
             {
                 return;
             }
 
-            ApplyManualStep(robotId, e.Action);
-            return;
+            targetDegrees = startHeadingDegrees + (direction * MinimumTurnDegrees);
+        }
+        else
+        {
+            double snappedDegrees =
+                Math.Round(
+                    currentDegrees / MinimumTurnDegrees,
+                    MidpointRounding.AwayFromZero) * MinimumTurnDegrees;
+            double progressToSnap = direction * Pose2D.ShortestDeltaRadians(
+                startHeadingDegrees * Math.PI / 180.0,
+                snappedDegrees * Math.PI / 180.0) * 180.0 / Math.PI;
+
+            if (progressToSnap >= MinimumTurnDegrees - 1e-6)
+            {
+                targetDegrees = snappedDegrees;
+            }
+            else
+            {
+                double minimumTarget = startHeadingDegrees + (direction * MinimumTurnDegrees);
+                targetDegrees = direction < 0
+                    ? Math.Floor(minimumTarget / MinimumTurnDegrees) * MinimumTurnDegrees
+                    : Math.Ceiling(minimumTarget / MinimumTurnDegrees) * MinimumTurnDegrees;
+            }
         }
 
-        if (!_heldManualActions.Remove(e.Action))
+        double correctionDegrees = Pose2D.ShortestDeltaRadians(
+            currentDegrees * Math.PI / 180.0,
+            targetDegrees * Math.PI / 180.0) * 180.0 / Math.PI;
+
+        if (Math.Abs(correctionDegrees) <= 0.1)
         {
             return;
         }
 
-        if (e.Action != ManualControlAction.Forward)
-        {
-            _scenario.Fleet.StopRobot(robotId);
-            _eventLog.Append("输入", $"{robotId} · {DescribeManualAction(e.Action)} 停");
-        }
-    }
-
-    /// <summary>按住期间的追加动作。由仿真推进节拍驱动，且只在上一条指令执行完之后才追加。</summary>
-    private void RepeatHeldManualActions()
-    {
-        if (_heldManualActions.Count == 0)
-        {
-            return;
-        }
-
-        string? robotId = ActiveRobotId;
-        if (robotId is null)
-        {
-            return;
-        }
-
-        // 上一段还没走完就再下发，等于把速度清零重来。必须等它空闲。
-        AgvRobot? robot = _scenario.Fleet.Robots.FirstOrDefault(r => r.RobotId == robotId);
-        if (robot is null || !robot.IsIdle)
-        {
-            return;
-        }
-
-        foreach (ManualControlAction action in _heldManualActions.OrderBy(a => (int)a))
-        {
-            ApplyManualStep(robotId, action);
-            break;
-        }
-    }
-
-    private void ApplyManualStep(string robotId, ManualControlAction action)
-    {
-        if (action == ManualControlAction.Forward)
-        {
-            ApplyManualForward(robotId);
-            return;
-        }
-
-        ApplyManualTurn(robotId, action);
-    }
-
-    /// <summary>前进：按当前最高速度估一段行程，交给 Core 整段预约后一次下发。</summary>
-    /// <remarks>
-    /// 朝向不在 8 个格方向内时会被 Core 拒绝。此时给出「要转多少度」而不是
-    /// 「无法前进」——后者对操作者毫无帮助，前者一句话就能照着做。
-    /// </remarks>
-    private void ApplyManualForward(string robotId)
-    {
-        double speed = _speedTrackBar.Value / 10.0;
-        double maxDistance = Math.Max(_scenario.Map.CellSizeMeters, speed * ManualForwardRunSeconds);
-
-        if (_scenario.Fleet.PutManualForwardRun(robotId, maxDistance, out double grantedMeters))
-        {
-            _eventLog.Append("输入", $"{robotId} · 前进 {grantedMeters:0.00} m");
-            return;
-        }
-
-        if (!_scenario.Fleet.IsManualHeadingAligned(robotId, out double suggestedTurn))
-        {
-            _eventLog.Append(
-                "警示",
-                $"{robotId} · 车头未对准格方向，先转 {suggestedTurn:+0;-0;0}° 才能直行");
-            return;
-        }
-
-        _eventLog.Append("警示", $"{robotId} · 前方无空余格，前进被拒绝");
-    }
-
-    private void ApplyManualTurn(string robotId, ManualControlAction action)
-    {
-        double degrees = action == ManualControlAction.TurnLeft
-            ? -ManualTurnStepDegrees
-            : ManualTurnStepDegrees;
-
-        // 转向不占新格，但必须走手动通道：它会清掉调度计划，避免自动循迹与手动操作对打。
-        if (_scenario.Fleet.PutManualCommand(robotId, new RobotCommand.Turn(degrees), out _))
+        ManualTakeoverDecision takeover = default;
+        SimulationCommandTicket<bool> correctionTicket = _host.Submit(
+            scenario => scenario.TryPutManualCommand(
+                robotId,
+                new RobotCommand.Turn(correctionDegrees),
+                out takeover,
+                out _));
+        bool corrected = await AwaitBoolCommandAsync(correctionTicket, "转向修正");
+        if (corrected)
         {
             _eventLog.Append(
                 "输入",
-                $"{robotId} · {(degrees < 0 ? "左转" : "右转")} {Math.Abs(degrees):0}°");
+                $"{robotId} · {(_freeHeadingMode ? "补足最小转角" : "对齐 15° 朝向")}" +
+                $" {correctionDegrees:+0.0;-0.0;0.0}°");
+        }
+        else if (!takeover.IsAllowed)
+        {
+            ReportManualTakeoverDenied("转向", takeover);
         }
     }
 
@@ -1893,7 +3668,139 @@ public sealed class MainForm : Form
         _ => action.ToString(),
     };
 
-    private void ApplyMotionConfiguration()
+    // ---------------------------------------------------------------- 参数预设
+
+    /// <summary>最高速度预设，单位 m/s。窄到宽，覆盖「慢速微调」到「全速跑通」。</summary>
+    private static readonly double[] MaxSpeedPresets = { 0.5, 1.0, 1.5, 2.0, 3.0, 5.0 };
+
+    /// <summary>加速度预设，单位 m/s²。</summary>
+    private static readonly double[] AccelerationPresets = { 0.5, 1.0, 2.0, 4.0, 8.0, 10.0 };
+
+    /// <summary>角速度预设，单位 °/s。键盘按住转向的可调范围就落在这档。</summary>
+    private static readonly double[] AngularSpeedPresets = { 15.0, 30.0, 45.0, 90.0, 180.0 };
+
+    /// <summary>把画布发来的「1/2/3 + Shift」请求换成滑杆上的一个预设值。</summary>
+    /// <remarks>
+    /// <para>
+    /// 从**当前值最近的预设**起步，而不是从数组第一个：滑杆可能被鼠标拖到 17°/s，
+    /// 此时按 3 应该去 15 或 30，而不是从头开始循环。
+    /// </para>
+    /// <para>
+    /// 只改滑杆，不改别处：滑杆自带 ValueChanged，最终仍走
+    /// <see cref="ApplyMotionConfiguration"/> 这一条应用路径，键盘与鼠标不会分叉。
+    /// </para>
+    /// </remarks>
+    private void AdjustMotionParameter(MotionParameterAdjustmentEventArgs e)
+    {
+        UiSlider trackBar = e.Parameter switch
+        {
+            MotionParameterKind.MaxSpeed => _speedTrackBar,
+            MotionParameterKind.Acceleration => _accelerationTrackBar,
+            MotionParameterKind.AngularSpeed => _angularSpeedTrackBar,
+            _ => throw new ArgumentOutOfRangeException(nameof(e)),
+        };
+
+        double[] presets = e.Parameter switch
+        {
+            MotionParameterKind.MaxSpeed => MaxSpeedPresets,
+            MotionParameterKind.Acceleration => AccelerationPresets,
+            _ => AngularSpeedPresets,
+        };
+
+        // 滑杆单位是 0.1（速度/加速度）或 1（角速度），预设先换算成滑杆刻度再比较。
+        bool perTenth = e.Parameter != MotionParameterKind.AngularSpeed;
+        int scale = perTenth ? 10 : 1;
+
+        int current = trackBar.Value;
+        int nearestIndex = 0;
+        int nearestDistance = int.MaxValue;
+
+        for (int i = 0; i < presets.Length; i++)
+        {
+            int scaled = (int)Math.Round(presets[i] * scale);
+            int distance = Math.Abs(scaled - current);
+            if (distance < nearestDistance)
+            {
+                nearestDistance = distance;
+                nearestIndex = i;
+            }
+        }
+
+        // 已经在某个预设上时按「切换」而不是「重设同一个值」：否则按一下毫无反应。
+        int nextIndex = presets.Length;
+        if (nearestDistance == 0)
+        {
+            nextIndex = (nearestIndex + e.Direction + presets.Length) % presets.Length;
+        }
+        else
+        {
+            nextIndex = e.Direction > 0
+                ? FindNextPresetAbove(presets, current, scale, nearestIndex)
+                : FindNextPresetBelow(presets, current, scale, nearestIndex);
+        }
+
+        double previous = trackBar.Value / (double)scale;
+        double target = presets[nextIndex];
+
+        trackBar.Value = Math.Clamp(
+            (int)Math.Round(target * scale),
+            trackBar.Minimum,
+            trackBar.Maximum);
+
+        // 报**实际生效值**而不是目标预设：滑杆被 Minimum/Maximum 夹住时两者不同，
+        // 只写目标值会让操作者以为参数已经到了一个它其实到不了的位置。
+        double applied = trackBar.Value / (double)scale;
+
+        _eventLog.Append(
+            "参数",
+            applied == target
+                ? $"{DescribeParameter(e.Parameter)}预设：{previous:0.#} → {applied:0.#} {DescribeParameterUnit(e.Parameter)}"
+                : $"{DescribeParameter(e.Parameter)}预设：{previous:0.#} → {applied:0.#} {DescribeParameterUnit(e.Parameter)}（限位，目标 {target:0.#} 超出范围）");
+    }
+
+    /// <summary>向上循环时找第一个大于当前值的预设；已到顶就回绕到最小档。</summary>
+    private static int FindNextPresetAbove(double[] presets, int current, int scale, int nearestIndex)
+    {
+        for (int i = nearestIndex; i < presets.Length; i++)
+        {
+            if ((int)Math.Round(presets[i] * scale) > current)
+            {
+                return i;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>向下循环时找最后一个小于当前值的预设；已到底就回绕到最大档。</summary>
+    private static int FindNextPresetBelow(double[] presets, int current, int scale, int nearestIndex)
+    {
+        for (int i = nearestIndex; i >= 0; i--)
+        {
+            if ((int)Math.Round(presets[i] * scale) < current)
+            {
+                return i;
+            }
+        }
+
+        return presets.Length - 1;
+    }
+
+    private static string DescribeParameter(MotionParameterKind parameter) => parameter switch
+    {
+        MotionParameterKind.MaxSpeed => "最高速度",
+        MotionParameterKind.Acceleration => "加速度",
+        _ => "角速度",
+    };
+
+    private static string DescribeParameterUnit(MotionParameterKind parameter) => parameter switch
+    {
+        MotionParameterKind.MaxSpeed => "m/s",
+        MotionParameterKind.Acceleration => "m/s²",
+        _ => "°/s",
+    };
+
+    private async void ApplyMotionConfiguration()
     {
         double speed = _speedTrackBar.Value / 10.0;
         double acceleration = _accelerationTrackBar.Value / 10.0;
@@ -1901,8 +3808,24 @@ public sealed class MainForm : Form
 
         UpdateMotionValueLabels();
 
-        _scenario.ReconfigureMotion(speed, acceleration);
-        _scenario.ReconfigureRotation(angular);
+        SimulationCommandTicket<SortingCommandResult> ticket = _host.Submit(
+            scenario => scenario.TryConfigureMotion(speed, acceleration, angular));
+        SortingCommandResult result;
+        try
+        {
+            result = await ticket.Task;
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append("故障", $"参数命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return;
+        }
+
+        if (!result.IsAccepted)
+        {
+            _eventLog.Append("警示", $"运动参数被拒绝 · {result.Reason}");
+            return;
+        }
 
         _eventLog.Append(
             "参数",
@@ -1920,40 +3843,42 @@ public sealed class MainForm : Form
 
     private void AdvanceSimulation()
     {
-        if (IsDisposed || _isPaused)
+        if (IsDisposed)
         {
             return;
         }
 
-        // 定时器只保证「至少间隔 33ms」，不保证准时。按**实测经过时间**补算步数，
-        // 而不是按常量 33ms 推算：后者会让仿真时间与真实时间不等速，
-        // 所有「速度」验收都变成在不准的尺子上测量。
-        long now = Stopwatch.GetTimestamp();
-        double elapsedSeconds = _lastTickTimestamp == 0
-            ? RenderIntervalMs / 1000.0
-            : (now - _lastTickTimestamp) / (double)Stopwatch.Frequency;
-        _lastTickTimestamp = now;
-
-        int baseTicks = _clock.Advance(elapsedSeconds);
-        int ticks = Math.Min(baseTicks * _speedMultiplier, MaxCatchUpTicksPerLoop);
-
-        for (int i = 0; i < ticks; i++)
+        if (_host.Fault is { } fault && !ReferenceEquals(_reportedHostFault, fault))
         {
-            _scenario.Step();
+            _reportedHostFault = fault;
+            UpdateRunControlState();
+            _eventLog.Append("警示", $"仿真线程故障 · {fault.GetType().Name}: {fault.Message}");
         }
 
-        // 按住手动键时按节拍追加动作。放在 Step 之后：本帧的位姿已经推进完，
-        // 追加的位移与转向基于最新的位置与朝向，不会滞后一帧。
-        RepeatHeldManualActions();
+        if (_host.InvariantViolation is { } violation &&
+            !ReferenceEquals(_reportedInvariantViolation, violation))
+        {
+            _reportedInvariantViolation = violation;
+            UpdateRunControlState();
+            _eventLog.Append(
+                "故障",
+                $"系统不变量破坏 · {violation.Code} · tick {violation.TickCount} · {violation.Message}");
+        }
 
-        RefreshEverything(_scenario.Fleet.GetSnapshot());
+        if (_runControl.CanAdvance)
+        {
+            RepeatHeldManualActions();
+        }
+
+        RefreshEverything(_host.Snapshot);
+        UpdateRunControlState();
     }
 
     /// <summary>把当前快照刷到所有视图。切页不会中断刷新，因此在任务页也能看到任务推进。</summary>
-    private void RefreshEverything(FleetSnapshot snapshot)
+    private void RefreshEverything(SortingRuntimeSnapshot runtimeSnapshot)
     {
-        UpdateBusyChutes();
-        BucketCompletedTasks();
+        FleetSnapshot snapshot = runtimeSnapshot.Fleet;
+        UpdateBusyChutes(runtimeSnapshot);
 
         Dictionary<string, AgvVisualState> visualStates = ResolveVisualStates(snapshot);
         _canvas.UpdateFleetSnapshot(snapshot.Robots, visualStates, ActiveRobotId);
@@ -1962,19 +3887,20 @@ public sealed class MainForm : Form
         RefreshSidePanel(snapshot, visualStates);
         RefreshStatus(snapshot, visualStates);
         UpdateFleetNote();
+        UpdateCancelTaskState();
 
         if (_activeView == ViewTasks)
         {
-            RefreshTaskTable(snapshot);
-            RefreshThroughputBar(snapshot);
+            RefreshTaskTable(runtimeSnapshot);
+            RefreshThroughputBar(runtimeSnapshot);
         }
 
         if (_activeView == ViewStats)
         {
-            RefreshStats(snapshot);
+            RefreshStats(runtimeSnapshot);
         }
 
-        LogStateChanges(snapshot);
+        LogStateChanges(runtimeSnapshot);
     }
 
     /// <summary>
@@ -1986,11 +3912,11 @@ public sealed class MainForm : Form
     /// 混进来会让「格口占用 2/4」在上料阶段就虚高。
     /// 车身颜色那边的黄色语义更宽（含上货），两处口径不同是刻意的。
     /// </remarks>
-    private void UpdateBusyChutes()
+    private void UpdateBusyChutes(SortingRuntimeSnapshot runtimeSnapshot)
     {
         _busyChutes.Clear();
 
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
+        foreach (SortingTaskSnapshot task in runtimeSnapshot.Tasks)
         {
             if (task.State == TaskState.Dropping)
             {
@@ -2016,8 +3942,9 @@ public sealed class MainForm : Form
     private Dictionary<string, AgvVisualState> ResolveVisualStates(FleetSnapshot snapshot)
     {
         // 车 → 它在身的任务。任务表里一台车最多一个非终态任务（MaxTasksPerRobot=1）。
-        var taskByRobot = new Dictionary<string, SortingTask>(StringComparer.Ordinal);
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
+        var taskByRobot =
+            new Dictionary<string, SortingTaskSnapshot>(StringComparer.Ordinal);
+        foreach (SortingTaskSnapshot task in _host.Snapshot.Tasks)
         {
             if (task.IsTerminal || task.AssignedRobotId is not { } robotId)
             {
@@ -2037,7 +3964,9 @@ public sealed class MainForm : Form
         return states;
     }
 
-    private static AgvVisualState ResolveVisualState(AgvSnapshot robot, SortingTask? task)
+    private static AgvVisualState ResolveVisualState(
+        AgvSnapshot robot,
+        SortingTaskSnapshot? task)
     {
         // 死锁优先：恢复中与恢复失败都是「这台车已经卡住」，必须红色。
         if (robot.State is DispatchState.Recovering or DispatchState.DeadlockRecoveryFailed)
@@ -2053,7 +3982,7 @@ public sealed class MainForm : Form
         // 上货与卸货都是「停在站台上做装载动作」，视觉上用同一种颜色：
         // 两者都是任务里的静止作业段，分开上色只会让人以为有两种不同作业，
         // 而实际差别（取货 / 倾倒）已经由车所在站点表达。
-        if (task.State is TaskState.Picking or TaskState.Dropping)
+        if (task.Value.State is TaskState.Picking or TaskState.Dropping)
         {
             return AgvVisualState.Dropping;
         }
@@ -2063,40 +3992,13 @@ public sealed class MainForm : Form
         return AgvVisualState.Carrying;
     }
 
-    /// <summary>把「刚刚完成」的任务计入分时桶。同一任务只计一次。</summary>
-    private void BucketCompletedTasks()
-    {
-        double now = _scenario.SimulatedSeconds;
-        int newestBucket = (int)(now / ThroughputBucketSeconds);
-
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
-        {
-            if (task.State != TaskState.Completed || task.FinishedSeconds is not { } finished)
-            {
-                continue;
-            }
-
-            if (!_bucketedTaskIds.Add(task.TaskId))
-            {
-                continue;
-            }
-
-            int bucket = (int)(finished / ThroughputBucketSeconds);
-            int offset = newestBucket - bucket;
-
-            // 桶按「距离当前多少个桶」索引，0 是当前桶。超出自留窗口的任务不记账。
-            if (offset >= 0 && offset < ThroughputBucketCount)
-            {
-                _bucketCounts[offset]++;
-            }
-        }
-    }
-
     private void RefreshSidePanel(FleetSnapshot snapshot, IReadOnlyDictionary<string, AgvVisualState> visualStates)
     {
+        _sidePanelCard.Meta =
+            $"{snapshot.Robots.Count} 车 · {_host.Snapshot.Tasks.Count} 任务";
         _sidePanel.SetTabCount(0, snapshot.Robots.Count.ToString());
-        _sidePanel.SetTabCount(1, _scenario.Dispatcher.Tasks.Count.ToString());
-        _sidePanel.SetTabCount(2, _scenario.Stations.GetByKind(StationKind.Drop).Count.ToString());
+        _sidePanel.SetTabCount(1, _host.Snapshot.Tasks.Count.ToString());
+        _sidePanel.SetTabCount(2, _host.Stations.GetByKind(StationKind.Drop).Count.ToString());
 
         switch (_sidePanel.SelectedIndex)
         {
@@ -2141,12 +4043,13 @@ public sealed class MainForm : Form
                 : $"待命 · {robot.SpeedMps:0.00} m/s";
 
             rows.Add(new SidePanel.RowModel(
-                $"{robot.RobotId} · {stateText}",
+                robot.RobotId,
                 sub,
                 stateColor,
                 $"{robot.RobotId}|{stateText}|{sub}")
             {
                 Key = robot.RobotId,
+                Badge = stateText,
             });
         }
 
@@ -2157,7 +4060,7 @@ public sealed class MainForm : Form
     {
         var rows = new List<SidePanel.RowModel>();
 
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
+        foreach (SortingTaskSnapshot task in _host.Snapshot.Tasks)
         {
             string stateText = TaskStateText.Describe(task.State);
             Color stateColor = TaskStateColor(task.State);
@@ -2167,10 +4070,13 @@ public sealed class MainForm : Form
                 : $"{task.PickupStationId} → {task.DropStationId} · 待派车";
 
             rows.Add(new SidePanel.RowModel(
-                $"{task.TaskId} · {stateText}",
+                task.TaskId,
                 sub,
                 stateColor,
-                $"{task.TaskId}|{stateText}|{sub}"));
+                $"{task.TaskId}|{stateText}|{sub}")
+            {
+                Badge = stateText,
+            });
         }
 
         return rows;
@@ -2180,40 +4086,42 @@ public sealed class MainForm : Form
     {
         var rows = new List<SidePanel.RowModel>();
 
-        foreach (Station chute in _scenario.Stations.GetByKind(StationKind.Drop))
+        foreach (Station chute in _host.Stations.GetByKind(StationKind.Drop))
         {
             bool busy = _busyChutes.Contains(chute.Id);
             string stateText = busy ? "倾倒中" : "空闲";
 
             rows.Add(new SidePanel.RowModel(
-                $"{chute.Id} · {stateText}",
+                chute.Id,
                 $"格 ({chute.Cell.Row}, {chute.Cell.Column}) · 停留 {chute.DwellSeconds:0.0} s",
                 busy ? UiTheme.Accent : UiTheme.StateMoving,
-                $"{chute.Id}|{stateText}"));
+                $"{chute.Id}|{stateText}")
+            {
+                Badge = stateText,
+            });
         }
 
         return rows;
     }
 
-    private void RefreshTaskTable(FleetSnapshot snapshot)
+    private void RefreshTaskTable(SortingRuntimeSnapshot runtimeSnapshot)
     {
-        var rows = new List<TaskRowModel>(_scenario.Dispatcher.Tasks.Count);
+        FleetSnapshot snapshot = runtimeSnapshot.Fleet;
+        var rows = new List<TaskRowModel>(runtimeSnapshot.Tasks.Count);
 
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
+        foreach (SortingTaskSnapshot task in runtimeSnapshot.Tasks)
         {
+            if (!MatchesTaskFilter(task))
+            {
+                continue;
+            }
+
             double elapsed = task.FinishedSeconds is { } finished
                 ? finished - task.CreatedSeconds
                 : snapshot.SimulatedSeconds - task.CreatedSeconds;
 
-            // 任务号 + 状态 + 路线 + 车辆合成一列。
-            // 这一形态是 tools/verify-m6-sorting.ps1 的读取契约（GetTaskRows 的正则
-            // 匹配 '^(T\d{4})\s*·\s*(.+)$' 并从中抽取状态），拆成多列会让脚本读不到。
-            string summary =
-                $"{task.TaskId} · {TaskStateText.Describe(task.State)} · " +
-                $"{task.PickupStationId}→{task.DropStationId} · {task.AssignedRobotId ?? "—"}";
-
             rows.Add(new TaskRowModel(
-                summary,
+                task.TaskId,
                 TaskStateText.Describe(task.State),
                 task.PickupStationId,
                 task.DropStationId,
@@ -2224,46 +4132,102 @@ public sealed class MainForm : Form
                 task.IsTerminal));
         }
 
-        _taskTable.UpdateTasks(rows, row => row.IsTerminal ? row.CycleText : $"{row.ElapsedSeconds:0.0} s");
+        string emptyText = _taskFilter == TaskFilter.All && _taskSearchText.Length == 0
+            ? "暂无任务 · 任务页可派发下一单，或开启自动补单"
+            : "没有匹配当前筛选条件的任务";
+        _taskTable.UpdateTasks(
+            rows,
+            row => row.IsTerminal ? row.CycleText : $"{row.ElapsedSeconds:0.0} s",
+            emptyText);
+        _selectedTaskId = _taskTable.SelectedTaskId;
+        UpdateCancelTaskState();
     }
 
-    private void RefreshThroughputBar(FleetSnapshot snapshot)
+    private bool MatchesTaskFilter(SortingTaskSnapshot task)
     {
-        ThroughputSnapshot throughput = _scenario.Dispatcher.Metrics.GetSnapshot(snapshot.SimulatedSeconds);
+        bool matchesState = _taskFilter switch
+        {
+            TaskFilter.Active => !task.IsTerminal,
+            TaskFilter.Completed => task.State == TaskState.Completed,
+            TaskFilter.Exceptional => task.State is TaskState.Failed or TaskState.Cancelled,
+            _ => true,
+        };
+
+        if (!matchesState || _taskSearchText.Length == 0)
+        {
+            return matchesState;
+        }
+
+        return task.TaskId.Contains(_taskSearchText, StringComparison.OrdinalIgnoreCase)
+            || task.PickupStationId.Contains(_taskSearchText, StringComparison.OrdinalIgnoreCase)
+            || task.DropStationId.Contains(_taskSearchText, StringComparison.OrdinalIgnoreCase)
+            || (task.AssignedRobotId?.Contains(_taskSearchText, StringComparison.OrdinalIgnoreCase) ?? false);
+    }
+
+    /// <summary>取消按钮只在当前选中任务仍可取消时启用，避免无意义点击。</summary>
+    private void UpdateCancelTaskState()
+    {
+        SortingTaskSnapshot? selected = _selectedTaskId is { } taskId
+            ? _host.Snapshot.Tasks.FirstOrDefault(task => task.TaskId == taskId)
+            : null;
+
+        _cancelTaskButton.Enabled =
+            _runControl.IsActive && selected is { IsTerminal: false };
+        if (selected is null)
+        {
+            _selectedTaskId = null;
+        }
+    }
+
+    private void RefreshThroughputBar(SortingRuntimeSnapshot runtimeSnapshot)
+    {
+        MetricsSnapshot metrics = runtimeSnapshot.Metrics;
+        int completed = (int)metrics.GetRequiredValue(MetricRegistry.CompletedTasksId);
+        int failed = (int)metrics.GetRequiredValue(MetricRegistry.FailedTasksId);
+        int cancelled = (int)metrics.GetRequiredValue(MetricRegistry.CancelledTasksId);
+        double throughput = metrics.GetRequiredValue(MetricRegistry.ThroughputId);
+        MetricSample cycle = metrics.GetRequiredSample(MetricRegistry.AverageCycleId);
 
         _throughputLabel.Text =
-            $"完成 {throughput.CompletedTasks} · 失败 {throughput.FailedTasks} · 取消 {throughput.CancelledTasks}   " +
-            $"{throughput.ThroughputPerMinute:0.0} 单/min · " +
-            $"平均周期 {(throughput.AverageCycleSeconds is { } cycle ? $"{cycle:0.0} s" : "—")}";
+            $"完成 {completed} · 失败 {failed} · 取消 {cancelled}   " +
+            $"{throughput:0.0} 单/min · " +
+            $"平均周期 {(cycle.Value is { } average ? $"{average:0.0} s" : "—")}";
     }
 
-    private void RefreshStats(FleetSnapshot snapshot)
+    private void RefreshStats(SortingRuntimeSnapshot runtimeSnapshot)
     {
-        ThroughputSnapshot throughput = _scenario.Dispatcher.Metrics.GetSnapshot(snapshot.SimulatedSeconds);
+        MetricsSnapshot metrics = runtimeSnapshot.Metrics;
+        int completed = (int)metrics.GetRequiredValue(MetricRegistry.CompletedTasksId);
+        int failed = (int)metrics.GetRequiredValue(MetricRegistry.FailedTasksId);
+        int cancelled = (int)metrics.GetRequiredValue(MetricRegistry.CancelledTasksId);
+        double throughput = metrics.GetRequiredValue(MetricRegistry.ThroughputId);
+        MetricSample cycle = metrics.GetRequiredSample(MetricRegistry.AverageCycleId);
+        int deadlockRecoveries =
+            (int)metrics.GetRequiredValue(MetricRegistry.DeadlockRecoveryId);
 
         _statCompleted.Update(
-            $"{throughput.CompletedTasks}",
+            $"{completed}",
             "单",
-            $"吞吐 {throughput.ThroughputPerMinute:0.0} 单/min",
+            $"吞吐 {throughput:0.0} 单/min",
             UiTheme.StateMoving);
 
         _statFailed.Update(
-            $"{throughput.FailedTasks}",
-            $"取消 {throughput.CancelledTasks}",
-            throughput.FailedTasks > 0 ? "存在不可完成任务，见事件流" : "无失败",
-            throughput.FailedTasks > 0 ? UiTheme.StateFault : UiTheme.TextMuted);
+            $"{failed}",
+            $"取消 {cancelled}",
+            failed > 0 ? "存在不可完成任务，见事件流" : "无失败",
+            failed > 0 ? UiTheme.StateFault : UiTheme.TextMuted);
 
         _statCycle.Update(
-            throughput.AverageCycleSeconds is { } cycle ? $"{cycle:0.0}" : "—",
-            throughput.AverageCycleSeconds is null ? string.Empty : "s",
+            cycle.Value is { } average ? $"{average:0.0}" : "—",
+            cycle.Value is null ? string.Empty : "s",
             "从任务创建到回流完成",
             UiTheme.Accent);
 
         _statDeadlock.Update(
-            $"{_scenario.Fleet.DeadlockRecoveryCount}",
+            $"{deadlockRecoveries}",
             "次",
-            _scenario.Fleet.DeadlockRecoveryCount > 0 ? "已自动退让解开" : "未发生死锁",
-            _scenario.Fleet.DeadlockRecoveryCount > 0 ? UiTheme.StateWarn : UiTheme.TextMuted);
+            deadlockRecoveries > 0 ? "已自动退让解开" : "未发生死锁",
+            deadlockRecoveries > 0 ? UiTheme.StateWarn : UiTheme.TextMuted);
 
         RefreshThroughputChart();
         RefreshChuteFlow();
@@ -2272,20 +4236,13 @@ public sealed class MainForm : Form
     private void RefreshThroughputChart()
     {
         var bars = new List<BarChart.Bar>(ThroughputBucketCount);
-
-        for (int i = ThroughputBucketCount - 1; i >= 0; i--)
+        foreach (ThroughputBucketSnapshot bucket in _host.Snapshot.Metrics.ThroughputBuckets)
         {
-            double bucketStart = _scenario.SimulatedSeconds - ((i + 1) * ThroughputBucketSeconds);
-
-            // 仿真时间还没跑到这个桶时不出柱子：把未来时段画成 0 会让人以为「这段时间没有产能」。
-            if (bucketStart < -ThroughputBucketSeconds)
-            {
-                break;
-            }
-
             bars.Add(new BarChart.Bar(
-                bucketStart < 0 ? "0" : $"{bucketStart:0}",
-                _bucketCounts[i],
+                bucket.BucketStartSimTime < 0
+                    ? "0"
+                    : $"{bucket.BucketStartSimTime:0}",
+                bucket.CompletedTasks,
                 UiTheme.Accent));
         }
 
@@ -2296,12 +4253,12 @@ public sealed class MainForm : Form
     {
         // 每个格口累计接收了多少单，是「分流是否均衡」的唯一可观察证据。
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (Station chute in _scenario.Stations.GetByKind(StationKind.Drop))
+        foreach (Station chute in _host.Stations.GetByKind(StationKind.Drop))
         {
             counts[chute.Id] = 0;
         }
 
-        foreach (SortingTask task in _scenario.Dispatcher.Tasks)
+        foreach (SortingTaskSnapshot task in _host.Snapshot.Tasks)
         {
             if (task.State is TaskState.Completed or TaskState.Returning && counts.ContainsKey(task.DropStationId))
             {
@@ -2327,9 +4284,18 @@ public sealed class MainForm : Form
 
     private void RefreshStatus(FleetSnapshot snapshot, IReadOnlyDictionary<string, AgvVisualState> visualStates)
     {
-        int openTasks = _scenario.Dispatcher.Tasks.Count(t => !t.IsTerminal);
-        _taskLabel.Text = $"分拣任务 {openTasks} 进行中 / {_scenario.Dispatcher.Tasks.Count} 总计";
-        _clockLabel.Text = $"仿真 {snapshot.SimulatedSeconds:0.0} s · {_speedMultiplier}×";
+        int openTasks = _host.Snapshot.Tasks.Count(t => !t.IsTerminal);
+        _taskLabel.Text = $"分拣任务 {openTasks} 进行中 / {_host.Snapshot.Tasks.Count} 总计";
+        string runStateText = _runControl.State switch
+        {
+            SimulationRunState.Running => "运行中",
+            SimulationRunState.Paused => "已暂停",
+            SimulationRunState.Stepping => "单步中",
+            SimulationRunState.Stopping => "停止中",
+            SimulationRunState.Faulted => "故障",
+            _ => "未运行",
+        };
+        _clockLabel.Text = $"仿真 {snapshot.SimulatedSeconds:0.0} s · {_speedMultiplier}× · {runStateText}";
 
         AgvSnapshot? active = ActiveRobotId is { } activeId
             ? snapshot.Robots.FirstOrDefault(r => r.RobotId == activeId)
@@ -2352,8 +4318,9 @@ public sealed class MainForm : Form
     }
 
     /// <summary>把「车刚换了状态 / 任务刚完成 / 出现死锁」写进事件流，按标记去重。</summary>
-    private void LogStateChanges(FleetSnapshot snapshot)
+    private void LogStateChanges(SortingRuntimeSnapshot runtimeSnapshot)
     {
+        FleetSnapshot snapshot = runtimeSnapshot.Fleet;
         var marker = new System.Text.StringBuilder();
         foreach (AgvSnapshot robot in snapshot.Robots)
         {
@@ -2381,6 +4348,21 @@ public sealed class MainForm : Form
         }
     }
 
+    private sealed class MapLayerMenuColors : ProfessionalColorTable
+    {
+        public override Color MenuItemSelected => UiTheme.AccentSoft;
+
+        public override Color MenuItemBorder => UiTheme.AccentLine;
+
+        public override Color ToolStripDropDownBackground => UiTheme.Card;
+
+        public override Color ImageMarginGradientBegin => UiTheme.Card;
+
+        public override Color ImageMarginGradientMiddle => UiTheme.Card;
+
+        public override Color ImageMarginGradientEnd => UiTheme.Card;
+    }
+
     /// <summary>把画布上的路线同步成「全车队各自的规划路线」。</summary>
     /// <remarks>
     /// <para>
@@ -2401,11 +4383,17 @@ public sealed class MainForm : Form
 
         foreach (AgvSnapshot robot in snapshot.Robots)
         {
-            // 取既定完整路线；引擎还没给出（未派任务或刚到达）时退回已预约段。
-            IReadOnlyList<GridPosition>? path = robot.RemainingPath is { Count: > 0 } planned
-                ? planned
-                : robot.ReservedPath;
-            if (path is not { Count: > 0 })
+            // 人工直连的真实轨迹是一条连续直线，不是预约格的折线。
+            // ReservedPath 还含斜穿时用于车体保护的侧格，画成路线会出现来回折返。
+            if (robot.State == DispatchState.ManualDirect &&
+                robot.ManualDirectTarget is not null)
+            {
+                continue;
+            }
+
+            // 只画引擎确认的格路径。ReservedPath 是交通占用集合，既可能包含斜穿
+            // 保护的侧格，也不代表底盘实际运动轨迹，不能作为路线回退。
+            if (robot.RemainingPath is not { Count: > 0 } path)
             {
                 // 没有路线的车不参与绘制：给它画一条空线或只画目的地，
                 // 会让人误以为它在等一个走不到的地方。
@@ -2456,7 +4444,7 @@ public sealed class MainForm : Form
     private static Color TaskStateColor(TaskState state) => state switch
     {
         TaskState.Created => UiTheme.TextMuted,
-        TaskState.Assigned or TaskState.ToPickup or TaskState.ToDrop or TaskState.Returning => UiTheme.Accent,
+        TaskState.Assigned or TaskState.ToPickup or TaskState.ToDrop or TaskState.Returning => UiTheme.AccentText,
         TaskState.Picking or TaskState.Dropping => UiTheme.AgvDropping,
         TaskState.Completed => UiTheme.AgvCarrying,
         TaskState.Failed => UiTheme.AgvDeadlocked,
@@ -2477,10 +4465,13 @@ public sealed class MainForm : Form
     // ---------------------------------------------------------------- 状态栏与提示
 
     private const string HintText =
-        "空格+左键设目的地 · 左键拖动平移 · 右键或 Esc 取消 · W/↑ 按住前进 · A/← 左转 · D/→ 右转 · 滚轮缩放 · 双击或 Home 复位";
+        "空格+左键设目的地 · 操控切格网/自由 · W 前进 · A/D 按住连续转向/短按最少15° · 1/2/3 切运动预设";
 
     private const string HintTextCompact =
-        "空格+左键设目的地 · 右键取消 · W/A/D 按住连续 · 滚轮缩放 · 左键拖动平移 · Home 复位";
+        "空格+左键设目的地 · 操控切模式 · W 前进 · A/D 连续转向/短按15°";
+
+    private const string HintTextNarrow =
+        "空格+左键设点 · W/A/D 控车";
 
     private void UpdateHintText()
     {
@@ -2490,7 +4481,12 @@ public sealed class MainForm : Form
         }
 
         Size full = TextRenderer.MeasureText(HintText, _hintLabel.Font);
-        string target = full.Width <= _hintLabel.Width ? HintText : HintTextCompact;
+        Size compact = TextRenderer.MeasureText(HintTextCompact, _hintLabel.Font);
+        string target = full.Width <= _hintLabel.Width
+            ? HintText
+            : compact.Width <= _hintLabel.Width
+                ? HintTextCompact
+                : HintTextNarrow;
 
         if (_hintLabel.Text != target)
         {
@@ -2511,35 +4507,40 @@ public sealed class MainForm : Form
     {
         _eventLog.Append(
             "系统",
-            $"启动 · 场地 {_scenario.Map.Rows}×{_scenario.Map.Columns} · 单格 {_scenario.Map.CellSizeMeters:0.00} m · " +
-            $"站点 {_scenario.Stations.Count} 个 · 车辆 {_scenario.Fleet.Robots.Count} 台");
+            $"启动 · 场地 {_host.Map.Rows}×{_host.Map.Columns} · 单格 {_host.Map.CellSizeMeters:0.00} m · " +
+            $"站点 {_host.Stations.Count} 个 · 车辆 {_host.Snapshot.Fleet.Robots.Count} 台");
 
         _eventLog.Append(
             "系统",
-            $"上料 {_scenario.Stations.GetByKind(StationKind.Pickup).Count} 个 · " +
-            $"格口 {_scenario.Stations.GetByKind(StationKind.Drop).Count} 个 · " +
-            $"待命位 {_scenario.StandbyCells.Count} 个 · 自动补单每 {SortingScenario.TaskIssueIntervalSeconds:0} s");
+            $"上料 {_host.Stations.GetByKind(StationKind.Pickup).Count} 个 · " +
+            $"格口 {_host.Stations.GetByKind(StationKind.Drop).Count} 个 · " +
+            $"待命位 {_host.StandbyCells.Count} 个");
 
-        UpdateRunButton();
+        _eventLog.Append(
+            "系统",
+            $"场景装载完成 · 尚未运行 · 默认手动控制；自动补单间隔 {SortingScenario.TaskIssueIntervalSeconds:0} s");
+
+        UpdateRunControlState();
     }
 
     // ---------------------------------------------------------------- 按钮样式
 
-    private static void StylePrimaryButton(Button button, string text, int designWidth)
+    private static void StylePrimaryButton(UiButton button, string text, int designWidth)
     {
         ApplyButtonBase(button, text, designWidth);
-        button.FlatAppearance.BorderSize = 0;
-        button.BackColor = UiTheme.Accent;
-        button.ForeColor = Color.White;
+        button.Variant = UiButtonVariant.Primary;
     }
 
-    private static void StyleGhostButton(Button button, string text, int designWidth)
+    private static void StyleGhostButton(UiButton button, string text, int designWidth)
     {
         ApplyButtonBase(button, text, designWidth);
-        button.FlatAppearance.BorderColor = UiTheme.CardBorder;
-        button.FlatAppearance.BorderSize = 1;
-        button.BackColor = UiTheme.Card;
-        button.ForeColor = UiTheme.TextPrimary;
+        button.Variant = UiButtonVariant.Secondary;
+    }
+
+    private static void StyleDangerButton(UiButton button, string text, int designWidth)
+    {
+        ApplyButtonBase(button, text, designWidth);
+        button.Variant = UiButtonVariant.Danger;
     }
 
     /// <summary>
@@ -2550,16 +4551,14 @@ public sealed class MainForm : Form
     /// 会随 DPI 放大。144 DPI 下 84px 的设计宽度装不下四个字，
     /// 实际会被截成三个字半。按实测文字宽取大者，才能在任意 DPI 下都不截断。
     /// </remarks>
-    private static void ApplyButtonBase(Button button, string text, int designWidth)
+    private static void ApplyButtonBase(UiButton button, string text, int designWidth)
     {
         button.Text = text;
-        button.AutoSize = false;
         button.Font = UiTheme.FontBody;
-        button.FlatStyle = FlatStyle.Flat;
         button.Cursor = Cursors.Hand;
 
         int textWidth = TextRenderer.MeasureText(text, button.Font).Width;
         int width = Math.Max(UiTheme.Scale(designWidth), textWidth + UiTheme.Scale(20));
-        button.Size = new Size(width, UiTheme.Scale(30));
+        button.Size = new Size(width, UiTheme.Scale(32));
     }
 }

@@ -49,6 +49,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
     private readonly SKPaint _standbyStrokePaint;
     private readonly SKPaint _laneFillPaint;
     private readonly SKPaint _laneStrokePaint;
+    private readonly SKPaint _laneGuidePaint;
     private readonly SKPaint _stationFillPaint;
     private readonly SKPaint _stationStrokePaint;
     private readonly SKPaint _chuteIdleFillPaint;
@@ -57,6 +58,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
     private readonly SKPaint _chuteBusyStrokePaint;
     private readonly SKPaint _chargingFillPaint;
     private readonly SKPaint _chargingStrokePaint;
+    private readonly SKPaint _chargingIconPaint;
     private readonly SKPaint _zoneLabelPaint;
     private readonly SKPaint _stationLabelPaint;
     private readonly SKPaint _chuteLabelPaint;
@@ -76,6 +78,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
         _standbyStrokePaint = DashedStrokePaint(SkiaPalette.Of(UiTheme.StandbyLine), 1.0f, 4f, 3f);
         _laneFillPaint = FillPaint(SkiaPalette.Of(UiTheme.MapLane));
         _laneStrokePaint = StrokePaint(SkiaPalette.Of(UiTheme.MapLaneLine), 1.0f);
+        _laneGuidePaint = DashedStrokePaint(SkiaPalette.Of(UiTheme.MapLaneLine), 1.2f, 7f, 5f);
 
         _stationFillPaint = FillPaint(SKColors.White);
         _stationStrokePaint = StrokePaint(SkiaPalette.Of(UiTheme.AccentLine), 1.2f);
@@ -87,6 +90,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
 
         _chargingFillPaint = FillPaint(SkiaPalette.Of(UiTheme.StandbyFill));
         _chargingStrokePaint = StrokePaint(SkiaPalette.Of(UiTheme.StandbyLine), 1.2f);
+        _chargingIconPaint = FillPaint(SkiaPalette.Of(UiTheme.StateWarn));
 
         _zoneLabelPaint = FillPaint(SkiaPalette.Of(UiTheme.TextMuted));
         _stationLabelPaint = FillPaint(SkiaPalette.Of(UiTheme.TextPrimary));
@@ -155,6 +159,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
         _standbyStrokePaint.Dispose();
         _laneFillPaint.Dispose();
         _laneStrokePaint.Dispose();
+        _laneGuidePaint.Dispose();
         _stationFillPaint.Dispose();
         _stationStrokePaint.Dispose();
         _chuteIdleFillPaint.Dispose();
@@ -163,6 +168,7 @@ internal sealed class SkiaSiteRenderer : IDisposable
         _chuteBusyStrokePaint.Dispose();
         _chargingFillPaint.Dispose();
         _chargingStrokePaint.Dispose();
+        _chargingIconPaint.Dispose();
         _zoneLabelPaint.Dispose();
         _stationLabelPaint.Dispose();
         _chuteLabelPaint.Dispose();
@@ -293,7 +299,28 @@ internal sealed class SkiaSiteRenderer : IDisposable
 
             canvas.DrawRoundRect(rect, 3f, 3f, _laneFillPaint);
             canvas.DrawRoundRect(rect, 3f, 3f, _laneStrokePaint);
+
+            if (cellPixels < 10f)
+            {
+                continue;
+            }
+
+            DrawLaneDirection(canvas, rect);
         }
+    }
+
+    /// <summary>在主通道中央画中性虚线，表达这里是可通行地面，不虚构单向通行规则。</summary>
+    private void DrawLaneDirection(SKCanvas canvas, SKRect rect)
+    {
+        if (rect.Width >= rect.Height)
+        {
+            float centerY = rect.MidY;
+            canvas.DrawLine(rect.Left + 8f, centerY, rect.Right - 8f, centerY, _laneGuidePaint);
+            return;
+        }
+
+        float centerX = rect.MidX;
+        canvas.DrawLine(centerX, rect.Top + 8f, centerX, rect.Bottom - 8f, _laneGuidePaint);
     }
 
     private void DrawStations(
@@ -323,11 +350,17 @@ internal sealed class SkiaSiteRenderer : IDisposable
                 case StationKind.Parking:
                     DrawBox(canvas, cellRect, StationBoxScale, StationBoxScale,
                         _chargingFillPaint, _chargingStrokePaint);
+                    if (drawLabels && station.Kind == StationKind.Charging)
+                    {
+                        DrawChargingMark(canvas, cellRect, station, cellPixels);
+                    }
+
                     break;
 
                 default:
                     DrawBox(canvas, cellRect, StationBoxScale, StationBoxScale,
                         _stationFillPaint, _stationStrokePaint);
+                    DrawPickupMark(canvas, cellRect);
                     break;
             }
 
@@ -376,6 +409,53 @@ internal sealed class SkiaSiteRenderer : IDisposable
             SKTextAlign.Center,
             font,
             busy ? _chuteLabelInvertedPaint : _chuteLabelPaint);
+    }
+
+    private void DrawPickupMark(SKCanvas canvas, SKRect cellRect)
+    {
+        float width = cellRect.Width * 0.42f;
+        float height = cellRect.Height * 0.24f;
+        var pallet = new SKRect(
+            cellRect.MidX - (width / 2f),
+            cellRect.MidY - (height / 2f),
+            cellRect.MidX + (width / 2f),
+            cellRect.MidY + (height / 2f));
+
+        canvas.DrawRoundRect(pallet, 1.5f, 1.5f, _stationStrokePaint);
+        canvas.DrawLine(pallet.Left + 2f, pallet.MidY, pallet.Right - 2f, pallet.MidY, _stationStrokePaint);
+    }
+
+    private void DrawChargingMark(SKCanvas canvas, SKRect cellRect, Station station, float cellPixels)
+    {
+        float size = Math.Clamp(cellRect.Width * 0.32f, 3f, 9f);
+        float cx = cellRect.MidX;
+        float cy = cellRect.MidY;
+
+        using var lightning = new SKPathBuilder();
+        lightning.MoveTo(cx + (size * 0.08f), cy - size);
+        lightning.LineTo(cx - (size * 0.55f), cy + (size * 0.08f));
+        lightning.LineTo(cx - (size * 0.05f), cy + (size * 0.08f));
+        lightning.LineTo(cx - (size * 0.22f), cy + size);
+        lightning.LineTo(cx + (size * 0.52f), cy - (size * 0.16f));
+        lightning.LineTo(cx + (size * 0.02f), cy - (size * 0.16f));
+        lightning.Close();
+        using SKPath path = lightning.Detach();
+        canvas.DrawPath(path, _chargingIconPaint);
+
+        if (cellPixels < 18f)
+        {
+            return;
+        }
+
+        float textSize = Math.Clamp(cellPixels * 0.24f, LabelFontSizeMinPixels, LabelFontSizeMaxPixels);
+        using var font = new SKFont(_stationFont.Typeface, textSize);
+        canvas.DrawText(
+            station.Id,
+            cellRect.MidX,
+            cellRect.Bottom - 1f,
+            SKTextAlign.Center,
+            font,
+            _stationLabelPaint);
     }
 
     private void DrawStationLabel(SKCanvas canvas, SKRect cellRect, Station station, float cellPixels)

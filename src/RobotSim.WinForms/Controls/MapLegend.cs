@@ -90,11 +90,14 @@ internal sealed class MapLegend : Control
             }
 
             int textLeft = swatch.Right + UiTheme.Scale(InnerGapDesign);
-            Size textSize = TextRenderer.MeasureText(item.Text, UiTheme.FontSmall);
+            string text = Width < UiTheme.Scale(760) && item.CompactText is { Length: > 0 }
+                ? item.CompactText
+                : item.Text;
+            Size textSize = TextRenderer.MeasureText(text, UiTheme.FontSmall);
 
             TextRenderer.DrawText(
                 g,
-                item.Text,
+                text,
                 UiTheme.FontSmall,
                 new Rectangle(textLeft, 0, textSize.Width + 4, Height),
                 UiTheme.SectionTitle,
@@ -125,5 +128,9 @@ internal sealed class MapLegend : Control
     /// <param name="Text">说明文字。</param>
     /// <param name="Color">色块颜色。</param>
     /// <param name="IsSquare">true 画方块（站点/格口），false 画圆点（机器人）。</param>
-    public readonly record struct Item(string Text, Color Color, bool IsSquare);
+    public readonly record struct Item(
+        string Text,
+        Color Color,
+        bool IsSquare,
+        string? CompactText = null);
 }

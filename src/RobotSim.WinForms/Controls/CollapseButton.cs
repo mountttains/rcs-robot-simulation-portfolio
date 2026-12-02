@@ -23,6 +23,9 @@ internal sealed class CollapseButton : Control
         Width = UiTheme.Scale(26);
         Cursor = Cursors.Hand;
         BackColor = UiTheme.Card;
+        TabStop = true;
+        AccessibleRole = AccessibleRole.PushButton;
+        UpdateAccessibleName();
     }
 
     /// <summary>当前是否为「已折叠」状态。影响画出的三角方向与提示文案。</summary>
@@ -39,6 +42,7 @@ internal sealed class CollapseButton : Control
             }
 
             _collapsed = value;
+            UpdateAccessibleName();
             Invalidate();
         }
     }
@@ -46,7 +50,17 @@ internal sealed class CollapseButton : Control
     /// <summary>按钮对应的面板名称，用于生成无障碍名称。</summary>
     [System.ComponentModel.DesignerSerializationVisibility(
         System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public string TargetName { get; set; } = "面板";
+    public string TargetName
+    {
+        get => _targetName;
+        set
+        {
+            _targetName = string.IsNullOrWhiteSpace(value) ? "面板" : value;
+            UpdateAccessibleName();
+        }
+    }
+
+    private string _targetName = "面板";
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -79,6 +93,12 @@ internal sealed class CollapseButton : Control
 
         using var brush = new SolidBrush(UiTheme.TextMuted);
         e.Graphics.FillPolygon(brush, triangle);
+
+        if (Focused && ShowFocusCues)
+        {
+            using var focusPen = new Pen(UiTheme.FocusRing, 1.5f);
+            e.Graphics.DrawRectangle(focusPen, 2, 2, Width - 5, Height - 5);
+        }
     }
 
     protected override void OnMouseEnter(EventArgs e)
@@ -107,6 +127,33 @@ internal sealed class CollapseButton : Control
         Collapsed = !Collapsed;
         OnToggle();
     }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode is Keys.Space or Keys.Enter)
+        {
+            Collapsed = !Collapsed;
+            OnToggle();
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+        }
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        Invalidate();
+    }
+
+    private void UpdateAccessibleName() =>
+        AccessibleName = _collapsed ? $"展开{_targetName}" : $"折叠{_targetName}";
 
     /// <summary>切换时触发，参数是新的折叠状态。</summary>
     public event EventHandler<bool>? Toggled;

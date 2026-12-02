@@ -30,6 +30,7 @@ internal sealed class TaskTable : Panel
 
     private const int HeaderHeightDesign = 30;
     private const int RowHeightDesign = 30;
+    private const int ScrollBarWidthDesign = 14;
 
     private readonly Panel _header;
     private readonly Panel _rows;
@@ -59,7 +60,7 @@ internal sealed class TaskTable : Panel
         _scrollBar = new VScrollBar
         {
             Dock = DockStyle.Right,
-            Width = UiTheme.Scale(12),
+            Width = UiTheme.Scale(ScrollBarWidthDesign),
             Visible = false,
             SmallChange = _rowHeight,
         };
@@ -90,7 +91,10 @@ internal sealed class TaskTable : Panel
     /// 取「任务已耗时秒数」的委托。未完成任务由界面按当前仿真时间推算，
     /// 已完成任务直接用任务自带的周期。解耦成一个委托是为了让本控件不认识 Core 类型。
     /// </param>
-    public void UpdateTasks(IReadOnlyList<TaskRowModel> tasks, Func<TaskRowModel, string> elapsedOf)
+    public void UpdateTasks(
+        IReadOnlyList<TaskRowModel> tasks,
+        Func<TaskRowModel, string> elapsedOf,
+        string emptyText = "暂无任务 · 可派发下一单或开启自动补单")
     {
         ArgumentNullException.ThrowIfNull(tasks);
         ArgumentNullException.ThrowIfNull(elapsedOf);
@@ -147,6 +151,12 @@ internal sealed class TaskTable : Panel
                 cells[c].ForeColor = c == 1 ? task.StateColor : UiTheme.TextPrimary;
             }
 
+            // 可见表格按列展示；首列额外提供一个完整行摘要的无障碍名称，
+            // 保留窗口级脚本原先按「T0001 · 状态 · 路线 · 车辆」读取的契约。
+            cells[0].AccessibleName =
+                $"{task.TaskId} · {task.StateText} · {task.PickupStationId}→{task.DropStationId} · " +
+                $"{task.RobotId ?? "—"}";
+
             bool isSelected = string.Equals(task.TaskId, _selectedTaskId, StringComparison.Ordinal);
             Color background = isSelected ? UiTheme.SelectedRow : UiTheme.Card;
             foreach (Label label in cells)
@@ -158,11 +168,11 @@ internal sealed class TaskTable : Panel
             }
         }
 
-        SyncEmptyHint(tasks.Count == 0);
+        SyncEmptyHint(tasks.Count == 0, emptyText);
         LayoutRows();
     }
 
-    private void SyncEmptyHint(bool visible)
+    private void SyncEmptyHint(bool visible, string text)
     {
         if (!visible)
         {
@@ -180,7 +190,7 @@ internal sealed class TaskTable : Panel
         {
             _emptyHint = new Label
             {
-                Text = "暂无任务 · 点顶栏「创建任务」或等待自动补单",
+                Text = "暂无任务 · 可派发下一单或开启自动补单",
                 AutoSize = false,
                 Font = UiTheme.FontBody,
                 ForeColor = UiTheme.TextMuted,
@@ -193,6 +203,7 @@ internal sealed class TaskTable : Panel
             _rows.Controls.Add(_emptyHint);
         }
 
+        _emptyHint.Text = text;
         _emptyHint.Width = Math.Max(_rows.ClientSize.Width - UiTheme.Scale(4), 20);
     }
 
@@ -262,6 +273,8 @@ internal sealed class TaskTable : Panel
                 {
                     cell.Width = widths[c];
                 }
+
+                left += widths[c];
             }
 
             top += _rowHeight;
@@ -343,7 +356,7 @@ internal sealed class TaskTable : Panel
         g.Clear(UiTheme.Card);
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        int available = Math.Max(Width - UiTheme.Scale(4), 40);
+        int available = Math.Max(_header.ClientSize.Width - UiTheme.Scale(4), 40);
         int[] widths = ComputeColumnWidths(available);
 
         int left = UiTheme.Scale(14);
@@ -361,7 +374,7 @@ internal sealed class TaskTable : Panel
         }
 
         using var border = new Pen(UiTheme.CardBorder);
-        g.DrawLine(border, 0, _header.Height - 1, Width, _header.Height - 1);
+        g.DrawLine(border, 0, _header.Height - 1, _header.ClientSize.Width, _header.Height - 1);
     }
 }
 

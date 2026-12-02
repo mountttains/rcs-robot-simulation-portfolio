@@ -81,7 +81,9 @@ internal sealed class KpiCard : Panel
         {
             Text = tag,
             Dock = DockStyle.Right,
-            Width = UiTheme.Scale(46),
+            Width = Math.Max(
+                UiTheme.Scale(46),
+                TextRenderer.MeasureText(tag, UiTheme.FontSmall).Width + UiTheme.Scale(8)),
             Font = UiTheme.FontSmall,
             ForeColor = UiTheme.TextMuted,
             BackColor = Color.Transparent,

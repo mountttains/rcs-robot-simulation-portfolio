@@ -30,11 +30,16 @@ internal sealed class SidePanel : Panel
 
     public SidePanel()
     {
+        SetStyle(ControlStyles.Selectable, true);
         _tabBarHeight = UiTheme.Scale(TabBarHeightDesign);
         _rowHeight = UiTheme.Scale(RowHeightDesign);
 
         BackColor = UiTheme.Card;
         DoubleBuffered = true;
+        TabStop = true;
+        AccessibleRole = AccessibleRole.PageTabList;
+        AccessibleName = "业务态势页签";
+        AccessibleDescription = "使用左右方向键切换车辆、任务和格口。";
 
         _tabStrip = new Panel
         {
@@ -199,9 +204,13 @@ internal sealed class SidePanel : Panel
             _rows.Add(view);
         }
 
+        int rowWidth = Math.Max(
+            _pageHost.ClientSize.Width > 0 ? _pageHost.ClientSize.Width - 2 : Width - 2,
+            20);
+
         for (int i = 0; i < rows.Count; i++)
         {
-            _rows[i].Bind(rows[i], i * _rowHeight, rows[i].Key);
+            _rows[i].Bind(rows[i], i * _rowHeight, rows[i].Key, rowWidth);
             _rows[i].SetSelected(rows[i].Key is not null && string.Equals(rows[i].Key, _selectedKey, StringComparison.Ordinal));
         }
 
@@ -281,6 +290,16 @@ internal sealed class SidePanel : Panel
             TextAlign = ContentAlignment.BottomLeft,
         };
 
+        var badge = new Label
+        {
+            AutoSize = false,
+            Font = UiTheme.FontSmall,
+            ForeColor = UiTheme.TextPrimary,
+            BackColor = UiTheme.AccentSoft,
+            TextAlign = ContentAlignment.MiddleCenter,
+            UseMnemonic = false,
+        };
+
         var sub = new Label
         {
             AutoSize = false,
@@ -291,11 +310,12 @@ internal sealed class SidePanel : Panel
         };
 
         host.Controls.Add(title);
+        host.Controls.Add(badge);
         host.Controls.Add(sub);
         host.Controls.Add(dot);
         _pageHost.Controls.Add(host);
 
-        var view = new RowView(host, dot, title, sub, _rowHeight);
+        var view = new RowView(host, dot, title, badge, sub, _rowHeight);
 
         // 点击：把行 key 报上去。key 为空的行点了没反应。
         EventHandler clickHandler = (_, _) =>
@@ -309,6 +329,7 @@ internal sealed class SidePanel : Panel
         host.Click += clickHandler;
         title.Click += clickHandler;
         sub.Click += clickHandler;
+        badge.Click += clickHandler;
         dot.Click += clickHandler;
 
         // 立即按当前宽度排一次内部控件。
@@ -352,6 +373,49 @@ internal sealed class SidePanel : Panel
             return;
         }
 
+        Focus();
+        ActivateTab(index);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+
+        if (_tabs.Count == 0)
+        {
+            return;
+        }
+
+        int target = e.KeyCode switch
+        {
+            Keys.Left => Math.Max(_selectedIndex - 1, 0),
+            Keys.Right => Math.Min(_selectedIndex + 1, _tabs.Count - 1),
+            Keys.Home => 0,
+            Keys.End => _tabs.Count - 1,
+            _ => -1,
+        };
+
+        if (target >= 0 && target != _selectedIndex)
+        {
+            ActivateTab(target);
+            e.Handled = true;
+        }
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        _tabStrip.Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        base.OnLostFocus(e);
+        _tabStrip.Invalidate();
+    }
+
+    private void ActivateTab(int index)
+    {
         _selectedIndex = index;
         _lastSignature = null;
         _tabStrip.Invalidate();
@@ -405,7 +469,7 @@ internal sealed class SidePanel : Panel
             bool selected = i == _selectedIndex;
             int width = MeasureTabWidth(tab, i);
 
-            Color foreground = selected ? UiTheme.Accent : UiTheme.TextMuted;
+            Color foreground = selected ? UiTheme.AccentText : UiTheme.TextMuted;
 
             var titleRect = new Rectangle(left, 0, width, _tabBarHeight - UiTheme.Scale(2));
             string title = tab.Title;
@@ -434,6 +498,27 @@ internal sealed class SidePanel : Panel
             left += width;
         }
 
+        if (Focused && ShowFocusCues)
+        {
+            int selectedLeft = UiTheme.Scale(14);
+            for (int i = 0; i < _selectedIndex; i++)
+            {
+                selectedLeft += MeasureTabWidth(_tabs[i], i);
+            }
+
+            int selectedWidth = _selectedIndex >= 0 && _selectedIndex < _tabs.Count
+                ? MeasureTabWidth(_tabs[_selectedIndex], _selectedIndex)
+                : 0;
+            if (selectedWidth > 0)
+            {
+                ControlPaint.DrawFocusRectangle(
+                    g,
+                    new Rectangle(selectedLeft + 3, 3, selectedWidth - 6, _tabBarHeight - 8),
+                    UiTheme.TextPrimary,
+                    UiTheme.Card);
+            }
+        }
+
         // 页签条下沿分隔线。
         using var border = new Pen(UiTheme.CardBorder);
         g.DrawLine(border, 0, baseline, Width, baseline);
@@ -458,6 +543,9 @@ internal sealed class SidePanel : Panel
         /// 给所有构造点都加一个 null 实参只是噪声。
         /// </remarks>
         public string? Key { get; init; }
+
+        /// <summary>右侧状态徽标。为空时不显示。</summary>
+        public string? Badge { get; init; }
     }
 
     /// <summary>一行对应的控件组。行控件按需复用，不每帧重建。</summary>
@@ -466,15 +554,18 @@ internal sealed class SidePanel : Panel
         private readonly Panel _host;
         private readonly Panel _dot;
         private readonly Label _title;
+        private readonly Label _badge;
         private readonly Label _sub;
         private readonly int _height;
         private bool _selected;
+        private Color _badgeTint = UiTheme.TextMuted;
 
-        public RowView(Panel host, Panel dot, Label title, Label sub, int height)
+        public RowView(Panel host, Panel dot, Label title, Label badge, Label sub, int height)
         {
             _host = host;
             _dot = dot;
             _title = title;
+            _badge = badge;
             _sub = sub;
             _height = height;
 
@@ -496,14 +587,17 @@ internal sealed class SidePanel : Panel
             }
 
             _selected = selected;
-            Color background = selected ? UiTheme.Mix(UiTheme.Accent, UiTheme.Card, 0.16) : UiTheme.Card;
+            Color background = selected ? UiTheme.AccentSoft : UiTheme.Card;
 
             _host.BackColor = background;
             _title.BackColor = background;
+            _badge.BackColor = selected
+                ? UiTheme.Mix(_badgeTint, UiTheme.Card, 0.86)
+                : UiTheme.Mix(_badgeTint, UiTheme.Card, 0.9);
             _sub.BackColor = background;
         }
 
-        public void Bind(RowModel model, int top, string? key)
+        public void Bind(RowModel model, int top, string? key, int width)
         {
             Key = key;
 
@@ -517,10 +611,27 @@ internal sealed class SidePanel : Panel
                 _sub.Text = model.Sub;
             }
 
+            string badgeText = model.Badge ?? string.Empty;
+            if (_badge.Text != badgeText)
+            {
+                _badge.Text = badgeText;
+            }
+
+            _badge.Visible = badgeText.Length > 0;
+            _badgeTint = model.DotColor;
+            _badge.ForeColor = UiTheme.TextPrimary;
+            _badge.BackColor = _selected
+                ? UiTheme.Mix(_badgeTint, UiTheme.Card, 0.86)
+                : UiTheme.Mix(_badgeTint, UiTheme.Card, 0.9);
+
             if (_dot.BackColor != model.DotColor)
             {
                 _dot.BackColor = model.DotColor;
             }
+
+            _title.AccessibleName = badgeText.Length == 0
+                ? model.Title
+                : $"{model.Title} · {badgeText}";
 
             if (_host.Top != top)
             {
@@ -528,6 +639,7 @@ internal sealed class SidePanel : Panel
             }
 
             _host.Visible = true;
+            SetWidth(width);
         }
 
         public Panel Host => _host;
@@ -542,7 +654,13 @@ internal sealed class SidePanel : Panel
             int inset = UiTheme.Scale(12);
             int dotSize = _dot.Width;
             int textLeft = inset + dotSize + UiTheme.Scale(8);
-            int textWidth = Math.Max(width - textLeft - inset, 20);
+            int badgeWidth = _badge.Visible
+                ? Math.Min(
+                    TextRenderer.MeasureText(_badge.Text, _badge.Font).Width + UiTheme.Scale(14),
+                    UiTheme.Scale(96))
+                : 0;
+            int badgeGap = badgeWidth > 0 ? UiTheme.Scale(8) : 0;
+            int textWidth = Math.Max(width - textLeft - inset - badgeWidth - badgeGap, 20);
 
             _dot.Left = inset;
             _dot.Top = (_height - dotSize) / 2;
@@ -553,6 +671,16 @@ internal sealed class SidePanel : Panel
             _title.Width = textWidth;
             _title.Height = titleHeight;
 
+            _badge.Left = width - inset - badgeWidth;
+            _badge.Top = (_height - UiTheme.Scale(24)) / 2;
+            _badge.Width = badgeWidth;
+            _badge.Height = UiTheme.Scale(24);
+            _badge.Visible = badgeWidth > 0;
+            _badge.Region?.Dispose();
+            _badge.Region = badgeWidth > 0
+                ? new Region(RoundedRect(new Rectangle(0, 0, badgeWidth, _badge.Height), _badge.Height / 2))
+                : null;
+
             _sub.Left = textLeft;
             _sub.Top = _title.Bottom;
             _sub.Width = textWidth;
@@ -562,6 +690,24 @@ internal sealed class SidePanel : Panel
         public void Dispose()
         {
             _host.Dispose();
+        }
+
+        private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(Rectangle rect, int radius)
+        {
+            int d = Math.Max(radius * 2, 0);
+            var path = new System.Drawing.Drawing2D.GraphicsPath();
+            if (d <= 0)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
     }
 }

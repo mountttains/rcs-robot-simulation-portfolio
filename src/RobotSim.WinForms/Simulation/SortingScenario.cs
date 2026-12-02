@@ -1,8 +1,11 @@
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
+using RobotSim.Core.Metrics;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
+using RobotSim.Core.Tasks;
 using RobotSim.Core.Traffic;
 
 namespace RobotSim.WinForms.Simulation;
@@ -40,29 +43,68 @@ public sealed class SortingScenario
     public const double DefaultAngularSpeedDegPerSec = 90.0;
 
     /// <summary>
-    /// 每轮自动补单的间隔，单位秒（仿真时间）。
+    /// 自动补单的最小间隔，单位秒（仿真时间）。
     /// </summary>
     /// <remarks>
-    /// 取值不能太密：任务创建后要等空闲车，补单快于完成速度只会让待分配队列无限增长，
-    /// 界面上看起来像「任务越堆越多、车却没动」。也不能太疏：演示时要能持续看到车在跑。
+    /// <para>
+    /// 这一版从 6 秒降到 1 秒，并改成「一次补到空闲车数量」。原因见
+    /// <see cref="TryIssueTask"/>：间隔 6 秒 + 每轮只补 1 单，在 20 台车的场地上
+    /// 等于让 95% 的车长期无活可干，用户看到的现象就是「派发不是同时的，
+    /// 别的车要等很久才出发」。
+    /// </para>
+    /// <para>
+    /// 仍然保留间隔而不是每 tick 都补：补单本身要抛站点、建任务，
+    /// 每 tick 都跑属于纯浪费；1 秒足够跟上车辆周转，又不会让待分配队列被瞬间灌满。
+    /// </para>
     /// </remarks>
-    public const double TaskIssueIntervalSeconds = 6.0;
+    public const double TaskIssueIntervalSeconds = 1.0;
 
-    /// <summary>同时存在的未完成任务上限。超出后暂停补单，避免队列无限增长。</summary>
+    /// <summary>
+    /// 未完成任务数下限。实际上限取 <see cref="MaxOpenTasksFor"/>(车辆数)，保证每台车都能持一单。
+    /// </summary>
+    /// <remarks>
+    /// 早前这里是硬上限 12，而默认车队 20 台。后果是无论车有多少，
+    /// 同时最多只有 12 台能接活，剩下 8 台永远闲置——这与「效率为主」直接冲突。
+    /// 现在 12 只作为低车数时的下限，避免 1 台车时也允许 12 单堆积。
+    /// </remarks>
     public const int MaxOpenTasks = 12;
 
-    private readonly SortingDispatcher _dispatcher;
-    private readonly GridPosition[] _standbyCells;
+    /// <summary>
+    /// 每台车预留的待分配任务数（队列深度）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **不能只按「空闲车数」补单**：车全在忙时没有空闲车，补单量为 0，
+    /// 于是「卸货完成那一刻队列里一个待分配任务都没有」成为稳态。
+    /// 结果是每台车卸完货都必须空驶回待命格，再等下一 tick 才能接单——
+    /// 在示例场地上这趟回程约 28 格，跟一单的有效行程同量级。
+    /// </para>
+    /// <para>
+    /// 取 2 而不是更大：20 台车开局同时出发、也会同时完工，
+    /// 缓冲区至少得满一台车一个备选，否则第一波就会有一半的车还是得回流。
+    /// 再放大没有额外收益（每个机器人只需要「离卸货口最近的一单」），
+    /// 却会让任务创建到开工的等待变长——`平均周期` 是从创建时刻算的，
+    /// 队列越深这个指标越虚高。
+    /// </para>
+    /// </remarks>
+    public const int QueueDepthPerRobot = 2;
 
+    private readonly SortingDispatcher _dispatcher;
+    private readonly ManualControlCommandService _manualControl;
+    private readonly SortingCommandService _commands;
+    private readonly GridPosition[] _standbyCells;
+    private readonly DispatchOptions _dispatchOptions;
+
+    private double _maxSpeedMps;
     private double _angularSpeedDegPerSec;
     private double _nextIssueSeconds;
-    private int _issueSequence;
 
     public SortingScenario(
         ShowcaseVenue? venue = null,
         int robotCount = DefaultRobotCount,
         double accelerationMps2 = DefaultAccelerationMps2,
-        double angularSpeedDegPerSec = DefaultAngularSpeedDegPerSec)
+        double angularSpeedDegPerSec = DefaultAngularSpeedDegPerSec,
+        PathfindingAlgorithm pathfindingAlgorithm = PathfindingAlgorithm.AStar)
     {
         if (robotCount < 1)
         {
@@ -74,18 +116,42 @@ public sealed class SortingScenario
         Stations = Venue.Stations;
 
         _standbyCells = Venue.StandbyCells.ToArray();
+        _maxSpeedMps = RobotDefaults.MaxSpeedMps;
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
 
-        Fleet = new FleetSimulation(Map, new IntersectionMap(Map), RobotDefaults.SimulationStepSeconds);
+        // 交通层用「效率优先」参数组，不用历史默认值。
+        //
+        // 历史默认（整段独占 + 80 tick 退让冷却 + 严格退让判据）在 20 台车的场地上
+        // 表现为「一冲突就双方静止，几十秒后才判停」。效率优先组做三件事：
+        // ① 退让冷却从 80 tick 降到 20 tick（1 秒），互锁能在几 tick 内解开；
+        // ② 退让允许落到对方还没走到的格；
+        // ③ 失败态 3 秒后自动重试，而不是永久报废。
+        // **预约粒度仍是整段**（`SegmentReservationCells = 0`）：视窗 3/5/8 格实测为
+        // 负优化，数据与根因见 `FleetTuningOptions.EfficiencyFirst` 注释。
+        // 以上都是**方向性调整，未做 A/B 标定**，参数值取自 FleetTuningOptions 的注释说明。
+        Fleet = new FleetSimulation(
+            Map,
+            new IntersectionMap(Map),
+            RobotDefaults.SimulationStepSeconds,
+            FleetTuningOptions.EfficiencyFirst,
+            new PathfinderPlanner(pathfindingAlgorithm));
 
         AdmitRobots(robotCount, accelerationMps2, angularSpeedDegPerSec);
 
-        var options = new DispatchOptions(
+        _dispatchOptions = new DispatchOptions(
             MaxTasksPerRobot: 1,
             NoProgressTimeoutSeconds: 120.0,
-            StandbyCells: _standbyCells);
+            StandbyCells: _standbyCells,
 
-        _dispatcher = new SortingDispatcher(Fleet, Map, Stations, options);
+            // **接力当前不默认启用**。`RelayThroughputProbe` 实测（20 车 / 24 单 / 12000 tick）：
+            // 关闭接力完成 21 单、每单 43.3 m；开启接力完成 20 单、每单 39.2 m。
+            // 「少跑」与「多完成」在本场景不是同一个目标，没有足够依据把它设为默认，
+            // 因此先回到关闭（每单完成后经回流再到下一单），代码能力保留为候选。
+            RelayAfterDrop: false);
+
+        _dispatcher = new SortingDispatcher(Fleet, Map, Stations, _dispatchOptions);
+        _manualControl = new ManualControlCommandService(Fleet, () => _dispatcher.Tasks);
+        _commands = new SortingCommandService(Fleet, Stations, _dispatcher);
     }
 
     /// <summary>当前场地。</summary>
@@ -110,13 +176,23 @@ public sealed class SortingScenario
     public IReadOnlyList<GridPosition> StandbyCells => _standbyCells;
 
     /// <summary>是否启用自动补单。关闭后只跑已在队列里的任务。</summary>
-    public bool AutoIssueEnabled { get; set; } = true;
+    public bool AutoIssueEnabled { get; private set; } = true;
+
+    /// <summary>配置自动补单策略。</summary>
+    public SortingCommandResult ConfigureAutoIssue(bool enabled)
+    {
+        AutoIssueEnabled = enabled;
+        return SortingCommandResult.Accepted;
+    }
 
     /// <summary>加速度当前取值。</summary>
     public double AccelerationMps2 { get; private set; } = DefaultAccelerationMps2;
 
     /// <summary>已推进的仿真时间，单位秒。</summary>
     public double SimulatedSeconds => Fleet.GetSnapshot().SimulatedSeconds;
+
+    /// <summary>当前场景的累计运行指标，供统计页与实验导出读取。</summary>
+    public FleetRuntimeMetrics RuntimeMetrics => Fleet.GetRuntimeMetrics();
 
     /// <summary>
     /// 把一台车加入车队：自动分配下一个可用编号，并在空闲待命格（无空位时退到全图空可通行格）上放下。
@@ -133,13 +209,18 @@ public sealed class SortingScenario
     /// 待命格全满时允许占用普通通道格，否则「加第 5 台车」在只有 4 个充电位的场地上永远失败。
     /// </para>
     /// </remarks>
-    public string AddRobot()
+    public bool TryAddRobot(out string? robotId, out string? failureReason)
     {
-        string robotId = NextRobotId();
-        GridPosition startCell = FindFreeStartCell()
-            ?? throw new InvalidOperationException("场地已无可用的空闲格，无法再加入车辆。");
+        GridPosition? startCell = FindFreeStartCell();
+        if (startCell is not { } cell)
+        {
+            robotId = null;
+            failureReason = "场地已无可用的空闲格，无法再加入车辆。";
+            return false;
+        }
 
-        WorldPosition center = Map.GetCellCenter(startCell);
+        robotId = NextRobotId();
+        WorldPosition center = Map.GetCellCenter(cell);
 
         var robot = new AgvRobot(
             robotId,
@@ -149,7 +230,19 @@ public sealed class SortingScenario
             _angularSpeedDegPerSec);
 
         Fleet.AddRobot(robot);
-        return robotId;
+        failureReason = null;
+        return true;
+    }
+
+    /// <summary>兼容直接调用者：失败时抛异常，界面应使用 <see cref="TryAddRobot"/>。</summary>
+    public string AddRobot()
+    {
+        if (!TryAddRobot(out string? robotId, out string? failureReason))
+        {
+            throw new InvalidOperationException(failureReason);
+        }
+
+        return robotId!;
     }
 
     /// <summary>下一个可用机器人编号。已占用编号不重复使用，避免界面上的历史引用指向新车。</summary>
@@ -293,18 +386,70 @@ public sealed class SortingScenario
     public void Step()
     {
         Fleet.Step();
+        AdvanceBusiness(Fleet.GetSnapshot());
+    }
 
-        FleetSnapshot snapshot = Fleet.GetSnapshot();
+    /// <summary>
+    /// 在车队已经推进后推进自动补单与任务调度。仅供场景宿主或直接测试调用。
+    /// </summary>
+    public void AdvanceBusiness(FleetSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
 
         if (AutoIssueEnabled)
         {
-            TryIssueTask(snapshot.SimulatedSeconds);
+            TryIssueTask(snapshot, snapshot.SimulatedSeconds);
         }
 
         _dispatcher.Step(
             snapshot.Robots,
             RobotDefaults.SimulationStepSeconds,
             snapshot.SimulatedSeconds);
+    }
+
+    /// <summary>采集当前场景的完整不可变投影。必须在场景所有者线程调用。</summary>
+    public SortingRuntimeSnapshot CaptureRuntimeSnapshot(long version) =>
+        SortingRuntimeSnapshot.Capture(
+            version,
+            Fleet,
+            _dispatcher,
+            AutoIssueEnabled,
+            CaptureExecutionProfile());
+
+    /// <summary>采集当前实际生效的配置，供实验记录与后续实验比较使用。</summary>
+    private ExperimentExecutionProfile CaptureExecutionProfile()
+    {
+        var mapSummary = new ExperimentMapSummary(
+            Map.Rows,
+            Map.Columns,
+            Map.CellSizeMeters,
+            Map.ObstacleCount,
+            (Map.Rows * Map.Columns) - Map.ObstacleCount,
+            Stations.Count,
+            Zones.Count);
+
+        var taskProfile = new ExperimentTaskProfile(
+            _dispatchOptions.MaxTasksPerRobot,
+            _dispatchOptions.NoProgressTimeoutSeconds is { } timeout && double.IsFinite(timeout)
+                ? timeout
+                : null,
+            _standbyCells.Length,
+            _dispatchOptions.RelayAfterDrop,
+            AutoIssueEnabled);
+
+        return new ExperimentExecutionProfile(
+            Venue.Id,
+            Venue.Name,
+            Venue.GenerationSeed,
+            mapSummary,
+            Fleet.Robots.Count,
+            Fleet.PathPlanner.Algorithm.ToString(),
+            Fleet.Traffic.GetType().Name,
+            Fleet.Tuning,
+            taskProfile,
+            _maxSpeedMps,
+            AccelerationMps2,
+            _angularSpeedDegPerSec);
     }
 
     /// <summary>
@@ -315,12 +460,14 @@ public sealed class SortingScenario
     /// 配对时错开序号，使路线交叉而不是全平行——平行路线永远不会产生拥堵，
     /// 交通管控是否起作用就看不出来。
     /// </remarks>
-    private void TryIssueTask(double nowSeconds)
+    private void TryIssueTask(FleetSnapshot snapshot, double nowSeconds)
     {
         if (nowSeconds + 1e-9 < _nextIssueSeconds)
         {
             return;
         }
+
+        _nextIssueSeconds = nowSeconds + TaskIssueIntervalSeconds;
 
         int openTasks = 0;
         foreach (var task in _dispatcher.Tasks)
@@ -331,43 +478,203 @@ public sealed class SortingScenario
             }
         }
 
-        if (openTasks >= MaxOpenTasks)
+        // 按缺口补齐到队列深度，与「现在有几台车空着」无关。
+        //
+        // 早前每轮固定 1 单（间隔 6 秒），第 20 台车要等到第 114 秒才有活；
+        // 后来又改成「补到空闲车数」，仍留下一个稳态缺口：车全在忙时补单量为 0，
+        // 于是任何一台卸完货那一刻队列都是空的，只能空驶回待命格。
+        // 现在按「车辆数 × 队列深度」补，保证卸货完成时队列里一定有候选可接力。
+        int issueCount = Math.Max(MaxOpenTasksFor(snapshot.Robots.Count) - openTasks, 0);
+        for (int i = 0; i < issueCount; i++)
         {
-            // 队列已满：推迟到下一个间隔再试，不累计欠账，否则恢复补单时会一次灌进来一堆。
-            _nextIssueSeconds = nowSeconds + TaskIssueIntervalSeconds;
-            return;
+            if (!TryIssueNextTask(nowSeconds))
+            {
+                break;
+            }
         }
-
-        _nextIssueSeconds = nowSeconds + TaskIssueIntervalSeconds;
-        _ = IssueNextTask(nowSeconds);
     }
 
-    /// <summary>人工补一单。供界面「创建任务」按钮使用，返回创建出的任务编号。</summary>
-    public string IssueManualTask() => IssueNextTask(Fleet.GetSnapshot().SimulatedSeconds);
+    /// <summary>
+    /// 未完成任务数的实际上限：至少 <see cref="MaxOpenTasks"/>，且不低于「车辆数 × 队列深度」。
+    /// </summary>
+    /// <remarks>
+    /// 上限的意义是「别让队列无限增长」，而不是「限制有多少车能干活」。
+    /// 下限保证小车队不会让队列无限堆积，上限保证大车队每台车都有备选单可接。
+    /// </remarks>
+    private static int MaxOpenTasksFor(int robotCount) =>
+        Math.Max(MaxOpenTasks, robotCount * QueueDepthPerRobot);
 
-    private string IssueNextTask(double nowSeconds)
+    /// <summary>
+    /// 补一单；站点表为空等构造性错误时返回 false 而不是抛出，避免打断仿真帧。
+    /// </summary>
+    private bool TryIssueNextTask(double nowSeconds)
     {
-        IReadOnlyList<Station> pickups = Stations.GetByKind(StationKind.Pickup);
-        IReadOnlyList<Station> drops = Stations.GetByKind(StationKind.Drop);
-
-        if (pickups.Count == 0 || drops.Count == 0)
-        {
-            throw new InvalidOperationException("场地没有可用的上料站或格口。");
-        }
-
-        Station pickup = pickups[_issueSequence % pickups.Count];
-        Station drop = drops[(_issueSequence + 1) % drops.Count];
-        _issueSequence++;
-
-        return _dispatcher.CreateTask(pickup.Id, drop.Id, nowSeconds).TaskId;
+        return _commands.TryIssueTask(nowSeconds, out _).IsAccepted;
     }
 
-    /// <summary>取消任务。返回是否真的取消（已终态的任务会返回 false）。</summary>
-    public bool CancelTask(string taskId)
+    /// <summary>人工补一单，返回受理结果与创建出的任务编号。</summary>
+    public SortingCommandResult TryIssueManualTask(out string? taskId) =>
+        _commands.TryIssueTask(Fleet.GetSnapshot().SimulatedSeconds, out taskId);
+
+    /// <summary>按外部指定的上料站/格口创建任务；不改变外部系统的身份与幂等语义。</summary>
+    public SortingCommandResult TryIssueTask(
+        string pickupStationId,
+        string dropStationId,
+        out string? taskId)
+    {
+        taskId = null;
+        Station? pickup = Stations.FindById(pickupStationId);
+        Station? drop = Stations.FindById(dropStationId);
+        if (pickup?.Kind != StationKind.Pickup || drop?.Kind != StationKind.Drop)
+        {
+            return SortingCommandResult.Reject(
+                SortingCommandFailure.MissingStations,
+                "上料站或卸货站不存在或类型不符。");
+        }
+
+        taskId = _dispatcher.CreateTask(
+            pickup.Id,
+            drop.Id,
+            Fleet.GetSnapshot().SimulatedSeconds).TaskId;
+        return SortingCommandResult.Accepted;
+    }
+
+    /// <summary>兼容直接调用者：失败时抛异常，界面应使用 <see cref="TryIssueManualTask"/>。</summary>
+    public string IssueManualTask()
+    {
+        SortingCommandResult result = TryIssueManualTask(out string? taskId);
+        if (!result.IsAccepted)
+        {
+            throw new InvalidOperationException(result.Reason);
+        }
+
+        return taskId!;
+    }
+
+    /// <summary>
+    /// 查这台车手上是否有未终结的任务。权威判定规则位于 <see cref="ManualTakeoverPolicy"/>。
+    /// </summary>
+    /// <param name="robotId">机器人编号。</param>
+    /// <param name="activeTask">找到的非终态任务；没有时为 null。</param>
+    /// <param name="reason">拒绝人工接管时给人看的一句话，形如「T0003 去卸货」；没有任务时为 null。</param>
+    /// <returns>确实持有未终结任务返回 true。</returns>
+    /// <remarks>
+    /// <para>
+    /// **为什么需要这条判定**：手动转向、手动前进、人工直连都会清掉 Fleet 的目标与路径
+    ///（见 <c>FleetSimulation.ClearPlanForManualTakeover</c>），但任务层仍认为这台车在执行任务。
+    /// 结果是任务停在原地等无进展超时，操作者只看到「车不动了，任务也没失败」。
+    /// </para>
+    /// <para>
+    /// 判据是「任务未终结且绑定这台车」，与调度器的「空闲且不持有任务才可分配」是同一口径的两面。
+    /// 取消任务会立刻让本查询返回 false，因此「先取消任务、再人工接管」这条路径天然成立。
+    /// </para>
+    /// </remarks>
+    public bool TryFindActiveTaskForRobot(
+        string robotId,
+        out SortingTask? activeTask,
+        out string? reason)
+    {
+        ManualTakeoverDecision decision =
+            ManualTakeoverPolicy.Evaluate(robotId, _dispatcher.Tasks);
+        if (decision.IsAllowed)
+        {
+            activeTask = null;
+            reason = null;
+            return false;
+        }
+
+        activeTask = _dispatcher.Tasks.First(task => task.TaskId == decision.BlockingTaskId);
+        reason = $"{activeTask.TaskId} {TaskStateText.Describe(activeTask.State)}";
+        return true;
+    }
+
+    /// <summary>查询指定机器人是否允许被人工接管。</summary>
+    public ManualTakeoverDecision EvaluateManualTakeover(string robotId) =>
+        _manualControl.EvaluateManualTakeover(robotId);
+
+    /// <summary>设置人工路径目标；任务车在命令进入 Fleet 前被拒绝。</summary>
+    public bool TrySetManualGoal(
+        string robotId,
+        GridPosition goal,
+        out ManualTakeoverDecision takeover)
+    {
+        return _manualControl.TrySetManualGoal(robotId, goal, out takeover);
+    }
+
+    /// <summary>执行 VIEW 形成的带模式目的地命令。</summary>
+    public ManualDestinationCommandResult TryApplyManualDestinationCommand(
+        SetManualDestinationCommand command) =>
+        _manualControl.TryApply(command);
+
+    /// <summary>启动人工直连；任务车在命令进入 Fleet 前被拒绝。</summary>
+    public bool TryStartManualDirectMove(
+        string robotId,
+        GridPosition targetCell,
+        out ManualTakeoverDecision takeover,
+        out string? blockedReason)
+    {
+        return _manualControl.TryStartManualDirectMove(
+            robotId,
+            targetCell,
+            out takeover,
+            out blockedReason);
+    }
+
+    /// <summary>下发人工硬件指令；任务车在命令进入 Fleet 前被拒绝。</summary>
+    public bool TryPutManualCommand(
+        string robotId,
+        RobotCommand command,
+        out ManualTakeoverDecision takeover,
+        out string? blockingRobotId)
+    {
+        return _manualControl.TryPutManualCommand(
+            robotId,
+            command,
+            out takeover,
+            out blockingRobotId);
+    }
+
+    /// <summary>启动人工前进；任务车在命令进入 Fleet 前被拒绝。</summary>
+    public bool TryPutManualForwardRun(
+        string robotId,
+        double maxDistanceMeters,
+        out ManualTakeoverDecision takeover,
+        out double grantedMeters)
+    {
+        return _manualControl.TryPutManualForwardRun(
+            robotId,
+            maxDistanceMeters,
+            out takeover,
+            out grantedMeters);
+    }
+
+    /// <summary>启动持续人工转向；任务车在命令进入 Fleet 前被拒绝。</summary>
+    public bool TryBeginManualTurn(
+        string robotId,
+        int direction,
+        out ManualTakeoverDecision takeover)
+    {
+        return _manualControl.TryBeginManualTurn(robotId, direction, out takeover);
+    }
+
+    /// <summary>停止全部人工目的地；任一活动任务存在时整条命令被拒绝。</summary>
+    public bool TryStopAllForManualTakeover(out ManualTakeoverDecision takeover)
+    {
+        return _manualControl.TryStopAll(out takeover);
+    }
+
+    /// <summary>取消任务并返回稳定结果；已终态或不存在时包含原因。</summary>
+    public SortingCommandResult TryCancelTask(string taskId)
     {
         FleetSnapshot snapshot = Fleet.GetSnapshot();
-        return _dispatcher.CancelTask(taskId, snapshot.SimulatedSeconds, snapshot.Robots);
+        return _commands.TryCancelTask(
+            taskId,
+            snapshot.SimulatedSeconds,
+            snapshot.Robots);
     }
+
+    /// <summary>兼容布尔调用方。</summary>
+    public bool CancelTask(string taskId) => TryCancelTask(taskId).IsAccepted;
 
     /// <summary>
     /// 移除一台机器人：先让调度器释放它手上的任务，再把它从车队中删掉。
@@ -383,41 +690,104 @@ public sealed class SortingScenario
     /// 产能统计要能看出「这一单是被人为撤车弄丢的」，而不是凭空少一单。
     /// </para>
     /// </remarks>
-    public bool RemoveRobot(string robotId)
+    public bool TryRemoveRobot(string robotId, out string? failureReason)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
         if (!Fleet.Robots.Any(r => r.RobotId == robotId))
         {
+            failureReason = $"机器人 {robotId} 不存在。";
             return false;
         }
 
         FleetSnapshot snapshot = Fleet.GetSnapshot();
         _dispatcher.ReleaseRobotByForce(robotId, snapshot.SimulatedSeconds);
 
-        return Fleet.RemoveRobot(robotId);
+        bool removed = Fleet.RemoveRobot(robotId);
+        failureReason = removed ? null : $"机器人 {robotId} 无法移除。";
+        return removed;
     }
+
+    /// <summary>兼容布尔调用方。</summary>
+    public bool RemoveRobot(string robotId) =>
+        TryRemoveRobot(robotId, out _);
 
     /// <summary>全部停车并清空目标。</summary>
     public void StopAll() => Fleet.StopAll();
 
-    /// <summary>把速度/加速度改动应用到全部在册机器人，保留已走距离与当前速度。</summary>
+    /// <summary>把速度/加速度命令应用到全部在册机器人，保留已走距离与当前速度。</summary>
+    public SortingCommandResult TryConfigureMotion(
+        double maxSpeedMps,
+        double accelerationMps2)
+    {
+        SortingCommandResult result =
+            _commands.TryConfigureMotion(maxSpeedMps, accelerationMps2);
+        if (!result.IsAccepted)
+        {
+            return result;
+        }
+
+        _maxSpeedMps = maxSpeedMps;
+        AccelerationMps2 = accelerationMps2;
+        return result;
+    }
+
+    /// <summary>一次应用速度、加速度与角速度，避免部分成功。</summary>
+    public SortingCommandResult TryConfigureMotion(
+        double maxSpeedMps,
+        double accelerationMps2,
+        double angularSpeedDegPerSec)
+    {
+        SortingCommandResult result =
+            _commands.TryConfigureMotion(
+                maxSpeedMps,
+                accelerationMps2,
+                angularSpeedDegPerSec);
+        if (!result.IsAccepted)
+        {
+            return result;
+        }
+
+        _maxSpeedMps = maxSpeedMps;
+        AccelerationMps2 = accelerationMps2;
+        _angularSpeedDegPerSec = angularSpeedDegPerSec;
+        return result;
+    }
+
+    /// <summary>兼容直接调用者：失败时抛异常。</summary>
     public void ReconfigureMotion(double maxSpeedMps, double accelerationMps2)
     {
-        AccelerationMps2 = accelerationMps2;
-
-        foreach (AgvRobot robot in Fleet.Robots)
+        SortingCommandResult result =
+            TryConfigureMotion(maxSpeedMps, accelerationMps2);
+        if (!result.IsAccepted)
         {
-            robot.ReconfigureMotion(maxSpeedMps, accelerationMps2);
+            throw new ArgumentOutOfRangeException(nameof(maxSpeedMps), result.Reason);
         }
     }
 
-    /// <summary>把朝向速度改动应用到全部机器人。</summary>
+    /// <summary>把角速度命令应用到全部机器人。</summary>
+    public SortingCommandResult TryConfigureRotation(double angularSpeedDegPerSec)
+    {
+        SortingCommandResult result =
+            _commands.TryConfigureRotation(angularSpeedDegPerSec);
+        if (!result.IsAccepted)
+        {
+            return result;
+        }
+
+        _angularSpeedDegPerSec = angularSpeedDegPerSec;
+        return result;
+    }
+
+    /// <summary>兼容直接调用者：失败时抛异常。</summary>
     public void ReconfigureRotation(double angularSpeedDegPerSec)
     {
-        _angularSpeedDegPerSec = angularSpeedDegPerSec;
-
-        foreach (AgvRobot robot in Fleet.Robots)
+        SortingCommandResult result = TryConfigureRotation(angularSpeedDegPerSec);
+        if (!result.IsAccepted)
         {
-            robot.ReconfigureRotation(angularSpeedDegPerSec);
+            throw new ArgumentOutOfRangeException(
+                nameof(angularSpeedDegPerSec),
+                result.Reason);
         }
     }
 }
