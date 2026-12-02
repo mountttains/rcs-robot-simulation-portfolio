@@ -1,0 +1,411 @@
+# MOD-04 · TRAF · 多机器人交通控制
+
+| 项 | 内容 |
+|---|---|
+| 文档编号 | MOD-04 |
+| 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` §4.4、§5.5、§5.6、§6.5（ARCH-01） |
+| 所属层 | L2 决策层 |
+| 状态 | 生效中。结构性约束多为已确认设计；策略、阈值、恢复规则为暂定采用 / 未验证 / 待实验。**相关 ADR 无一处于 Accepted** |
+| 不在本文范围 | 算法选型比较数据（`adr/`、`04-validation/`）、代码逐项清单（`03-implementation/`）、测试执行结果（`06-testing/`） |
+
+## 1. 模块速览
+
+一句话职责：**仲裁「谁可以占哪几格」，维护占用与等待关系，并对无法自行解开的等待给出可观测的处置信号。**
+
+| 项 | 内容 |
+|---|---|
+| 模块状态 | 存在运行期生效的实现（`FleetSimulation.Step` 每拍调用），但**职责归属未按目标设计落地**：仲裁之外的恢复编排、安全格判定、看门狗全在引擎内 |
+| 主要实现类 | `TrafficController`（裁决 + 占用与等待状态）、`GridReservationTable`（格 → 主人）、`DeadlockRecoveryPolicy`（受害者选择）、`IntersectionMap`（路口识别，零消费者） |
+| 恢复与看门狗实现位置 | `FleetSimulation.PlanDeadlockRecovery`、`TryAdvanceRetreat`、`CompleteRetreat`、`FailRobot`、`EnforceBlockedStallWatchdog`、`EnforceCycleStallWatchdog` |
+| 主要测试文件 | `TrafficControllerTests`、`DeadlockRecoveryTests`、`DeadlockRecoveryPolicyTests`、`BlockedStallTests`、`ManualCommandArbitrationTests`、`FleetSimulationTests`、`ReservationWindowExperimentTests` |
+| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Proposed**）仅涉 PLAN/TRAF 互不依赖 |
+| 成熟度基线 | 「一格一主」「原子授予」「先落表后释放」等结构性约束可作准入门禁；策略选择、恢复规则、全部阈值不可作为选型依据 |
+
+## 2. 职责与边界
+
+| 负责 | 成熟度 | 明确不负责 | 理由 |
+|---|---|---|---|
+| 受理通行申请，给出授予或拒绝 | 已确认设计 | 业务任务分配与优先级 | 不知道任务；引入优先级需先解决饥饿（ADR-0003 R3） |
+| 拒绝时给出**阻塞方 + 阻塞格**，不得只给「失败」 | 已确认设计（ARCH-01 §6.5、REQ-011） | 移动任何机器人 | 只产出「许可」这一事实，位移由 VEH 在 SIM 编排下完成（ARC-018） |
+| 维护占用表：格 → 当前唯一主人 | 已确认设计 | 路径规划或判断路径合理性 | 不感知 PATH 存在（ARC-002） |
+| 维护等待关系：等待者 → 直接阻塞者 | 已确认设计 | 决定死锁解除的业务后果 | 只按规则选受害者，不评估延误了哪个任务 |
+| 检出等待图中的环并给出环内成员 | 已确认设计（REQ-013） | 决定何时申请下一段 | 属 EXEC（ADR-0005 §8.2，**Provisional**）；TRAF 只回答「这一次给不给」 |
+| 对「长时间无法推进」给出判定，不允许静默卡死 | 已确认设计（A9、REQ-016） | — | — |
+| 按既定规则选出受害者与退让目标格 | 暂定采用（ADR-0004 §6.2，**Provisional**） | — | — |
+
+**上下游**：主要上游（申请方）为 **EXEC**（逐段申请、报告不再需要的旧格、请求收缩或释放）——暂定采用（ADR-0005，**Provisional**），**当前实现中该职责在引擎内**；SIM 只决定「本拍何时进入仲裁阶段」；VIEW / STAT 只读；下游为 MAP（只读几何）与自身占用表。TASK 与 SIM **都不是**调用方：前者会迫使任务状态机承载「申请被拒」等执行态（与 ARCH-01 §6.3 白名单冲突），后者会迫使引擎理解「段」与「活动路径」（与 ARCH-01 §4.6 冲突）。
+
+**信任边界**：申请内容合法性由申请方保证（按行进顺序、含当前格、格在可通行集合内），TRAF 只做占用冲突判定、不校验几何；只有 TRAF 写占用表，其他模块经快照或只读视图读取（A12）；非法输入（重复格、非连通序列、起点不在持有集合内）**未定义处理规则**（§12.2 U-03）。
+
+> 两个易错边界：（1）TRAF 是**裁决者不是门禁**——「未获许可不得下发位移」由申请方的段生命周期保证（ARCH-01 §6.9），TRAF 无法拦截指令；（2）TRAF 只产出**退让意图**（谁退、退到哪、首步落点），位移必须由实体层真实执行，改成「改标志位」即违反 INV-T8。
+
+## 3. 当前实现组件与代码映射
+
+| 组件 / 成员 | 职责 | 代码位置 | 性质 |
+|---|---|---|---|
+| `GridReservationTable._owners` | 格 → 主人（`Dictionary<GridPosition,string>`） | `Traffic/GridReservationTable.cs` | 状态存储 |
+| `GridReservationTable.GetOwner` / `IsFree` / `OccupiedCount` / `TryReserve` / `Release` / `Clear` / `GetCellsOwnedBy` | 查询；落表（他人占用返回 `false` **不覆盖**，自己重复占用返回 `true`）；按身份校验释放；清空；按主人反查（**无调用点**，D-15） | 同上 | 契约实现 |
+| `TrafficController._table` / `_intersections` / `_holds` / `_waitFor` | 占用表、路口句柄、持有集合、等待边 | `Traffic/TrafficController.cs` | 状态存储 |
+| `TrafficController.TryReserve(robotId, segment)` / `TryReserve(robotId, segment, recordWaitRelation)` | 仲裁入口（两参重载转三参，默认 `true`）；全量预检 → 全量落表 → 换约释放 → 清等待边 | 同上 | 契约实现 + 核心算法 |
+| `ReservationOutcome` / `ReservationResult` | 三取值结果 + 阻塞方 + 阻塞格 + `IsGranted` | 同上 | 契约实现 |
+| `TrafficController.GetHeldCells` / `GetHeldCellsCopy` / `Release` / `BreakReservation` / `Reset` / `Table` / `HoldingCount` | 零拷贝视图 / 跨线程副本；释放并清等待边；转调释放；场景重置；诊断只读属性 | 同上 | 契约实现 + 可观测性 |
+| `TrafficController.FindDeadlockCycle` + `WalkForCycle` | 沿等待图走，起点按 `StringComparer.Ordinal` 升序 | 同上 | 算法实现 |
+| `IntersectionMap.IsIntersection` / `CountWalkableNeighbors` | 可通行邻格数 ≥ 3 判为路口 | `Traffic/IntersectionMap.cs` | **零消费者**（唯一入口 `TrafficController.RequiresExclusiveReservation` 在 `src/` 无调用点） |
+| `DeadlockRecoveryPolicy.SelectVictim` + `DeadlockVictimRule` | 从 `RecoveryCandidate` 列表选受害者 | `Traffic/DeadlockRecoveryPolicy.cs` | 算法实现（**唯一替换点**，枚举分派） |
+| `RecoveryCandidate` / `RetreatIntent` | 受害者 + 等待时刻 + 剩余路径 + 目标格 + 首步 + 是否需重规划 | 同上 / `FleetSimulation.cs`（私有） | 契约实现 |
+| `FleetSimulation.PlanDeadlockRecovery` | 检出环 → 筛候选 → 选受害者 → 置退让意图 → 超限转失败 | `Simulation/FleetSimulation.cs` | **越界实现** |
+| `TryFindRetreatTarget` / `IsRetreatCellBlocked` / `IsRetreatCellFree` / `CollectCycleRemainingCells` / `IsOnRouteAhead` / `IsAdjacent`；`TryAdvanceRetreat` / `AbortRetreat` / `FindPreviousCellOnRoute` | 安全格判定（两档优先级）；逐格退让、朝向处理、放弃 | 同上 | 越界实现（目标属 EXEC + VEH） |
+| `CompleteRetreat` / `ShrinkReservationToCurrentCell`；`EnforceBlockedStallWatchdog` / `EnforceCycleStallWatchdog` / `FailRobot` | 游标回退 + 收缩单格 + 写冷却；非环阻塞判停 / 环内淤积判停 / 停机转失败态 | 同上 | 越界实现 |
+| `FleetSimulation.TryAdvanceDispatch` | 段计算 + 申请 + 消费结果 + 下发指令 | 同上 | **当前实现即申请方**（D-01） |
+| `FleetSimulation.RobotPlan` | 单类持有执行 / 交通等待 / 恢复 / 人工 / 重规划记账五类字段 | 同上 | 违反 A11（D-02） |
+| `FleetSimulation.Step` | 拍内顺序：非环看门狗 → 恢复决策 → 全部调度 → 续约 → 全部 `Advance` | 同上 | 编排 |
+| `PutManualCommand` / `TryReserveManualStep` / `StartManualDirectMove` / `PutManualForwardRun` / `TryExtendManualForward` | 人工通道，全部传 `recordWaitRelation: false` | 同上 | **唯一隔离点** |
+| `AgvSnapshot` / `FleetSnapshot` / `DeadlockRecoveryCount` / `DeadlockAutoRetryCount`；`FleetTuningOptions`；`TryReplanAroundBlockage` / `CollectBlockedCells` / `IsDifferentRoute` | 对外快照与累计计数；八个参数 + `Default` / `EfficiencyFirst` / `WithSlidingWindow`；阻塞超阈值后换路（**无调用点**，D-11） | 同上 / `Simulation/FleetTuningOptions.cs` | 可观测性 / 参数 / 死代码 |
+
+TRAF 是交通状态域的唯一写者（A11/A12）：格归属、持有集合、等待边由 TRAF 独占写。等待起始时刻、阻塞格起始时刻、退让状态与冷却截止、失败态**不属于 TRAF**，当前都落在 `FleetSimulation.RobotPlan` 内由申请方（引擎）持有。机器人位姿属 VEH，TRAF 不需要它，但当前安全格判定读了位姿（D-05）。
+
+## 4. 目标设计组件与依赖
+
+| 组件 | 职责 | 状态 |
+|---|---|---|
+| 占用表 / 持有索引 / 等待关系 | 格 → 主人映射；申请方 → 持有格段（换约时算可释放旧格）；等待者 → 直接阻塞者（含阻塞格归因） | **当前存在**（`GridReservationTable`、`_holds`、`_waitFor`） |
+| 仲裁器（P-04） | 命名接口：受理一次申请，输出授予或拒绝 + 归因；失败语义含被占用 / 已持有 / 越界 | **部分实现**：`ITrafficPolicy` 已可由 `FleetSimulation` 注入；默认 `TrafficController` 中的 `TryReserve` 仍集中实现具体仲裁 |
+| 环检测器（P-05） | 命名委托：读等待关系视图，输出一个环或空 | **目标设计（未实现）**：当前是 `TrafficController` 公开方法，无替换点 |
+| 恢复决策器（P-06） | 命名委托：从候选集选出受害者与退让意图 | **部分存在**：`DeadlockRecoveryPolicy.SelectVictim` 是纯函数；候选集构造与退让编排仍属**目标设计（未实现）** |
+| 停滞判定组件 | 依「阻塞格是否变化」「是否持续在环内」累计时长并给出判定 | **目标设计（未实现）**：当前为引擎内两个私有方法 |
+| 装配注入点 | 由装配根注入仲裁 / 检测 / 恢复实现 | **目标设计（未实现）**（A1/M1 不符合） |
+
+依赖方向（目标）：TRAF → MAP（只读几何）；TRAF **不依赖** PLAN / VEH / TASK / SIM。当前 `FleetSimulation` 同时依赖 TRAF 与 `Pathfinder`，恢复编排与路径信息耦合在同一类内。
+
+端口共同约束（可直接执行，不待实验）：不得以枚举成员固化实现名（V-1）、不得出现协议 DTO（V-2）、集中落位且不形成 L1 → L2 反向依赖（V-3）、核心库禁止用配置选择实现（V-4）、替换不得改变调用方代码（V-5）、所有实现跑同一组契约测试（V-6）。替换时必须同时重评：换仲裁粒度 → 死锁形态与频率、恢复策略、等待策略五维取值、申请方段粒度；换检测算法 → 「一次只报一个环」是否仍成立、检测开销；换恢复规则 → 退让幅度假设与安全格判据。
+
+当前替换点盘点（诚实结论）：交通策略已有 `ITrafficPolicy` 构造注入点，路径规划已有 `IPathPlanner` 构造注入点；但尚没有第二种交通资源模型实现，也没有一组契约测试同时驱动多个交通实现。受害者规则仍是枚举分派。因此“可替换边界”已落地，“可替换能力已被实验证明”尚未完成。
+
+## 5. 核心数据结构与契约
+
+| 契约 | 内容与约束 | 成熟度 |
+|---|---|---|
+| 通行申请 | 申请方标识；格序列按行进顺序且**必须含当前所站格**（否则换约会短暂失去立足点，ARCH-01 §6.5）；是否记录等待关系必须显式给出（自动 `true`，人工 `false`）；空序列视为无占用需求、直接授予、零状态变更 | 已确认设计 |
+| 仲裁结果 | `Granted`（每格已归申请方）/ `BlockedByOccupancy`（至少一格归他人，结果**一格未拿**，附 `BlockingRobotId` + `BlockingCell`）/ `AlreadyHolding`（无产出路径，D-04）。`ReservationResult` 是 `readonly record struct` + 只读 `IsGranted`。硬要求：拒绝必须**原子**、必须**可归因**、结果**不可变**（REQ-003） | 前两者已确认 |
+| 占用查询 | `GetHeldCells` 返回内部引用，**只能在仿真线程内立即消费**；`GetHeldCellsCopy` 返回拷贝，用于对外快照（`AgvSnapshot.ReservedPath`）；`Table.GetOwner` / `IsFree` 是每拍多次调用的 O(1) 热路径。两者并存是刻意的（ARC-019）：合并成「安全版」每拍多 N 次分配，合并成「视图版」界面随机抛 `InvalidOperationException` | 已确认设计 |
+| 等待关系 | 等待者 → **直接**阻塞者；每点**至多一条**出边，因此图是一组链与环的并集；被拒且声明记录时写入（每次覆盖前值），授予或释放时清除；阻塞格必须可得，否则「为什么卡住」无法诊断 | 已确认设计 |
+| 环检出结果 | 一个环的成员序列，按等待方向排列；无环返回空；起点取 `Ordinal` 升序最小未访问节点（否则同场景每次返回不同环）；**一次只返回一个**环 | 已确认设计（起点取法属实现选择） |
+| 恢复意图 | 受害者 / 退让目标格 / 首步落点（不跳格）/ 是否需重规划。契约到此为止：「怎么退、退多久、退完怎么回原路」全部属申请方 | 暂定采用（ADR-0004，**Provisional**） |
+| 端口形式 | P-04 命名接口；P-05、P-06 命名委托 | 暂定采用（ADR-0007 §8.1，**Provisional**，无试点实验） |
+
+「每点至多一条出边」的代价：只能表达「当前这一个阻塞者」，被两格卡住时只记第一格（U-01）。「一次只报一个环」是刻意的：`PlanDeadlockRecovery` 一次只安排一台受害者，同拍让环内多台互相退让会互相抵消（多环顺序属 U-04）。恢复意图这条边界当前未切干净——安全格判定需读位姿与路径（D-05）。
+
+## 6. 申请、授予、换约与释放流程
+
+### 6.1 一次申请的编号步骤
+
+申请方负责「申请什么」，TRAF 负责「给不给」。下表按真实执行顺序展开。
+
+| # | 调用方 | 方法 | 状态变化 | 失败返回 |
+|---|---|---|---|---|
+| ① | 申请方（当前 `FleetSimulation.TryAdvanceDispatch`） | `FindStraightSegmentEnd(route, plan.PathIndex)` 求直线段末端 | 无 | 无 |
+| ② | 申请方 | 按 `FleetTuningOptions.SegmentReservationCells` 裁剪：0 取整段，正值取 `PathIndex + N` | 无 | 无 |
+| ③ | 申请方 | 生成 `segmentCells`（含当前格） | 无 | 无 |
+| ④ | 申请方 → TRAF | `TrafficController.TryReserve(robotId, segmentCells)`（两参重载，内部转 `recordWaitRelation: true`） | 无 | 无 |
+| ⑤ | TRAF | `segment.Count == 0` 判定 | 无 | **授予**，零状态变更 |
+| ⑥ | TRAF | 把 `_holds[robotId]` 复制为 `previous` 集合 | 无 | 无 |
+| ⑦ | TRAF | 全量预检：逐格 `_table.GetOwner(cell)`，`owner != robotId` 即冲突 | 冲突且 `recordWaitRelation` 为真时写 `_waitFor[robotId] = owner` | **`BlockedByOccupancy`** + 阻塞方 + 阻塞格（一格未拿） |
+| ⑧ | TRAF | 全量落表：逐格 `_table.TryReserve(cell, robotId)` | 占用表新增格 | 无（预检已保证成功） |
+| ⑨ | TRAF | 换约释放：遍历 `previous`，不在新段内的调 `_table.Release(cell, robotId)` | 占用表减少格 | 无 |
+| ⑩ | TRAF | `_holds[robotId] = granted`；`_waitFor.Remove(robotId)` | 持有集合整体替换；等待边清除 | 无 |
+| ⑪ | 申请方 | 授予分支：记 `LegEndIndex`、清 `WaitingFor` / `WaitingSinceTick` / `BlockedCell` / `BlockedSinceTick`，`IssueCommandForSegment` | `DispatchState.Executing` | 无 |
+| ⑫ | 申请方 | 拒绝分支：置 `Waiting`，记 `WaitingFor`；首次等待记 `WaitingSinceTick`；阻塞格变化则重置 `BlockedSinceTick` | `DispatchState.Waiting` | 返回 `false`，本拍不运动 |
+
+### 6.2 四个顺序约束
+
+| 编号 | 顺序 | 反序的后果 | 成熟度 |
+|---|---|---|---|
+| S-1 | **先全量预检，后落表** | 检查一格落一格会在第 k 格失败时留下前 k−1 格已落表，即增量授予 | 已确认设计（ARCH-01 §5.5） |
+| S-2 | **先落新格，后释旧格** | 反序产生「放开旧格 → 他人抢走 → 新格也拿不到」的中间态，车凭空失去立足点 | 已确认设计（ARCH-01 §5.5） |
+| S-3 | 替换持有集合在释放之后 | 提前写会出现「仍持有但表里没有」的窗口 | 当前实现 |
+| S-4 | 清除等待边在授予之后 | 预检前清除会让一次失败申请擦掉已有等待边，环检测失去输入 | 当前实现 |
+
+> S-1 / S-2 是已确认设计，但其最常被引用的理由「增量授予是死锁的直接来源」属**未验证论断**（ADR-0003 §9，**Provisional**）。约束照守，论证不冒充。
+
+### 6.3 申请方侧的消费规则（属 EXEC，写在这里仅为闭环）
+
+| 结果 | 申请方应做 | 不应做 |
+|---|---|---|
+| 授予 | 进入「已授予待下发」；本拍内可下发首条指令 | 不得把授予当作「已经到达」 |
+| 被占用而拒绝 | 进入等待态、记录归因（阻塞方 + 阻塞格 + 进入等待时刻）；**保留脚下这一格**；下一拍重试 | 不得擅自改路绕行（重规划准入属 Q15，当前默认关闭） |
+| 已持有而拒绝（若将来启用） | 先完成或放弃现有租约 | 不得叠加两个租约 |
+
+> 「保留脚下这一格」是**已确认设计**（ARCH-01 §5.5 第三条约束）。不保留会产生「不占位的车」，被他人合法开入——同格冲突的唯一已知可实现路径。
+
+### 6.4 整段独占与换约语义
+
+| 项 | 当前采用（暂定） |
+|---|---|
+| 仲裁单位 / 依据 | **段**：一次申请提交一段按行进顺序的格序列，全量检查后整体授予或整体拒绝。ADR-0003（**Provisional**） |
+| 换约判定 | 持有时再次申请，重叠部分视为**自己已持有**（不算冲突）；通过后旧持有中不再需要的格被释放，持有集合整体替换 |
+| 换约必要性 / 约束 | 机器人只能持有一格或一段，走一步就要申请下一格；旧格在新申请**通过之前不得释放**（S-2） |
+
+换约的三个隐含性质：**P-a** 使「持有并等待」成为常规状态而非异常，直接削弱「整段独占破坏部分持有并等待」的论证（ADR-0004 P-2）；**P-b** 只改变占用分布，不改变总量上限；**P-c** 幂等可重试，同一格序列重复申请不产生额外副作用。
+
+组合后的真实持有效应：长直线段一次锁满整段，后车等待与实际距离线性相关（ADR-0003 R1）；折线路径每段换约，段末格是冲突热点；到达目标收缩为仅占当前格，否则最后一段永久占住整条走廊；退让中保留「当前格 + 落点」（§7.3）；失败态释放全部、仅重占当前格。
+
+整段独占的收益与代价**全部没有量化**（ADR-0003 §7.2 定量表无任何有效数据，C1–C8 候选比较全空）。「整段独占 → 同格安全」是结构性推论，可以接受；「整段独占 → 可证明无死锁」是**未验证断言**，与「系统同时具备检测与恢复」这一事实矛盾（ADR-0004 §9）。
+
+### 6.5 释放与收缩
+
+`Release(robotId)` 清等待边、逐格 `Release`、移除持有集合（本来无预约时也返回 `true`）；`BreakReservation(robotId)` 直接转调前者，保留为恢复侧的显式入口。单格申请（`new[] { cell }`）产生换约收缩效果，`ShrinkReservationToCurrentCell`、`CompleteRetreat`、`FailRobot`、`SetGoal` 均用此手法。`Reset()` 清占用表、持有集合、等待关系。
+
+## 7. 等待图、死锁检测与恢复流程
+
+### 7.1 等待图构建
+
+节点是参与过申请的申请方标识；边 `A → B` 表示 A 最近一次被拒时阻塞它的是 B；每点出度 ≤ 1，因此图是一组**链与环的并集**——这个结构性质决定了检测复杂度（线性）与一个盲区（同时被两处阻塞时只记一处）。
+
+| 情形 | 是否建边 | 理由 | 成熟度 |
+|---|---|---|---|
+| 自动调度通道被拒 | **建边** | 这是「真在等」 | 已确认设计 |
+| 人工直连 / 手动前进被拒 | **不建边** | 人工操作不存在「正在等」，调用方当场把「被挡」返回操作者；建边会让环检测把人工车当成一环并替它安排退让 | 暂定采用（Q17 未决） |
+| 申请方放弃 / 取消 | 由 `Release` 清边 | 不再等 | 已确认设计 |
+| 申请方转入失败态 | 清边 | 不再参与 | 暂定采用 |
+
+隔离点唯一：`TryReserveManualStep`、`StartManualDirectMove`、`PutManualForwardRun`、`TryExtendManualForward` 等处的 `recordWaitRelation: false`。删掉该参数，人工车就会被死锁恢复当作受害者（§12.4）。
+
+### 7.2 环检测
+
+```mermaid
+flowchart TD
+    A(["本拍检测"]) --> B["按 Ordinal 升序取未访问起点"]
+    B --> C{"还有未访问节点？"}
+    C -->|否| D(["返回空：未检出环"])
+    C -->|是| E["沿出边走并记录路径"]
+    E --> F{"当前节点已在本次路径中？"}
+    F -->|是| G["截取环入口至末尾<br/>返回成员序列"]
+    F -->|否| H{"已 visited 或无出边？"}
+    H -->|是| I["路径标 visited，取下一起点"]
+    H -->|否| E
+    I --> C
+```
+
+复杂度 O(V log V)（起点排序 + 线性走图，V = 等待关系规模 ≤ 在场车数）；**每拍一次**（`PlanDeadlockRecovery` 首行），不是定时采样；起点取 `Ordinal` 升序最小节点以保证同场景返回同一个环；环从「本次路径里首次出现该节点」处截到末尾，路径外的前缀是链不是环；多环时只报起点最小者所在环。
+
+### 7.3 盲区、候选、安全格、退让、收尾、失败与三类「不动」
+
+| 主题 | 内容 |
+|---|---|
+| 已知盲区 + 兜底 | 非环单向阻塞（`A → B`，B 无出边）→ `EnforceBlockedStallWatchdog`；同时被多处阻塞只记第一处 → 无兜底（U-01）；等待边是「最近一次」，对方释放后仍指向它直到下次申请 → 仅影响诊断措辞；失败态车占走廊 → 非环看门狗；环存在但无人可退 → `EnforceCycleStallWatchdog`；人工车刻意不入图 |
+| 候选筛选 | 逐条淘汰：`DeadlockRecoveryFailed` / `Arrived`；仍在冷却（`_tickCount < RetreatCooldownUntilTick`）；未停稳（`robot.IsIdle` 为假）；`TryFindRetreatTarget` 返回 `false`；环内无其计划记录。已有车 `RetreatTarget is not null` 时直接返回等它退完 |
+| 受害者规则 | `LongestWaiting`（默认：等待最早 → 剩余路径少 → `Ordinal` 升序）/ `ShortestRemaining`（可选）/ `Random`（仅实验，无随机源时退化为确定性首元素）。规则本身是**假设**；`Random` 是实验工具而非能力（用它跑一遍会让同种子判据失败，反证判据可失败）；**无任何数据支持 `LongestWaiting` 优于其他规则**（ADR-0004 §7.2，**Provisional**） |
+| 安全格两档 | 严格档（默认，`RetreatIntoPeersPath = false`）：无他人预约 **且** 不在环内其他车未走完的路径上——**一格宽走廊里恒无解**；宽松档（`EfficiencyFirst`）：只要求「对方还没走到」。搜索顺序：① 路径上已走过的格（`RequiresReplan = false`）；② 四邻接且路径外的格（`= true`）。退让格必须四邻接（跨格会穿过未预约中间格，属**假设**）；退到自己路径前方等于没退（`IsOnRouteAhead`）；严格档下取不到对方路径（`blocked.Count == 0`）按无解处理 |
+| 退让执行 | 见下表 |
+| 收尾与冷却 | 清退让意图与执行标记 → 需重规划则作废路径与游标，否则 `PathIndex` 退回目标格下标 → 单格重申请收缩到落点 → `RetreatCooldownUntilTick = _tickCount + RetreatCooldownTicks` → `State = Recovering`。冷却拍数是**经验值、无标定**（U-05） |
+| 放弃与失败 | `AbortRetreat`（落点被抢 / 无目标、路径、当前格）→ 回 `Waiting`，**不做失败判定**；`RecoveryAttempts > MaxRecoveryAttempts` 或持续在环内 ≥ `DeadlockStallTicks` → `FailRobot`；无安全格可退不立即失败，交淤积判定 |
+| 三类「不动」 | 正常排队（链式，阻塞者在动，不处置）／环状死锁（出边成环，`FindDeadlockCycle`，选受害者退让，锚在 `DeadlockSinceTick`）／非环永久阻塞（链末端无出边且长期不动，`EnforceBlockedStallWatchdog`，转失败态，锚在**阻塞格** `BlockedCell`） |
+
+计时锚点必须锚在格上：锚在「车」上会把「前车正常行驶、后车一路跟着」误判成阻塞；锚在格上则阻塞格一变就重新计时。改锚点会让「正常排队不误判」这条判据**静默失效**。三条判定必须分开：判据不同；误判代价不对称（把排队判成阻塞会误杀好车，把阻塞判成排队会永久卡死无告警）；恢复手段不同（非环阻塞退让无用：对方不等任何人）；归因呈现必须区分。失败对外表达：环状 + 次数超限 / 淤积超时 → 恢复无解；非环阻塞 → 永久受阻，但归因被写成 `PathFailureReason.Unreachable`（D-07 已知表达缺陷）。
+
+**退让执行（`TryAdvanceRetreat`）**：
+|---|---|---|
+| 1 | 置 `State = Recovering`；未停稳则本拍不动 | `false` |
+| 2 | 无 `RetreatTarget` / `Path` 或取不到当前格 → `AbortRetreat` | `false` |
+| 3 | 当前位置等于目标 → `CompleteRetreat` | `false` |
+| 4 | `step = RetreatStep ?? FindPreviousCellOnRoute(route, currentCell) ?? target` | — |
+| 5 | **以「当前格 + 落点」两格申请**（两参重载，会写等待边） | 被拒 → `AbortRetreat` |
+| 6 | 朝向差 ≤ 1° → `Move(沿轴投影, ≥ 0)`；其他角度（含正后方）→ 只下发 `Turn` 掉头 | `Turn` 分支返回 `false` |
+| 7 | `_deadlockRecoveryCount++` | `false` |
+
+两条关键约束：申请**两格而不是一格**（单格申请在换约语义下会释放当前格，车在移动中失去立足点）；退让中不保留前方整段——申请成功后持有集合被替换为这两格；若先释放再申请，阻塞方可能抢走落点。
+
+## 8. 不变量、失败语义与资源释放
+
+### 8.1 不变量
+
+| 编号 | 不变量 | 守护方式 | 能证伪它的判据 | 证据强度 |
+|---|---|---|---|---|
+| INV-T1 | 任一时刻一格至多归一台车 | 占用表结构本身 | 逐拍扫描全部持有集合，同格出现两次即 FAIL | 有单测，无独立反向实验 |
+| INV-T2 | 授予原子：全拿或一格不拿 | S-1 全量预检 | 跨多个被占格的申请，占用总量在拒绝前后不变 | 有单测 |
+| INV-T3 | 旧格在新格落表之后才释放 | S-2 步骤顺序 | 换约瞬间采样，持有集合任意时刻非空且连续 | 有单测；中间态窗口未被直接观测 |
+| INV-T4 | 被拒申请方仍持有脚下格 | 拒绝分支保留单格 | 拒绝后查该格主人仍是自己 | 手动通道有单测；自动通道不完整 |
+| INV-T5 | 等待边只指直接阻塞者，授予即清除 | 拒绝写入 / 授予与释放清除 | 授予后等待关系为空，环随之消失 | 有单测 |
+| INV-T6 | 环检出结果稳定 | 起点排序 + 行进方向排序 | 同输入重复调用 N 次，成员序列逐项一致 | 有单测（同种子轨迹），环序列无直接断言 |
+| INV-T7 | 仲裁只产出许可，不产出位移 | 组件内无位姿写操作 | 静态检查：TRAF 不引用位姿与指令类型 | 代码事实支持，**无静态判据** |
+| INV-T8 | 退让必须产生真实位移 | 位移由实体层执行 | 退让期间累计位移 > 0 | 有专项单测 |
+| INV-T9 | 退让完成后预约收缩到单格 | `CompleteRetreat` 单格申请 | 退让完成瞬间持有格数恰为 1 | 有专项单测 |
+| INV-T10 | 同一时刻至多一台车处于退让中 | `Any(p => p.RetreatTarget is not null)` 守卫 | 逐拍统计退让中车数 > 1 即 FAIL | **无判据** |
+| INV-T11 | 失败态车仍占用脚下格 | `FailRobot` 释放全部后重占 | 失败态车持有格数恰为 1 且为当前格 | 有专项单测 |
+| INV-T12 | 人工通道不进入等待图 | 显式传 `recordWaitRelation: false` | 人工被挡后检出的环不含该车 | 有单测，「不入环」无直接断言 |
+| **INV-T13a** | **同一规范申请顺序下结果可重复** | 逐格线性预检，裁决不遍历哈希集合，同一调用内无随机 | 同输入重复调用 N 次，结果与阻塞方 / 阻塞格逐项一致 | 间接证据，**无专门判据** |
+| **INV-T13b** | **仲裁不依赖 `Dictionary` / `HashSet` 内部遍历顺序** | 预检与落表都遍历调用方传入的 `IReadOnlyList`；换约释放只做「不在新段则释放」；环检测起点显式排序 | 替换集合实现或改变插入顺序后重跑，结果不变 | **无判据**（结构性事实，未断言） |
+| **INV-T13c** | **冲突申请的优先顺序必须由显式规则决定，而非偶然调用顺序** | **无**：当前按调用顺序逐个裁决，先申请者获胜；无统一批量仲裁入口 | 打乱同一组冲突申请的提交顺序，检查授予集合是否按规则而非提交序变化 | **未实现**（U-04；ADR-0003 C7/C8 前置） |
+| INV-T14 | 交通状态不与其他状态域合并表达 | 五状态域分离（A11） | 静态检查：交通状态不出现在其他域枚举中 | **当前违反**（D-02） |
+| INV-T15 | 在场且未失败的机器人至少持有一格 | 拒绝保留脚下格 + `FailRobot` 重占 + `SetGoal` 重占 | 逐拍扫描未失败车持有格数 ≥ 1 | **无独立判据** |
+
+> **INV-T13 修正说明**：本条此前写作「打乱申请顺序，结果集合不变」，与实现不符。当前 `TryReserve` **按调用顺序逐个裁决**，冲突申请天然存在先申请者获胜；不存在统一批量仲裁入口，因此**不得声称「请求顺序无关」已经实现**。该性质已拆为可重复（T13a）、不依赖集合遍历序（T13b）、优先顺序由显式规则决定（T13c，未实现）三条。
+
+### 8.2 失败语义
+
+TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语义全部落在申请方。一次申请被拒不是失败而是等待；退让作废（落点被抢）不是失败而是回到 `Waiting`；等待超时（同一阻塞格不变）、退让次数超限、环内淤积超时转入 `DeadlockRecoveryFailed`；无安全格可退不立即失败，交淤积判定；释放后无法重新获得落脚格**未定义**（U-03）。
+
+**失败态的业务处置空缺**：任务不转派、车不移出、界面无处置入口（Q5 未决，ADR-0004 R5）。默认配置（`FailedRetryCooldownTicks = 0`）下失败态**永久生效**，仅显式启用自动重试才不是。不得表述为「系统可自愈」。取消语义：释放全部租约后重占脚下格；时序上应在下一格心停稳后生效，不得在格中急停（ARCH-01 §6.9）；必须清等待边，否则环检测会看到幽灵节点；退让中取消的语义**未定义**（U-06）。
+
+### 8.3 资源释放矩阵
+
+| 时机 | 释放范围 | 释放后是否重占 | 顺序要求 |
+|---|---|---|---|
+| 正常前进换约 | 本次不再需要的旧格 | 已含在新申请中 | 先落表后释放 |
+| 到达目标 | 除当前格以外全部 | 单格申请收缩（幂等） | — |
+| 取消 / 停止（`StopAll`、`StopRobot`） | 全部 | 重占脚下格 | 先释放后重占 |
+| 换目标（`SetGoal`） | 全部 | 立刻重占脚下格 | 先停止仍在执行的旧位移，再释放后重占；禁止边跑旧位移边清预约 |
+| 转入失败态 | 全部 | 重占脚下格 | 先释放后重占 |
+| 退让执行 | 前方整段 | 保留「当前格 + 落点」两格 | 先申请后替换 |
+| 退让收尾 | 除落点格以外全部 | 单格申请收缩 | — |
+| 删除机器人 / 场景重置 | 全部 / 全部 + 等待关系 | 不适用 | — |
+
+共同不变量：任意时刻，一台在场且未失败的机器人**至少持有一格**（INV-T15）。
+
+## 9. 参数、事件、指标与日志
+
+### 9.1 参数（全部来自 `FleetTuningOptions`）
+
+| 参数 | 默认 | `EfficiencyFirst` | 语义 | 来源 |
+|---|---|---|---|---|
+| `MaxRecoveryAttempts` | 3 | 8 | 连续退让次数上限，超过转失败态；在重新下发前进位移时归零 | **经验值、无标定** |
+| `RetreatCooldownTicks` | 80 | 20 | 退让后冷却拍数（@20Hz：4 s / 1 s） | **经验值、无标定** |
+| `DeadlockStallTicks` | 600 | 300 | 环内淤积判定阈值 | **经验值、无标定** |
+| `BlockedStallTicks` | 1200 | 300 | 非环阻塞阈值；默认取环判定的两倍（这条路径没有退让，一触发就是停车退出服务） | **经验值、无标定** |
+| `SegmentReservationCells` | 0（整段） | 0 | > 0 时改为滑动视窗，只预约前方 N 格 | 见 §9.3 |
+| `RetreatIntoPeersPath` | `false`（严格档） | `true` | 退让落点是否允许落在「对方还没走到」的格 | 见 §9.3 |
+| `FailedRetryCooldownTicks` | 0（不自动重试） | 60 | 失败态停放多久后重新投入调度；0 或负 = 永久生效 | 经验值、无标定 |
+
+`Default` 与历史常量完全一致，不传参数时行为不变；`Validate` 校验失败抛 `ArgumentOutOfRangeException`。引用阈值时必须指明是常量默认值还是运行期配置实例值——两套值并存，混引会得出相反结论（D-10）。
+
+### 9.2 现有可观测手段与缺口
+
+| 手段 / 缺口 | 内容 | 性质 |
+|---|---|---|
+| `DeadlockRecoveryCount` | 累计退让动作次数 | 进程内累计，无时间分布 |
+| `DeadlockAutoRetryCount` | 失败态被自动清除次数 | 与上一项必须分开看（主动让路 vs 卡死后重试） |
+| `AgvSnapshot` / `FleetSnapshot` | `WaitingForRobotId`、`RecoveryAttempts`、`ReservedPath`（已获授予的格段，界面只应画这个）；`DeadlockCycle`、`StuckRobotIds` | 每拍快照，无历史 |
+| 界面差量日志 | 状态转为 `Recovering` / `DeadlockRecoveryFailed` 时写文字告警 | 纯 UI 侧差量，核心无感知 |
+| 缺：无「申请被拒」/「阻塞格变化」事件 | 无法统计拒绝率、单次等待时长分布；无法区分正常排队与永久阻塞的发生频率 | 全部需新增机制，不是「接一下已有事件」 |
+| 缺：无「退让开始 / 结束」事件、无环签名 | 无恢复耗时与恢复代价采集点；无法识别「反复恢复同一个环」（ADR-0004 T7 无观测方式） | 同上 |
+| 缺：无租约占用率采样 | 无法量化整段独占的利用率代价（ADR-0003 P-1 核心指标） | 同上 |
+
+指标口径沿用 ARCH-01 §13.3.4：NF-14 同格冲突次数**必须恒为 0**（不变量，不是可标定阈值），NF-15 / NF-16 / NF-17 均待实验标定；拒绝率目前无编号。全部采集均未实现。
+
+**观测陷阱**：`DeadlockRecoveryCount` 在**每下发一条退让位移时**自增，不是每完成一次退让自增。它不能当「恢复次数」汇报；做阈值敏感性横轴会引入「一次退让含几步」这个混淆变量；两套配置下的同一数字不可直接比较。
+
+### 9.3 结构代价、规模敏感性与已有实测观测
+
+| 项 | 复杂度 | 说明 |
+|---|---|---|
+| 单次申请 | O(段长) | 全量预检 + 全量落表 + 全量旧格比对 |
+| 每拍总仲裁 / 换约释放 | O(N × 段长) / O(旧持有格数 × 新段长) | N = 在场车数；整段预约时段长可到地图边长量级；释放每格一次 `List.Contains` |
+| 环检测 / 占用查询 | O(V log V) / O(1) 哈希 | 排序起点 + 线性走图；查询是每拍多次的热路径 |
+| 恢复候选筛选 | O(环长 × 邻居数 × 对方路径长) | 最贵一环：收集对方剩余格集合需遍历其路径 |
+| 取持有格 | O(1) 引用 / O(k) 拷贝 | 拷贝版本每拍每车一次（快照用） |
+
+规模敏感性（推理，非数据）：车数 ↑ → 拒绝率与等待图规模线性上升、环出现概率上升；直线段长 ↑ → 队头阻塞放大，后车等待与实际距离线性相关（ADR-0003 R1）；一格宽走廊 → 严格档恒无解，恢复退化为「等判停」；折点密度 ↑ → 换约频次上升。上述全部**未测量**：单拍仲裁耗时分布、拒绝率随车数变化、等待时长分布、格占用率、死锁发生率、恢复成功率与代价、阈值敏感性曲线。
+
+代码注释中另登记了两次**实测观测**（未登记 EXP，无种子与环境记录）：分拣中心 20 台车 12000 拍下，整段预约退让 15 次；视窗 3 格 2373 次、完成 0 单；视窗 5 格 2383 次、完成 4 单；视窗 8 格 4765 次、完成 1 单。`EfficiencyFirst` 同场景 20/20 完成、0 失败、退让 110 次；历史默认 7/20 完成、13 失败。注释同时指出：历史「开启重规划后死锁恢复 8 → 2374」与「视窗 3 = 2373」量级重合，**归因未经复核**。这些数字只支持「该场景该配置下视窗表现更差」，**不能**支持「整段独占优于逐格预约」的一般性结论。
+
+## 10. 当前实现与目标设计差距
+
+| 编号 | 差距 | 性质 | 处置建议 |
+|---|---|---|---|
+| D-01 | 申请方在引擎内（`TryAdvanceDispatch`），不是 EXEC | 结构性 | 依赖 ADR-0005（**Provisional**）落地 |
+| D-02 | 一个 `DispatchState` 枚举同时表达执行、交通等待、死锁恢复 | 结构性（违反 A11） | 拆分后交通侧只保留「持有 / 等待 / 阻塞」 |
+| D-03 | ~~`TrafficController` 由引擎构造内直接 `new`，无注入点~~ | **已处置（2026-12-02）** | 已引入 `ITrafficPolicy` 构造注入；下一阶段是第二种策略实现与契约测试，不改变 ADR-0007 状态 |
+| D-04 | `ReservationOutcome.AlreadyHolding` 无产出路径 | **已处置（2026-12-01）** | 已删除该无产出枚举值；持有中换约由连续重叠规则约束 |
+| D-05 | 安全格判定需读位姿与路径，属越界读实体状态 | 结构性（轻度） | 需明确「谁提供候选的几何上下文」；只读，与 ARC-018 不冲突但增加耦合 |
+| D-06 | 路口识别存在但零消费者 | **未验证** | 待 Q9；**不得**表述为「路口已被特殊处理」（ADR-0003 R5） |
+| D-07 | 非环阻塞的失败原因写成 `Unreachable`，与规划失败混同 | 表达缺陷 | 随失败语义统一处理 |
+| D-08 | 停滞判定与退让编排全在引擎内，未成分离组件 | 结构性 | 与 D-01 同批处理 |
+| D-09 | 同边相向交换无独立判据 | **未验证**（ADR-0003 R6） | 未核实前**不得**声称已保证无相向穿越 |
+| D-10 | 四个阈值存在常量默认值与配置实例值两套 | 文档陷阱 | 引用时必须注明来源 |
+| D-11 | `ReplanAfterBlockedTicks` 的唯一读取点在无调用者的方法内 | **已处置（2026-12-01）** | 已删除死开关与 `TryReplanAroundBlockage`；负优化实验记录保留。若未来重开，必须新建实验与决策 |
+| D-12 | 无契约测试，无「两实现跑同一组判据」的能力 | 结构性 | 与 ADR-0007 试点同步 |
+| D-13 | 检测每拍执行，无「检测频率」可配维度 | 设计空白 | 属 U-07；每拍执行是结构事实，非比较结论 |
+| D-14 | 核心层无任何交通事件流 | 可观测性缺口 | 见 §9.2 |
+| D-15 | `GridReservationTable.GetCellsOwnedBy` 无调用点 | **已处置（2026-12-01）** | 已删除；持有格统一从 `TrafficController.GetHeldCells` 读取 |
+
+> 本表只做设计视角对照，不构成本模块「已实现 / 未实现」的最终判定（该判定属 `03-implementation/当前实现基线.md`）。差异集中在**归属**（谁申请、谁持有状态）而非**逻辑**：§5 的契约形状大部分已由当前实现满足。D-06、D-09 仍属「有代码但无有效判据 / 未验证」，不得写成「已实现」。
+
+## 11. 测试矩阵
+
+| 不变量 | 判据设计 | 反向实验（判据须失败） | 当前是否存在 |
+|---|---|---|---|
+| INV-T1 | 逐拍扫描全部持有集合，同格出现两次即 FAIL | 破坏占用表使两车共格 | 存在（`TwoRobotsOppositeDirections_NeverOccupySameCell` 等） |
+| INV-T2 | 跨多个被占格的申请，占用总量在拒绝前后不变 | 改成逐格增量授予 | 存在（`TryReserve_Conflict_RejectsWholeSegmentAtomically`） |
+| INV-T3 | 换约瞬间持有集合非空且连续 | 改成先释放后落表 | **不存在** |
+| INV-T4 | 拒绝后查该格主人仍是自己 | 拒绝时不重占 | 部分（`ManualMove_AfterBlocked_KeepsOwnCellReserved`，仅手动通道） |
+| INV-T5 | 授予后等待关系为空，环随之消失 | 授予时不清边 | 存在（`TryReserve_AfterGrant_ClearsWaitRelation`） |
+| INV-T6 | 同输入重复调用，成员序列逐项一致 | 起点改为遍历首元素 | 部分（`FindDeadlockCycle_MutualWait_DetectsCycle`，无重复调用断言） |
+| INV-T7 | 静态检查：TRAF 不引用位姿与指令类型 | 加一个写位姿的方法 | **不存在** |
+| INV-T8 | 退让期间累计位移 > 0 | 只改标志位不下发位移 | 存在（`…Recovery_RetreatProducesRealDisplacement`） |
+| INV-T9 | 退让完成瞬间持有格数恰为 1 | 收尾不做单格申请 | 存在（`…HoldsAtMostTwoCellsWhileRetreating`） |
+| INV-T10 | 逐拍统计退让中车数 ≤ 1 | 去掉「已有退让者则返回」守卫 | **不存在** |
+| INV-T11 | 失败态车持有格数恰为 1 且为当前格 | 失败时释放全部不重占 | 存在（`BlockedStall_ReleasesItsCellsForOthers`、`…EntersObservableFailedState`） |
+| INV-T12 | 人工被挡后检出的环不含该车 | 人工通道改为记录等待边 | **不存在** |
+| INV-T13a | 同输入重复调用结果逐项一致 | 引入随机或哈希遍历决定裁决 | **不存在**（间接由同种子轨迹支撑） |
+| INV-T13b | 替换集合实现后结果不变 | 让裁决依赖哈希遍历序 | **不存在** |
+| INV-T13c | 打乱冲突申请提交顺序，结果按显式规则而非提交序变化 | 保持调用序裁决 | **不存在**（当前实现必然失败——U-04 的输入） |
+| INV-T14 | 静态检查：交通状态不出现在其他域枚举中 | 合并枚举 | **不存在**（当前违反） |
+| INV-T15 | 逐拍扫描，未失败车持有格数 ≥ 1 | 拒绝后不重占 | **不存在** |
+
+现有测试另覆盖：`TrafficControllerTests` 空段、释放、未知机器人释放无害、`Reset`、路口边界格非路口、障碍永非路口；`DeadlockRecoveryPolicyTests` 三条规则选择结果、平手处理、无随机源退化、同种子序列一致、不同种子确实不同；`BlockedStallTests` 单向阻塞判停、判停释放格、**正常排队不误判**、停放不占站点格；`DeadlockRecoveryTests` 真实环检出、全部到达、无瞬移、真实位移、至多两格、同种子轨迹一致、无解进失败态；`ReservationWindowExperimentTests` 视窗持有格数、全部到达、默认值与历史常量一致、非法值拒绝；`FleetSimulationTests` 起始格立即预约、重复编号拒绝、多车无同格、可复现、等待必有阻塞者。
+
+最该补的四条：INV-T13a/b/c（REQ-010 的全部内容，当前零判据，T13c 还会直接暴露「先到先得」这一未决策事实）；INV-T3 换约中间态；INV-T10 至多一台退让；INV-T7 静态检查（成本极低，可永久防边界腐化）。判据必须同时断言「场景确实产生了冲突压力」（拒绝次数 > 0、退让次数 > 0），否则车没动起来时判据会毫无意义地通过；「反向实验仍通过」应首先怀疑判据缺陷。
+
+## 12. 待决策事项与代码位置索引
+
+### 12.1 阻塞本模块的决策
+
+| 编号 | 事项 | 现状 | 承载 |
+|---|---|---|---|
+| Q3 | 通行仲裁策略（整段 / 逐格 / 时间窗 / 分区管制） | 整段独占（暂定），无比较数据 | ADR-0003（**Provisional**） |
+| Q4 | 死锁应对（预防 / 检测后恢复 / 超时降级） | 检测 + 恢复（暂定） | ADR-0004（**Provisional**） |
+| Q5 | 恢复失败后的降级（人工 / 转派 / 隔离） | **空缺**，失败态是死胡同 | 待立 ADR |
+| Q9 | 路口 / 保护区是否独立概念 | 有识别无消费者 | 待立 ADR |
+| Q13 | 是否要求确定性为强约束 | 未决 | 待立 ADR |
+| Q15 | 重规划准入（何时允许换路、限频、是否串行化） | 默认关闭，有实测负优化 | 待立 ADR |
+| Q16 | TRAF 三类端口的具体形式与试点 | 形式已定（暂定），试点未开始 | ADR-0007（**Provisional**） |
+
+### 12.2 本模块特有、尚未登记编号
+
+| 编号 | 事项 | 影响 |
+|---|---|---|
+| U-01 | 等待图「每点至多一条出边」是否足够；同时被多处阻塞时丢失的信息如何看待 | 检测完整性无法评估 |
+| U-02 | 是否需要「禁止持有中申请」模式（决定 `AlreadyHolding` 去留） | 契约完整性 |
+| U-03 | 非法申请（重复格、非连通序列、起点不在持有集合内、释放后无法获得落脚格）如何处置 | 信任边界当前未定义 |
+| U-04 | 多环同时成立的处理顺序；**冲突申请是否需要显式优先规则与批量仲裁入口** | INV-T13c 的前置 |
+| U-05 | 四个恢复阈值的取值依据 | 全部经验值 |
+| U-06 | 退让中收到取消请求的确切语义 | 未定义 |
+| U-07 | 检测频率是否应可配 | 开销与响应性权衡无依据 |
+| U-08 | 交通事件流的形态与落点（新建事件机制 vs 复用快照差量） | 可观测性缺口的前置 |
+| U-09 | 停滞判定的「阻塞格不变」是否应扩展为「阻塞格集合不变」 | 多格交替阻塞可能绕过计时重置 |
+
+### 12.3 ADR 引用
+
+| ADR | 状态 | 本文引用点 |
+|---|---|---|
+| ADR-0003 多机器人交通控制策略 | **Provisional** | §6 整段独占与换约、§7.3 三类不动、§4 仲裁端口 |
+| ADR-0004 死锁检测与恢复策略 | **Provisional** | §7 检测与恢复、§8.2 失败语义 |
+| ADR-0005 路径执行职责与状态归属 | **Provisional** | §2 申请方为 EXEC、§5 恢复意图边界 |
+| ADR-0007 决策能力端口契约 | **Provisional** | §4 三类端口形式与试点顺序 |
+| ADR-0002 路径规划算法选择 | Proposed | 仅涉 ARC-002「PLAN 与 TRAF 互不依赖」 |
+
+> 以上五份**全部不是 Accepted**。引用本文档的任何材料都不得把这些结论写成「已定方案」。
+>
+> **约定**：正文中的 `ADR-xxxx Rn / Pn / §x` 形式是在指向该 ADR 内的风险项、问题项与章节，状态以本表为准，不逐处重复；凡将某一 ADR 的结论当作方案描述处（§2.3、§4、§5、§6.4 等）均已就地标注状态。
+
+### 12.4 代码位置索引（待决策与风险指向）
+
+| 指向 | 代码位置 | 性质 |
+|---|---|---|
+| §7.1 人工通道不建边 | `FleetSimulation.cs` 中 `recordWaitRelation: false` 的全部传参点（`TryReserveManualStep`、`StartManualDirectMove`、`PutManualForwardRun`、`TryExtendManualForward`） | **唯一隔离点** |
+| D-02 状态混存 | `FleetSimulation.RobotPlan`（私有嵌套类，约 20 个字段跨五类语义） | 违反 A11 |
+| D-04 / D-06 / D-11 / D-15 | `TrafficController.ReservationOutcome.AlreadyHolding`；`IntersectionMap.cs` + `RequiresExclusiveReservation`；`TryReplanAroundBlockage` + `ReplanAfterBlockedTicks`；`GridReservationTable.GetCellsOwnedBy` | 无产出路径 / 零消费者 / 无调用点 / 无调用点 |
+| §7 恢复编排 | `FleetSimulation.PlanDeadlockRecovery` / `TryAdvanceRetreat` / `CompleteRetreat` / `FailRobot` | 越界实现 |
+| §7.3 看门狗 | `FleetSimulation.EnforceBlockedStallWatchdog` / `EnforceCycleStallWatchdog` | 越界实现 |
+| §9.2 计数口径 | `FleetSimulation._deadlockRecoveryCount`（在 `TryAdvanceRetreat` 每次下发位移时自增） | 同名不同义 |
+| §8.1 INV-T15 写入点 | `SetGoal`、`FailRobot`、拒绝分支中的单格重占 | 三处，未被断言 |
