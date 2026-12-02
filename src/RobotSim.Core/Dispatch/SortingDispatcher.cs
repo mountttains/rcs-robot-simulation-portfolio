@@ -28,10 +28,23 @@ namespace RobotSim.Core.Dispatch;
 /// 待命格可以用地图上的任意可通行格，不必是站点。
 /// </para>
 /// </param>
+/// <param name="RelayAfterDrop">
+/// 卸货完成后是否直接接下一单（跳过回流）。默认关闭。
+/// <para>
+/// **默认关闭是为了保住历史行为**：既有测试（尤其
+/// <c>FullCycle_PassesThroughReturningBeforeCompleted</c>）把「必经过 Returning」钉成了契约，
+/// 默认打开会让它们全部失败。需要「少跑空车」的演示路径显式开启。
+/// </para>
+/// <para>
+/// 开启后只在**队列里确实有待分配任务**时接力；无活可接仍然回流，
+/// 因此 <see cref="TaskState.Returning"/> 不是死状态，只是不再无条件经过。
+/// </para>
+/// </param>
 public sealed record DispatchOptions(
     int MaxTasksPerRobot = 1,
     double? NoProgressTimeoutSeconds = 120.0,
-    IReadOnlyList<GridPosition>? StandbyCells = null)
+    IReadOnlyList<GridPosition>? StandbyCells = null,
+    bool RelayAfterDrop = false)
 {
     public static DispatchOptions Default { get; } = new();
 }
@@ -66,6 +79,8 @@ public sealed class SortingDispatcher
     private readonly GridMap _map;
     private readonly StationMap _stations;
     private readonly DispatchOptions _options;
+    private readonly ITaskAssignmentPolicy _assignmentPolicy;
+    private readonly ITaskExecutionCommandPort _executionPort;
     private readonly List<SortingTask> _tasks = new();
     private readonly Dictionary<string, string> _robotToTask = new(StringComparer.Ordinal);
 
@@ -79,7 +94,9 @@ public sealed class SortingDispatcher
         FleetSimulation fleet,
         GridMap map,
         StationMap stations,
-        DispatchOptions? options = null)
+        DispatchOptions? options = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null,
+        ITaskExecutionCommandPort? executionPort = null)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         ArgumentNullException.ThrowIfNull(map);
@@ -89,6 +106,8 @@ public sealed class SortingDispatcher
         _map = map;
         _stations = stations;
         _options = options ?? DispatchOptions.Default;
+        _assignmentPolicy = assignmentPolicy ?? new NearestIdleRobotAssignmentPolicy();
+        _executionPort = executionPort ?? new FleetTaskExecutionPort(fleet);
 
         if (_options.MaxTasksPerRobot < 1)
         {
@@ -146,6 +165,9 @@ public sealed class SortingDispatcher
 
     /// <summary>产能统计器。由本类在任务进入终态时写入，保证「只计一次」。</summary>
     public ThroughputMetrics Metrics { get; } = new();
+
+    /// <summary>当前任务分配策略。替换它可在不改状态机的情况下比较候选策略。</summary>
+    public ITaskAssignmentPolicy AssignmentPolicy => _assignmentPolicy;
 
     /// <summary>全部任务，按创建顺序。</summary>
     public IReadOnlyList<SortingTask> Tasks => _tasks;
@@ -255,7 +277,7 @@ public sealed class SortingDispatcher
                 {
                     // 就地驻车：目标设成当前所在格，下一 tick 即进入 Arrived，
                     // 既不再移动，也能按空闲车被重新分配。
-                    _fleet.SetGoal(robotId, robot.Cell);
+                    Handoff(task, robotId, robot.Cell, TaskExecutionPhase.Park);
                     break;
                 }
             }
@@ -312,11 +334,22 @@ public sealed class SortingDispatcher
             Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
             WorldPosition target = _map.GetCellCenter(pickup.Cell);
 
-            AgvSnapshot best = idle
-                .OrderBy(s => Math.Abs(s.Pose.XMeters - target.XMeters) + Math.Abs(s.Pose.YMeters - target.YMeters))
-                .ThenBy(s => s.RobotId, StringComparer.Ordinal)
-                .First();
+            string? selectedId = _assignmentPolicy.SelectRobot(
+                new TaskAssignmentRequest(task, target, idle));
+            if (selectedId is null)
+            {
+                break;
+            }
 
+            int selectedIndex = idle.FindIndex(
+                s => string.Equals(s.RobotId, selectedId, StringComparison.Ordinal));
+            if (selectedIndex < 0)
+            {
+                throw new InvalidOperationException(
+                    $"任务分配策略返回了非空闲机器人 {selectedId}。");
+            }
+
+            AgvSnapshot best = idle[selectedIndex];
             idle.RemoveAll(s => s.RobotId == best.RobotId);
 
             task.AssignedRobotId = best.RobotId;
@@ -327,7 +360,7 @@ public sealed class SortingDispatcher
 
             // 分配完成才下发目标。下发与状态迁移必须成对，否则会出现
             // 「任务说在去上货，但车没动」或反过来的不一致。
-            _fleet.SetGoal(best.RobotId, pickup.Cell);
+            Handoff(task, best.RobotId, pickup.Cell, TaskExecutionPhase.ToPickup);
         }
     }
 
@@ -371,7 +404,7 @@ public sealed class SortingDispatcher
                     // 装货完成 → 去卸货格口。
                     Station drop = RequireStation(task.DropStationId, StationKind.Drop);
                     TaskStateMachine.TryTransition(task, TaskState.ToDrop, nowSeconds);
-                    _fleet.SetGoal(robotId, drop.Cell);
+                    Handoff(task, robotId, drop.Cell, TaskExecutionPhase.ToDrop);
                 }
 
                 break;
@@ -384,7 +417,15 @@ public sealed class SortingDispatcher
                 if (TaskStateMachine.AdvanceDwell(task, deltaSeconds))
                 {
                     // 评审口径：原地等 2 秒即判定卸货完成。
-                    BeginReturn(task, robot, snapshots, nowSeconds);
+                    //
+                    // 先尝试接力：队列里还有待分配任务就直接接着干，不空驶回待命格。
+                    // 示例场地上回程约 28 格（格口在第 29 行、待命格在第 1 行），
+                    // 与一单的有效行程同量级——不接力的代价是白跑半单。
+                    // 开关默认关闭，理由见 DispatchOptions.RelayAfterDrop。
+                    if (!_options.RelayAfterDrop || !TryHandOffToNextTask(task, robot, nowSeconds))
+                    {
+                        BeginReturn(task, robot, snapshots, nowSeconds);
+                    }
                 }
 
                 break;
@@ -415,7 +456,7 @@ public sealed class SortingDispatcher
 
             task.ReturnStationId = target.StationId;
             task.ReturnCell = target.Cell;
-            _fleet.SetGoal(robot.RobotId, target.Cell);
+            Handoff(task, robot.RobotId, target.Cell, TaskExecutionPhase.Return);
 
             // 注意此处**不**释放任务占用：机器人还在忙，此时放它去接新任务会让
             // 它带着没走完的回流目标去取货，两个目标互相覆盖。
@@ -451,18 +492,168 @@ public sealed class SortingDispatcher
         CompleteTask(task, nowSeconds);
     }
 
-    private void CompleteTask(SortingTask task, double nowSeconds)
+    /// <summary>按已完成收尾：计产能并释放机器人。</summary>
+    /// <returns>迁移未被接受（例如已是终态）时返回 false，此时未计产能、未释放机器人。</returns>
+    private bool CompleteTask(SortingTask task, double nowSeconds)
     {
         TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Completed, nowSeconds);
         if (!transition.Accepted)
         {
-            return;
+            return false;
         }
 
         // 只有迁移被接受才计产能，且 Metrics 内部还有一层去重。
         // 两道保险是刻意的：产能虚高在界面上看不出来，代价最大。
         Metrics.RecordCompleted(task);
         ReleaseRobot(task);
+        return true;
+    }
+
+    /// <summary>
+    /// 卸货完成后尝试把同一台车直接投入下一单，跳过回流空驶。
+    /// </summary>
+    /// <returns>已接下下一单返回 true（当前单已按完成收尾）；队列里没有可接的单返回 false。</returns>
+    /// <remarks>
+    /// <para>
+    /// **为什么先收尾再分配**：只有 <see cref="CompleteTask"/> 里的 <c>ReleaseRobot</c>
+    /// 能清掉当前单对机器人的占用，之后同一台车才是「无任务」的空闲车。
+    /// 反过来先写 <c>_robotToTask</c> 会覆盖当前单的键，让它的释放逻辑再也找不到自己，
+    /// 表现为任务永不终结、车永远被一张已经交付的单占着。
+    /// </para>
+    /// <para>
+    /// **为什么用曼哈顿距离挑单**：本层不依赖路径层，与 <see cref="AssignIdleRobots"/> 同一条约定
+    /// （ADR-0007 P-07 回流/待命选址与 P-03 任务分配均未定契约）。
+    /// 「最短到达」在交通层介入后本来就不等于曼哈顿最近，为它把 PLAN 引进来会把两层绑死。
+    /// </para>
+    /// <para>
+    /// **只做「格可通行」这一层检查**：完整可达性要寻路，本层不做。
+    /// 上料格被围死时会走到超时失败——这与 <see cref="AssignIdleRobots"/> 的现有行为一致
+    /// （它同样只依赖 <see cref="CreateTask"/> 期的可通行检查），不是本次新增的风险。
+    /// </para>
+    /// </remarks>
+    private bool TryHandOffToNextTask(SortingTask current, AgvSnapshot robot, double nowSeconds)
+    {
+        SortingTask? next = SelectNextTaskFor(current);
+        if (next is null)
+        {
+            return false;
+        }
+
+        if (!CompleteTask(current, nowSeconds))
+        {
+            return false;
+        }
+
+        Station pickup = RequireStation(next.PickupStationId, StationKind.Pickup);
+
+        next.AssignedRobotId = robot.RobotId;
+        _robotToTask[robot.RobotId] = next.TaskId;
+
+        TaskStateMachine.TryTransition(next, TaskState.Assigned, nowSeconds);
+        TaskStateMachine.TryTransition(next, TaskState.ToPickup, nowSeconds);
+
+        // 分配与下发成对，与 AssignIdleRobots 保持一致：否则会出现
+        // 「任务说在去上货，但车没动」或反过来的不一致。
+        Handoff(next, robot.RobotId, pickup.Cell, TaskExecutionPhase.ToPickup);
+        return true;
+    }
+
+    /// <summary>从待分配任务里挑离当前卸货口最近的一单。</summary>
+    /// <remarks>
+    /// <para>
+    /// **必须排除已被占用的上料站**：实测 12 车 24 单场景里，不加这一层的接力版
+    /// 完成 17 单、每单 57.9 m，比不接力的 21 单 / 43.3 m 更差。
+    /// 原因是同一格口附近的最近上料站是同一处——四台车从不同格口出发却全选 P4，
+    /// 上料口前排成一列，把「少跑空车」省下的时间全还给了站点争用。
+    /// </para>
+    /// <para>
+    /// 判据用「是否有其它未终态任务指向同一上料站」而不是「此刻站点上有几台车」：
+    /// 前者覆盖了「车已在路上、还没到站」这段最长的争用窗口，
+    /// 后者只能看见已经挤在格口上的那部分。
+    /// </para>
+    /// <para>
+    /// 同距离按 (创建时刻, 任务编号) 定序，不依赖 <c>_tasks</c> 的遍历顺序——
+    /// 用遍历顺序会随任务创建时序漂移，同配置重跑拿不到同样的分配，不可复现。
+    /// </para>
+    /// </remarks>
+    private SortingTask? SelectNextTaskFor(SortingTask current)
+    {
+        Station drop = RequireStation(current.DropStationId, StationKind.Drop);
+
+        var busyPickups = new HashSet<string>(StringComparer.Ordinal);
+        foreach (SortingTask other in _tasks)
+        {
+            if (ReferenceEquals(other, current) || other.IsTerminal)
+            {
+                continue;
+            }
+
+            if (other.State is TaskState.ToPickup or TaskState.Picking)
+            {
+                busyPickups.Add(other.PickupStationId);
+            }
+        }
+
+        SortingTask? best = null;
+        SortingTask? bestFallback = null;
+        int bestDistance = int.MaxValue;
+        int bestFallbackDistance = int.MaxValue;
+
+        foreach (SortingTask candidate in _tasks)
+        {
+            if (ReferenceEquals(candidate, current) || candidate.State != TaskState.Created)
+            {
+                continue;
+            }
+
+            Station pickup = RequireStation(candidate.PickupStationId, StationKind.Pickup);
+
+            int distance = Math.Abs(pickup.Cell.Row - drop.Cell.Row)
+                           + Math.Abs(pickup.Cell.Column - drop.Cell.Column);
+
+            // 上料站已被别人占着：记入备选但不首选。
+            // **不直接排除**：任务池可能全部指向同一个上料站，
+            // 那时排除等于「宁可不干活」，车反而要空驶回待命格再被分配过来。
+            if (busyPickups.Contains(candidate.PickupStationId))
+            {
+                if (IsBetter(candidate, distance, bestFallback, bestFallbackDistance))
+                {
+                    bestFallback = candidate;
+                    bestFallbackDistance = distance;
+                }
+
+                continue;
+            }
+
+            if (IsBetter(candidate, distance, best, bestDistance))
+            {
+                best = candidate;
+                bestDistance = distance;
+            }
+        }
+
+        return best ?? bestFallback;
+    }
+
+    private static bool IsBetter(SortingTask candidate, int distance, SortingTask? current, int currentDistance)
+    {
+        if (current is null)
+        {
+            return true;
+        }
+
+        if (distance != currentDistance)
+        {
+            return distance < currentDistance;
+        }
+
+        return CompareTaskOrder(candidate, current) < 0;
+    }
+
+    private static int CompareTaskOrder(SortingTask left, SortingTask right)
+    {
+        int byCreated = left.CreatedSeconds.CompareTo(right.CreatedSeconds);
+        return byCreated != 0 ? byCreated : string.CompareOrdinal(left.TaskId, right.TaskId);
     }
 
     /// <summary>回流目标：一个格，外加「它来自哪个站点」（待命格没有站点编号）。</summary>
@@ -615,7 +806,7 @@ public sealed class SortingDispatcher
         if (task.State == TaskState.Returning)
         {
             CompleteTask(task, nowSeconds);
-            ParkInPlace(robot);
+            ParkInPlace(robot, task);
             return;
         }
 
@@ -624,7 +815,7 @@ public sealed class SortingDispatcher
         // 超时往往正是因为目标不可达或被长期占用。只释放任务占用不够：
         // 机器人会继续朝那个走不通的目标挤，占用顺着任务转移到下一单。
         // 让它就地驻车，路径与预约一并作废。
-        ParkInPlace(robot);
+        ParkInPlace(robot, task);
     }
 
     /// <summary>把机器人目标改成它当前所在格，等价于「就地停住」。</summary>
@@ -647,7 +838,7 @@ public sealed class SortingDispatcher
     /// 那条退化路径必须保留，否则无处可去的车会永远挂着。
     /// </para>
     /// </remarks>
-    private void ParkInPlace(AgvSnapshot robot)
+    private void ParkInPlace(AgvSnapshot robot, SortingTask task)
     {
         GridPosition target = robot.Cell;
 
@@ -660,8 +851,19 @@ public sealed class SortingDispatcher
                 .First();
         }
 
-        _fleet.SetGoal(robot.RobotId, target);
+        Handoff(task, robot.RobotId, target, TaskExecutionPhase.Park);
     }
+
+    private void Handoff(
+        SortingTask task,
+        string robotId,
+        GridPosition goal,
+        TaskExecutionPhase phase) =>
+        _executionPort.Handoff(new TaskExecutionHandoff(
+            task.TaskId,
+            robotId,
+            goal,
+            phase));
 
     /// <summary>机器人到达指定站点格时开始的停留。</summary>
     private void TryArriveAtStation(SortingTask task, AgvSnapshot robot, string stationId, double nowSeconds)
