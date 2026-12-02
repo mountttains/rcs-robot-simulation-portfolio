@@ -205,17 +205,40 @@ public class FleetSimulationTests
         FleetSimulation fleet = CreateFleet(map, ("R01", new GridPosition(10, 5)));
 
         fleet.SetGoal("R01", new GridPosition(10, 15));
-        for (int i = 0; i < 50; i++)
+        AgvSnapshot beforeRedirect = default;
+        for (int i = 0; i < 400; i++)
         {
             fleet.Step();
+            beforeRedirect = fleet.GetSnapshot().Robots[0];
+            if (beforeRedirect.State == DispatchState.Executing &&
+                beforeRedirect.SpeedMps > 0.5)
+            {
+                break;
+            }
         }
+
+        Assert.True(
+            beforeRedirect.SpeedMps > 0.5,
+            "测试前提：改目标时应处于自动位移执行中。");
 
         // 中途改目标：旧预约必须释放，不能把旧路径上的格永远占着。
         fleet.SetGoal("R01", new GridPosition(5, 5));
+        AgvSnapshot afterRedirect = fleet.GetSnapshot().Robots[0];
+
+        // 清空路径与释放旧预约前必须先停掉旧自动位移。
+        // 否则机器人会继续跑旧指令，却只持有当前格，随后进入未预约区域。
+        Assert.Equal(0.0, afterRedirect.SpeedMps, precision: 9);
+        Assert.Equal(
+            "R01",
+            fleet.Traffic.Table.GetOwner(afterRedirect.Cell));
 
         for (int i = 0; i < 4000; i++)
         {
             fleet.Step();
+            AgvSnapshot current = fleet.GetSnapshot().Robots[0];
+            Assert.Equal(
+                "R01",
+                fleet.Traffic.Table.GetOwner(current.Cell));
             if (fleet.GetSnapshot().Robots[0].State == DispatchState.Arrived)
             {
                 break;

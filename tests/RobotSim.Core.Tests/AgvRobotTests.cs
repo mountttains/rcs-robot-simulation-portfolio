@@ -39,16 +39,57 @@ public class AgvRobotTests
     }
 
     [Fact]
-    public void Move_NegativeDistance_MovesBackwardWithoutChangingHeading()
+    public void Move_NegativeDistance_IsRejected()
+    {
+        // 本阶段机器人物理上不支持倒车：负距在指令构造处就被拒绝，
+        // 而不是让各条通道自己判断。要回到身后的格必须先原地掉头。
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RobotCommand.Move(-1.0));
+
+        // 零距合法：调用方按「本段长度 0」自行裁剪，不该在构造期崩溃。
+        var zero = new RobotCommand.Move(0.0);
+        Assert.Equal(0.0, zero.DistanceMeters);
+        Assert.False(zero.IsReverse);
+    }
+
+    [Fact]
+    public void Move_NonFiniteDistance_IsRejected()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RobotCommand.Move(double.NaN));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RobotCommand.Move(double.PositiveInfinity));
+    }
+
+    /// <summary>
+    /// 退让只能靠「掉头后前进」回到身后的格，不能靠倒车。
+    /// </summary>
+    /// <remarks>
+    /// **这个测试守住的是物理约束的落地位置**。倒车一旦在指令层可用，
+    /// 任何通道（键盘、直连、死锁退让）都可能悄悄用上它，
+    /// 而「退一格再进一格」这种循环在界面上就是无意义的前后抖动。
+    /// 把约束放在 <see cref="RobotCommand.Move"/> 的构造处，
+    /// 才能保证「没有倒退的可能性」是可证明的，而不是靠每个调用方自觉。
+    /// </remarks>
+    [Fact]
+    public void Retreat_CannotMoveBackward_OnlyTurnsThenAdvances()
     {
         var robot = CreateRobot(headingRadians: 0.0);
-        robot.PutCommand(new RobotCommand.Move(-1.0));
+        double startX = robot.Pose.XMeters;
 
+        // 要把车往 −X 方向送，唯一合法的手段是先掉头。
+        Assert.Throws<ArgumentOutOfRangeException>(() => robot.PutCommand(new RobotCommand.Move(-1.0)));
+
+        // 被拒绝后位姿不得改变：抛异常的指令不能留下半个位移。
+        Assert.Equal(startX, robot.Pose.XMeters, precision: 12);
+        Assert.True(robot.IsIdle);
+
+        robot.PutCommand(new RobotCommand.Turn(180.0));
         RunUntilIdle(robot);
 
-        // 倒退发生在 −X 方向，但车头仍朝 +X。
-        Assert.Equal(-1.0, robot.Pose.XMeters, precision: 6);
-        Assert.Equal(0.0, robot.Pose.ThetaRadians, precision: 9);
+        // 掉头后前进：位移方向与原来的车头相反，但车头确实已经转向了。
+        robot.PutCommand(new RobotCommand.Move(1.0));
+        RunUntilIdle(robot);
+
+        Assert.Equal(startX - 1.0, robot.Pose.XMeters, precision: 6);
+        Assert.Equal(Math.PI, Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians) * Math.PI / 180.0, precision: 6);
     }
 
     [Fact]
@@ -280,6 +321,49 @@ public class AgvRobotTests
 
         Assert.Equal(xBefore, robot.Pose.XMeters, precision: 9);
         Assert.Equal(3.0, robot.LinearMotion.MaxSpeedMps);
+    }
+
+    [Fact]
+    public void ExtendCurrentMove_PreservesSpeedAndExtendsTarget()
+    {
+        var robot = CreateRobot(maxSpeed: 1.5, acceleration: 2.0);
+        robot.PutCommand(new RobotCommand.Move(1.0));
+        for (int i = 0; i < 5; i++)
+        {
+            robot.Advance(Delta);
+        }
+
+        double speedBefore = robot.SpeedMps;
+        double traveledBefore = robot.LinearMotion.TraveledMeters;
+
+        Assert.True(robot.ExtendCurrentMove(1.0));
+        Assert.Equal(speedBefore, robot.SpeedMps, precision: 12);
+        Assert.Equal(traveledBefore, robot.LinearMotion.TraveledMeters, precision: 12);
+
+        RunUntilIdle(robot);
+
+        Assert.Equal(2.0, robot.Pose.XMeters, precision: 6);
+        Assert.Equal(0.0, robot.SpeedMps, precision: 9);
+    }
+
+    [Fact]
+    public void ExtendCurrentMove_WhileIdle_IsRejected()
+    {
+        var robot = CreateRobot();
+
+        Assert.False(robot.ExtendCurrentMove(0.5));
+    }
+
+    [Fact]
+    public void ExtendCurrentMove_RejectsInvalidDistance()
+    {
+        var robot = CreateRobot();
+        robot.PutCommand(new RobotCommand.Move(2.0));
+        robot.Advance(Delta);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => robot.ExtendCurrentMove(0.0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => robot.ExtendCurrentMove(-0.1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => robot.ExtendCurrentMove(double.NaN));
     }
 
     [Fact]

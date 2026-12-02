@@ -259,11 +259,16 @@ public class DeadlockRecoveryTests
         // 释放与退让的顺序：退让期间只允许持有「脚下 + 下一小步」两格；
         // 退让**完成的那一刻**则必须只剩脚下这一格。
         // 若先位移后释放，完成后它仍持有前方整段，阻塞方拿不到资源，环解不开。
+        //
+        // **判据锚在「上一 tick 还在 Recovering」而不是 RecoveryAttempts > 0**：
+        // 后者会一直为正直到车重新跑起来，于是「退让刚完成 → 下一 tick 立即
+        // 申请下一段预约」这个正常时序会被误判成「退让结束仍持有整段」。
         FleetSimulation fleet = CreateDeadlockFleet();
         SetDeadlockGoals(fleet);
 
         bool observedRetreating = false;
         bool observedCompleted = false;
+        var wasRecovering = new HashSet<string>(StringComparer.Ordinal);
 
         for (int i = 0; i < 800; i++)
         {
@@ -286,11 +291,13 @@ public class DeadlockRecoveryTests
                         + $"（{string.Join(" ", held)}），超出「脚下 + 下一小步」。");
 
                     observedRetreating = true;
+                    wasRecovering.Add(robot.RobotId);
                     continue;
                 }
 
-                // 退让刚结束：此时必须只剩脚下这一格。
-                if (robot.RecoveryAttempts > 0 && robot.State != DispatchState.DeadlockRecoveryFailed)
+                // 退让刚结束的那一 tick：此时必须只剩脚下这一格。
+                if (wasRecovering.Remove(robot.RobotId) &&
+                    robot.State != DispatchState.DeadlockRecoveryFailed)
                 {
                     Assert.True(
                         held.Count == 1,

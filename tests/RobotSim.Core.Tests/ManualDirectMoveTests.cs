@@ -44,10 +44,15 @@ public sealed class ManualDirectMoveTests
         FleetSimulation fleet = CreateFleet(map, ("R01", new GridPosition(10, 10), 0.0));
 
         var goal = new GridPosition(15, 15);
+        WorldPosition target = map.GetCellCenter(goal);
 
         Assert.True(
             fleet.StartManualDirectMove("R01", goal, out string? reason),
             $"空旷地图上直连应被允许，实际：{reason}");
+
+        AgvSnapshot started = fleet.GetSnapshot().Robots[0];
+        Assert.Equal(DispatchState.ManualDirect, started.State);
+        Assert.Equal<WorldPosition?>(target, started.ManualDirectTarget);
 
         for (int i = 0; i < 600; i++)
         {
@@ -59,6 +64,7 @@ public sealed class ManualDirectMoveTests
         // 到达判定是「半格以内」，落点应在目标格附近。
         Assert.Equal(goal, robot.Cell);
         Assert.Equal(DispatchState.Idle, robot.State);
+        Assert.Null(robot.ManualDirectTarget);
     }
 
     [Fact]
@@ -148,11 +154,9 @@ public sealed class ManualDirectMoveTests
     }
 
     [Fact]
-    public void ManualDirect_WhileAlreadyDirecting_IsRejected()
+    public void ManualDirect_WhileAlreadyDirecting_CanRetargetSafely()
     {
-        // 已在一条直连上行驶的车不能中途改派：它正沿另一条直线开，
-        // 改向会让它从当前位置突然拐走，而原来承诺的沿线格还占着没人认领。
-        // 注意这与"自动调度中可被接管"不同——那条路是可打断的。
+        // 中途改派先停住当前直连，再从当前真实位姿重新扫描并换约。
         GridMap map = PathfindingTestMaps.CreateEmpty();
         FleetSimulation fleet = CreateFleet(map, ("R01", new GridPosition(10, 10), 0.0));
 
@@ -165,8 +169,12 @@ public sealed class ManualDirectMoveTests
 
         Assert.Equal(DispatchState.ManualDirect, fleet.GetSnapshot().Robots[0].State);
 
-        Assert.False(fleet.StartManualDirectMove("R01", new GridPosition(20, 20), out string? reason));
-        Assert.NotNull(reason);
+        Assert.True(
+            fleet.StartManualDirectMove("R01", new GridPosition(20, 20), out string? reason),
+            reason);
+
+        Assert.Equal(DispatchState.ManualDirect, fleet.GetSnapshot().Robots[0].State);
+        Assert.Null(fleet.GetSnapshot().Robots[0].GoalCell);
     }
 
     [Fact]
