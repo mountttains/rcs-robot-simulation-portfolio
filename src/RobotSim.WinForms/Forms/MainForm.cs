@@ -1,7 +1,10 @@
+using System.Text;
+using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Adapters.Wes;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Persistence;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
@@ -50,19 +53,13 @@ public sealed class MainForm : Form
     private const double MaxAngularSpeedDegPerSec = 180.0;
 
     /// <summary>右侧业务面板宽度设计像素。模板是 316px。</summary>
-    private const int SidePanelWidthDesign = 316;
+    private const int SidePanelWidthDesign = 360;
 
-    /// <summary>右侧业务面板折叠后的宽度设计像素。只留一条窄边作为展开入口。</summary>
-    private const int SidePanelCollapsedWidthDesign = 12;
-
-    /// <summary>顶栏高度设计像素。模板是 54px。</summary>
-    private const int TopBarHeightDesign = 60;
-
-    /// <summary>地图图例条高度设计像素。</summary>
-    private const int MapLegendHeightDesign = 30;
+    /// <summary>顶栏高度设计像素。放大后保持品牌与运行控制的清晰层级。</summary>
+    private const int TopBarHeightDesign = 72;
 
     /// <summary>设置页宽屏双列布局的最小可用宽度（设计像素）。</summary>
-    private const int SettingsTwoColumnMinWidthDesign = 920;
+    private const int SettingsTwoColumnMinWidthDesign = 1040;
 
     /// <summary>统计页分时产能的时间桶宽度（仿真秒）。</summary>
     private const double ThroughputBucketSeconds =
@@ -71,6 +68,8 @@ public sealed class MainForm : Form
     /// <summary>分时产能保留的桶数。</summary>
     private const int ThroughputBucketCount =
         MetricRegistry.DefaultThroughputBucketCount;
+    private const string ThroughputEmptyHintText =
+        "暂无完成记录\r\n完成任务后，这里会按 30 秒仿真时间为区间显示产能";
 
     /// <summary>手动演示默认车辆数。自动分拣演示仍可从设置页调整到场景允许的数量。</summary>
     private const int ManualDemoRobotCount = 4;
@@ -91,20 +90,17 @@ public sealed class MainForm : Form
     /// </summary>
     /// <remarks>
     /// 高 DPI 下同一窗口可能只显示较少的设计像素高度。固定 5 行会把地图压得过矮，
-    /// 因此在低高度窗口减少到 3～4 行；完整历史仍可从同一区域滚动查看。
+    /// 因此常规高度保留 3 行，低高度窗口减少到 2 行；完整历史仍可滚动查看。
     /// </remarks>
     private int EventVisibleRows =>
-        ClientSize.Height < UiTheme.Scale(680) ? 3 :
-        ClientSize.Height < UiTheme.Scale(780) ? 4 :
-        5;
+        ClientSize.Height < UiTheme.Scale(680) ? 2 : 3;
 
     // ---------------------------------------------------------------- 视图索引
 
     private const int ViewMonitor = 0;
     private const int ViewTasks = 1;
     private const int ViewStats = 2;
-    private const int ViewWes = 3;
-    private const int ViewSettings = 4;
+    private const int ViewSettings = 3;
 
     private enum TaskFilter
     {
@@ -137,57 +133,67 @@ public sealed class MainForm : Form
 
     // ---------------------------------------------------------------- 顶栏控件
 
-    private readonly Label _brandTitle = new();
-    private readonly Label _brandSub = new();
+    private readonly HeaderMetricsStrip _headerMetrics = new();
+    private readonly Label _faultBannerLabel = new();
     private readonly UiButton _runButton = new();
     private readonly UiButton _stepButton = new();
     private readonly UiButton _stopButton = new();
+    private readonly UiButton _emergencyStopButton = new();
+    private readonly UiButton _clearScreenButton = new();
+    private readonly UiButton _exportFaultButton = new();
+    private readonly UiButton _inspectFaultButton = new();
+    private readonly UiButton _topBarOverflowButton = new();
+    private readonly ContextMenuStrip _topBarOverflowMenu = new();
+    private readonly ToolStripMenuItem _overflowStepItem = new("单步");
+    private readonly ToolStripMenuItem _overflowExportFaultItem = new("导出故障证据");
+    private readonly ToolStripMenuItem _overflowArchiveFaultItem = new("归档故障证据");
+    private readonly ToolStripMenuItem _overflowInspectFaultItem = new("检查故障证据");
+    private readonly ToolStripMenuItem _overflowFaultHistoryItem = new("故障历史");
+    private readonly ToolStripMenuItem _overflowFaultReplayAuditItem =
+        new("重放审计历史");
+    private readonly ToolStripMenuItem _overflowExportTaskRepositoryItem =
+        new("导出任务仓库");
+    private readonly ToolStripMenuItem _overflowRestoreTaskRepositoryItem =
+        new("恢复任务仓库");
     private readonly UiButton _createTaskButton = new();
     private readonly UiButton _cancelTaskButton = new();
+    private readonly UiButton _exportTaskFlowButton = new();
+    private readonly UiButton _taskHistoryButton = new();
     private readonly SegmentedControl _speedSegment = new();
-    private bool _compactTopBar;
 
     // ---------------------------------------------------------------- 监控页
 
     private readonly SkiaCanvasControl _canvas = new();
+    private readonly SurfacePanel _mapArea = new();
     private readonly CardPanel _mapCard = new("场地布局", string.Empty);
     private readonly SidePanel _sidePanel = new();
     private readonly CardPanel _sidePanelCard = new("业务态势", string.Empty);
     private readonly MapLegend _mapLegend = new();
 
-    /// <summary>侧栏折叠按钮。折叠后地图占满宽度，让地图成为视觉中心。</summary>
-    private readonly CollapseButton _sidePanelToggle = new() { TargetName = "业务态势面板" };
-
     /// <summary>运行记录。挂在监控页底部，承载「刚才发生过什么」。</summary>
     private readonly CardPanel _eventCard = new("运行记录", "最近 500 条");
     private readonly EventLogPanel _eventLog = new();
 
-    /// <summary>运行记录折叠按钮。事件流是「需要时再看」的信息，平时不该占地图高度。</summary>
-    private readonly CollapseButton _eventToggle = new() { TargetName = "运行记录" };
-
     /// <summary>地图标题栏中的目的地模式按钮。false 为路径导航，true 为人工直连。</summary>
     private readonly UiButton _destinationModeButton = new();
     private readonly UiButton _manualHeadingModeButton = new();
+    private readonly UiButton _fitViewButton = new();
+    private readonly UiButton _sidePanelToggleButton = new();
+    private readonly UiButton _singleRobotEmergencyButton = new();
     private readonly UiButton _mapLayerButton = new();
     private readonly ContextMenuStrip _mapLayerMenu = new();
-    private readonly ToolStripMenuItem _layerZonesItem = new("业务区域") { CheckOnClick = true };
     private readonly ToolStripMenuItem _layerStationsItem = new("站点与格口") { CheckOnClick = true };
     private readonly ToolStripMenuItem _layerPathsItem = new("规划路线") { CheckOnClick = true };
-    private readonly ToolStripMenuItem _layerLanesItem = new("通道底纹") { CheckOnClick = true };
 
     private bool _manualDirectDestinationMode;
+    private bool _compactMapHeader;
+    private bool _sidePanelExpanded = true;
 
     /// <summary>
     /// false 为格网朝向：A/D 每次转 45°，W 沿对齐后的格方向连续前进。
     /// true 为自由朝向：A/D 按住连续转，W 沿真实角度连续前进。
     /// </summary>
     private bool _freeHeadingMode;
-
-    /// <summary>侧栏是否已折叠。折叠时只留一条窄边，不整块隐藏——整块隐藏后就没入口再打开。</summary>
-    private bool _sidePanelCollapsed;
-
-    /// <summary>运行记录是否已折叠。折叠时只保留标题条。</summary>
-    private bool _eventCollapsed;
 
     // ---------------------------------------------------------------- 任务页
 
@@ -203,23 +209,32 @@ public sealed class MainForm : Form
     // ---------------------------------------------------------------- 统计页
 
     private readonly Panel _statsView = new();
-    private readonly KpiCard _statCompleted = new("已完成任务", "累计");
-    private readonly KpiCard _statFailed = new("失败任务", "异常");
-    private readonly KpiCard _statCycle = new("平均周期", "时长");
-    private readonly KpiCard _statDeadlock = new("死锁恢复", "自动");
+    private readonly StatsOverviewBar _statOverview = new();
     private readonly Panel _statKpiArea = new();
+    private readonly Label _pathPlanningAttribution = new();
     private readonly BarChart _throughputChart = new();
+    private readonly Label _throughputEmptyHint = new();
     private readonly CardPanel _chuteFlowCard = new("格口分流", string.Empty);
+    private readonly UiButton _compareExperimentButton = new();
     private readonly UiButton _exportExperimentButton = new();
     private readonly SidePanel _chuteFlowList = new();
     private readonly IExperimentRecordStore _experimentRecordStore =
         new JsonExperimentRecordStore();
+    private readonly ISimulationFaultEvidenceStore _faultEvidenceStore =
+        new JsonSimulationFaultEvidenceStore();
+    private readonly ISimulationFaultEvidenceHistoryStore
+        _faultEvidenceHistoryStore =
+            new JsonSimulationFaultEvidenceHistoryStore();
+    private readonly ITaskFlowHistoryStore _taskFlowHistoryStore =
+        new JsonTaskFlowHistoryStore();
+    private readonly ITaskRepositoryStore _taskRepositoryStore =
+        new JsonTaskRepositoryStore();
+    private readonly ISimulationFaultReplayAuditStore _faultReplayAuditStore =
+        new JsonSimulationFaultReplayAuditStore();
 
     // ---------------------------------------------------------------- 设置页
 
     private readonly Panel _settingsView = new();
-    private readonly Panel _wesView = new();
-    private WesConsolePage _wesPage = null!;
     private readonly UiSlider _speedTrackBar = new();
     private readonly UiSlider _accelerationTrackBar = new();
     private readonly UiSlider _angularSpeedTrackBar = new();
@@ -227,14 +242,18 @@ public sealed class MainForm : Form
     private readonly Label _accelerationValueLabel = new();
     private readonly Label _angularSpeedValueLabel = new();
     private readonly UiSwitch _autoIssueCheck = new();
-    private readonly UiSwitch _showZoneCheck = new();
     private readonly UiSwitch _showLabelCheck = new();
+    private readonly UiSwitch _autoArchiveTaskFlowCheck = new();
+    private readonly UiSwitch _autoArchiveFaultEvidenceCheck = new();
     private readonly SegmentedControl _venueSegment = new();
     private readonly Label _venueNote = new();
+    private readonly Label _mapFileNote = new();
     private readonly UiButton _openMapButton = new();
     private readonly UiButton _saveMapButton = new();
+    private readonly UiButton _openMonitorButton = new();
     private readonly List<ShowcaseVenue> _venues = new(ShowcaseVenue.All);
     private string? _currentMapPath;
+    private bool _mapFileOperationInFlight;
 
     // ---------------------------------------------------------------- 车队卡片
 
@@ -259,6 +278,16 @@ public sealed class MainForm : Form
     /// → ValueChanged → ApplyRobotCount，增车阶段每加一台就重入一次。
     /// </remarks>
     private bool _syncingRobotCount;
+
+    /// <summary>同一时刻只允许一个车队调整命令序列运行。</summary>
+    private bool _robotCountApplyInFlight;
+
+    /// <summary>调整期间收到的最新目标数量；运行结束后合并处理。</summary>
+    private int? _pendingRobotCountTarget;
+
+    private bool _pendingRobotCountKeepFocus;
+
+    private long _pendingRobotCountSceneGeneration;
 
     /// <summary>
     /// 数字框的去抖定时器。
@@ -285,15 +314,10 @@ public sealed class MainForm : Form
     /// 以 Checked 为准则会出现「设置页还没建好，监控页已经读到 false」，
     /// 站点图层被整层抹掉——表现就是地图上只剩网格与机器人，看不到上料站与格口。
     /// </remarks>
-    private bool _showZones = true;
-
     private bool _showStations = true;
 
     /// <summary>规划路线是否显示。路径是高频临时信息，允许从地图标题栏直接切换。</summary>
     private bool _showPaths = true;
-
-    /// <summary>主通道底纹默认关闭，避免浅蓝色块覆盖 30×30 栅格。</summary>
-    private bool _showLanes;
 
     // ---------------------------------------------------------------- 运行状态
 
@@ -304,6 +328,8 @@ public sealed class MainForm : Form
     private string? _selectedTaskId;
     private Exception? _reportedHostFault;
     private InvariantViolation? _reportedInvariantViolation;
+    private SimulationFaultEvidence? _lastFaultEvidence;
+    private readonly ExecutionFailureObserver _executionFailures = new();
 
     /// <summary>
     /// 当前操作车辆。键盘键控、空格+左键设目的地都作用于它。
@@ -324,23 +350,6 @@ public sealed class MainForm : Form
     /// <summary>本次连续转向开始前的真实朝向，用于短按补足最小转角。</summary>
     private double? _manualTurnStartHeadingDegrees;
 
-    /// <summary>
-    /// 手动前进时单次下发的行程时长，单位秒。乘以当前最高速度得到该次位移长度。
-    /// </summary>
-    /// <remarks>
-    /// 自由模式按当前速度估算起步段；格网模式不使用本值，而是明确走一个相邻格。
-    /// </remarks>
-    private const double ManualForwardRunSeconds = 0.4;
-
-    /// <summary>
-    /// 按住前进时始终保持的前方已预约行程，单位秒。
-    /// </summary>
-    /// <remarks>
-    /// 不是一次按压的总时长，而是滚动前视窗口。松键时目标会按当前速度
-    /// 和制动能力立即收束，不会继续走完整个窗口。
-    /// </remarks>
-    private const double ManualForwardLookaheadSeconds = 0.8;
-
     /// <summary>短按最小转角与格网朝向吸附步长。</summary>
     private const double MinimumTurnDegrees = 15.0;
 
@@ -349,9 +358,53 @@ public sealed class MainForm : Form
 
     /// <summary>上一次写入事件流的状态标记，避免 30FPS 刷屏。</summary>
     private string? _lastFleetMarker;
+    private string? _lastStatsFailureMessage;
+    private string? _lastFaultInspectionSource;
+    private string? _lastFaultInspectionCode;
+    private string? _lastWesGatewayDiagnosticSignature;
+    private string? _lastDirectSceneCleanupDiagnostic;
+    /// <summary>已退出但尚未释放成功的场景资源；仅由 UI 所有者线程访问。</summary>
+    private readonly List<IDisposable> _deferredSceneCleanupResources = new();
+    private bool _faultInspectionBusy;
+    private bool _faultArchiveInFlight;
+    private bool _faultHistoryBrowseInFlight;
+    private bool _taskCreateInFlight;
+    private bool _taskFlowExportInFlight;
+    private bool _taskHistoryBrowseInFlight;
+    private bool _taskFlowAutoArchiveInFlight;
+    private bool _taskRepositoryIoInFlight;
+    private bool _taskFlowAutoArchivePending;
+    private bool _syncingAutoArchiveTaskFlowCheck;
+    private bool _syncingAutoArchiveFaultEvidenceCheck;
+    private int _lastAutoArchivedTerminalTaskCount;
+    private string? _lastTaskFlowHistoryDirectory;
+    private string? _lastFaultEvidenceHistoryDirectory;
+    private SimulationFaultEvidence? _lastAutoArchivedFaultEvidence;
+    private SimulationFaultEvidence? _pendingAutoArchiveFaultEvidence;
+    private bool _faultEvidenceAutoArchiveInFlight;
+    private bool _faultReplayAuditHistoryInFlight;
+    private bool _motionConfigInFlight;
+    private bool _motionConfigPending;
+    private long _motionConfigPendingSceneGeneration;
+    private bool _cancelAllDestinationsInFlight;
+    private bool _taskCancelInFlight;
+    private bool _emergencyStopInFlight;
+    private bool _singleRobotEmergencyInFlight;
+    private readonly HashSet<string> _singleRobotEmergencyStops =
+        new(StringComparer.Ordinal);
+    private long _sceneGeneration;
+
+    /// <summary>故障复位后的可见提示；开始下一次运行前保持在状态提示栏。</summary>
+    private string? _postResetNotice;
+    private SimulationFaultReplayExecution? _faultReplayExecution;
+    private SimulationFaultEvidenceDocument? _faultReplaySourceEvidence;
+    private TaskRepositoryDocument? _faultReplayCandidateDocument;
+    private bool _faultReplayAuditSaveInFlight;
+    private SimulationFaultReplayAuditReference?
+        _lastSavedReplayAuditReference;
 
     public MainForm()
-        : this(ShowcaseVenue.All[0])
+        : this(ShowcaseVenue.Default)
     {
     }
 
@@ -416,7 +469,11 @@ public sealed class MainForm : Form
         int? testUiBlockOnStartMs,
         GridPosition? testManualDirectCell,
         int? wesTcpEventPort,
-        int? wesUdpObservationPort)
+        int? wesUdpObservationPort,
+        bool testRejectDevice = false,
+        bool testInvariantFault = false,
+        DeviceCommandAcceptance? testDeviceFailure = null,
+        long? testDeviceFailureCount = null)
     {
         ArgumentNullException.ThrowIfNull(venue);
 
@@ -425,13 +482,24 @@ public sealed class MainForm : Form
         _testManualDirectCell = testManualDirectCell;
         _wesTcpEventPort = wesTcpEventPort;
         _wesUdpObservationPort = wesUdpObservationPort;
-        var scenario = new SortingScenario(venue, ManualDemoRobotCount);
+        _testDeviceFailure = testDeviceFailure
+            ?? (testRejectDevice
+                ? DeviceCommandAcceptance.Rejected
+                : null);
+        _testDeviceFailureCount =
+            testDeviceFailureCount ?? long.MaxValue;
+        _testInvariantFault = testInvariantFault;
+        var scenario = CreateScenario(
+            venue,
+            ManualDemoRobotCount,
+            SortingScenario.DefaultAccelerationMps2,
+            SortingScenario.DefaultAngularSpeedDegPerSec);
         _host = new SortingScenarioHost(scenario);
-        _wesSession = new WesDevelopmentLoopbackSession(() => _host);
+        _wesGatewayHost = new WesGatewayHost(() => _host);
 
         // 场景装载完成不等于开始运行。默认进入手动演示：车辆已就位，但既不推进时钟，
         // 也不自动补单，操作者必须先点击「开始仿真」。
-        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        _host.Post(new ConfigureAutoIssueCommand(false));
 
         Text = "RCS 分拣调度仿真";
         StartPosition = FormStartPosition.CenterScreen;
@@ -446,7 +514,6 @@ public sealed class MainForm : Form
         BuildTaskView();
         BuildStatsView();
         BuildSettingsView();
-        BuildWesView();
 
         AssembleControls();
         Resize += (_, _) => ApplyResponsiveLayout();
@@ -463,8 +530,8 @@ public sealed class MainForm : Form
     /// 以当前显示器工作区约束初始窗口和最小窗口尺寸。
     /// </summary>
     /// <remarks>
-    /// 设计稿按 1440×900 设计像素绘制，但 150% DPI 下会被换算成 2160×1350 物理像素，
-    /// 大于常见的 1707×1019 工作区。若仍直接使用设计尺寸，窗口右侧操作区和底部状态区
+    /// 设计稿按 1600×1000 设计像素绘制，但 150% DPI 下会被换算成 2400×1500 物理像素，
+    /// 大于常见的 1920×1040 工作区。若仍直接使用设计尺寸，窗口右侧操作区和底部状态区
     /// 会落到屏幕之外。这里保留设计稿作为“期望尺寸”，再用当前工作区做上限，
     /// 让界面先在真实可用空间内完整显示。
     /// </remarks>
@@ -472,17 +539,33 @@ public sealed class MainForm : Form
     {
         Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
 
-        int maxClientWidth = Math.Max(work.Width - UiTheme.Scale(30), UiTheme.Scale(720));
-        int maxClientHeight = Math.Max(work.Height - UiTheme.Scale(60), UiTheme.Scale(460));
+        int maxClientWidth = Math.Max(
+            Math.Min(
+                UiTheme.Scale(1600),
+                work.Width - UiTheme.Scale(32)),
+            1);
+        int maxClientHeight = Math.Max(
+            Math.Min(
+                UiTheme.Scale(1000),
+                work.Height - UiTheme.Scale(64)),
+            1);
 
-        // MinimumSize 是外框尺寸；最小设计宽度取 920，仍能完整容纳顶栏操作组。
+        // MinimumSize 是外框尺寸；最小设计宽度取 1080，保证大字号下顶栏和两列设置不被挤扁。
         MinimumSize = new Size(
-            Math.Min(UiTheme.Scale(920), work.Width - UiTheme.Scale(12)),
-            Math.Min(UiTheme.Scale(580), work.Height - UiTheme.Scale(40)));
+            Math.Max(
+                Math.Min(
+                    UiTheme.Scale(1080),
+                    work.Width - UiTheme.Scale(12)),
+                1),
+            Math.Max(
+                Math.Min(
+                    UiTheme.Scale(680),
+                    work.Height - UiTheme.Scale(40)),
+                1));
 
         ClientSize = new Size(
-            Math.Min(UiTheme.Scale(1440), maxClientWidth),
-            Math.Min(UiTheme.Scale(900), maxClientHeight));
+            maxClientWidth,
+            maxClientHeight);
     }
 
     /// <summary>
@@ -495,18 +578,35 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (!_sidePanelCollapsed)
-        {
-            _sidePanelCard.Width = ResolveSidePanelWidth();
-        }
-
-        if (!_eventCollapsed)
-        {
-            _eventCard.Height = CalculateEventCardHeight();
-        }
+        _sidePanelCard.Width = ResolveSidePanelWidth();
+        _eventCard.Height = ResolveEventCardHeight();
 
         LayoutTopBar();
+        UpdateMapHeaderDensity();
         UpdateHintText();
+    }
+
+    private void UpdateMapHeaderDensity()
+    {
+        if (_mapCard.Width <= 0)
+        {
+            return;
+        }
+
+        bool compact = _mapCard.Width < UiTheme.Scale(900);
+        if (_compactMapHeader == compact)
+        {
+            return;
+        }
+
+        _compactMapHeader = compact;
+        _mapCard.MetaLabel.Visible = !compact;
+        _manualHeadingModeButton.Width = UiTheme.Scale(compact ? 108 : 146);
+        _destinationModeButton.Width = UiTheme.Scale(compact ? 108 : 146);
+        _fitViewButton.Width = UiTheme.Scale(compact ? 80 : 94);
+        _mapLayerButton.Width = UiTheme.Scale(compact ? 68 : 82);
+        UpdateManualHeadingModeButton();
+        UpdateDestinationModeButton();
     }
 
     /// <summary>右侧业务面板在窄窗口中收窄，但始终保留可读的两行文本宽度。</summary>
@@ -514,14 +614,26 @@ public sealed class MainForm : Form
     {
         int available = Math.Max(ClientSize.Width - _rail.Width, UiTheme.Scale(640));
         int adaptive = (int)(available * 0.25);
-        return Math.Clamp(
+        int preferred = Math.Clamp(
             adaptive,
             UiTheme.Scale(SidePanelWidthDesign - 36),
             UiTheme.Scale(SidePanelWidthDesign + 24));
+        int maximumForMap = Math.Max(
+            ClientSize.Width - _rail.Width - UiTheme.Scale(180),
+            UiTheme.Scale(160));
+        return Math.Min(preferred, maximumForMap);
     }
 
     private int CalculateEventCardHeight() =>
         CardPanel.MinimumHeaderHeight + (EventRowHeight * EventVisibleRows) + UiTheme.Scale(10);
+
+    private int ResolveEventCardHeight()
+    {
+        int minimum =
+            CardPanel.MinimumHeaderHeight + EventRowHeight + UiTheme.Scale(10);
+        int maximum = Math.Max(minimum, ClientSize.Height / 3);
+        return Math.Min(CalculateEventCardHeight(), maximum);
+    }
 
     /// <summary>把场地分段控件的选中项同步成当前场景的场地，避免设置页显示的与实际跑的不一致。</summary>
     private void SyncVenueSelection()
@@ -549,35 +661,110 @@ public sealed class MainForm : Form
             || _wesTcpEventPort is not null
             || _wesUdpObservationPort is not null)
         {
-            _ = StartWesEndpointsAsync();
+            RunGuardedUiOperation(
+                "WES DevelopmentLoopback 启动",
+                StartWesEndpointsAsync);
         }
 
 #if DEBUG
+        if (_testInvariantFault)
+        {
+            RunGuardedUiOperation(
+                "调试不变量故障注入",
+                RunInvariantFaultSmokeAsync);
+        }
+
         if (_testManualDirectCell is { } directCell)
         {
-            _ = RunManualDirectSmokeAsync(directCell);
+            RunGuardedUiOperation(
+                "调试人工直连",
+                () => RunManualDirectSmokeAsync(directCell));
         }
+
 #endif
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _wesSession.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        _simulationTimer.Stop();
-        _robotCountDebounce.Stop();
         base.OnFormClosing(e);
+        if (e.Cancel)
+        {
+            return;
+        }
+
+        try
+        {
+            DisposeWesGatewaySynchronously();
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed)
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"WES 网关关闭失败 · {ex.Message}");
+            }
+        }
+        finally
+        {
+            _simulationTimer.Stop();
+            _robotCountDebounce.Stop();
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            _topBarOverflowMenu.Dispose();
             _simulationTimer.Dispose();
             _robotCountDebounce.Dispose();
-            _host.Dispose();
+            try
+            {
+                RetryDeferredSceneCleanups();
+            }
+            catch (Exception ex)
+            {
+                _eventLog.Append(
+                    "故障",
+                    "旧场景延迟清理重试失败 · " +
+                    FormatExceptionChain(ex));
+            }
+
+            try
+            {
+                DisposeWesGatewaySynchronously();
+            }
+            catch (Exception ex)
+            {
+                _eventLog.Append(
+                    "故障",
+                    "WES 网关释放失败 · " +
+                    FormatExceptionChain(ex));
+            }
+
+            try
+            {
+                _host.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _eventLog.Append(
+                    "故障",
+                    "场景宿主释放失败 · " +
+                    FormatExceptionChain(ex));
+            }
         }
 
         base.Dispose(disposing);
+    }
+
+    private void DisposeWesGatewaySynchronously()
+    {
+        Task.Run(
+                () => _wesGatewayHost.DisposeAsync().AsTask())
+            .GetAwaiter()
+            .GetResult();
     }
 
     private readonly System.Windows.Forms.Timer _simulationTimer = new();
@@ -586,24 +773,29 @@ public sealed class MainForm : Form
     private readonly GridPosition? _testManualDirectCell;
     private readonly int? _wesTcpEventPort;
     private readonly int? _wesUdpObservationPort;
-    private readonly WesDevelopmentLoopbackSession _wesSession;
+    private readonly DeviceCommandAcceptance? _testDeviceFailure;
+    private readonly long _testDeviceFailureCount;
+    private readonly bool _testInvariantFault;
+    private readonly WesGatewayHost _wesGatewayHost;
 
     private async Task StartWesEndpointsAsync()
     {
         try
         {
-            _wesPage.ConfigurePorts(
-                _wesLoopbackPort,
-                _wesTcpEventPort,
-                _wesUdpObservationPort);
-            await _wesSession.StartAsync(
-                new WesLoopbackEndpointOptions(
+            await _wesGatewayHost.StartAsync(
+                new WesGatewayEndpointOptions(
                     _wesLoopbackPort,
                     _wesTcpEventPort,
                     _wesUdpObservationPort));
+            if (IsDisposed)
+            {
+                return;
+            }
+
             _eventLog.Append(
                 "系统",
-                "WES DevelopmentLoopback 已启动 · 可在 WES 页面查看状态并运行自检");
+                "WES DevelopmentLoopback 接入服务已启动；使用独立 WES 控制台联调");
+            AppendWesGatewayDiagnostics(_wesGatewayHost.CaptureStatus());
         }
         catch (Exception ex)
         {
@@ -612,6 +804,25 @@ public sealed class MainForm : Form
     }
 
 #if DEBUG
+    private async Task RunInvariantFaultSmokeAsync()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            await Task.Delay(100);
+            if (_runControl.State == SimulationRunState.Running)
+            {
+                break;
+            }
+        }
+
+        if (_runControl.State != SimulationRunState.Running)
+        {
+            return;
+        }
+
+        _host.Post(new CollapseTrackedPosesForDebugCommand());
+    }
+
     private async Task RunManualDirectSmokeAsync(GridPosition target)
     {
         StartSimulationRun();
@@ -620,6 +831,7 @@ public sealed class MainForm : Form
             target,
             _host.Map.GetCellCenter(target)));
     }
+
 #endif
 
     // ---------------------------------------------------------------- 布局装配
@@ -633,13 +845,19 @@ public sealed class MainForm : Form
         _rail.AddItem(NavigationIcon.Monitor, "监控");
         _rail.AddItem(NavigationIcon.Tasks, "任务");
         _rail.AddItem(NavigationIcon.Analytics, "统计");
-        _rail.AddItem(NavigationIcon.Wes, "WES");
         _rail.AddItem(NavigationIcon.Settings, "设置");
-        _rail.SelectionChanged += (_, index) => SwitchView(index);
+        _rail.SelectionChanged += (_, index) =>
+            RunGuardedUiAction(
+                "切换页面",
+                () => SwitchView(index));
 
         _statusBar.SizingGrip = false;
         _statusBar.BackColor = UiTheme.Card;
-        _statusBar.Padding = new Padding(UiTheme.Scale(8), 0, UiTheme.Scale(8), 0);
+        _statusBar.Padding = new Padding(
+            UiTheme.Scale(12),
+            UiTheme.Scale(4),
+            UiTheme.Scale(12),
+            UiTheme.Scale(4));
 
         _hintLabel.Spring = true;
         _hintLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -664,7 +882,7 @@ public sealed class MainForm : Form
         ConfigureStatusLabel(_cursorLabel, UiTheme.TextMuted);
         _cursorLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
 
-        _statusBar.Height = TextRenderer.MeasureText("监控", UiTheme.FontSmall).Height + UiTheme.Scale(8);
+        _statusBar.Height = TextRenderer.MeasureText("监控", UiTheme.FontSmall).Height + UiTheme.Scale(14);
         _statusBar.Items.AddRange(new ToolStripItem[]
         {
             _hintLabel, _taskLabel, _clockLabel, _robotLabel, _zoomLabel, _cursorLabel,
@@ -682,36 +900,115 @@ public sealed class MainForm : Form
     {
         _topBar.Dock = DockStyle.Top;
         _topBar.Height = UiTheme.Scale(TopBarHeightDesign);
-        _topBar.BackColor = UiTheme.Card;
+        _topBar.BackColor = UiTheme.Header;
         _topBar.Paint += (_, e) =>
         {
-            using var pen = new Pen(UiTheme.CardBorder);
+            using var pen = new Pen(UiTheme.HeaderMuted);
             e.Graphics.DrawLine(pen, 0, _topBar.Height - 1, _topBar.Width, _topBar.Height - 1);
         };
 
-        // 左段：品牌。用绝对定位而不是 Dock，因为顶栏里混排了固定宽度与弹性段，
-        // Dock 会让弹性段把固定段挤扁。
+        // 左段是实时运行指标，场地名由地图卡片与窗口标题承载。
         UpdateBrandForVenue();
-        _brandTitle.Font = UiTheme.FontPageTitle;
-        _brandTitle.ForeColor = UiTheme.TextPrimary;
-        _brandTitle.BackColor = Color.Transparent;
-        _brandTitle.AutoSize = false;
-        _brandTitle.AutoEllipsis = true;
-        _brandTitle.TextAlign = ContentAlignment.BottomLeft;
-
-        _brandSub.Text = "Warehouse Control Simulation";
-        _brandSub.Font = UiTheme.FontSmall;
-        _brandSub.ForeColor = UiTheme.TextMuted;
-        _brandSub.BackColor = Color.Transparent;
-        _brandSub.AutoSize = false;
-        _brandSub.TextAlign = ContentAlignment.TopLeft;
+        _headerMetrics.BackColor = UiTheme.Header;
+        _headerMetrics.AccessibleName = "运行指标";
 
         StylePrimaryButton(_runButton, "开始仿真", 84);
         StyleGhostButton(_stepButton, "单步", 54);
-        StyleDangerButton(_stopButton, "停止", 60);
+        StyleGhostButton(_stopButton, "停止", 60);
+        StyleDangerButton(_emergencyStopButton, "急停", 60);
+        StyleGhostButton(_clearScreenButton, "清屏", 58);
+        StyleGhostButton(_exportFaultButton, "导出故障", 92);
+        StyleGhostButton(_inspectFaultButton, "检查故障", 92);
+        StyleGhostButton(_topBarOverflowButton, "更多 ▾", 72);
+        _overflowStepItem.Click += (_, _) => _stepButton.PerformClick();
+        _overflowExportFaultItem.Click += (_, _) =>
+            _exportFaultButton.PerformClick();
+        _overflowArchiveFaultItem.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "故障证据归档",
+                ArchiveCurrentFaultEvidenceAsync);
+        _overflowInspectFaultItem.Click += (_, _) =>
+            _inspectFaultButton.PerformClick();
+        _overflowFaultHistoryItem.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "故障历史浏览",
+                BrowseFaultEvidenceHistoryAsync);
+        _overflowFaultReplayAuditItem.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "故障重放审计历史",
+                BrowseFaultReplayAuditHistoryAsync);
+        _overflowExportTaskRepositoryItem.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "任务仓库导出",
+                ExportTaskRepositoryAsync);
+        _overflowRestoreTaskRepositoryItem.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "任务仓库恢复",
+                RestoreTaskRepositoryAsync);
+        _topBarOverflowMenu.Items.AddRange(new ToolStripItem[]
+        {
+            _overflowStepItem,
+            _overflowExportFaultItem,
+            _overflowArchiveFaultItem,
+            _overflowInspectFaultItem,
+            _overflowFaultHistoryItem,
+            _overflowFaultReplayAuditItem,
+            _overflowExportTaskRepositoryItem,
+            _overflowRestoreTaskRepositoryItem,
+        });
+        _topBarOverflowMenu.Opening += (_, _) =>
+        {
+            _overflowStepItem.Visible = !_stepButton.Visible;
+            _overflowExportFaultItem.Visible = !_exportFaultButton.Visible;
+            _overflowArchiveFaultItem.Visible = true;
+            _overflowInspectFaultItem.Visible = !_inspectFaultButton.Visible;
+            _overflowStepItem.Enabled = _stepButton.Enabled;
+            _overflowExportFaultItem.Enabled = _exportFaultButton.Enabled;
+            _overflowArchiveFaultItem.Enabled =
+                _exportFaultButton.Enabled && !_faultArchiveInFlight;
+            _overflowInspectFaultItem.Enabled = _inspectFaultButton.Enabled;
+            _overflowFaultHistoryItem.Enabled =
+                !_faultHistoryBrowseInFlight;
+            _overflowFaultReplayAuditItem.Enabled =
+                !_faultReplayAuditHistoryInFlight;
+            _overflowExportTaskRepositoryItem.Enabled =
+                !_taskRepositoryIoInFlight;
+            _overflowRestoreTaskRepositoryItem.Enabled =
+                CanRestoreTaskRepository();
+        };
+        _topBarOverflowButton.ContextMenuStrip = _topBarOverflowMenu;
+        _topBarOverflowButton.Click += (_, _) =>
+        {
+            if (_topBarOverflowMenu.Visible)
+            {
+                _topBarOverflowMenu.Close();
+                return;
+            }
+
+            _topBarOverflowMenu.Show(
+                _topBarOverflowButton,
+                new Point(0, _topBarOverflowButton.Height));
+        };
+        _topBarOverflowButton.AccessibleName = "更多仿真与诊断操作";
         _stepButton.AccessibleName = "单步推进一个固定tick";
+        _emergencyStopButton.AccessibleName = "急停全部车辆";
+        _clearScreenButton.AccessibleName = "清空运行记录";
+        _exportFaultButton.AccessibleName = "导出故障证据";
+        _inspectFaultButton.AccessibleName = "检查故障证据";
+
+        _faultBannerLabel.AutoSize = false;
+        _faultBannerLabel.BackColor = UiTheme.StateFaultSoft;
+        _faultBannerLabel.ForeColor = UiTheme.StateFault;
+        _faultBannerLabel.Font = UiTheme.FontBody;
+        _faultBannerLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _faultBannerLabel.AutoEllipsis = true;
+        _faultBannerLabel.Padding =
+            new Padding(UiTheme.Scale(12), 0, UiTheme.Scale(12), 0);
+        _faultBannerLabel.AccessibleName = "仿真故障提示";
+        _faultBannerLabel.Visible = false;
 
         _speedSegment.SetOptions("1×", "2×", "4×");
+        _speedSegment.UsePrimaryAccent = true;
         _speedSegment.SetSelectedIndex(0);
         _speedSegment.AccessibleName = "仿真倍速";
         _speedSegment.SelectionChanged += (_, index) =>
@@ -725,11 +1022,16 @@ public sealed class MainForm : Form
             _host.SetSpeedMultiplier(_speedMultiplier);
         };
 
-        _topBar.Controls.Add(_brandTitle);
-        _topBar.Controls.Add(_brandSub);
+        _topBar.Controls.Add(_headerMetrics);
+        _topBar.Controls.Add(_faultBannerLabel);
         _topBar.Controls.Add(_runButton);
         _topBar.Controls.Add(_stepButton);
         _topBar.Controls.Add(_stopButton);
+        _topBar.Controls.Add(_emergencyStopButton);
+        _topBar.Controls.Add(_clearScreenButton);
+        _topBar.Controls.Add(_exportFaultButton);
+        _topBar.Controls.Add(_inspectFaultButton);
+        _topBar.Controls.Add(_topBarOverflowButton);
         _topBar.Controls.Add(_speedSegment);
 
         // 位置在 Resize 里算：DPI 与窗口宽度都会变，写死会错位。
@@ -737,8 +1039,7 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 按实际宽度重排顶栏。宽度不足时缩短品牌区并隐藏英文副标题，
-    /// 操作按钮保持完整文案和可点击宽度。
+    /// 按实际宽度重排顶栏。左侧为运行指标，右侧为运行控制。
     /// </summary>
     private void LayoutTopBar()
     {
@@ -747,63 +1048,81 @@ public sealed class MainForm : Form
             return;
         }
 
+        _topBarOverflowMenu.Close();
         int padding = UiTheme.Scale(20);
         int gap = UiTheme.Scale(10);
-        int centerY = _topBar.Height / 2;
-        int lineHeight = Math.Max(
-            TextRenderer.MeasureText("国", _brandTitle.Font).Height,
-            UiTheme.Scale(18));
-        bool compact = _topBar.Width < UiTheme.Scale(1080);
 
-        if (_compactTopBar != compact)
-        {
-            _compactTopBar = compact;
-            _brandSub.Visible = !compact;
-        }
-
-        string brandText = compact
-            ? _host.Venue.Name
-            : $"{_host.Venue.Name} · RCS 调度仿真";
-        if (_brandTitle.Text != brandText)
-        {
-            _brandTitle.Text = brandText;
-        }
+        // 顶栏只保留高频安全操作。单步与故障取证仍可访问，但收进“更多”菜单，
+        // 避免把验证平台能力与运行控制混成一条按钮带。
+        _stepButton.Visible = false;
+        _exportFaultButton.Visible = false;
+        _inspectFaultButton.Visible = false;
+        _topBarOverflowButton.Visible = true;
 
         int actionsWidth =
             _runButton.Width + gap +
-            _stepButton.Width + gap +
             _stopButton.Width + gap +
+            _emergencyStopButton.Width + gap +
+            _topBarOverflowButton.Width +
+            (_clearScreenButton.Visible
+                ? gap + _clearScreenButton.Width
+                : 0) + gap +
             _speedSegment.Width;
-        int brandAvailable = _topBar.Width - (padding * 2) - (gap * 2) - actionsWidth;
-        int measuredBrandWidth =
-            TextRenderer.MeasureText(_brandTitle.Text, _brandTitle.Font).Width + UiTheme.Scale(4);
-        int preferredBrandWidth = Math.Max(
-            UiTheme.Scale(compact ? 150 : 300),
-            measuredBrandWidth);
-        int brandWidth = Math.Max(Math.Min(preferredBrandWidth, brandAvailable), UiTheme.Scale(100));
-
-        if (compact)
+        var hiddenActions = new List<string>
         {
-            _brandTitle.TextAlign = ContentAlignment.MiddleLeft;
-            _brandTitle.SetBounds(padding, centerY - (lineHeight / 2), brandWidth, lineHeight);
-        }
-        else
-        {
-            _brandTitle.TextAlign = ContentAlignment.BottomLeft;
-            _brandTitle.SetBounds(padding, centerY - lineHeight, brandWidth, lineHeight);
-            _brandSub.SetBounds(padding, centerY, brandWidth, lineHeight);
-        }
+            "单步",
+            "导出故障证据",
+            "归档故障证据",
+            "检查故障证据",
+            "故障历史",
+            "导出任务仓库",
+            "恢复任务仓库",
+        };
 
-        // 运行生命周期是顶栏的唯一操作组：倍速 → 停止 → 开始/暂停/继续。
+        _topBarOverflowButton.AccessibleDescription =
+            hiddenActions.Count == 0
+                ? "当前没有收起操作"
+                : $"已收起操作：{string.Join("、", hiddenActions)}";
+
+        int metricsWidth = Math.Max(
+            _topBar.Width - (padding * 2) - actionsWidth - (gap * 2),
+            0);
+        bool faulted =
+            _runControl.State == SimulationRunState.Faulted;
+        _headerMetrics.Visible =
+            !faulted && metricsWidth >= UiTheme.Scale(280);
+        _headerMetrics.SetBounds(
+            padding,
+            0,
+            metricsWidth,
+            _topBar.Height);
+        _faultBannerLabel.Visible = faulted && metricsWidth > 0;
+        _faultBannerLabel.SetBounds(
+            padding,
+            0,
+            metricsWidth,
+            _topBar.Height);
+
+        // 常规运行控制固定可见：倍速、清屏、更多、急停、停止、开始/暂停/继续。
         // 任务创建和取消属于业务层，放在任务页，不占用仿真控制的位置。
         int right = _topBar.Width - padding;
 
         right = PlaceRight(_speedSegment, right);
+        if (_clearScreenButton.Visible)
+        {
+            right -= gap;
+            right = PlaceRight(_clearScreenButton, right);
+        }
+
         right -= gap;
+        right = PlaceRight(_topBarOverflowButton, right);
+        right -= gap;
+        right = PlaceRight(_emergencyStopButton, right);
+        right -= gap;
+
         right = PlaceRight(_stopButton, right);
         right -= gap;
-        right = PlaceRight(_stepButton, right);
-        right -= gap;
+
         _ = PlaceRight(_runButton, right);
     }
 
@@ -817,6 +1136,14 @@ public sealed class MainForm : Form
 
     private void BuildMonitorView()
     {
+        _mapArea.Dock = DockStyle.Fill;
+        _mapArea.CornerRadius = UiTheme.Scale(12);
+        _mapArea.Padding = new Padding(
+            UiTheme.Scale(8),
+            UiTheme.Scale(6),
+            UiTheme.Scale(8),
+            UiTheme.Scale(8));
+
         // 地图卡片：标题条 + 画布 + 图例。画布**不能**放进 CardPanel 的 Body 里
         // （容器会抢键盘消息），因此卡片只做上下两条带，中间留给直接挂在窗体上的画布。
         // 地图卡片只承载标题条，高度必须不小于标题条本身，否则内容区被压成负高度，
@@ -837,6 +1164,13 @@ public sealed class MainForm : Form
         _sidePanel.AddTab("车辆");
         _sidePanel.AddTab("任务");
         _sidePanel.AddTab("格口");
+        StyleDangerButton(_singleRobotEmergencyButton, "急停选中车", 108);
+        _singleRobotEmergencyButton.AccessibleName = "急停当前选中车辆";
+        _singleRobotEmergencyButton.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "单车急停",
+                ToggleSelectedRobotEmergencyAsync);
+        _sidePanelCard.AddHeaderControl(_singleRobotEmergencyButton);
         _sidePanel.SelectionChanged += (_, _) =>
         {
             // 切页需要一套完整的视觉状态才能给车辆列表上色，因此走整条刷新链，
@@ -851,27 +1185,29 @@ public sealed class MainForm : Form
             SelectRobot(key);
         };
 
-        // 折叠按钮放在地图卡片的标题条上（地图卡片与侧栏同处监控页，
-        // 按钮贴着地图区右边界，指代关系最直接）。
-        _sidePanelToggle.Toggled += (_, collapsed) =>
-        {
-            _sidePanelCollapsed = collapsed;
-            ApplySidePanelCollapsed();
-        };
-
-        StyleGhostButton(_manualHeadingModeButton, string.Empty, 126);
+        StyleGhostButton(_manualHeadingModeButton, string.Empty, 146);
         _manualHeadingModeButton.Click += (_, _) =>
             SetFreeHeadingMode(!_freeHeadingMode);
         UpdateManualHeadingModeButton();
         _mapCard.AddHeaderControl(_manualHeadingModeButton);
 
-        StyleGhostButton(_destinationModeButton, string.Empty, 126);
+        StyleGhostButton(_destinationModeButton, string.Empty, 146);
         _destinationModeButton.Click += (_, _) =>
             SetManualDirectDestinationMode(!_manualDirectDestinationMode);
         UpdateDestinationModeButton();
         _mapCard.AddHeaderControl(_destinationModeButton);
 
-        StyleGhostButton(_mapLayerButton, "图层 ▾", 68);
+        StyleGhostButton(_fitViewButton, "适配视图", 94);
+        _fitViewButton.Variant = UiButtonVariant.Quiet;
+        _fitViewButton.AccessibleName = "适配地图视图";
+        _fitViewButton.Click += (_, _) =>
+        {
+            _canvas.ResetView();
+            _canvas.Focus();
+        };
+        _mapCard.AddHeaderControl(_fitViewButton);
+
+        StyleGhostButton(_mapLayerButton, "图层 ▾", 82);
         _mapLayerButton.Variant = UiButtonVariant.Quiet;
         _mapLayerButton.AccessibleName = "地图图层";
         BuildMapLayerMenu();
@@ -879,7 +1215,17 @@ public sealed class MainForm : Form
             _mapLayerButton,
             new Point(0, _mapLayerButton.Height));
         _mapCard.AddHeaderControl(_mapLayerButton);
-        _mapCard.AddHeaderControl(_sidePanelToggle);
+
+        StyleGhostButton(_sidePanelToggleButton, "显示态势", 92);
+        _sidePanelToggleButton.Variant = UiButtonVariant.Quiet;
+        _sidePanelToggleButton.AccessibleName = "显示业务态势侧栏";
+        _sidePanelToggleButton.Click += (_, _) =>
+        {
+            _sidePanelExpanded = !_sidePanelExpanded;
+            UpdateSidePanelVisibility();
+            _canvas.Focus();
+        };
+        _mapCard.AddHeaderControl(_sidePanelToggleButton);
 
         _mapLegend.Dock = DockStyle.Bottom;
         _mapLegend.SetItems(new[]
@@ -888,77 +1234,40 @@ public sealed class MainForm : Form
             new MapLegend.Item("载货 · 任务中", UiTheme.AgvCarrying, false, "载货"),
             new MapLegend.Item("卸货", UiTheme.AgvDropping, false, "卸货"),
             new MapLegend.Item("死锁", UiTheme.AgvDeadlocked, false, "死锁"),
+            new MapLegend.Item("上料口", UiTheme.PickupFill, true, "上料"),
             new MapLegend.Item("格口空间", UiTheme.ChuteIdleFill, true, "格口"),
-            new MapLegend.Item("格口倾倒中", UiTheme.AgvDropping, true, "倾倒"),
-            new MapLegend.Item("设施 / 墙体", UiTheme.MapObstacle, true, "设施"),
+            new MapLegend.Item("工作区域", UiTheme.LaneFill, true, "作业区"),
         });
-        _mapLegend.SetHint("圆内朝向线指示车头 · 空格+左键按标题栏模式设目的地 · 左键拖动平移");
+        _mapLegend.SetHint("单击机器人选车 · 空格+左键设目的地 · 左键拖动平移");
 
-        // 运行记录：固定高度，与地图同处左列。地图占剩余空间，高度不足时先压地图不压记录。
+        // 运行记录：横贯监控页底部，完整保留事件流，不塞进右侧业务栏。
         // 高度按「表头 + N 行实测行高」反推，写死像素在 144 DPI 下必然算错。
         _eventCard.Dock = DockStyle.Bottom;
-        _eventCard.Height = CalculateEventCardHeight();
+        _eventCard.Height = ResolveEventCardHeight();
         _eventLog.Dock = DockStyle.Fill;
         _eventLog.BackColor = UiTheme.Card;
         _eventCard.AddContent(_eventLog);
         _eventCard.Body.Padding = new Padding(UiTheme.Scale(4), UiTheme.Scale(4), UiTheme.Scale(4), UiTheme.Scale(4));
 
-        _eventToggle.Toggled += (_, collapsed) =>
-        {
-            _eventCollapsed = collapsed;
-            ApplyEventCollapsed();
-        };
-        _eventCard.AddHeaderControl(_eventToggle);
-
         _canvas.Dock = DockStyle.Fill;
         _canvas.SetMap(_host.Map);
+        _canvas.SetViewContentBounds(_host.Venue.FocusBounds);
         ApplySiteLayers();
 
         _mapCard.Title = "场地布局";
         UpdateMapCardMeta();
+
+        // Fill 控件先加入，随后是底部图例和顶部标题；WinForms 按逆 z-order 停靠。
+        _mapArea.Controls.Add(_canvas);
+        _mapArea.Controls.Add(_mapLegend);
+        _mapArea.Controls.Add(_mapCard);
+        UpdateSidePanelVisibility();
     }
 
-    /// <summary>按折叠状态调整右侧业务面板：折叠时只留一条窄边。</summary>
-    /// <remarks>
-    /// 不整块隐藏：隐藏后页面上就没有再展开的入口了。留一条窄边既腾出宽度，
-    /// 又保留了「这里还有东西」的可见性。
-    /// </remarks>
-    private void ApplySidePanelCollapsed()
-    {
-        _sidePanelCard.Width = _sidePanelCollapsed
-            ? UiTheme.Scale(SidePanelCollapsedWidthDesign)
-            : ResolveSidePanelWidth();
-        _sidePanel.Visible = !_sidePanelCollapsed;
-        _sidePanelCard.Visible = true;
-        _canvas.Focus();
-    }
-
-    /// <summary>品牌标题跟随当前场地，避免切换场地后仍显示“分拣中心”。</summary>
+    /// <summary>顶栏标题跟随当前场地；窗口标题也只保留场地名。</summary>
     private void UpdateBrandForVenue()
     {
-        _brandTitle.Text = _compactTopBar
-            ? _host.Venue.Name
-            : $"{_host.Venue.Name} · RCS 调度仿真";
-        _brandSub.Text = _host.Venue.Id switch
-        {
-            "sorting-center" => "Sorting Center Simulation",
-            "gateway" => "Gateway Flow Simulation",
-            "rack-aisle" => "Rack Aisle Simulation",
-            "loop" => "Loop Traffic Simulation",
-            _ => "Warehouse Control Simulation",
-        };
-        Text = $"RCS 调度仿真 · {_host.Venue.Name}";
-    }
-
-    /// <summary>按折叠状态调整运行记录高度：折叠时只保留标题条。</summary>
-    private void ApplyEventCollapsed()
-    {
-        _eventCard.Height = _eventCollapsed
-            ? CardPanel.MinimumHeaderHeight
-            : CalculateEventCardHeight();
-
-        _eventLog.Visible = !_eventCollapsed;
-        _canvas.Focus();
+        Text = $"RCS · {_host.Venue.Name}";
     }
 
     private void UpdateMapCardMeta()
@@ -979,9 +1288,8 @@ public sealed class MainForm : Form
     {
         _canvas.SetSiteLayers(
             _showStations ? _host.Stations : StationMap.Empty,
-            _showZones ? _host.Zones : ZoneMap.Empty,
-            _showLanes ? _host.Venue.Lanes : Array.Empty<ZoneRect>(),
-            IsChuteBusy);
+            ZoneMap.Empty,
+            _host.Venue.Lanes);
     }
 
     private void BuildMapLayerMenu()
@@ -993,43 +1301,21 @@ public sealed class MainForm : Form
         _mapLayerMenu.Renderer = new ToolStripProfessionalRenderer(new MapLayerMenuColors());
         _mapLayerMenu.Items.AddRange(new ToolStripItem[]
         {
-            _layerZonesItem,
             _layerStationsItem,
             _layerPathsItem,
-            _layerLanesItem,
         });
 
-        _layerZonesItem.Click += (_, _) => SetZonesVisible(_layerZonesItem.Checked);
         _layerStationsItem.Click += (_, _) => SetStationsVisible(_layerStationsItem.Checked);
         _layerPathsItem.Click += (_, _) => SetPathsVisible(_layerPathsItem.Checked);
-        _layerLanesItem.Click += (_, _) => SetLanesVisible(_layerLanesItem.Checked);
         SyncLayerVisibilityControls();
     }
 
     private void SyncLayerVisibilityControls()
     {
-        _layerZonesItem.Checked = _showZones;
         _layerStationsItem.Checked = _showStations;
         _layerPathsItem.Checked = _showPaths;
-        _layerLanesItem.Checked = _showLanes;
 
-        _showZoneCheck.Checked = _showZones;
         _showLabelCheck.Checked = _showStations;
-    }
-
-    private void SetZonesVisible(bool visible)
-    {
-        if (_showZones == visible)
-        {
-            SyncLayerVisibilityControls();
-            return;
-        }
-
-        _showZones = visible;
-        SyncLayerVisibilityControls();
-        ApplySiteLayers();
-        _eventLog.Append("参数", _showZones ? "业务区域框已显示" : "业务区域框已隐藏");
-        _canvas.Focus();
     }
 
     private void SetStationsVisible(bool visible)
@@ -1062,31 +1348,11 @@ public sealed class MainForm : Form
         _canvas.Focus();
     }
 
-    private void SetLanesVisible(bool visible)
-    {
-        if (_showLanes == visible)
-        {
-            SyncLayerVisibilityControls();
-            return;
-        }
-
-        _showLanes = visible;
-        SyncLayerVisibilityControls();
-        ApplySiteLayers();
-        _eventLog.Append("参数", _showLanes ? "主通道底纹已显示" : "主通道底纹已隐藏");
-        _canvas.Focus();
-    }
-
-    /// <summary>某格口当前是否有车在倾倒。供渲染层查询，每次重绘调用。</summary>
-    private bool IsChuteBusy(GridPosition cell) =>
-        _host.Stations.FindByCell(cell) is { Kind: StationKind.Drop } station
-        && _busyChutes.Contains(station.Id);
-
     private void BuildTaskView()
     {
         _taskView.Dock = DockStyle.Fill;
         _taskView.BackColor = UiTheme.Shell;
-        _taskView.Padding = new Padding(UiTheme.Scale(20), UiTheme.Scale(14), UiTheme.Scale(20), UiTheme.Scale(14));
+        _taskView.Padding = new Padding(UiTheme.Scale(24), UiTheme.Scale(18), UiTheme.Scale(24), UiTheme.Scale(18));
 
         var container = new TableLayoutPanel
         {
@@ -1118,7 +1384,7 @@ public sealed class MainForm : Form
         _throughputLabel.BackColor = UiTheme.Card;
         _throughputLabel.Dock = DockStyle.Fill;
         _throughputLabel.TextAlign = ContentAlignment.MiddleLeft;
-        _throughputLabel.Padding = new Padding(UiTheme.Scale(14), 0, 0, 0);
+        _throughputLabel.Padding = new Padding(UiTheme.Scale(20), 0, UiTheme.Scale(16), 0);
 
         var throughputCard = new CardPanel("分拣任务 · 产能统计", "Simulated Time Based")
         {
@@ -1129,26 +1395,26 @@ public sealed class MainForm : Form
         throughputCard.Body.Padding = Padding.Empty;
         container.Controls.Add(throughputCard, 0, 0);
 
-        var tableCard = new CardPanel("任务列表", "点击行可选中，再取消任务")
+        var tableCard = new CardPanel("任务列表", "选择未完成任务后可取消")
         {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
         };
 
         _taskToolbar.Dock = DockStyle.Top;
-        _taskToolbar.Height = UiTheme.Scale(46);
+        _taskToolbar.Height = UiTheme.Scale(56);
         _taskToolbar.BackColor = UiTheme.Card;
         _taskToolbar.Padding = new Padding(
-            UiTheme.Scale(12),
-            UiTheme.Scale(8),
-            UiTheme.Scale(12),
-            UiTheme.Scale(6));
+            UiTheme.Scale(16),
+            UiTheme.Scale(10),
+            UiTheme.Scale(16),
+            UiTheme.Scale(8));
 
         _taskFilterSegment.SetOptions("全部", "执行中", "已完成", "异常");
         _taskFilterSegment.SetSelectedIndex(0);
         _taskFilterSegment.AccessibleName = "任务状态筛选";
-        _taskFilterSegment.Top = UiTheme.Scale(8);
-        _taskFilterSegment.Left = UiTheme.Scale(12);
+        _taskFilterSegment.Top = UiTheme.Scale(11);
+        _taskFilterSegment.Left = UiTheme.Scale(16);
 
         _taskSearchInput.Font = UiTheme.FontBody;
         _taskSearchInput.ForeColor = UiTheme.TextPrimary;
@@ -1156,18 +1422,25 @@ public sealed class MainForm : Form
         _taskSearchInput.BorderStyle = BorderStyle.FixedSingle;
         _taskSearchInput.PlaceholderText = "搜索任务号、站点或车辆";
         _taskSearchInput.AccessibleName = "搜索任务";
-        _taskSearchInput.Height = UiTheme.Scale(28);
-        _taskSearchInput.Width = UiTheme.Scale(240);
-        _taskSearchInput.Top = UiTheme.Scale(7);
+        _taskSearchInput.Height = UiTheme.Scale(36);
+        _taskSearchInput.Width = UiTheme.Scale(270);
+        _taskSearchInput.Top = UiTheme.Scale(10);
 
-        StyleGhostButton(_createTaskButton, "派发下一单", 100);
-        StyleGhostButton(_cancelTaskButton, "取消所选任务", 108);
-        _createTaskButton.AccessibleName = "派发下一单";
+        StyleGhostButton(_createTaskButton, "派发模拟任务", 128);
+        StyleGhostButton(_cancelTaskButton, "取消所选任务", 124);
+        _createTaskButton.Variant = UiButtonVariant.Blue;
+        StyleGhostButton(_exportTaskFlowButton, "归档任务流", 112);
+        StyleGhostButton(_taskHistoryButton, "任务历史", 100);
+        _createTaskButton.AccessibleName = "派发模拟任务";
         _cancelTaskButton.AccessibleName = "取消所选任务";
+        _exportTaskFlowButton.AccessibleName = "归档任务流快照到历史目录";
+        _taskHistoryButton.AccessibleName = "浏览任务流历史";
 
         _taskToolbar.Controls.Add(_taskFilterSegment);
         _taskToolbar.Controls.Add(_createTaskButton);
         _taskToolbar.Controls.Add(_cancelTaskButton);
+        _taskToolbar.Controls.Add(_exportTaskFlowButton);
+        _taskToolbar.Controls.Add(_taskHistoryButton);
         _taskToolbar.Controls.Add(_taskSearchInput);
         _taskToolbar.Resize += (_, _) => LayoutTaskToolbar();
 
@@ -1189,75 +1462,111 @@ public sealed class MainForm : Form
             return;
         }
 
+        int leftInset = UiTheme.Scale(16);
         int rightInset = UiTheme.Scale(18);
-        int filterRight = _taskFilterSegment.Right;
         int actionGap = UiTheme.Scale(8);
-        int actionLeft = filterRight + UiTheme.Scale(12);
-        int actionTop = Math.Max((_taskToolbar.ClientSize.Height - _createTaskButton.Height) / 2, 0);
+        int searchGap = UiTheme.Scale(12);
+        int actionsWidth =
+            _createTaskButton.Width
+            + actionGap
+            + _cancelTaskButton.Width
+            + actionGap
+            + _exportTaskFlowButton.Width
+            + actionGap
+            + _taskHistoryButton.Width;
+        int minimumSearchWidth = UiTheme.Scale(120);
+        int requiredSingleRow =
+            leftInset + _taskFilterSegment.Width + searchGap + actionsWidth +
+            UiTheme.Scale(24) + minimumSearchWidth + rightInset;
+        bool twoRows =
+            _taskToolbar.ClientSize.Width < requiredSingleRow;
 
-        _createTaskButton.Left = actionLeft;
+        _taskToolbar.Height = UiTheme.Scale(twoRows ? 96 : 56);
+        _taskFilterSegment.Left = leftInset;
+        _taskFilterSegment.Top = UiTheme.Scale(twoRows ? 10 : 11);
+
+        if (twoRows)
+        {
+            int searchWidth = Math.Min(
+                UiTheme.Scale(270),
+                Math.Max(
+                    _taskToolbar.ClientSize.Width -
+                        _taskFilterSegment.Right -
+                        searchGap -
+                        rightInset,
+                    UiTheme.Scale(80)));
+            _taskSearchInput.Width = searchWidth;
+            _taskSearchInput.Left = Math.Max(
+                _taskToolbar.ClientSize.Width - searchWidth - rightInset,
+                _taskFilterSegment.Right + searchGap);
+            _taskSearchInput.Top = UiTheme.Scale(10);
+
+            _createTaskButton.Left = leftInset;
+            _createTaskButton.Top = UiTheme.Scale(54);
+            _cancelTaskButton.Left =
+                _createTaskButton.Right + actionGap;
+            _cancelTaskButton.Top = _createTaskButton.Top;
+            _exportTaskFlowButton.Left =
+                _cancelTaskButton.Right + actionGap;
+            _exportTaskFlowButton.Top = _createTaskButton.Top;
+            _taskHistoryButton.Left =
+                _exportTaskFlowButton.Right + actionGap;
+            _taskHistoryButton.Top = _createTaskButton.Top;
+            return;
+        }
+
+        int actionTop = Math.Max(
+            (_taskToolbar.ClientSize.Height - _createTaskButton.Height) / 2,
+            0);
+        _createTaskButton.Left = _taskFilterSegment.Right + searchGap;
         _createTaskButton.Top = actionTop;
         _cancelTaskButton.Left = _createTaskButton.Right + actionGap;
         _cancelTaskButton.Top = actionTop;
+        _exportTaskFlowButton.Left = _cancelTaskButton.Right + actionGap;
+        _exportTaskFlowButton.Top = actionTop;
+        _taskHistoryButton.Left =
+            _exportTaskFlowButton.Right + actionGap;
+        _taskHistoryButton.Top = actionTop;
 
-        int actionsRight = _cancelTaskButton.Right;
+        int actionsRight = _taskHistoryButton.Right;
         int available = Math.Max(
-            _taskToolbar.ClientSize.Width - actionsRight - UiTheme.Scale(24) - rightInset,
-            UiTheme.Scale(120));
-        _taskSearchInput.Width = Math.Min(UiTheme.Scale(240), available);
+            _taskToolbar.ClientSize.Width -
+                actionsRight -
+                UiTheme.Scale(24) -
+                rightInset,
+            minimumSearchWidth);
+        _taskSearchInput.Width = Math.Min(UiTheme.Scale(270), available);
         _taskSearchInput.Left = Math.Max(
             _taskToolbar.ClientSize.Width - _taskSearchInput.Width - rightInset,
-            actionsRight + UiTheme.Scale(12));
+            actionsRight + searchGap);
+        _taskSearchInput.Top = UiTheme.Scale(10);
     }
 
     private void BuildStatsView()
     {
         _statsView.Dock = DockStyle.Fill;
         _statsView.BackColor = UiTheme.Shell;
-        _statsView.Padding = new Padding(UiTheme.Scale(20), UiTheme.Scale(14), UiTheme.Scale(20), UiTheme.Scale(14));
+        _statsView.Padding = new Padding(UiTheme.Scale(24), UiTheme.Scale(18), UiTheme.Scale(24), UiTheme.Scale(18));
 
         var container = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 2,
+            RowCount = 4,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
         };
         container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        container.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(KpiCard.RequiredHeight + 14)));
+        container.RowStyles.Add(new RowStyle(SizeType.Absolute, StatsOverviewBar.RequiredHeight + UiTheme.Scale(12)));
         container.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        container.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(104)));
 
         _statKpiArea.Dock = DockStyle.Fill;
         _statKpiArea.BackColor = UiTheme.Shell;
 
-        var kpiRow = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 4,
-            RowCount = 1,
-            BackColor = UiTheme.Shell,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty,
-        };
-
-        for (int i = 0; i < 4; i++)
-        {
-            kpiRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
-        }
-
-        kpiRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-        KpiCard[] cards = { _statCompleted, _statFailed, _statCycle, _statDeadlock };
-        for (int i = 0; i < cards.Length; i++)
-        {
-            cards[i].Dock = DockStyle.Fill;
-            cards[i].Margin = new Padding(i == 0 ? 0 : UiTheme.Scale(6), 0, i == 3 ? 0 : UiTheme.Scale(6), 0);
-            kpiRow.Controls.Add(cards[i], i, 0);
-        }
-
-        _statKpiArea.Controls.Add(kpiRow);
+        _statOverview.Dock = DockStyle.Fill;
+        _statKpiArea.Controls.Add(_statOverview);
         container.Controls.Add(_statKpiArea, 0, 0);
 
         var body = new TableLayoutPanel
@@ -1270,50 +1579,70 @@ public sealed class MainForm : Form
             Padding = Padding.Empty,
         };
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(340)));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(400)));
         body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
         var chartCard = new CardPanel("分时产能", "每 30 s 仿真时间完成的任务数")
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 0, UiTheme.Scale(10), 0),
+            Margin = new Padding(0, 0, UiTheme.Scale(14), 0),
         };
+        StyleGhostButton(_compareExperimentButton, "比较实验", 92);
         StyleGhostButton(_exportExperimentButton, "导出实验", 92);
+        chartCard.AddHeaderControl(_compareExperimentButton);
         chartCard.AddHeaderControl(_exportExperimentButton);
         _throughputChart.Dock = DockStyle.Fill;
         _throughputChart.SetEmptyText(
-            "暂无完成记录\r\n完成任务后，这里会按 30 秒仿真时间为区间显示产能");
+            ThroughputEmptyHintText);
+        _throughputEmptyHint.Text = ThroughputEmptyHintText;
+        _throughputEmptyHint.Dock = DockStyle.Fill;
+        _throughputEmptyHint.BackColor = UiTheme.Card;
+        _throughputEmptyHint.ForeColor = UiTheme.TextMuted;
+        _throughputEmptyHint.Font = UiTheme.FontBody;
+        _throughputEmptyHint.TextAlign = ContentAlignment.MiddleCenter;
+        _throughputEmptyHint.AccessibleName = "暂无完成记录";
+        _throughputChart.Controls.Add(_throughputEmptyHint);
+        _throughputEmptyHint.BringToFront();
         chartCard.AddContent(_throughputChart);
         body.Controls.Add(chartCard, 0, 0);
 
         _chuteFlowCard.Dock = DockStyle.Fill;
         _chuteFlowCard.Margin = Padding.Empty;
         _chuteFlowList.Dock = DockStyle.Fill;
+        _chuteFlowList.FilterPlaceholder = "筛选格口";
         _chuteFlowList.AddTab("格口");
         _chuteFlowCard.AddContent(_chuteFlowList);
         _chuteFlowCard.Body.Padding = new Padding(0, 0, 0, 0);
         body.Controls.Add(_chuteFlowCard, 1, 0);
 
         container.Controls.Add(body, 0, 1);
-        _statsView.Controls.Add(container);
-    }
 
-    private void BuildWesView()
-    {
-        _wesView.Dock = DockStyle.Fill;
-        _wesView.BackColor = UiTheme.Shell;
-        _wesPage = new WesConsolePage(_wesSession)
+        var attributionCard = new CardPanel(
+            "执行与规划归因",
+            "handoff 路径准备与逐车执行前沿即时规划")
         {
             Dock = DockStyle.Fill,
+            Margin = new Padding(0, UiTheme.Scale(12), 0, 0),
         };
-        _wesView.Controls.Add(_wesPage);
+        _pathPlanningAttribution.Dock = DockStyle.Fill;
+        _pathPlanningAttribution.AutoEllipsis = true;
+        _pathPlanningAttribution.TextAlign = ContentAlignment.MiddleLeft;
+        _pathPlanningAttribution.BackColor = UiTheme.Card;
+        _pathPlanningAttribution.ForeColor = UiTheme.TextPrimary;
+        _pathPlanningAttribution.Font = UiTheme.FontBody;
+        _pathPlanningAttribution.Padding = new Padding(UiTheme.Scale(4));
+        _pathPlanningAttribution.AccessibleName = "执行与规划归因";
+        attributionCard.AddContent(_pathPlanningAttribution);
+        container.Controls.Add(attributionCard, 0, 2);
+
+        _statsView.Controls.Add(container);
     }
 
     private void BuildSettingsView()
     {
         _settingsView.Dock = DockStyle.Fill;
         _settingsView.BackColor = UiTheme.Shell;
-        _settingsView.Padding = new Padding(UiTheme.Scale(20), UiTheme.Scale(14), UiTheme.Scale(20), UiTheme.Scale(14));
+        _settingsView.Padding = new Padding(UiTheme.Scale(24), UiTheme.Scale(18), UiTheme.Scale(24), UiTheme.Scale(18));
         _settingsView.AutoScroll = true;
 
         // 行高按内容实测累加，不写死绝对值。
@@ -1471,6 +1800,7 @@ public sealed class MainForm : Form
         };
 
         _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+        _venueSegment.Text = "场地切换";
         _venueSegment.AccessibleName = "场地切换";
         _venueSegment.Margin = new Padding(0, 0, 0, UiTheme.Scale(8));
 
@@ -1507,12 +1837,23 @@ public sealed class MainForm : Form
         mapActions.Height = _openMapButton.Height + UiTheme.Scale(4);
         layout.Controls.Add(mapActions);
 
+        _mapFileNote.AutoSize = false;
+        _mapFileNote.Font = UiTheme.FontSmall;
+        _mapFileNote.ForeColor = UiTheme.TextMuted;
+        _mapFileNote.BackColor = UiTheme.Card;
+        _mapFileNote.TextAlign = ContentAlignment.MiddleLeft;
+        _mapFileNote.Height = TextRenderer.MeasureText("国", UiTheme.FontSmall).Height + UiTheme.Scale(8);
+        _mapFileNote.Margin = new Padding(0, UiTheme.Scale(4), 0, 0);
+        _mapFileNote.Text = $"内置场景 · {_host.Venue.Name}";
+        layout.Controls.Add(_mapFileNote);
+
         // 容器高度 = 内边距 + 分段控件 + 说明文字 + 文件操作（含外边距）。
         // FlowLayoutPanel 不设 AutoSize 时必须自己算，不然卡片内容区会把它压扁。
         layout.Height = layout.Padding.Vertical +
             _venueSegment.Height + _venueSegment.Margin.Vertical +
             _venueNote.Height + _venueNote.Margin.Vertical +
-            mapActions.Height + mapActions.Margin.Vertical;
+            mapActions.Height + mapActions.Margin.Vertical +
+            _mapFileNote.Height + _mapFileNote.Margin.Vertical;
 
         // 说明文字随卡片宽度伸缩：FlowLayoutPanel 不会自动让子控件填满宽度，
         // 必须在这里显式同步，否则换行位置永远是按初始宽度算的，窗口放大后右侧留白。
@@ -1522,6 +1863,11 @@ public sealed class MainForm : Form
             if (available > 0 && _venueNote.Width != available)
             {
                 _venueNote.Width = available;
+            }
+
+            if (available > 0 && _mapFileNote.Width != available)
+            {
+                _mapFileNote.Width = available;
             }
         };
 
@@ -1537,6 +1883,45 @@ public sealed class MainForm : Form
     /// 只调 <c>SetMap</c> 会让机器人继续站在一个已经不存在的格子里，
     /// 表现为「车停在墙里」或「车消失」。因此这里整份替换场景宿主。
     /// </remarks>
+    private void HandleVenueSelection(int index)
+    {
+        if (index < 0 || index >= _venues.Count)
+        {
+            return;
+        }
+
+        ShowcaseVenue venue = _venues[index];
+        if (ReferenceEquals(venue, _host.Venue))
+        {
+            return;
+        }
+
+        bool hasRunData =
+            _runControl.IsActive ||
+            _host.Snapshot.Fleet.SimulatedSeconds > 0.0 ||
+            _host.Snapshot.Tasks.Count > 0;
+        if (hasRunData)
+        {
+            DialogResult result = MessageBox.Show(
+                this,
+                "切换场地会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
+                "切换场地",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (result != DialogResult.Yes)
+            {
+                SyncVenueSelection();
+                return;
+            }
+        }
+
+        SwitchVenue(venue);
+    }
+
+    /// <summary>
+    /// 换场地：重建场景并清空与旧地图绑定的运行数据。
+    /// </summary>
     private void SwitchVenue(ShowcaseVenue venue)
     {
         if (ReferenceEquals(venue, _host.Venue))
@@ -1544,101 +1929,173 @@ public sealed class MainForm : Form
             return;
         }
 
-        ResetScenarioForNewRun(venue);
+        try
+        {
+            ResetScenarioForNewRun(venue, currentMapPath: null);
+        }
+        catch (Exception ex)
+        {
+            if (!ReferenceEquals(_host.Venue, venue))
+            {
+                SyncVenueSelection();
+            }
+
+            ReportSceneTransitionFailure("场地切换失败", ex);
+            return;
+        }
+
         _eventLog.Append("系统", $"切换场地 · {venue.Name} · {venue.Description}");
 
         _canvas.Focus();
     }
 
-    /// <summary>打开版本化地图文件；只有完整解析、装配和场景构造全部成功后才替换当前场景。</summary>
-    private void OpenMapFile()
+    /// <summary>异步打开版本化地图文件；只有解析、装配和场景构造全部成功后才替换当前场景。</summary>
+    private async Task OpenMapFileAsync()
     {
-        string? path = MapFilePathDialog.Prompt(
-            this,
-            MapFileDialogMode.Open,
-            _currentMapPath);
-        if (path is null)
+        if (!TryBeginMapFileOperation())
         {
-            return;
-        }
-
-        MapLoadResult loaded = MapFileService.Load(path);
-        if (!loaded.Success)
-        {
-            ReportMapFileFailure("地图文件未加载", loaded.Problems);
-            return;
-        }
-
-        ShowcaseVenue venue;
-        try
-        {
-            venue = ShowcaseVenue.CreateLoaded(
-                CreateLoadedVenueId(path),
-                loaded.Name,
-                loaded.Map!,
-                loaded.Stations!,
-                loaded.Zones!);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            ReportMapFileFailure("地图不能装配为场景", new[] { ex.Message });
             return;
         }
 
         try
         {
-            _venues.Add(venue);
-            _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
-            _currentMapPath = path;
-            ResetScenarioForNewRun(venue);
-        }
-        catch (Exception ex)
-        {
-            _venues.Remove(venue);
-            _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
-            SyncVenueSelection();
-            ReportMapFileFailure("地图场景启动失败", new[] { ex.Message });
-            return;
-        }
+            string? path = MapFilePathDialog.Prompt(
+                this,
+                MapFileDialogMode.Open,
+                _currentMapPath);
+            if (path is null)
+            {
+                return;
+            }
 
-        _eventLog.Append(
-            "地图",
-            $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
-            $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
-            $"障碍 {loaded.Map.ObstacleCount} · 站点 {loaded.Stations!.Count} · 区域 {loaded.Zones!.Count}");
-        _canvas.Focus();
+            long sceneGeneration = _sceneGeneration;
+            MapLoadResult loaded = await MapFileService.LoadAsync(path);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (!loaded.Success)
+            {
+                ReportMapFileFailure("地图文件未加载", loaded.Problems);
+                return;
+            }
+
+            ShowcaseVenue venue;
+            try
+            {
+                venue = ShowcaseVenue.CreateLoaded(
+                    CreateLoadedVenueId(path),
+                    loaded.Name,
+                    loaded.Map!,
+                    loaded.Stations!,
+                    loaded.Zones!);
+            }
+            catch (Exception ex) when (
+                ex is ArgumentException or InvalidOperationException)
+            {
+                ReportMapFileFailure("地图不能装配为场景", new[] { ex.Message });
+                return;
+            }
+
+            try
+            {
+                _venues.Add(venue);
+                _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+                ResetScenarioForNewRun(venue, path);
+            }
+            catch (Exception ex)
+            {
+                if (ReferenceEquals(_host.Venue, venue))
+                {
+                    ReportMapFileFailure(
+                        "地图场景已激活但视图刷新失败",
+                        new[] { ex.Message });
+                    return;
+                }
+
+                _venues.Remove(venue);
+                _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+                SyncVenueSelection();
+                ReportMapFileFailure("地图场景启动失败", new[] { ex.Message });
+                return;
+            }
+
+            _eventLog.Append(
+                "地图",
+                $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
+                $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
+                $"障碍 {loaded.Map.ObstacleCount} · 站点 {loaded.Stations!.Count} · 区域 {loaded.Zones!.Count}");
+            _canvas.Focus();
+        }
+        finally
+        {
+            EndMapFileOperation();
+        }
     }
 
-    /// <summary>把当前只读场景事实原子保存为 v2 地图文件。</summary>
-    private void SaveMapFile()
+    /// <summary>异步把当前只读场景事实原子保存为 v2 地图文件。</summary>
+    private async Task SaveMapFileAsync()
     {
-        string initialPath = _currentMapPath
-            ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                $"{_host.Venue.Id}.json");
-        string? path = MapFilePathDialog.Prompt(
-            this,
-            MapFileDialogMode.Save,
-            initialPath);
-        if (path is null)
+        if (!TryBeginMapFileOperation())
         {
             return;
         }
 
         try
         {
-            MapFileService.Save(
-                path,
-                _host.Map,
-                _host.Stations,
-                _host.Venue.Name,
-                _host.Zones);
-            _currentMapPath = path;
-            _eventLog.Append("地图", $"已保存 · {path}");
+            string initialPath = _currentMapPath
+                ?? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    $"{_host.Venue.Id}.json");
+            string? path = MapFilePathDialog.Prompt(
+                this,
+                MapFileDialogMode.Save,
+                initialPath);
+            if (path is null)
+            {
+                return;
+            }
+
+            long sceneGeneration = _sceneGeneration;
+            GridMap map = _host.Map;
+            StationMap stations = _host.Stations;
+            string venueName = _host.Venue.Name;
+            ZoneMap zones = _host.Zones;
+            try
+            {
+                await MapFileService.SaveAsync(
+                    path,
+                    map,
+                    stations,
+                    venueName,
+                    zones);
+                if (!IsCurrentScene(sceneGeneration))
+                {
+                    return;
+                }
+
+                _currentMapPath = path;
+                UpdateMapFileNote();
+                _eventLog.Append("地图", $"已保存 · {path}");
+            }
+            catch (Exception ex) when (
+                ex is IOException
+                or UnauthorizedAccessException
+                or ArgumentException
+                or InvalidOperationException)
+            {
+                if (!IsCurrentScene(sceneGeneration))
+                {
+                    return;
+                }
+
+                ReportMapFileFailure("地图保存失败", new[] { ex.Message });
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        finally
         {
-            ReportMapFileFailure("地图保存失败", new[] { ex.Message });
+            EndMapFileOperation();
         }
     }
 
@@ -1659,6 +2116,7 @@ public sealed class MainForm : Form
     private void ReportMapFileFailure(string title, IReadOnlyList<string> problems)
     {
         string detail = string.Join(Environment.NewLine, problems);
+        UpdateMapFileNote($"{title}：{problems.FirstOrDefault() ?? "未知错误"}");
         _eventLog.Append("地图", $"{title} · {detail}");
         MessageBox.Show(
             this,
@@ -1668,48 +2126,142 @@ public sealed class MainForm : Form
             MessageBoxIcon.Warning);
     }
 
+    private void ReportSceneTransitionFailure(string title, Exception exception)
+    {
+        _eventLog.Append("故障", $"{title} · {exception.Message}");
+        MessageBox.Show(
+            this,
+            exception.Message,
+            title,
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+    }
+
     /// <summary>
     /// 重建场景并把运行生命周期归零。开始新运行和切换场地共用这一条路径，
     /// 避免某条入口忘了清理任务、预约表、统计桶或手动输入状态。
     /// </summary>
-    private void ResetScenarioForNewRun(ShowcaseVenue venue)
+    private void ResetScenarioForNewRun(
+        ShowcaseVenue venue,
+        string? currentMapPath)
     {
-        ClearManualInputState(ActiveRobotId);
+        if (_sceneGeneration == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "UI 场景代次已达到可表示上限。");
+        }
 
-        int robotCount = Math.Clamp(
-            _robotCountTrackBar.Value,
-            1,
-            MaxRobotCount);
-
-        var scenario = new SortingScenario(
+        ActivatePreparedScenarioHost(
+            PrepareScenarioHost(venue),
             venue,
-            robotCount,
-            _accelerationTrackBar.Value / 10.0,
-            _angularSpeedTrackBar.Value);
+            currentMapPath);
+    }
 
-        // 先完成新场景构造，再释放旧宿主：构造失败时旧场景仍可继续使用。
-        _host.Dispose();
-        _host = new SortingScenarioHost(scenario);
-        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
-        double initialSpeed = _speedTrackBar.Value / 10.0;
-        double initialAcceleration = _accelerationTrackBar.Value / 10.0;
-        _host.Post(
-            scenario => scenario.ReconfigureMotion(initialSpeed, initialAcceleration));
+    private void ActivatePreparedScenarioHost(
+        SortingScenarioHost nextHost,
+        ShowcaseVenue venue,
+        string? currentMapPath)
+    {
+        if (_sceneGeneration == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "UI 场景代次已达到可表示上限。");
+        }
+
+        try
+        {
+            ClearManualInputState(ActiveRobotId);
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                nextHost.Dispose();
+            }
+            catch (Exception cleanupFailure)
+            {
+                DeferSceneCleanup(nextHost);
+                throw new AggregateException(
+                    "输入状态清理失败且候选场景清理失败。",
+                    failure,
+                    cleanupFailure);
+            }
+
+            throw;
+        }
+
+        SortingScenarioHost previousHost = _host;
+        try
+        {
+            _wesGatewayHost.ResetForNewScene(
+                () => _host = nextHost);
+        }
+        catch (Exception failure)
+        {
+            _host = previousHost;
+            try
+            {
+                nextHost.Dispose();
+            }
+            catch (Exception cleanupFailure)
+            {
+                DeferSceneCleanup(nextHost);
+                throw new AggregateException(
+                    "WES 场景重置失败且候选场景清理失败。",
+                    failure,
+                    cleanupFailure);
+            }
+
+            throw;
+        }
+
+        _lastDirectSceneCleanupDiagnostic = null;
+        WesGatewayStatus wesGatewayStatus =
+            _wesGatewayHost.CaptureStatus();
+        _sceneGeneration++;
+        _currentMapPath = currentMapPath;
+
+        Exception? previousHostDisposeFailure = null;
+        try
+        {
+            previousHost.Dispose();
+        }
+        catch (Exception ex)
+        {
+            previousHostDisposeFailure = ex;
+        }
 
         _runControl.ResetForNewScene();
+        _faultReplayExecution = null;
+        _faultReplaySourceEvidence = null;
+        _faultReplayCandidateDocument = null;
+        _lastSavedReplayAuditReference = null;
 
         // 全部缓存归零：分时产能桶、已完成计数、选中任务、事件流都指向旧场景。
         _busyChutes.Clear();
+        _singleRobotEmergencyStops.Clear();
         _selectedTaskId = null;
+        _taskFilter = TaskFilter.All;
+        _taskSearchText = string.Empty;
+        _taskTable.ResetForNewScene();
+        _taskSearchInput.Text = string.Empty;
+        _taskFilterSegment.SetSelectedIndex(0);
         _lastFleetMarker = null;
-        _eventLog.Clear();
+        _taskFlowAutoArchivePending = false;
+        _lastAutoArchivedTerminalTaskCount =
+            CountTerminalTasks(_host.Snapshot.Tasks);
+        _executionFailures.Reset();
+        _eventLog.ResetForNewScene();
+        RetryDeferredSceneCleanups();
 
         _canvas.SetMap(_host.Map);
+        _canvas.SetViewContentBounds(_host.Venue.FocusBounds);
         ApplySiteLayers();
         UpdateBrandForVenue();
         UpdateMapCardMeta();
         _venueNote.Text = venue.Description;
         SyncVenueSelection();
+        UpdateMapFileNote();
 
         RefreshEverything(_host.Snapshot);
         UpdateRunControlState();
@@ -1717,6 +2269,342 @@ public sealed class MainForm : Form
         _eventLog.Append(
             "系统",
             $"场景已装载 · 车辆 {_host.Snapshot.Fleet.Robots.Count} 台 · 尚未开始运行");
+        if (previousHostDisposeFailure is not null)
+        {
+            DeferSceneCleanup(previousHost);
+            _wesGatewayHost.ReportSceneCleanupFailure(
+                previousHostDisposeFailure);
+            _lastDirectSceneCleanupDiagnostic =
+                _wesGatewayHost.CaptureStatus().LastError;
+            _eventLog.Append(
+                "故障",
+                "SCENE_CLEANUP_FAILED · 旧场景宿主释放失败 · " +
+                FormatExceptionChain(previousHostDisposeFailure));
+        }
+
+        if (wesGatewayStatus.IsRunning)
+        {
+            _eventLog.Append(
+                "协议",
+                $"WES 网关 · server " +
+                $"{wesGatewayStatus.ServerInstanceId ?? "-"} · " +
+                $"场景代次 {wesGatewayStatus.SceneGeneration} · " +
+                $"UDP 累计 {wesGatewayStatus.UdpPublishedPackets}");
+        }
+
+        wesGatewayStatus = _wesGatewayHost.CaptureStatus();
+        _lastWesGatewayDiagnosticSignature = null;
+        AppendWesGatewayDiagnostics(wesGatewayStatus);
+    }
+
+    private void RetryDeferredSceneCleanups()
+    {
+        if (_deferredSceneCleanupResources.Count == 0)
+        {
+            return;
+        }
+
+        var failures = new List<Exception>();
+        int cleanedCount = 0;
+        for (int index = _deferredSceneCleanupResources.Count - 1;
+             index >= 0;
+             index--)
+        {
+            IDisposable resource =
+                _deferredSceneCleanupResources[index];
+            try
+            {
+                resource.Dispose();
+                _deferredSceneCleanupResources.RemoveAt(index);
+                cleanedCount++;
+            }
+            catch (Exception exception)
+            {
+                failures.Add(exception);
+            }
+        }
+
+        if (cleanedCount > 0)
+        {
+            _eventLog.Append(
+                "系统",
+                $"旧场景延迟清理完成 · {cleanedCount} 个资源");
+            if (failures.Count == 0)
+            {
+                _wesGatewayHost.ClearSceneCleanupFailure();
+                _lastDirectSceneCleanupDiagnostic = null;
+            }
+        }
+
+        if (failures.Count == 0)
+        {
+            return;
+        }
+
+        Exception cleanupFailure = failures.Count == 1
+            ? failures[0]
+            : new AggregateException(
+                "多个旧场景宿主延迟清理失败。",
+                failures);
+        _wesGatewayHost.ReportSceneCleanupFailure(cleanupFailure);
+        _lastDirectSceneCleanupDiagnostic =
+            _wesGatewayHost.CaptureStatus().LastError;
+        _eventLog.Append(
+            "故障",
+            "SCENE_CLEANUP_FAILED · 旧场景资源延迟清理仍失败 · " +
+            FormatExceptionChain(cleanupFailure));
+    }
+
+    private void DeferSceneCleanup(IDisposable resource)
+    {
+        if (!_deferredSceneCleanupResources.Any(item =>
+                ReferenceEquals(item, resource)))
+        {
+            _deferredSceneCleanupResources.Add(resource);
+        }
+    }
+
+    private void AppendWesGatewayDiagnostics(WesGatewayStatus status)
+    {
+        _lastWesGatewayDiagnosticSignature = BuildWesGatewayDiagnosticSignature(status);
+        if (status.IsRunning && !status.AllEndpointsHealthy)
+        {
+            _eventLog.Append(
+                "警示",
+                "WES 网关仅部分端点运行 · 请检查 HTTP/TCP/UDP 最后错误并重新启动");
+        }
+
+        if (status.IsRunning && !status.OutboxPumpRunning)
+        {
+            _eventLog.Append(
+                "警示",
+                "WES outbox 后台派发未运行 · pending 命令只能等待请求触发");
+        }
+
+        if (status.LastError is { } gatewayError &&
+            !string.Equals(
+                gatewayError,
+                _lastDirectSceneCleanupDiagnostic,
+                StringComparison.Ordinal))
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES 网关最后错误 · {gatewayError}");
+        }
+
+        if (status.UdpPublishLastError is { } udpPublishError)
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES UDP 发布最后错误 · {udpPublishError}");
+        }
+
+        if (status.HttpLastError is { } httpError)
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES HTTP 监听最后错误 · {httpError}");
+        }
+
+        if (status.HttpLastRequestError is { } httpRequestError)
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES HTTP 请求最后错误 · {httpRequestError}");
+        }
+
+        if (status.TcpLastError is { } tcpError)
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES TCP 最后错误 · {tcpError}");
+        }
+
+        if (status.OutboxPumpLastError is { } outboxError)
+        {
+            _eventLog.Append(
+                "警示",
+                $"WES outbox 后台派发最后错误 · {outboxError}");
+        }
+    }
+
+    private void LogWesGatewayDiagnosticChanges()
+    {
+        WesGatewayStatus status = _wesGatewayHost.CaptureStatus();
+        if (string.Equals(
+                BuildWesGatewayDiagnosticSignature(status),
+                _lastWesGatewayDiagnosticSignature,
+                StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        AppendWesGatewayDiagnostics(status);
+    }
+
+    private static string BuildWesGatewayDiagnosticSignature(
+        WesGatewayStatus status) =>
+        $"{status.IsRunning}|{status.AllEndpointsHealthy}|" +
+        $"{status.OutboxPumpRunning}|{status.OutboxPumpLastError}|" +
+        $"{status.LastError}|{status.HttpLastError}|" +
+        $"{status.HttpLastRequestError}|{status.TcpLastError}|" +
+        $"{status.UdpPublishLastError}";
+
+    private static string FormatExceptionChain(Exception exception)
+    {
+        const int maxNestedExceptions = 8;
+        const int maxLength = 512;
+        var parts = new List<string>
+        {
+            $"{exception.GetType().Name}: {exception.Message}",
+        };
+        IEnumerable<Exception> nested = exception is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions
+            : EnumerateInnerExceptions(exception);
+        parts.AddRange(
+            nested
+                .Take(maxNestedExceptions)
+                .Select(inner =>
+                    $"{inner.GetType().Name}: {inner.Message}"));
+
+        string source = string.Join(" | ", parts);
+        var builder = new System.Text.StringBuilder(
+            Math.Min(source.Length, maxLength));
+        foreach (char character in source)
+        {
+            if (builder.Length == maxLength - 1)
+            {
+                builder.Append('…');
+                break;
+            }
+
+            builder.Append(char.IsControl(character) ? ' ' : character);
+        }
+
+        return builder.ToString().Trim();
+    }
+
+    private static IEnumerable<Exception> EnumerateInnerExceptions(
+        Exception exception)
+    {
+        Exception? current = exception.InnerException;
+        while (current is not null)
+        {
+            yield return current;
+            current = current.InnerException;
+        }
+    }
+
+    private SortingScenarioHost PrepareScenarioHost(ShowcaseVenue venue)
+    {
+        int robotCount = Math.Clamp(
+            _robotCountTrackBar.Value,
+            1,
+            MaxRobotCount);
+        SortingScenario scenario = CreateScenario(
+            venue,
+            robotCount,
+            _accelerationTrackBar.Value / 10.0,
+            _angularSpeedTrackBar.Value);
+        return PrepareScenarioHost(
+            scenario,
+            applyMotionControls: true);
+    }
+
+    private SortingScenarioHost PrepareScenarioHost(
+        SortingScenario scenario,
+        bool applyMotionControls)
+    {
+        SortingScenarioHost? host = null;
+        try
+        {
+            host = SortingScenarioHost.Create(
+                scenario,
+                _deferredSceneCleanupResources);
+            host.Post(new ConfigureAutoIssueCommand(false));
+            if (applyMotionControls)
+            {
+                double initialSpeed = _speedTrackBar.Value / 10.0;
+                double initialAcceleration =
+                    _accelerationTrackBar.Value / 10.0;
+                host.Post(new ReconfigureAllMotionCommand(
+                    initialSpeed,
+                    initialAcceleration));
+            }
+
+            return host;
+        }
+        catch (Exception failure)
+        {
+            if (host is null)
+            {
+                DeferSceneCleanup(scenario);
+                throw;
+            }
+
+            try
+            {
+                host.Dispose();
+            }
+            catch (Exception cleanupFailure)
+            {
+                DeferSceneCleanup(host);
+                throw new AggregateException(
+                    "新场景准备失败且候选场景清理失败。",
+                    failure,
+                    cleanupFailure);
+            }
+
+            throw;
+        }
+    }
+
+    private SortingScenario CreateScenario(
+        ShowcaseVenue venue,
+        int robotCount,
+        double accelerationMps2,
+        double angularSpeedDegPerSec,
+        IReadOnlyList<RobotPlacement>? robotPlacements = null)
+    {
+#if DEBUG
+        if (_testDeviceFailure is { } failureAcceptance)
+        {
+            return new SortingScenario(
+                venue,
+                robotCount,
+                accelerationMps2,
+                angularSpeedDegPerSec,
+                devicePortFactory: robot =>
+                    new FaultInjectingSimulationDeviceAdapter(
+                        robot,
+                        failureAcceptance,
+                        failureCount: _testDeviceFailureCount),
+                pathPlanner: new AStarPathPlanner(),
+                robotPlacements: robotPlacements);
+        }
+#endif
+        return new SortingScenario(
+            venue,
+            robotCount,
+            accelerationMps2,
+            angularSpeedDegPerSec,
+            pathPlanner: new AStarPathPlanner(),
+            robotPlacements: robotPlacements);
+    }
+
+    private void UpdateMapFileNote(string? failure = null)
+    {
+        if (!string.IsNullOrWhiteSpace(failure))
+        {
+            _mapFileNote.Text = $"警告 · {failure}";
+            _mapFileNote.ForeColor = UiTheme.StateFault;
+            return;
+        }
+
+        _mapFileNote.Text = _currentMapPath is { } path
+            ? $"地图文件 · {Path.GetFileName(path)}"
+            : $"内置场景 · {_host.Venue.Name}";
+        _mapFileNote.ForeColor = UiTheme.TextMuted;
     }
 
     private CardPanel BuildFleetSettingsCard()
@@ -1744,7 +2632,7 @@ public sealed class MainForm : Form
         {
             ColumnCount = 3,
             RowCount = 1,
-            Height = UiTheme.Scale(44),
+            Height = UiTheme.Scale(52),
             BackColor = UiTheme.Card,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(6)),
             Padding = Padding.Empty,
@@ -1752,7 +2640,7 @@ public sealed class MainForm : Form
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(64)));
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         countRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(72)));
-        countRow.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(44)));
+        countRow.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(52)));
 
         ConfigureTrackBar(
             _robotCountTrackBar,
@@ -1776,13 +2664,30 @@ public sealed class MainForm : Form
         _fleetNote.Padding = new Padding(0, UiTheme.Scale(6), 0, 0);
         _fleetNote.Margin = Padding.Empty;
 
+        var monitorActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, UiTheme.Scale(6), 0, 0),
+            Padding = Padding.Empty,
+        };
+        StyleGhostButton(_openMonitorButton, "前往监控页选择", 132);
+        _openMonitorButton.AccessibleName = "前往监控页选择当前操作车辆";
+        _openMonitorButton.Margin = Padding.Empty;
+        monitorActions.Controls.Add(_openMonitorButton);
+        monitorActions.Height = _openMonitorButton.Height + UiTheme.Scale(6);
+
         stack.Controls.Add(countRow);
         stack.Controls.Add(_fleetNote);
+        stack.Controls.Add(monitorActions);
 
         // 高度显式累加：Dock 之后 AutoSize 不参与尺寸计算，见 BuildDisplaySettingsCard 的同一条注解。
         stack.Height = stack.Padding.Vertical +
             countRow.Height + countRow.Margin.Vertical +
-            _fleetNote.Height + _fleetNote.Margin.Vertical;
+            _fleetNote.Height + _fleetNote.Margin.Vertical +
+            monitorActions.Height + monitorActions.Margin.Vertical;
 
         // FlowLayoutPanel 在 TopDown 方向不会把子控件拉宽到容器宽度，
         // 因此显式同步数量行与车辆说明的宽度，避免滑杆被压成短条。
@@ -1802,6 +2707,11 @@ public sealed class MainForm : Form
             if (_fleetNote.Width != available)
             {
                 _fleetNote.Width = available;
+            }
+
+            if (monitorActions.Width != available)
+            {
+                monitorActions.Width = available;
             }
         }
 
@@ -1841,11 +2751,11 @@ public sealed class MainForm : Form
         // 不会自己撑开，不给高度会得到一张 0 高的表，三行内容全部叠在一起。
         for (int i = 0; i < 3; i++)
         {
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(44)));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(52)));
         }
 
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(28)));
-        layout.Height = (UiTheme.Scale(44) * 3) + UiTheme.Scale(28);
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(34)));
+        layout.Height = (UiTheme.Scale(52) * 3) + UiTheme.Scale(34);
 
         ConfigureTrackBar(_speedTrackBar,
             (int)(MinSpeedMps * 10), (int)(MaxSpeedLimitMps * 10),
@@ -1900,29 +2810,46 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        // 复选框与说明文字放在同一个容器里。
-        // 早前把两者分别 AddContent 到内容区：内容区是 Dock=Fill，
-        // 两个 Dock=Top 的兄弟控件会争同一条顶边、互相覆盖，说明文字整个消失。
-        var stack = new FlowLayoutPanel
+        // 操作模式与站点显示开关并排。
+        var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
+            ColumnCount = 2,
+            RowCount = 4,
             AutoSize = false,
             BackColor = UiTheme.Card,
-            Padding = new Padding(0, UiTheme.Scale(6), 0, 0),
+            Padding = new Padding(0, UiTheme.Scale(4), 0, 0),
             Margin = Padding.Empty,
         };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(42)));
 
         ConfigureCheckBox(_autoIssueCheck, "自动补单（自动分拣演示）", isChecked: false);
-        ConfigureCheckBox(_showZoneCheck, "显示业务区域框", _showZones);
         ConfigureCheckBox(_showLabelCheck, "显示上料站与格口", _showStations);
+        ConfigureCheckBox(
+            _autoArchiveTaskFlowCheck,
+            "终态、故障或停止时自动归档任务流",
+            isChecked: false);
+        ConfigureCheckBox(
+            _autoArchiveFaultEvidenceCheck,
+            "后续故障发生时自动归档证据",
+            isChecked: false);
+        _autoIssueCheck.Dock = DockStyle.Fill;
+        _showLabelCheck.Dock = DockStyle.Fill;
+        _autoArchiveTaskFlowCheck.Dock = DockStyle.Fill;
+        _autoArchiveFaultEvidenceCheck.Dock = DockStyle.Fill;
+        _autoIssueCheck.Margin = new Padding(0, 0, 0, UiTheme.Scale(2));
+        _showLabelCheck.Margin = Padding.Empty;
+        _autoArchiveTaskFlowCheck.Margin = Padding.Empty;
+        _autoArchiveFaultEvidenceCheck.Margin = Padding.Empty;
 
         var note = new Label
         {
             Text = "关闭自动补单时，程序装载场景但不会派发任务，直接控制车辆即可。\r\n" +
-                   "区域与通道当前只用于展示，不参与寻路代价、限速或禁入。\r\n" +
-                   "格口容量与电量模型尚未实现，统计页对应指标不显示推算值。",
+                   "格口容量与电量模型尚未实现，统计页对应指标不显示推算值。\r\n" +
+                   "任务流自动归档不包含车辆位姿、交通预约或运行状态，不能直接恢复现场。",
+            Dock = DockStyle.Fill,
             Font = UiTheme.FontSmall,
             ForeColor = UiTheme.TextMuted,
             BackColor = UiTheme.Card,
@@ -1932,30 +2859,24 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        stack.Controls.Add(_autoIssueCheck);
-        stack.Controls.Add(_showZoneCheck);
-        stack.Controls.Add(_showLabelCheck);
-        stack.Controls.Add(note);
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(42)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(42)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, note.Height));
+        layout.Height =
+            layout.Padding.Vertical
+            + UiTheme.Scale(126)
+            + note.Height;
 
-        // 高度显式累加：FlowLayoutPanel 设了 Dock 之后 AutoSize 不参与尺寸计算，
-        // 光靠 AutoSize 会得到一个不确定的高度，卡片据此算行高就会偏。
-        stack.Height = stack.Padding.Vertical + note.Height + note.Margin.Vertical;
-        foreach (UiSwitch box in new[] { _autoIssueCheck, _showZoneCheck, _showLabelCheck })
-        {
-            stack.Height += box.Height + box.Margin.Vertical;
-        }
+        layout.Controls.Add(_autoIssueCheck, 0, 0);
+        layout.Controls.Add(_showLabelCheck, 1, 0);
+        layout.Controls.Add(_autoArchiveTaskFlowCheck, 0, 1);
+        layout.SetColumnSpan(_autoArchiveTaskFlowCheck, 2);
+        layout.Controls.Add(_autoArchiveFaultEvidenceCheck, 0, 2);
+        layout.SetColumnSpan(_autoArchiveFaultEvidenceCheck, 2);
+        layout.Controls.Add(note, 0, 3);
+        layout.SetColumnSpan(note, 2);
 
-        // 说明文字宽度跟容器同步，换行位置才不会算错。
-        stack.Resize += (_, _) =>
-        {
-            int available = stack.ClientSize.Width - stack.Padding.Horizontal;
-            if (available > 0 && note.Width != available)
-            {
-                note.Width = available;
-            }
-        };
-
-        card.AddContent(stack);
+        card.AddContent(layout);
         return card;
     }
 
@@ -1976,9 +2897,9 @@ public sealed class MainForm : Form
         bar.SmallChange = 1;
         bar.LargeChange = Math.Max((max - min) / 10, 1);
         bar.AutoSize = false;
-        bar.Height = UiTheme.Scale(28);
+        bar.Height = UiTheme.Scale(34);
         bar.Dock = DockStyle.Fill;
-        bar.Margin = new Padding(0, UiTheme.Scale(9), UiTheme.Scale(8), UiTheme.Scale(9));
+        bar.Margin = new Padding(0, UiTheme.Scale(12), UiTheme.Scale(8), UiTheme.Scale(12));
         bar.Value = Math.Clamp(value, min, max);
     }
 
@@ -2030,7 +2951,7 @@ public sealed class MainForm : Form
         }
 
         // 上下外边距与滑杆一致：两者同一行，居中线要能对上。
-        input.Margin = new Padding(0, UiTheme.Scale(9), UiTheme.Scale(8), UiTheme.Scale(9));
+        input.Margin = new Padding(0, UiTheme.Scale(12), UiTheme.Scale(8), UiTheme.Scale(12));
     }
 
     private static void ConfigureCheckBox(UiSwitch box, string text, bool isChecked)
@@ -2079,17 +3000,14 @@ public sealed class MainForm : Form
     private void AssembleControls()
     {
         // Fill 层（最后停靠，最先加入）
-        Controls.Add(_canvas);
+        Controls.Add(_mapArea);
         Controls.Add(_taskView);
         Controls.Add(_statsView);
-        Controls.Add(_wesView);
         Controls.Add(_settingsView);
 
-        // 监控页的外围带
-        Controls.Add(_mapCard);
-        Controls.Add(_eventCard);
-        Controls.Add(_mapLegend);
+        // 监控页外围：业务栏在右，事件流横贯底部。
         Controls.Add(_sidePanelCard);
+        Controls.Add(_eventCard);
 
         // 外壳
         Controls.Add(_rail);
@@ -2098,7 +3016,6 @@ public sealed class MainForm : Form
 
         _taskView.Visible = false;
         _statsView.Visible = false;
-        _wesView.Visible = false;
         _settingsView.Visible = false;
     }
 
@@ -2106,12 +3023,22 @@ public sealed class MainForm : Form
 
     private void WireEvents()
     {
-        KeyDown += ForwardKeyDownToCanvas;
-        KeyPress += ForwardKeyPressToCanvas;
-        KeyUp += ForwardKeyUpToCanvas;
+        KeyDown += (_, e) =>
+            RunGuardedUiAction(
+                "键盘按下转发",
+                () => ForwardKeyDownToCanvas(null, e));
+        KeyPress += (_, e) =>
+            RunGuardedUiAction(
+                "键盘字符转发",
+                () => ForwardKeyPressToCanvas(null, e));
+        KeyUp += (_, e) =>
+            RunGuardedUiAction(
+                "键盘抬起转发",
+                () => ForwardKeyUpToCanvas(null, e));
 
         _canvas.ViewChanged += (_, _) => UpdateViewStatus();
         _canvas.HoveredCellChanged += (_, e) => UpdateCursorStatus(e);
+        _canvas.RobotSelected += (_, robotId) => SelectRobot(robotId);
         _canvas.CellClicked += (_, e) => HandleCellClicked(e);
         _canvas.CancelRequested += (_, e) => CancelAllDestinations(e.Source);
 
@@ -2174,64 +3101,104 @@ public sealed class MainForm : Form
         };
 
         _simulationTimer.Interval = RenderIntervalMs;
-        _simulationTimer.Tick += (_, _) => AdvanceSimulation();
+        _simulationTimer.Tick += (_, _) =>
+            RunGuardedUiAction("界面刷新", AdvanceSimulation);
 
-        _runButton.Click += (_, _) => ToggleRun();
-        _stepButton.Click += (_, _) => StepSimulationRun();
-        _stopButton.Click += (_, _) => StopSimulationRun();
+        _runButton.Click += (_, _) =>
+            RunGuardedUiAction("运行控制", ToggleRun);
+        _stepButton.Click += (_, _) =>
+            RunGuardedUiAction("单步运行", StepSimulationRun);
+        _stopButton.Click += (_, _) =>
+            RunGuardedUiOperation("停止运行", StopSimulationRunAsync);
+        _emergencyStopButton.Click += (_, _) => EmergencyStopSimulation();
+        _clearScreenButton.Click += (_, _) =>
+            RunGuardedUiAction("清空事件屏幕", ClearEventScreen);
+        _exportFaultButton.Click += (_, _) => ExportFaultEvidence();
+        _inspectFaultButton.Click += (_, _) => InspectFaultEvidence();
         _createTaskButton.Click += (_, _) => CreateTask();
         _cancelTaskButton.Click += (_, _) => CancelSelectedTask();
+        _exportTaskFlowButton.Click += (_, _) =>
+            RunGuardedUiOperation("任务流归档", ExportTaskFlowAsync);
+        _taskHistoryButton.Click += (_, _) =>
+            RunGuardedUiOperation("任务历史浏览", BrowseTaskFlowHistoryAsync);
+        _compareExperimentButton.Click += (_, _) =>
+            RunGuardedUiAction("打开实验比较", CompareExperiments);
         _exportExperimentButton.Click += (_, _) => ExportExperiment();
-        _openMapButton.Click += (_, _) => OpenMapFile();
-        _saveMapButton.Click += (_, _) => SaveMapFile();
+        _openMapButton.Click += (_, _) =>
+            RunGuardedUiOperation("地图打开", OpenMapFileAsync);
+        _saveMapButton.Click += (_, _) =>
+            RunGuardedUiOperation("地图保存", SaveMapFileAsync);
+        _openMonitorButton.Click += (_, _) =>
+            RunGuardedUiAction(
+                "切换到监控页",
+                () => SwitchView(ViewMonitor));
 
         _taskTable.TaskSelected += (_, taskId) =>
-        {
-            _selectedTaskId = taskId;
-            UpdateCancelTaskState();
-        };
+            RunGuardedUiAction("选择任务", () =>
+            {
+                _selectedTaskId = taskId;
+                UpdateCancelTaskState();
+            });
 
         _taskFilterSegment.SelectionChanged += (_, index) =>
-        {
-            _taskFilter = index switch
+            RunGuardedUiAction("筛选任务", () =>
             {
-                1 => TaskFilter.Active,
-                2 => TaskFilter.Completed,
-                3 => TaskFilter.Exceptional,
-                _ => TaskFilter.All,
-            };
-            RefreshTaskTable(_host.Snapshot);
-        };
+                _taskFilter = index switch
+                {
+                    1 => TaskFilter.Active,
+                    2 => TaskFilter.Completed,
+                    3 => TaskFilter.Exceptional,
+                    _ => TaskFilter.All,
+                };
+                RefreshTaskTable(_host.Snapshot);
+            });
 
         _taskSearchInput.TextChanged += (_, _) =>
-        {
-            _taskSearchText = _taskSearchInput.Text.Trim();
-            RefreshTaskTable(_host.Snapshot);
-        };
+            RunGuardedUiAction("搜索任务", () =>
+            {
+                _taskSearchText = _taskSearchInput.Text.Trim();
+                RefreshTaskTable(_host.Snapshot);
+            });
 
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _angularSpeedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
-        {
-            if (_runControl.CanAdvance)
+            RunGuardedUiAction("自动补单设置", () =>
             {
-                _host.Post(
-                    scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
-            }
+                if (_runControl.CanAdvance)
+                {
+                    _host.Post(new ConfigureAutoIssueCommand(
+                        _autoIssueCheck.Checked));
+                }
 
-            _eventLog.Append(
-                "参数",
-                _autoIssueCheck.Checked
-                    ? "自动补单已开启 · 自动分拣演示模式"
-                    : "自动补单已关闭 · 手动控制模式");
-        };
+                _eventLog.Append(
+                    "参数",
+                    _autoIssueCheck.Checked
+                        ? "自动补单已开启 · 自动分拣演示模式"
+                        : "自动补单已关闭 · 手动控制模式");
+            });
 
-        _showZoneCheck.CheckedChanged += (_, _) => SetZonesVisible(_showZoneCheck.Checked);
-        _showLabelCheck.CheckedChanged += (_, _) => SetStationsVisible(_showLabelCheck.Checked);
+        _autoArchiveTaskFlowCheck.CheckedChanged += (_, _) =>
+            RunGuardedUiAction(
+                "自动归档任务流设置",
+                ToggleAutomaticTaskFlowArchive);
 
-        _venueSegment.SelectionChanged += (_, index) => SwitchVenue(_venues[index]);
+        _autoArchiveFaultEvidenceCheck.CheckedChanged += (_, _) =>
+            RunGuardedUiAction(
+                "自动归档故障证据设置",
+                ToggleAutomaticFaultEvidenceArchive);
+
+        _showLabelCheck.CheckedChanged += (_, _) =>
+            RunGuardedUiAction(
+                "站点标签显示",
+                () => SetStationsVisible(_showLabelCheck.Checked));
+
+        _venueSegment.SelectionChanged += (_, index) =>
+            RunGuardedUiAction(
+                "切换场地",
+                () => HandleVenueSelection(index));
     }
 
     /// <summary>监控页只有画布持有焦点时，窗体才转发控制键。</summary>
@@ -2310,7 +3277,7 @@ public sealed class MainForm : Form
 
     private void SwitchView(int index)
     {
-        if (index < 0 || index > ViewWes)
+        if (index < 0 || index > ViewSettings)
         {
             return;
         }
@@ -2318,16 +3285,19 @@ public sealed class MainForm : Form
         _activeView = index;
 
         bool monitor = index == ViewMonitor;
-        _canvas.Visible = monitor;
-        _sidePanelCard.Visible = monitor;
-        _mapCard.Visible = monitor;
-        _mapLegend.Visible = monitor;
+        _mapArea.Visible = monitor;
+        UpdateSidePanelVisibility();
         _eventCard.Visible = monitor;
 
         _taskView.Visible = index == ViewTasks;
         _statsView.Visible = index == ViewStats;
-        _wesView.Visible = index == ViewWes;
         _settingsView.Visible = index == ViewSettings;
+
+        // 地图缩放与网格坐标只对监控页有意义。其他页面继续显示会让用户误以为
+        // 当前仍有可操作的画布，状态栏改成了各自页面的操作说明。
+        _zoomLabel.Visible = monitor;
+        _cursorLabel.Visible = monitor;
+        UpdateHintText();
 
         _rail.Select(index);
 
@@ -2341,6 +3311,27 @@ public sealed class MainForm : Form
         {
             RefreshStats(_host.Snapshot);
         }
+
+        if (index == ViewTasks)
+        {
+            SortingRuntimeSnapshot snapshot = _host.Snapshot;
+            RefreshTaskTable(snapshot);
+            RefreshThroughputBar(snapshot);
+        }
+    }
+
+    private void UpdateSidePanelVisibility()
+    {
+        _sidePanelCard.Visible =
+            _activeView == ViewMonitor &&
+            _sidePanelExpanded;
+        _sidePanelToggleButton.Text = _sidePanelExpanded
+            ? "隐藏态势"
+            : "显示态势";
+        _sidePanelToggleButton.AccessibleName = _sidePanelExpanded
+            ? "隐藏业务态势侧栏"
+            : "显示业务态势侧栏";
+        PerformLayout();
     }
 
     private void ToggleRun()
@@ -2368,33 +3359,71 @@ public sealed class MainForm : Form
     }
 
     /// <summary>从 Stopped 开始运行；若刚从一次已结束运行停止，则先重建场景。</summary>
-    private void StartSimulationRun()
+    private bool StartSimulationRun(
+        bool? autoIssueOverride = null,
+        SimulationFaultReplayExecution? replayExecution = null)
     {
         if (!_runControl.IsStopped)
         {
-            return;
+            return false;
         }
 
+        _postResetNotice = null;
         if (_runControl.RequiresNewScene)
         {
-            ResetScenarioForNewRun(_host.Venue);
+            if (replayExecution is not null)
+            {
+                _eventLog.Append(
+                    "警示",
+                    "故障重放候选场景仍要求重建，已拒绝从非候选现场开始重放。");
+                return false;
+            }
+
+            try
+            {
+                ResetScenarioForNewRun(_host.Venue, _currentMapPath);
+            }
+            catch (Exception ex)
+            {
+                ReportSceneTransitionFailure("新运行场景重建失败", ex);
+                return false;
+            }
         }
 
         if (!_runControl.TryStartNewRun())
         {
-            return;
+            return false;
         }
 
-        _host.Post(
-            scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
+        _faultReplayExecution = replayExecution;
+        if (replayExecution is null)
+        {
+            _faultReplaySourceEvidence = null;
+            _faultReplayCandidateDocument = null;
+            _lastSavedReplayAuditReference = null;
+        }
+
+        bool autoIssueEnabled =
+            autoIssueOverride ?? _autoIssueCheck.Checked;
+        _host.Post(new ConfigureAutoIssueCommand(autoIssueEnabled));
         UpdateRunControlState();
         RefreshEverything(_host.Snapshot);
 
-        _eventLog.Append(
-            "系统",
-            _autoIssueCheck.Checked
-                ? "仿真开始 · 自动分拣演示"
-                : "仿真开始 · 手动控制演示");
+        if (replayExecution is { } replay)
+        {
+            _eventLog.Append(
+                "系统",
+                $"故障重放开始 · 目标 {replay.ExpectedCode}" +
+                $" · tick {replay.StartTick}..{replay.DeadlineTick}");
+        }
+        else
+        {
+            _eventLog.Append(
+                "系统",
+                autoIssueEnabled
+                    ? "仿真开始 · 自动分拣演示"
+                    : "仿真开始 · 手动控制演示");
+        }
 
 #if DEBUG
         if (_testUiBlockOnStartMs is { } blockMilliseconds
@@ -2403,6 +3432,60 @@ public sealed class MainForm : Form
             Thread.Sleep(blockMilliseconds);
         }
 #endif
+        return true;
+    }
+
+    private void StartFaultReplayExecution(
+        SimulationFaultEvidenceDocument sourceEvidence,
+        TaskRepositoryDocument candidate,
+        long maximumAdditionalTicks)
+    {
+        ArgumentNullException.ThrowIfNull(sourceEvidence);
+        ArgumentNullException.ThrowIfNull(candidate);
+        string faultSource = sourceEvidence.Source;
+        string expectedCode = sourceEvidence.Code;
+        if (!SimulationFaultReplayExecution.IsReplayableSource(faultSource))
+        {
+            _eventLog.Append(
+                "警示",
+                $"故障来源 {faultSource} 没有可重放命令序列，候选场景保持暂停。");
+            return;
+        }
+
+        if (!_runControl.IsStopped)
+        {
+            _eventLog.Append(
+                "警示",
+                "故障重放只能在恢复后的 Stopped 候选场景上启动。");
+            return;
+        }
+
+        SimulationFaultReplayExecution replay;
+        try
+        {
+            replay = SimulationFaultReplayExecution.Start(
+                faultSource,
+                expectedCode,
+                _host.Snapshot.Fleet.TickCount,
+                maximumAdditionalTicks);
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or InvalidOperationException)
+        {
+            _eventLog.Append(
+                "警示",
+                $"故障重放无法启动 · {ex.Message}");
+            return;
+        }
+
+        bool started = StartSimulationRun(
+            autoIssueOverride: false,
+            replayExecution: replay);
+        if (started)
+        {
+            _faultReplaySourceEvidence = sourceEvidence;
+            _faultReplayCandidateDocument = candidate;
+        }
     }
 
     /// <summary>临时冻结本次运行，保留任务、路径、位姿与指标；继续后回到同一现场。</summary>
@@ -2414,7 +3497,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        _host.Post(new ConfigureAutoIssueCommand(false));
         UpdateRunControlState();
         RefreshEverything(_host.Snapshot);
         _eventLog.Append("系统", "仿真已暂停 · 当前快照保留，可继续");
@@ -2428,8 +3511,11 @@ public sealed class MainForm : Form
             return;
         }
 
-        _host.Post(
-            scenario => scenario.ConfigureAutoIssue(_autoIssueCheck.Checked));
+        bool autoIssueEnabled =
+            _faultReplayExecution is { IsTerminal: false }
+            ? false
+            : _autoIssueCheck.Checked;
+        _host.Post(new ConfigureAutoIssueCommand(autoIssueEnabled));
         UpdateRunControlState();
         RefreshEverything(_host.Snapshot);
         _eventLog.Append("系统", "仿真已继续");
@@ -2454,28 +3540,75 @@ public sealed class MainForm : Form
     /// <summary>人工确认故障后重建场景；不允许从 Faulted 直接恢复推进。</summary>
     private void ResetFaultedSimulation()
     {
-        if (!_runControl.TryResetFromFault())
+        if (!_host.ResetFromFault())
         {
             return;
         }
 
+        _lastFaultEvidence = _host.FaultEvidence is { } currentEvidence
+            ? AttachReplayAuditReference(currentEvidence)
+            : null;
         _reportedHostFault = null;
         _reportedInvariantViolation = null;
-        ResetScenarioForNewRun(_host.Venue);
-        _eventLog.Append("系统", "故障已人工复位 · 场景已重建 · 尚未开始运行");
+        string resetNotice = _lastFaultEvidence is { } evidence
+            ? $"故障已人工复位 · {evidence.Code} · tick {evidence.TickCount}" +
+              $" · 机器人 {FormatRobotIds(evidence.RobotIds)}" +
+              $" · 迁移 #{evidence.FaultTransitionSequence}" +
+              $"→#{evidence.ResetTransitionSequence} · 场景已重建 · 尚未开始运行"
+            : "故障已人工复位 · 场景已重建 · 尚未开始运行";
+        try
+        {
+            ResetScenarioForNewRun(_host.Venue, _currentMapPath);
+        }
+        catch (Exception ex)
+        {
+            ReportSceneTransitionFailure("故障复位场景重建失败", ex);
+            return;
+        }
+
+        _postResetNotice = resetNotice;
+        _eventLog.Append("系统", resetNotice);
+        UpdateRunControlState();
         _canvas.Focus();
     }
 
     /// <summary>结束本次运行，保留最终快照供查看；下一次开始会重建场景。</summary>
-    private void StopSimulationRun()
+    private async Task StopSimulationRunAsync()
     {
-        if (!_runControl.TryStop())
+        SortingScenarioHost host = _host;
+        long sceneGeneration = _sceneGeneration;
+        RequestAutomaticTaskFlowArchive();
+        ClearManualInputState(ActiveRobotId);
+        try
+        {
+            // 与手动制动命令按 FIFO 执行，确保进入 Stopping 前没有遗留动作。
+            await host.Submit(
+                new ConfigureAutoIssueCommand(false)).Task;
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration)
+                || !ReferenceEquals(host, _host))
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "故障",
+                $"停止前关闭自动派单失败 · {ex.Message}");
+        }
+
+        if (!IsCurrentScene(sceneGeneration)
+            || !ReferenceEquals(host, _host))
         {
             return;
         }
 
-        ClearManualInputState(ActiveRobotId);
-        _host.Post(scenario => scenario.ConfigureAutoIssue(false));
+        if (!host.RequestStop())
+        {
+            return;
+        }
+
         UpdateRunControlState();
 
         // 停止不调用 Fleet.StopAll：那会改写最终目标与路径，反而破坏刚刚结束的运行现场。
@@ -2484,37 +3617,285 @@ public sealed class MainForm : Form
         _canvas.Focus();
     }
 
+    /// <summary>
+    /// 为 WinForms 事件入口观察异步任务的最终异常，避免异常越过窗口事件边界。
+    /// </summary>
+    private void RunGuardedUiAction(
+        string operation,
+        Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"{operation}失败 · {ex.GetType().Name}: {ex.Message}");
+            }
+            catch (Exception loggingFailure)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"{operation}失败，事件记录亦失败：" +
+                    $"{ex.GetType().Name}: {ex.Message} | " +
+                    $"{loggingFailure.GetType().Name}: {loggingFailure.Message}");
+            }
+        }
+    }
+
+    private void RunGuardedUiOperation(
+        string operation,
+        Func<Task> action)
+    {
+        _ = RunGuardedUiOperationAsync(operation, action);
+    }
+
+    private async Task RunGuardedUiOperationAsync(
+        string operation,
+        Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"{operation}失败 · {ex.GetType().Name}: {ex.Message}");
+            }
+            catch (Exception loggingFailure)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"{operation}失败，事件记录亦失败：" +
+                    $"{ex.GetType().Name}: {ex.Message} | " +
+                    $"{loggingFailure.GetType().Name}: {loggingFailure.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// 急停：先冻结推进，再在场景所有者线程停止全部车辆并清除目标/路径。
+    /// </summary>
+    /// <remarks>
+    /// 急停与普通“停止”语义不同。普通停止会保留最终任务与路径现场供诊断；
+    /// 急停则保留车辆位姿，但立即丢弃运动意图，并让运行停在可继续观察的暂停态。
+    /// </remarks>
+    private void EmergencyStopSimulation() =>
+        RunGuardedUiOperation("急停", EmergencyStopSimulationAsync);
+
+    private async Task EmergencyStopSimulationAsync()
+    {
+        if (_emergencyStopInFlight ||
+            _runControl.State is not (
+                SimulationRunState.Running or
+                SimulationRunState.Paused))
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _emergencyStopInFlight = true;
+        try
+        {
+            if (_runControl.State == SimulationRunState.Running &&
+                !_runControl.TryPause())
+            {
+                UpdateRunControlState();
+                return;
+            }
+
+            ClearManualInputState(ActiveRobotId);
+            UpdateRunControlState();
+
+            var ticket = _host.Submit(
+                new EmergencyStopAllCommand());
+            await ticket.Task;
+
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            RefreshEverything(_host.Snapshot);
+            _eventLog.Append(
+                "警示",
+                $"急停完成 · 全部车辆已停止并清除目标 · 命令 {ticket.CommandId}");
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && sceneGeneration == _sceneGeneration)
+            {
+                _eventLog.Append("故障", $"急停失败 · {ex.Message}");
+            }
+        }
+        finally
+        {
+            _emergencyStopInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+                _canvas.Focus();
+            }
+        }
+    }
+
+    /// <summary>对当前选中车辆执行单车急停，或解除它的急停锁定。</summary>
+    private async Task ToggleSelectedRobotEmergencyAsync()
+    {
+        string? robotId = ActiveRobotId;
+        if (robotId is null ||
+            _singleRobotEmergencyInFlight ||
+            _runControl.State is not (
+                SimulationRunState.Running or
+                SimulationRunState.Paused))
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        bool stop = !_singleRobotEmergencyStops.Contains(robotId);
+        _singleRobotEmergencyInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            var ticket = _host.Submit(
+                new SetRobotEmergencyStoppedCommand(robotId, stop));
+            SortingCommandResult result = await ticket.Task;
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            if (!result.IsAccepted)
+            {
+                _eventLog.Append(
+                    "警示",
+                    result.Reason ?? $"{robotId} 单车急停请求被拒绝。");
+                return;
+            }
+
+            if (stop)
+            {
+                _singleRobotEmergencyStops.Add(robotId);
+                _eventLog.Append(
+                    "警示",
+                    $"{robotId} 单车急停 · 已停止并锁定，其他车辆继续运行");
+            }
+            else
+            {
+                _singleRobotEmergencyStops.Remove(robotId);
+                _eventLog.Append("系统", $"{robotId} 已解除单车急停锁定");
+            }
+
+            RefreshEverything(_host.Snapshot);
+        }
+        finally
+        {
+            _singleRobotEmergencyInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+                _canvas.Focus();
+            }
+        }
+    }
+
+    private void UpdateSingleRobotEmergencyButton()
+    {
+        string? robotId = ActiveRobotId;
+        bool emergencyStopped =
+            robotId is not null &&
+            _singleRobotEmergencyStops.Contains(robotId);
+        _singleRobotEmergencyButton.Text = robotId is null
+            ? "急停选中车"
+            : emergencyStopped
+                ? $"恢复 {robotId}"
+                : $"急停 {robotId}";
+        _singleRobotEmergencyButton.Variant = emergencyStopped
+            ? UiButtonVariant.Positive
+            : UiButtonVariant.Danger;
+        _singleRobotEmergencyButton.Enabled =
+            robotId is not null &&
+            !_singleRobotEmergencyInFlight &&
+            _runControl.State is
+                SimulationRunState.Running or
+                SimulationRunState.Paused;
+        _singleRobotEmergencyButton.AccessibleName = robotId is null
+            ? "急停当前选中车辆"
+            : emergencyStopped
+                ? $"解除机器人 {robotId} 的急停锁定"
+                : $"急停机器人 {robotId}";
+    }
+
+    /// <summary>仅清空运行记录视图，不修改任务、指标或仿真状态。</summary>
+    private void ClearEventScreen()
+    {
+        if (_runControl.State == SimulationRunState.Faulted)
+        {
+            return;
+        }
+
+        _eventLog.ClearEntries();
+        _canvas.Focus();
+    }
+
     private void UpdateRunControlState()
     {
         switch (_runControl.State)
         {
             case SimulationRunState.Stopped:
-                _runButton.Text = "开始仿真";
+                SetButtonText(_runButton, "开始仿真", 84);
                 _runButton.Variant = UiButtonVariant.Primary;
                 break;
 
             case SimulationRunState.Running:
-                _runButton.Text = "暂停仿真";
+                SetButtonText(
+                    _runButton,
+                    _faultReplayExecution is { IsTerminal: false }
+                        ? "暂停重放"
+                        : "暂停仿真",
+                    84);
                 _runButton.Variant = UiButtonVariant.Secondary;
                 break;
 
             case SimulationRunState.Paused:
-                _runButton.Text = "继续仿真";
+                SetButtonText(
+                    _runButton,
+                    _faultReplayExecution is { IsTerminal: false }
+                        ? "继续重放"
+                        : "继续仿真",
+                    84);
                 _runButton.Variant = UiButtonVariant.Primary;
                 break;
 
             case SimulationRunState.Stepping:
-                _runButton.Text = "单步中";
+                SetButtonText(_runButton, "单步中", 84);
                 _runButton.Variant = UiButtonVariant.Secondary;
                 break;
 
             case SimulationRunState.Stopping:
-                _runButton.Text = "停止中";
+                SetButtonText(_runButton, "停止中", 84);
                 _runButton.Variant = UiButtonVariant.Secondary;
                 break;
 
             case SimulationRunState.Faulted:
-                _runButton.Text = "故障";
+                SetButtonText(_runButton, "复位并重建", 112);
                 _runButton.Variant = UiButtonVariant.Danger;
                 break;
         }
@@ -2525,53 +3906,132 @@ public sealed class MainForm : Form
             SimulationRunState.Running or
             SimulationRunState.Paused or
             SimulationRunState.Stepping;
-        _runButton.Enabled = _runControl.State is
-            SimulationRunState.Stopped or
-            SimulationRunState.Running or
-            SimulationRunState.Paused or
-            SimulationRunState.Faulted;
-        _stepButton.Enabled = _runControl.State == SimulationRunState.Paused;
-        _stopButton.Enabled = canRequestStop;
-        _createTaskButton.Enabled = stableOperational;
+        _runButton.Enabled = (_runControl.State is
+                SimulationRunState.Stopped or
+                SimulationRunState.Running or
+                SimulationRunState.Paused or
+                SimulationRunState.Faulted)
+            && !_taskRepositoryIoInFlight;
+        _stepButton.Enabled =
+            _runControl.State == SimulationRunState.Paused
+            && !_taskRepositoryIoInFlight;
+        _stopButton.Enabled =
+            canRequestStop
+            && !_taskRepositoryIoInFlight;
+        _clearScreenButton.Visible =
+            _runControl.State != SimulationRunState.Faulted;
+        _emergencyStopButton.Enabled =
+            stableOperational && !_emergencyStopInFlight;
+        UpdateSingleRobotEmergencyButton();
+        _exportFaultButton.Enabled =
+            (_host.FaultEvidence is not null ||
+             _lastFaultEvidence is not null)
+            && !_faultReplayAuditSaveInFlight;
+        _overflowArchiveFaultItem.Enabled =
+            _exportFaultButton.Enabled && !_faultArchiveInFlight;
+        _inspectFaultButton.Enabled = !_faultInspectionBusy;
+        _overflowFaultHistoryItem.Enabled =
+            !_faultHistoryBrowseInFlight;
+        _overflowFaultReplayAuditItem.Enabled =
+            !_faultReplayAuditHistoryInFlight;
+        _overflowExportTaskRepositoryItem.Enabled =
+            !_taskRepositoryIoInFlight;
+        _overflowRestoreTaskRepositoryItem.Enabled =
+            CanRestoreTaskRepository();
+        _createTaskButton.Enabled =
+            stableOperational && !_taskCreateInFlight;
+        _exportTaskFlowButton.Enabled = !_taskFlowExportInFlight;
+        _taskHistoryButton.Enabled = !_taskHistoryBrowseInFlight;
         UpdateCancelTaskState();
+        UpdateFaultBanner();
+        LayoutTopBar();
+        UpdateHintText();
     }
 
-    private async void CancelAllDestinations(ManualCancelSource source)
+    private void UpdateFaultBanner()
     {
-        if (_runControl.IsStopped)
+        if (_runControl.State != SimulationRunState.Faulted)
+        {
+            _faultBannerLabel.Text = string.Empty;
+            return;
+        }
+
+        string reason =
+            _host.InvariantViolation?.Code ??
+            (_host.Fault is { } fault
+                ? FormatExceptionChain(fault)
+                : null) ??
+            "UNKNOWN";
+        SimulationFaultEvidence? evidence = _host.FaultEvidence;
+        string details = evidence is null
+            ? "点击右侧“复位并重建”重新装载场景"
+            : $"tick {evidence.TickCount} · 机器人 " +
+              $"{FormatRobotIds(evidence.RobotIds)} · " +
+              "点击右侧“复位并重建”重新装载场景";
+        _faultBannerLabel.Text =
+            $"仿真故障 · {reason} · {details}";
+        _faultBannerLabel.AccessibleDescription =
+            _faultBannerLabel.Text;
+    }
+
+    private void CancelAllDestinations(ManualCancelSource source) =>
+        RunGuardedUiOperation(
+            "取消全部目的地",
+            () => CancelAllDestinationsAsync(source));
+
+    private async Task CancelAllDestinationsAsync(ManualCancelSource source)
+    {
+        if (_runControl.IsStopped || _cancelAllDestinationsInFlight)
         {
             return;
         }
 
+        long sceneGeneration = _sceneGeneration;
         CancelManualDestinationsCommand command =
             ManualControlCommandAdapter.CreateCancel(source);
         ClearManualInputState(ActiveRobotId);
         ManualTakeoverDecision takeover = default;
-        SimulationCommandTicket<bool> ticket = _host.Submit(
-            scenario => scenario.TryStopAllForManualTakeover(out takeover));
-        bool stopped;
+        SimulationCommandTicket<StopForManualTakeoverCommandResult>
+            ticket = default;
+        _cancelAllDestinationsInFlight = true;
         try
         {
-            stopped = await ticket.Task;
+            ticket = _host.Submit(
+                new StopForManualTakeoverCommand(command));
+            StopForManualTakeoverCommandResult result =
+                await ticket.Task;
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            takeover = result.Takeover;
+            if (!result.Accepted)
+            {
+                ReportManualTakeoverDenied("取消全部目的地", takeover);
+                _canvas.Focus();
+                return;
+            }
+
+            _canvas.UpdatePathOverlay(null, null);
+            _eventLog.Append(
+                "系统",
+                $"已取消全部目的地（{DescribeCancelSource(command.Source)}）");
+            _canvas.Focus();
         }
         catch (Exception ex)
         {
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
             _eventLog.Append("故障", $"取消目的地命令 {ticket.CommandId} 失败 · {ex.Message}");
-            return;
         }
-
-        if (!stopped)
+        finally
         {
-            ReportManualTakeoverDenied("取消全部目的地", takeover);
-            _canvas.Focus();
-            return;
+            _cancelAllDestinationsInFlight = false;
         }
-
-        _canvas.UpdatePathOverlay(null, null);
-        _eventLog.Append(
-            "系统",
-            $"已取消全部目的地（{DescribeCancelSource(command.Source)}）");
-        _canvas.Focus();
     }
 
     private static string DescribeCancelSource(ManualCancelSource source) => source switch
@@ -2583,47 +4043,92 @@ public sealed class MainForm : Form
 
     // ---------------------------------------------------------------- 手工操作
 
-    private async void CreateTask()
+    private void CreateTask() =>
+        RunGuardedUiOperation("派发任务", CreateTaskAsync);
+
+    private async Task CreateTaskAsync()
     {
+        if (_taskCreateInFlight)
+        {
+            return;
+        }
+
         if (!RequireActiveRunForBusinessCommand("派发任务"))
         {
             return;
         }
 
-        string? taskId = null;
-        SimulationCommandTicket<SortingCommandResult> ticket =
-            _host.Submit(scenario => scenario.TryIssueManualTask(out taskId));
-        SortingCommandResult result;
+        long sceneGeneration = _sceneGeneration;
+        _taskCreateInFlight = true;
         try
         {
-            result = await ticket.Task;
+            UpdateRunControlState();
+            SimulationCommandTicket<ManualTaskCommandResult> ticket =
+                _host.Submit(new IssueManualTaskCommand());
+            ManualTaskCommandResult commandResult = await ticket.Task;
+            SortingCommandResult result = commandResult.Result;
+            string? taskId = commandResult.TaskId;
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            if (result.IsAccepted)
+            {
+                _eventLog.Append("任务", $"{taskId} 创建 · 等待派车");
+            }
+            else
+            {
+                _eventLog.Append("警示", $"创建任务被拒绝 · {result.Reason}");
+            }
+
+            RefreshEverything(_host.Snapshot);
+            if (_activeView == ViewTasks && !IsDisposed)
+            {
+                _taskTable.Focus();
+            }
+            else if (!IsDisposed)
+            {
+                _canvas.Focus();
+            }
         }
         catch (Exception ex)
         {
-            _eventLog.Append("故障", $"派发任务命令 {ticket.CommandId} 失败 · {ex.Message}");
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "故障",
+                $"派发任务命令失败 · {ex.Message}");
+        }
+        finally
+        {
+            _taskCreateInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private void CancelSelectedTask() =>
+        RunGuardedUiOperation("取消任务", CancelSelectedTaskAsync);
+
+    private async Task CancelSelectedTaskAsync()
+    {
+        if (_taskCancelInFlight)
+        {
             return;
         }
 
-        if (result.IsAccepted)
-        {
-            _eventLog.Append("任务", $"{taskId} 创建 · 等待派车");
-        }
-        else
-        {
-            _eventLog.Append("警示", $"创建任务被拒绝 · {result.Reason}");
-        }
-
-        RefreshEverything(_host.Snapshot);
-        _canvas.Focus();
-    }
-
-    private async void CancelSelectedTask()
-    {
         if (!RequireActiveRunForBusinessCommand("取消任务"))
         {
             return;
         }
 
+        long sceneGeneration = _sceneGeneration;
         string? taskId = _selectedTaskId;
 
         if (taskId is null)
@@ -2632,28 +4137,1048 @@ public sealed class MainForm : Form
             return;
         }
 
-        SimulationCommandTicket<SortingCommandResult> ticket =
-            _host.Submit(scenario => scenario.TryCancelTask(taskId));
-        SortingCommandResult result;
+        _taskCancelInFlight = true;
         try
         {
-            result = await ticket.Task;
+            UpdateCancelTaskState();
+            SimulationCommandTicket<SortingCommandResult> ticket =
+                _host.Submit(new CancelTaskCommand(taskId));
+            SortingCommandResult result = await ticket.Task;
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                result.IsAccepted ? "任务" : "警示",
+                result.IsAccepted
+                    ? $"{taskId} 已取消 · 车辆释放"
+                    : $"{taskId} 无法取消 · {result.Reason}");
+            RefreshEverything(_host.Snapshot);
+            if (_activeView == ViewTasks && !IsDisposed)
+            {
+                _taskTable.Focus();
+            }
         }
         catch (Exception ex)
         {
-            _eventLog.Append("故障", $"取消任务命令 {ticket.CommandId} 失败 · {ex.Message}");
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "故障",
+                $"取消任务命令失败 · {ex.Message}");
+        }
+        finally
+        {
+            _taskCancelInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateCancelTaskState();
+            }
+        }
+    }
+
+    private async Task ExportTaskFlowAsync()
+    {
+        if (_taskFlowExportInFlight || IsDisposed)
+        {
             return;
         }
 
-        _eventLog.Append(
-            result.IsAccepted ? "任务" : "警示",
-            result.IsAccepted
-                ? $"{taskId} 已取消 · 车辆释放"
-                : $"{taskId} 无法取消 · {result.Reason}");
-        RefreshEverything(_host.Snapshot);
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "选择任务流历史归档目录",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        if (_lastTaskFlowHistoryDirectory is { } lastDirectory
+            && Directory.Exists(lastDirectory))
+        {
+            dialog.SelectedPath = lastDirectory;
+        }
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _taskFlowExportInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            TaskFlowSnapshot snapshot =
+                await _host.CaptureTaskFlowSnapshotAsync();
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            TaskFlowHistoryEntry entry =
+                await _taskFlowHistoryStore.SaveAsync(
+                    dialog.SelectedPath,
+                    snapshot);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _lastTaskFlowHistoryDirectory = dialog.SelectedPath;
+            _lastAutoArchivedTerminalTaskCount =
+                CountTerminalTasks(snapshot.Tasks);
+            _eventLog.Append(
+                "导出",
+                $"任务流快照已归档 · {entry.Path}" +
+                $" · 版本 {snapshot.SnapshotVersion}" +
+                $" · tick {snapshot.TickCount}" +
+                $" · 任务 {snapshot.Tasks.Count}" +
+                $" · 事件 {snapshot.TaskEvents.Count}");
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _eventLog.Append("故障", $"任务流快照归档失败 · {ex.Message}");
+        }
+        finally
+        {
+            _taskFlowExportInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
     }
 
-    private async void ExportExperiment()
+    private void ToggleAutomaticTaskFlowArchive()
+    {
+        if (_syncingAutoArchiveTaskFlowCheck)
+        {
+            return;
+        }
+
+        if (!_autoArchiveTaskFlowCheck.Checked)
+        {
+            _taskFlowAutoArchivePending = false;
+            _eventLog.Append(
+                "参数",
+                "自动归档任务流已关闭");
+            return;
+        }
+
+        string? directory = _lastTaskFlowHistoryDirectory;
+        if (directory is null || !Directory.Exists(directory))
+        {
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "选择自动归档任务流的历史目录",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true,
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                SyncAutomaticTaskFlowArchiveCheck(isChecked: false);
+                return;
+            }
+
+            directory = dialog.SelectedPath;
+        }
+
+        _lastTaskFlowHistoryDirectory = directory;
+        _lastAutoArchivedTerminalTaskCount =
+            CountTerminalTasks(_host.Snapshot.Tasks);
+        _taskFlowAutoArchivePending = false;
+        _eventLog.Append(
+            "参数",
+            $"自动归档任务流已开启 · {directory}");
+    }
+
+    private void SyncAutomaticTaskFlowArchiveCheck(bool isChecked)
+    {
+        _syncingAutoArchiveTaskFlowCheck = true;
+        try
+        {
+            _autoArchiveTaskFlowCheck.Checked = isChecked;
+        }
+        finally
+        {
+            _syncingAutoArchiveTaskFlowCheck = false;
+        }
+    }
+
+    private void MaybeScheduleAutomaticTaskFlowArchive(
+        SortingRuntimeSnapshot runtimeSnapshot)
+    {
+        if (!_autoArchiveTaskFlowCheck.Checked
+            || _lastTaskFlowHistoryDirectory is null)
+        {
+            return;
+        }
+
+        int terminalTaskCount =
+            CountTerminalTasks(runtimeSnapshot.Tasks);
+        if (terminalTaskCount > _lastAutoArchivedTerminalTaskCount)
+        {
+            RequestAutomaticTaskFlowArchive();
+        }
+    }
+
+    private void RequestAutomaticTaskFlowArchive()
+    {
+        if (!_autoArchiveTaskFlowCheck.Checked
+            || _lastTaskFlowHistoryDirectory is null)
+        {
+            return;
+        }
+
+        _taskFlowAutoArchivePending = true;
+        if (!_taskFlowAutoArchiveInFlight)
+        {
+            _ = ArchiveAutomaticTaskFlowAsync();
+        }
+    }
+
+    private async Task ArchiveAutomaticTaskFlowAsync()
+    {
+        _taskFlowAutoArchiveInFlight = true;
+        try
+        {
+            while (_taskFlowAutoArchivePending
+                   && _autoArchiveTaskFlowCheck.Checked
+                   && !IsDisposed)
+            {
+                _taskFlowAutoArchivePending = false;
+                string? directory = _lastTaskFlowHistoryDirectory;
+                if (directory is null)
+                {
+                    break;
+                }
+
+                long sceneGeneration = _sceneGeneration;
+                try
+                {
+                    TaskFlowSnapshot snapshot =
+                        await _host.CaptureTaskFlowSnapshotAsync();
+                    if (IsDisposed
+                        || sceneGeneration != _sceneGeneration
+                        || !_autoArchiveTaskFlowCheck.Checked)
+                    {
+                        break;
+                    }
+
+                    TaskFlowHistoryEntry entry =
+                        await _taskFlowHistoryStore.SaveAsync(
+                            directory,
+                            snapshot);
+                    if (IsDisposed
+                        || sceneGeneration != _sceneGeneration)
+                    {
+                        break;
+                    }
+
+                    _lastAutoArchivedTerminalTaskCount =
+                        CountTerminalTasks(snapshot.Tasks);
+                    _eventLog.Append(
+                        "导出",
+                        $"自动归档任务流 · {entry.Path}" +
+                        $" · 版本 {snapshot.SnapshotVersion}" +
+                        $" · tick {snapshot.TickCount}");
+                    _taskFlowAutoArchivePending =
+                        CountTerminalTasks(_host.Snapshot.Tasks)
+                        > _lastAutoArchivedTerminalTaskCount;
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed
+                        && sceneGeneration == _sceneGeneration)
+                    {
+                        _taskFlowAutoArchivePending = false;
+                        _lastAutoArchivedTerminalTaskCount =
+                            CountTerminalTasks(_host.Snapshot.Tasks);
+                        _eventLog.Append(
+                            "故障",
+                            $"自动归档任务流失败 · {ex.Message}");
+                    }
+
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _taskFlowAutoArchiveInFlight = false;
+            if (!IsDisposed
+                && _taskFlowAutoArchivePending
+                && _autoArchiveTaskFlowCheck.Checked)
+            {
+                MaybeScheduleAutomaticTaskFlowArchive(_host.Snapshot);
+            }
+        }
+    }
+
+    private static int CountTerminalTasks(
+        IReadOnlyList<SortingTaskSnapshot> tasks) =>
+        tasks.Count(task => task.IsTerminal);
+
+    private void ToggleAutomaticFaultEvidenceArchive()
+    {
+        if (_syncingAutoArchiveFaultEvidenceCheck)
+        {
+            return;
+        }
+
+        if (!_autoArchiveFaultEvidenceCheck.Checked)
+        {
+            _pendingAutoArchiveFaultEvidence = null;
+            _eventLog.Append(
+                "参数",
+                "自动归档故障证据已关闭");
+            return;
+        }
+
+        string? directory = _lastFaultEvidenceHistoryDirectory;
+        if (directory is null || !Directory.Exists(directory))
+        {
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "选择自动归档故障证据的历史目录",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true,
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                SyncAutomaticFaultEvidenceArchiveCheck(isChecked: false);
+                return;
+            }
+
+            directory = dialog.SelectedPath;
+        }
+
+        _lastFaultEvidenceHistoryDirectory = directory;
+        _lastAutoArchivedFaultEvidence =
+            _host.FaultEvidence ?? _lastFaultEvidence;
+        _pendingAutoArchiveFaultEvidence = null;
+        _eventLog.Append(
+            "参数",
+            $"后续故障自动归档已开启 · {directory}");
+    }
+
+    private void SyncAutomaticFaultEvidenceArchiveCheck(bool isChecked)
+    {
+        _syncingAutoArchiveFaultEvidenceCheck = true;
+        try
+        {
+            _autoArchiveFaultEvidenceCheck.Checked = isChecked;
+        }
+        finally
+        {
+            _syncingAutoArchiveFaultEvidenceCheck = false;
+        }
+    }
+
+    private void MaybeScheduleAutomaticFaultEvidenceArchive(
+        SimulationFaultEvidence? evidence)
+    {
+        if (!_autoArchiveFaultEvidenceCheck.Checked
+            || _lastFaultEvidenceHistoryDirectory is null
+            || evidence is null
+            || ReferenceEquals(evidence, _lastAutoArchivedFaultEvidence))
+        {
+            return;
+        }
+
+        _pendingAutoArchiveFaultEvidence = evidence;
+        if (!_faultEvidenceAutoArchiveInFlight)
+        {
+            _ = ArchiveAutomaticFaultEvidenceAsync();
+        }
+    }
+
+    private void MaybeScheduleFaultEvidenceArchive(
+        SimulationFaultEvidence? evidence)
+    {
+        if (_faultReplayExecution is { IsTerminal: false })
+        {
+            return;
+        }
+
+        MaybeScheduleAutomaticFaultEvidenceArchive(evidence);
+    }
+
+    private async Task ArchiveAutomaticFaultEvidenceAsync()
+    {
+        _faultEvidenceAutoArchiveInFlight = true;
+        try
+        {
+            while (_pendingAutoArchiveFaultEvidence is { } evidence
+                   && _autoArchiveFaultEvidenceCheck.Checked
+                   && !IsDisposed)
+            {
+                _pendingAutoArchiveFaultEvidence = null;
+                string? directory =
+                    _lastFaultEvidenceHistoryDirectory;
+                if (directory is null)
+                {
+                    break;
+                }
+
+                long sceneGeneration = _sceneGeneration;
+                try
+                {
+                    SimulationFaultEvidence enriched =
+                        EnrichFaultEvidence(evidence);
+                    SimulationFaultEvidenceHistoryEntry entry =
+                        await _faultEvidenceHistoryStore.SaveAsync(
+                            directory,
+                            enriched);
+                    _lastAutoArchivedFaultEvidence = evidence;
+                    if (IsDisposed
+                        || sceneGeneration != _sceneGeneration)
+                    {
+                        break;
+                    }
+
+                    _eventLog.Append(
+                        "导出",
+                        $"自动归档故障证据 · {entry.Path}" +
+                        $" · {entry.Code}" +
+                        $" · tick {entry.TickCount}");
+                }
+                catch (Exception ex)
+                {
+                    _lastAutoArchivedFaultEvidence = evidence;
+                    if (!IsDisposed
+                        && sceneGeneration == _sceneGeneration)
+                    {
+                        _eventLog.Append(
+                            "故障",
+                            $"自动归档故障证据失败 · {ex.Message}");
+                    }
+
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _faultEvidenceAutoArchiveInFlight = false;
+            if (!IsDisposed
+                && _autoArchiveFaultEvidenceCheck.Checked
+                && _pendingAutoArchiveFaultEvidence is not null)
+            {
+                _ = ArchiveAutomaticFaultEvidenceAsync();
+            }
+        }
+    }
+
+    private async Task BrowseFaultEvidenceHistoryAsync()
+    {
+        if (_faultHistoryBrowseInFlight || IsDisposed)
+        {
+            return;
+        }
+
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "选择故障证据历史目录",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        if (_lastFaultEvidenceHistoryDirectory is { } lastDirectory
+            && Directory.Exists(lastDirectory))
+        {
+            dialog.SelectedPath = lastDirectory;
+        }
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _faultHistoryBrowseInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            SimulationFaultEvidenceHistoryPage historyPage =
+                await _faultEvidenceHistoryStore.ListPageAsync(
+                    dialog.SelectedPath,
+                    offset: 0,
+                    pageSize: 100);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (historyPage.Entries.Count == 0)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"故障证据历史目录中没有记录 · {dialog.SelectedPath}");
+                return;
+            }
+
+            _lastFaultEvidenceHistoryDirectory = dialog.SelectedPath;
+            using var historyDialog = new FaultEvidenceHistoryDialog(
+                dialog.SelectedPath,
+                historyPage,
+                _faultEvidenceHistoryStore,
+                _host.CreateFaultReplayContextAsync,
+                () => _runControl.IsStopped
+                    && !_taskRepositoryIoInFlight);
+            historyDialog.ShowDialog(this);
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "历史",
+                    $"已查看故障证据历史 · 本页 {historyPage.Entries.Count} 条 · " +
+                    dialog.SelectedPath);
+            }
+
+            if (historyDialog.RequestedReplayAuditId is { } auditId
+                && IsCurrentScene(sceneGeneration))
+            {
+                await ShowFaultReplayAuditByIdAsync(
+                    auditId,
+                    sceneGeneration);
+            }
+            else if (historyDialog.RequestedReplayDocument is { } replayDocument
+                && historyDialog.RequestedReplaySource is { } replaySource
+                && historyDialog.RequestedReplayEvidence is { } sourceEvidence
+                && IsCurrentScene(sceneGeneration))
+            {
+                await RestoreFaultReplayCandidateAsync(
+                    replayDocument,
+                    replaySource,
+                    sceneGeneration,
+                    sourceEvidence,
+                    historyDialog.RequestedReplayToFault,
+                    historyDialog.RequestedReplayMaximumAdditionalTicks);
+            }
+        }
+        finally
+        {
+            _faultHistoryBrowseInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private bool CanRestoreTaskRepository() =>
+        !_taskRepositoryIoInFlight
+        && _runControl.IsStopped
+        && !_emergencyStopInFlight
+        && !_singleRobotEmergencyInFlight
+        && !_motionConfigInFlight;
+
+    private async Task BrowseFaultReplayAuditHistoryAsync()
+    {
+        if (_faultReplayAuditHistoryInFlight || IsDisposed)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _faultReplayAuditHistoryInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            string directory = GetFaultReplayAuditDirectory();
+            SimulationFaultReplayAuditHistoryPage page =
+                await _faultReplayAuditStore.ListPageAsync(
+                    directory,
+                    offset: 0,
+                    pageSize: 100);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (page.Entries.Count == 0)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"故障重放审计目录中没有记录 · {directory}");
+                return;
+            }
+
+            using var dialog = new FaultReplayAuditHistoryDialog(
+                directory,
+                page,
+                _faultReplayAuditStore);
+            dialog.ShowDialog(this);
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "历史",
+                    $"已查看故障重放审计 · 本页 {page.Entries.Count} 条 · " +
+                    directory);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "故障",
+                    "故障重放审计历史读取失败 · " +
+                    FormatExceptionChain(ex));
+            }
+        }
+        finally
+        {
+            _faultReplayAuditHistoryInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private async Task ShowFaultReplayAuditByIdAsync(
+        string auditId,
+        long sceneGeneration)
+    {
+        if (IsDisposed || !IsCurrentScene(sceneGeneration))
+        {
+            return;
+        }
+
+        try
+        {
+            SimulationFaultReplayAudit audit =
+                await _faultReplayAuditStore.ReadByAuditIdAsync(
+                    GetFaultReplayAuditDirectory(),
+                    auditId);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            string detail =
+                SimulationFaultReplayAuditInspectionFormatter.Format(audit);
+            _eventLog.Append(
+                "审计",
+                $"已打开关联故障重放审计 · {audit.AuditId} · {audit.Status}");
+            using var dialog =
+                new FaultReplayAuditInspectionDialog(detail);
+            dialog.ShowDialog(this);
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            string detail =
+                $"打开关联重放审计失败 · " + FormatExceptionChain(ex);
+            _eventLog.Append("故障", detail);
+            MessageBox.Show(
+                this,
+                detail,
+                "关联重放审计",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private async Task ExportTaskRepositoryAsync()
+    {
+        if (_taskRepositoryIoInFlight || IsDisposed)
+        {
+            return;
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出任务仓库",
+            Filter = "任务仓库 (*.json)|*.json",
+            DefaultExt = "json",
+            AddExtension = true,
+            FileName =
+                $"task-repository-{DateTime.Now:yyyyMMdd-HHmmss}.json",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _taskRepositoryIoInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            TaskRepositoryDocument document =
+                await _host.CaptureTaskRepositoryDocumentAsync();
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            await _taskRepositoryStore.SaveAsync(
+                dialog.FileName,
+                document);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "导出",
+                $"任务仓库已保存 · {dialog.FileName}" +
+                $" · 版本 {document.SnapshotVersion}" +
+                $" · 任务 {document.State.Tasks.Count}" +
+                    $" · {(document.ExecutionCheckpoint is null ? "执行现场仅可重新规划" : "含交通、EXEC 与机器人物理检查点")}");
+            if (document.ExecutionCheckpoint is null
+                && document.ExecutionCheckpointError is { } executionError)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"执行现场未归档 · {executionError}");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"任务仓库导出失败 · {ex.Message}");
+            }
+        }
+        finally
+        {
+            _taskRepositoryIoInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private async Task RestoreTaskRepositoryAsync()
+    {
+        if (IsDisposed || !CanRestoreTaskRepository())
+        {
+            _eventLog.Append(
+                "警示",
+                "任务仓库只能在仿真停止时恢复；恢复会重建场景。");
+            return;
+        }
+
+        using var dialog = new OpenFileDialog
+        {
+            Title = "恢复任务仓库",
+            Filter = "任务仓库 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _taskRepositoryIoInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            TaskRepositoryDocument document =
+                await _taskRepositoryStore.ReadAsync(
+                    dialog.FileName);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            using (var preview = new TaskRepositoryInspectionDialog(
+                       dialog.FileName,
+                       TaskRepositoryInspectionFormatter.Format(
+                           document)))
+            {
+                if (preview.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+            }
+
+            if (IsDisposed || !IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            (bool activated, string? reason) =
+                await TryActivateTaskRepositoryDocumentAsync(
+                    document,
+                    sceneGeneration);
+            if (!activated && reason is not null)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"任务仓库恢复被拒绝 · {reason}");
+                MessageBox.Show(
+                    this,
+                    reason,
+                    "任务仓库恢复",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            else if (activated)
+            {
+                int safelyStoppedManualTurns =
+                    document.ExecutionCheckpoint?.Robots.Count(
+                        robot => robot.ManualTurnStartRadians is not null)
+                    ?? 0;
+                _eventLog.Append(
+                    "系统",
+                    $"任务仓库已恢复 · {dialog.FileName}" +
+                    $" · 任务 {document.State.Tasks.Count}" +
+                    $" · tick {document.TickCount}" +
+                    $" · {(document.ExecutionCheckpoint is null ? "按任务重新规划" : "恢复执行与机器人物理检查点")}" +
+                    (safelyStoppedManualTurns == 0
+                        ? string.Empty
+                        : $" · {safelyStoppedManualTurns} 台活动手动转向已安全停车"));
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"任务仓库恢复失败 · {ex.Message}");
+            }
+        }
+        finally
+        {
+            _taskRepositoryIoInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private async Task<(bool Activated, string? Reason)>
+        TryActivateTaskRepositoryDocumentAsync(
+            TaskRepositoryDocument document,
+            long sceneGeneration)
+    {
+        if (IsDisposed || !IsCurrentScene(sceneGeneration))
+        {
+            return (false, null);
+        }
+
+        ShowcaseVenue? venue = _venues.FirstOrDefault(candidate =>
+            string.Equals(
+                candidate.Id,
+                document.ScenarioId,
+                StringComparison.Ordinal));
+        if (venue is null)
+        {
+            return (
+                false,
+                $"当前进程没有场景 {document.ScenarioId} 的定义，不能恢复任务仓库。");
+        }
+
+        if (document.Robots.Count > MaxRobotCount)
+        {
+            return (
+                false,
+                $"任务仓库包含 {document.Robots.Count} 台机器人，" +
+                $"超过界面上限 {MaxRobotCount}。");
+        }
+
+        RobotPlacement[] placements = document.Robots
+            .Select(robot => new RobotPlacement(
+                robot.RobotId,
+                new Pose2D(
+                    robot.Pose.X,
+                    robot.Pose.Y,
+                    robot.Pose.Theta),
+                robot.MaxSpeedMps,
+                robot.AccelerationMps2,
+                robot.AngularSpeedDegPerSec))
+            .ToArray();
+        RobotPlacement first = placements[0];
+        SortingScenario scenario = CreateScenario(
+            venue,
+            placements.Length,
+            first.AccelerationMps2,
+            first.AngularSpeedDegPerSec,
+            placements);
+        SortingScenarioHost? candidateHost = null;
+        bool activated = false;
+        try
+        {
+            candidateHost = PrepareScenarioHost(
+                scenario,
+                applyMotionControls: false);
+            TaskRepositoryRestoreResult result =
+                await candidateHost.RestoreTaskRepositoryAsync(document);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return (false, null);
+            }
+
+            if (!result.IsAccepted)
+            {
+                return (
+                    false,
+                    result.Reason ?? "任务仓库恢复被拒绝。");
+            }
+
+            string? mapPath = ReferenceEquals(
+                _host.Venue,
+                venue)
+                ? _currentMapPath
+                : null;
+            ActivatePreparedScenarioHost(
+                candidateHost,
+                venue,
+                mapPath);
+            activated = true;
+            candidateHost = null;
+
+            _singleRobotEmergencyStops.Clear();
+            foreach (string robotId in
+                     document.State.EmergencyHeldRobotIds)
+            {
+                _singleRobotEmergencyStops.Add(robotId);
+            }
+
+            _robotCountTrackBar.Value = Math.Clamp(
+                placements.Length,
+                _robotCountTrackBar.Minimum,
+                _robotCountTrackBar.Maximum);
+            _speedTrackBar.Value = Math.Clamp(
+                (int)Math.Round(
+                    first.MaxSpeedMps * 10.0,
+                    MidpointRounding.AwayFromZero),
+                _speedTrackBar.Minimum,
+                _speedTrackBar.Maximum);
+            _accelerationTrackBar.Value = Math.Clamp(
+                (int)Math.Round(
+                    first.AccelerationMps2 * 10.0,
+                    MidpointRounding.AwayFromZero),
+                _accelerationTrackBar.Minimum,
+                _accelerationTrackBar.Maximum);
+            _angularSpeedTrackBar.Value = Math.Clamp(
+                (int)Math.Round(
+                    first.AngularSpeedDegPerSec,
+                    MidpointRounding.AwayFromZero),
+                _angularSpeedTrackBar.Minimum,
+                _angularSpeedTrackBar.Maximum);
+            RefreshEverything(_host.Snapshot);
+            return (true, null);
+        }
+        finally
+        {
+            if (!activated && candidateHost is not null)
+            {
+                try
+                {
+                    candidateHost.Dispose();
+                }
+                catch (Exception cleanupFailure)
+                {
+                    DeferSceneCleanup(candidateHost);
+                    if (!IsDisposed)
+                    {
+                        _eventLog.Append(
+                            "故障",
+                            "任务仓库候选场景清理失败 · " +
+                            FormatExceptionChain(cleanupFailure));
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task BrowseTaskFlowHistoryAsync()
+    {
+        if (_taskHistoryBrowseInFlight || IsDisposed)
+        {
+            return;
+        }
+
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "选择任务流历史目录",
+            ShowNewFolderButton = true,
+            UseDescriptionForTitle = true,
+        };
+        if (_lastTaskFlowHistoryDirectory is { } lastDirectory
+            && Directory.Exists(lastDirectory))
+        {
+            dialog.SelectedPath = lastDirectory;
+        }
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _taskHistoryBrowseInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            TaskFlowHistoryPage historyPage =
+                await _taskFlowHistoryStore.ListPageAsync(
+                    dialog.SelectedPath,
+                    offset: 0,
+                    pageSize: 100);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (historyPage.Entries.Count == 0)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"任务流历史目录中没有快照 · {dialog.SelectedPath}");
+                return;
+            }
+
+            using var historyDialog = new TaskFlowHistoryDialog(
+                dialog.SelectedPath,
+                historyPage,
+                _taskFlowHistoryStore);
+            _lastTaskFlowHistoryDirectory = dialog.SelectedPath;
+            historyDialog.ShowDialog(this);
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "历史",
+                    $"已查看任务流历史 · 本页 {historyPage.Entries.Count} 条 · " +
+                    dialog.SelectedPath);
+            }
+        }
+        finally
+        {
+            _taskHistoryBrowseInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private void ExportExperiment() =>
+        RunGuardedUiOperation("实验记录导出", ExportExperimentAsync);
+
+    private async Task ExportExperimentAsync()
     {
         ExperimentExportRequest? request = ExperimentExportDialog.Prompt(this);
         if (request is null)
@@ -2675,26 +5200,561 @@ public sealed class MainForm : Form
         }
 
         SortingRuntimeSnapshot snapshot = _host.Snapshot;
-        ExperimentManifest manifest = ExperimentRecordExporter.CreateManifest(
-            snapshot,
-            request.ExperimentId,
-            request.LinkedAdrIds,
-            request.Notes);
-
+        long sceneGeneration = _sceneGeneration;
         try
         {
+            ExperimentManifest manifest =
+                ExperimentRecordExporter.CreateManifest(
+                    snapshot,
+                    request.ExperimentId,
+                    request.LinkedAdrIds,
+                    request.Notes,
+                    comparison: request.Comparison,
+                    assessment: request.Assessment);
             await _experimentRecordStore.SaveAsync(
                 dialog.FileName,
                 manifest,
                 snapshot);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
             _eventLog.Append(
                 "导出",
                 $"{manifest.ExperimentId} 已保存 · {dialog.FileName} · tick {snapshot.Fleet.TickCount}");
         }
         catch (Exception ex)
         {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
             _eventLog.Append("故障", $"实验记录导出失败 · {ex.Message}");
         }
+    }
+
+    private void CompareExperiments()
+    {
+        using var dialog = new ExperimentComparisonDialog();
+        dialog.ShowDialog(this);
+    }
+
+    private async Task ArchiveCurrentFaultEvidenceAsync()
+    {
+        if (_faultArchiveInFlight || IsDisposed)
+        {
+            return;
+        }
+
+        SimulationFaultEvidence? evidence =
+            _host.FaultEvidence ?? _lastFaultEvidence;
+        if (evidence is null)
+        {
+            _eventLog.Append("警示", "当前没有可归档的故障证据");
+            return;
+        }
+
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "选择故障证据历史归档目录",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        if (_lastFaultEvidenceHistoryDirectory is { } lastDirectory
+            && Directory.Exists(lastDirectory))
+        {
+            dialog.SelectedPath = lastDirectory;
+        }
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        _faultArchiveInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            SimulationFaultEvidence enriched =
+                EnrichFaultEvidence(evidence);
+            SimulationFaultEvidenceHistoryEntry entry =
+                await _faultEvidenceHistoryStore.SaveAsync(
+                    dialog.SelectedPath,
+                    enriched);
+            _lastFaultEvidenceHistoryDirectory = dialog.SelectedPath;
+            _lastAutoArchivedFaultEvidence = evidence;
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "导出",
+                $"故障证据已归档 · {entry.Path}" +
+                $" · {entry.Code}" +
+                $" · tick {entry.TickCount}");
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"故障证据归档失败 · {ex.Message}");
+            }
+        }
+        finally
+        {
+            _faultArchiveInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private void ExportFaultEvidence() =>
+        RunGuardedUiOperation("故障证据导出", ExportFaultEvidenceAsync);
+
+    private async Task ExportFaultEvidenceAsync()
+    {
+        SimulationFaultEvidence? evidence =
+            _host.FaultEvidence ?? _lastFaultEvidence;
+        if (evidence is null)
+        {
+            _eventLog.Append("警示", "当前没有可导出的故障证据");
+            return;
+        }
+
+        long sceneGeneration = _sceneGeneration;
+        try
+        {
+            evidence = EnrichFaultEvidence(evidence);
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "警示",
+                $"故障证据的 WES 外部任务关联采集失败，已使用原证据继续导出 · {ex.Message}");
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出故障证据",
+            Filter = "故障证据 (*.json)|*.json",
+            DefaultExt = "json",
+            AddExtension = true,
+            FileName =
+                $"fault-{SafeFileStem(evidence.Code)}-" +
+                $"{DateTime.Now:yyyyMMdd-HHmmss}.json",
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+
+        try
+        {
+            await _faultEvidenceStore.SaveAsync(
+                dialog.FileName,
+                evidence);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            SimulationFaultEvidenceReadResult validation =
+                await SimulationFaultEvidenceReader.ReadAsync(dialog.FileName);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (!validation.Success)
+            {
+                throw new InvalidDataException(
+                    "导出文件独立校验失败：" +
+                    string.Join(" | ", validation.Errors));
+            }
+
+            if (validation.Document?.ReplayContext is { } replayContext)
+            {
+                SimulationFaultReplayContext currentReplayContext =
+                    await _host.CreateFaultReplayContextAsync();
+                if (!IsCurrentScene(sceneGeneration))
+                {
+                    return;
+                }
+
+                SimulationFaultReplayCompatibilityResult compatibility =
+                    SimulationFaultReplayCompatibility.Compare(
+                        replayContext,
+                        currentReplayContext);
+                if (!compatibility.IsCompatible ||
+                    compatibility.HasWarnings)
+                {
+                    _eventLog.Append(
+                        "警示",
+                        "故障证据已导出，但当前场景与原现场存在差异 · " +
+                        string.Join(
+                            " | ",
+                            compatibility.Differences.Select(difference =>
+                                $"{difference.Code}: {difference.Message}")));
+                }
+            }
+
+            _eventLog.Append(
+                "导出",
+                $"故障证据已保存并通过校验/兼容预检 · {dialog.FileName} · {evidence.Code}" +
+                $" · 迁移 #{evidence.FaultTransitionSequence}" +
+                $"→#{evidence.ResetTransitionSequence?.ToString() ?? "-"}");
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            _eventLog.Append("故障", $"故障证据导出失败 · {ex.Message}");
+        }
+    }
+
+    private SimulationFaultEvidence EnrichFaultEvidence(
+        SimulationFaultEvidence evidence)
+    {
+        SimulationFaultEvidence enriched =
+            AttachReplayAuditReference(evidence);
+
+        if (evidence.ReplayContext is not { } context)
+        {
+            return enriched;
+        }
+
+        IReadOnlyList<SimulationFaultExternalTaskReference> externalTasks =
+            _wesGatewayHost.CaptureExternalTaskReferences();
+        return externalTasks.Count == 0
+            ? enriched
+            : enriched with
+            {
+                ReplayContext = context with
+                {
+                    ExternalTasks = externalTasks,
+                },
+            };
+    }
+
+    private SimulationFaultEvidence AttachReplayAuditReference(
+        SimulationFaultEvidence evidence)
+    {
+        if (_lastSavedReplayAuditReference is not { } replayAudit
+            || !string.Equals(
+                replayAudit.ObservedSource,
+                evidence.Source.ToString(),
+                StringComparison.Ordinal)
+            || !string.Equals(
+                replayAudit.ObservedCode,
+                evidence.Code,
+                StringComparison.Ordinal)
+            || replayAudit.ObservedTick != evidence.TickCount
+            || replayAudit.ObservedFaultTransitionSequence
+                != evidence.FaultTransitionSequence)
+        {
+            return evidence;
+        }
+
+        return evidence with
+        {
+            ReplayAuditReference = replayAudit,
+        };
+    }
+
+    private void InspectFaultEvidence() =>
+        RunGuardedUiOperation("故障证据检查", InspectFaultEvidenceAsync);
+
+    private async Task InspectFaultEvidenceAsync()
+    {
+        if (_faultInspectionBusy || IsDisposed)
+        {
+            return;
+        }
+
+        _faultInspectionBusy = true;
+        _inspectFaultButton.Enabled = false;
+        long sceneGeneration = _sceneGeneration;
+        try
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "检查故障证据",
+                Filter = "故障证据 (*.json)|*.json|所有文件 (*.*)|*.*",
+                CheckFileExists = true,
+                Multiselect = false,
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+
+            SimulationFaultEvidenceReadResult result =
+                await SimulationFaultEvidenceReader.ReadAsync(dialog.FileName);
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (!result.Success)
+            {
+                string errors = string.Join(Environment.NewLine, result.Errors);
+                AppendFaultInspectionFailure(
+                    $"故障证据检查失败 · {dialog.FileName} · {errors}");
+                MessageBox.Show(
+                    this,
+                    errors,
+                    "故障证据无效",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+
+            await ShowFaultEvidenceInspectionAsync(
+                result.Document!,
+                dialog.FileName,
+                sceneGeneration);
+        }
+        catch (Exception ex)
+        {
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            AppendFaultInspectionFailure(
+                $"故障证据检查异常 · {ex.GetType().Name}: {ex.Message}");
+            MessageBox.Show(
+                this,
+                ex.Message,
+                "故障证据检查失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _faultInspectionBusy = false;
+            if (!IsDisposed)
+            {
+                _inspectFaultButton.Enabled = true;
+            }
+        }
+    }
+
+    private async Task ShowFaultEvidenceInspectionAsync(
+        SimulationFaultEvidenceDocument document,
+        string source,
+        long sceneGeneration)
+    {
+        SimulationFaultReplayPlanResult? replayPlan = null;
+        SimulationFaultReplayCandidateResult? replayCandidate = null;
+        if (document.ReplayContext is { } replayContext)
+        {
+            SimulationFaultReplayContext currentReplayContext =
+                await _host.CreateFaultReplayContextAsync();
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            replayPlan =
+                SimulationFaultReplayPlanner.Create(
+                    document,
+                    currentReplayContext);
+            if (replayPlan.IsReady)
+            {
+                replayCandidate =
+                    SimulationFaultReplayCandidateFactory.Create(
+                        document,
+                        currentReplayContext);
+            }
+        }
+
+        string summary = SimulationFaultEvidenceInspectionFormatter.Format(
+            document,
+            replayPlan);
+        bool replayableSource =
+            SimulationFaultReplayExecution.IsReplayableSource(
+                document.Source);
+        if (replayCandidate is { IsReady: false, Reason: { } reason })
+        {
+            summary += Environment.NewLine +
+                Environment.NewLine +
+                $"候选场景恢复：不可用 · {reason}";
+        }
+        else if (replayCandidate?.IsReady == true)
+        {
+            summary += Environment.NewLine +
+                Environment.NewLine +
+                (_runControl.IsStopped
+                    ? "候选场景恢复：可用 · 将重建同场景并保持暂停。"
+                    : "候选场景恢复：可用 · 当前仿真运行中，停止后才能恢复。");
+            summary += Environment.NewLine +
+                (replayableSource
+                    ? "自动重放到故障：可用 · 命中目标故障码即成功，错码、超时或停止会明确收敛。"
+                    : $"自动重放到故障：不可用 · 当前来源 {document.Source} 没有可重放命令序列。");
+        }
+
+        _lastFaultInspectionSource = source;
+        _lastFaultInspectionCode = document.Code;
+        _eventLog.Append(
+            "系统",
+            $"故障证据检查完成 · {source} · {document.Code}");
+        bool canRestoreCandidate =
+            replayCandidate?.IsReady == true
+            && _runControl.IsStopped
+            && !_taskRepositoryIoInFlight;
+        bool canReplayToFault =
+            canRestoreCandidate
+            && replayableSource;
+        using var dialog = new FaultEvidenceInspectionDialog(
+            summary,
+            canRestoreCandidate,
+            canReplayToFault,
+            document.ReplayAuditReference is not null);
+        dialog.ShowDialog(this);
+        if (dialog.OpenReplayAuditRequested
+            && document.ReplayAuditReference is { } auditReference)
+        {
+            await ShowFaultReplayAuditByIdAsync(
+                auditReference.AuditId,
+                sceneGeneration);
+            return;
+        }
+
+        if ((dialog.RestoreCandidateRequested
+                || dialog.ReplayToFaultRequested)
+            && replayCandidate?.Document is { } repository)
+        {
+            await RestoreFaultReplayCandidateAsync(
+                repository,
+                source,
+                sceneGeneration,
+                document,
+                dialog.ReplayToFaultRequested,
+                dialog.ReplayMaximumAdditionalTicks);
+        }
+    }
+
+    private async Task RestoreFaultReplayCandidateAsync(
+        TaskRepositoryDocument document,
+        string source,
+        long sceneGeneration,
+        SimulationFaultEvidenceDocument sourceEvidence,
+        bool replayToFault,
+        long maximumAdditionalTicks)
+    {
+        if (IsDisposed || !IsCurrentScene(sceneGeneration))
+        {
+            return;
+        }
+
+        if (!CanRestoreTaskRepository())
+        {
+            _eventLog.Append(
+                "警示",
+                "故障候选场景只能在仿真停止且无其他恢复操作时建立。");
+            return;
+        }
+
+        _taskRepositoryIoInFlight = true;
+        UpdateRunControlState();
+        try
+        {
+            (bool activated, string? reason) =
+                await TryActivateTaskRepositoryDocumentAsync(
+                    document,
+                    sceneGeneration);
+            if (activated)
+            {
+                if (!IsDisposed)
+                {
+                    _eventLog.Append(
+                        "系统",
+                        $"故障候选场景已恢复并保持暂停 · {source}" +
+                        $" · 任务 {document.State.Tasks.Count}" +
+                        $" · tick {document.TickCount}");
+                }
+
+                if (replayToFault)
+                {
+                    StartFaultReplayExecution(
+                        sourceEvidence,
+                        document,
+                        maximumAdditionalTicks);
+                }
+
+                return;
+            }
+
+            if (!IsCurrentScene(sceneGeneration))
+            {
+                return;
+            }
+
+            if (!activated && reason is not null)
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"故障候选场景恢复被拒绝 · {reason}");
+                MessageBox.Show(
+                    this,
+                    reason,
+                    "故障候选场景恢复",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentScene(sceneGeneration))
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"故障候选场景恢复失败 · " +
+                    FormatExceptionChain(ex));
+            }
+        }
+        finally
+        {
+            _taskRepositoryIoInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private void AppendFaultInspectionFailure(string detail)
+    {
+        string previous =
+            _lastFaultInspectionSource is { } source &&
+            _lastFaultInspectionCode is { } code
+                ? $" · 上次有效检查保持为 {source} · {code}"
+                : string.Empty;
+        _eventLog.Append("故障", $"{detail}{previous}");
+    }
+
+    private static string SafeFileStem(string value)
+    {
+        char[] invalid = Path.GetInvalidFileNameChars();
+        return string.Concat(value.Select(character =>
+            invalid.Contains(character) ? '_' : character));
     }
 
     /// <summary>切换目的地点击使用的通道，并立即把当前模式写回按钮文字与事件流。</summary>
@@ -2727,7 +5787,7 @@ public sealed class MainForm : Form
             robotId is not null &&
             _host.Snapshot.Fleet.Robots.Any(r => r.RobotId == robotId))
         {
-            _host.Post(scenario => scenario.Fleet.StopRobot(robotId));
+            _host.Post(new StopRobotForManualInputCommand(robotId));
         }
 
         _freeHeadingMode = enabled;
@@ -2749,11 +5809,16 @@ public sealed class MainForm : Form
     private void UpdateManualHeadingModeButton()
     {
         _manualHeadingModeButton.Text = _freeHeadingMode
-            ? "操控：自由朝向"
-            : "操控：格网朝向";
+            ? (_compactMapHeader ? "自由朝向" : "操控：自由朝向")
+            : (_compactMapHeader ? "格网朝向" : "操控：格网朝向");
     }
 
-    private async void SnapManualHeadingToGrid(string? robotId)
+    private void SnapManualHeadingToGrid(string? robotId) =>
+        RunGuardedUiOperation(
+            "朝向吸附",
+            () => SnapManualHeadingToGridAsync(robotId));
+
+    private async Task SnapManualHeadingToGridAsync(string? robotId)
     {
         if (robotId is null || !_runControl.CanAdvance)
         {
@@ -2776,14 +5841,32 @@ public sealed class MainForm : Form
             return;
         }
 
-        SimulationCommandTicket<bool> ticket =
-            _host.Submit(scenario => scenario.TryPutManualCommand(
+        SimulationCommandTicket<ManualTurnCommandResult> ticket =
+            _host.Submit(new PutManualCommandCommand(
                 robotId,
-                new RobotCommand.Turn(turnDegrees),
-                out _,
-                out _));
-        if (!await AwaitBoolCommandAsync(ticket, "朝向吸附"))
+                new RobotCommand.Turn(turnDegrees)));
+        ManualTurnCommandResult? result =
+            await AwaitManualTurnCommandAsync(ticket, "朝向吸附");
+        if (result is not { } turnCommand)
         {
+            return;
+        }
+
+        ManualCommandExecutionResult commandResult = turnCommand.Result;
+        ManualTakeoverDecision takeover = turnCommand.Takeover;
+        if (!commandResult.IsAccepted)
+        {
+            if (!takeover.IsAllowed)
+            {
+                ReportManualTakeoverDenied("朝向吸附", takeover);
+            }
+            else
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"{robotId} · 朝向吸附被拒绝 · {commandResult.Code} · {commandResult.Detail}");
+            }
+
             return;
         }
 
@@ -2812,8 +5895,8 @@ public sealed class MainForm : Form
     private void UpdateDestinationModeButton()
     {
         _destinationModeButton.Text = _manualDirectDestinationMode
-            ? "目的地：人工直连"
-            : "目的地：路径导航";
+            ? (_compactMapHeader ? "人工直连" : "目的地：人工直连")
+            : (_compactMapHeader ? "路径导航" : "目的地：路径导航");
     }
 
     /// <summary>按顶部显式选择的模式，把一次目的地点击交给路径规划或人工直连。</summary>
@@ -2825,7 +5908,12 @@ public sealed class MainForm : Form
     /// 产生两种完全不同的运动，操作者无法建立稳定预期，也无法判断路径规划是否真的被调用。
     /// </para>
     /// </remarks>
-    private async void HandleCellClicked(GridCellEventArgs e)
+    private void HandleCellClicked(GridCellEventArgs e) =>
+        RunGuardedUiOperation(
+            "目的地命令",
+            () => HandleCellClickedAsync(e));
+
+    private async Task HandleCellClickedAsync(GridCellEventArgs e)
     {
         if (!_manualCommandGate.TryEnter(ManualCommandChannel.Destination))
         {
@@ -2849,6 +5937,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        long sceneGeneration = _sceneGeneration;
         if (e.Cell is not { } cell)
         {
             return;
@@ -2876,13 +5965,23 @@ public sealed class MainForm : Form
             ? "人工直连"
             : "路径导航";
 
-        ManualDestinationCommandResult result = default;
-        SimulationCommandTicket<bool> ticket = _host.Submit(scenario =>
+        SimulationCommandTicket<ManualDestinationCommandResult> ticket =
+            _host.Submit(new ApplyManualDestinationCommand(command));
+        ManualDestinationCommandResult? commandOutcome =
+            await AwaitManualDestinationCommandAsync(
+                ticket,
+                operation);
+        if (IsDisposed || sceneGeneration != _sceneGeneration)
         {
-            result = scenario.TryApplyManualDestinationCommand(command);
-            return result.IsAccepted;
-        });
-        bool accepted = await AwaitBoolCommandAsync(ticket, operation);
+            return;
+        }
+
+        if (commandOutcome is not { } result)
+        {
+            return;
+        }
+
+        bool accepted = result.IsAccepted;
         if (!accepted)
         {
             if (!result.Takeover.IsAllowed)
@@ -2934,10 +6033,82 @@ public sealed class MainForm : Form
     /// 否则按一次方向键/敲一个数字就被打断，微调实际不可用。
     /// 滑杆拖拽（MouseUp）仍然回画布，因为那时用户的注意力已经转回地图。
     /// </param>
-    private async void ApplyRobotCount(int targetCount, bool keepFocus)
+    private void ApplyRobotCount(int targetCount, bool keepFocus) =>
+        RunGuardedUiOperation(
+            "车队调整",
+            () => ApplyRobotCountAsync(targetCount, keepFocus));
+
+    private async Task ApplyRobotCountAsync(int targetCount, bool keepFocus)
     {
         targetCount = Math.Clamp(targetCount, 1, MaxRobotCount);
+        long sceneGeneration = _sceneGeneration;
 
+        if (_robotCountApplyInFlight)
+        {
+            _pendingRobotCountTarget = targetCount;
+            _pendingRobotCountKeepFocus = keepFocus;
+            _pendingRobotCountSceneGeneration = sceneGeneration;
+            return;
+        }
+
+        _robotCountApplyInFlight = true;
+        try
+        {
+            while (true)
+            {
+                await ApplyRobotCountCoreAsync(
+                    targetCount,
+                    keepFocus,
+                    sceneGeneration);
+                if (IsDisposed)
+                {
+                    break;
+                }
+
+                if (_pendingRobotCountTarget is not int pendingTarget)
+                {
+                    break;
+                }
+
+                long pendingSceneGeneration =
+                    _pendingRobotCountSceneGeneration;
+                targetCount = Math.Clamp(
+                    pendingTarget,
+                    1,
+                    MaxRobotCount);
+                keepFocus = _pendingRobotCountKeepFocus;
+                _pendingRobotCountTarget = null;
+                if (pendingSceneGeneration != _sceneGeneration)
+                {
+                    break;
+                }
+
+                sceneGeneration = pendingSceneGeneration;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && sceneGeneration == _sceneGeneration)
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"车队调整失败 · {ex.Message}");
+                SyncRobotCountControls(_host.Snapshot.Fleet.Robots.Count);
+            }
+        }
+        finally
+        {
+            _pendingRobotCountTarget = null;
+            _pendingRobotCountSceneGeneration = 0;
+            _robotCountApplyInFlight = false;
+        }
+    }
+
+    private async Task ApplyRobotCountCoreAsync(
+        int targetCount,
+        bool keepFocus,
+        long sceneGeneration)
+    {
         int current = _host.Snapshot.Fleet.Robots.Count;
         if (targetCount == current)
         {
@@ -2951,31 +6122,40 @@ public sealed class MainForm : Form
 
         while (_host.Snapshot.Fleet.Robots.Count < targetCount)
         {
-            string? robotId = null;
-            string? failureReason = null;
-            SimulationCommandTicket<bool> addTicket = _host.Submit(
-                scenario => scenario.TryAddRobot(out robotId, out failureReason));
-            bool addedRobot;
+            SimulationCommandTicket<AddRobotCommandResult> addTicket =
+                _host.Submit(new AddRobotCommand());
+            AddRobotCommandResult addResult;
             try
             {
-                addedRobot = await addTicket.Task;
+                addResult = await addTicket.Task;
             }
             catch (Exception ex)
             {
+                if (IsDisposed || sceneGeneration != _sceneGeneration)
+                {
+                    return;
+                }
+
                 _eventLog.Append("故障", $"增车命令 {addTicket.CommandId} 失败 · {ex.Message}");
                 break;
             }
 
-            if (!addedRobot)
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return;
+            }
+
+            if (!addResult.Added)
             {
                 // 场地已满：停在当前数量，如实告知而不是静默截断。
                 _eventLog.Append(
                     "警示",
-                    $"{failureReason} 车队停在 {_host.Snapshot.Fleet.Robots.Count} 台");
+                    $"{addResult.FailureReason} 车队停在 " +
+                    $"{_host.Snapshot.Fleet.Robots.Count} 台");
                 break;
             }
 
-            _activeRobotId = robotId;
+            _activeRobotId = addResult.RobotId;
             added++;
         }
 
@@ -2983,32 +6163,59 @@ public sealed class MainForm : Form
                _host.Snapshot.Fleet.Robots.Count > 1)
         {
             // 从编号最大的开始撤。
+            string? activeBeforeRemoval = ActiveRobotId;
             string victim = _host.Snapshot.Fleet.Robots
                 .OrderByDescending(r => r.RobotId, StringComparer.Ordinal)
                 .First()
                 .RobotId;
+            if (string.Equals(
+                    activeBeforeRemoval,
+                    victim,
+                    StringComparison.Ordinal))
+            {
+                ClearManualInputState(victim);
+            }
 
-            string? failureReason = null;
-            SimulationCommandTicket<bool> removeTicket = _host.Submit(
-                scenario => scenario.TryRemoveRobot(victim, out failureReason));
-            bool removedRobot;
+            SimulationCommandTicket<RemoveRobotCommandResult> removeTicket =
+                _host.Submit(new RemoveRobotCommand(victim));
+            RemoveRobotCommandResult removeResult;
             try
             {
-                removedRobot = await removeTicket.Task;
+                removeResult = await removeTicket.Task;
             }
             catch (Exception ex)
             {
+                if (IsDisposed || sceneGeneration != _sceneGeneration)
+                {
+                    return;
+                }
+
                 _eventLog.Append("故障", $"撤车命令 {removeTicket.CommandId} 失败 · {ex.Message}");
                 break;
             }
 
-            if (!removedRobot)
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
             {
-                _eventLog.Append("警示", failureReason ?? $"机器人 {victim} 无法移除");
+                return;
+            }
+
+            if (!removeResult.Removed)
+            {
+                _eventLog.Append(
+                    "警示",
+                    removeResult.FailureReason ??
+                    $"机器人 {victim} 无法移除");
                 break;
             }
 
+            _executionFailures.Forget(victim);
+            _singleRobotEmergencyStops.Remove(victim);
             removed++;
+        }
+
+        if (IsDisposed || sceneGeneration != _sceneGeneration)
+        {
+            return;
         }
 
         // 当前操作车辆可能已被撤掉，重新兜底一次。
@@ -3111,20 +6318,41 @@ public sealed class MainForm : Form
 
         if (robotExists && _manualInputState.ActiveAction is { } action)
         {
-            if (action == ManualControlAction.Forward)
-            {
-                _host.Post(
-                    scenario => scenario.Fleet.ReleaseManualForwardLookahead(robotId!));
-            }
-            else
-            {
-                _host.Post(
-                    scenario => scenario.Fleet.EndManualTurn(robotId!, out _));
-            }
+            PostManualRelease(
+                robotId!,
+                action,
+                "清理手动输入状态");
         }
 
         _manualInputState.ReleaseAll();
         _manualTurnStartHeadingDegrees = null;
+    }
+
+    /// <summary>
+    /// 投递一次手动动作释放；投递失败时记录故障，但不阻断本地输入状态清理。
+    /// </summary>
+    private void PostManualRelease(
+        string robotId,
+        ManualControlAction action,
+        string operation)
+    {
+        try
+        {
+            if (action == ManualControlAction.Forward)
+            {
+                _host.Post(new RequestManualForwardBrakeCommand(robotId));
+            }
+            else
+            {
+                _host.Post(new EndManualTurnCommand(robotId));
+            }
+        }
+        catch (Exception ex)
+        {
+            _eventLog.Append(
+                "故障",
+                $"{robotId} · {operation}失败 · {ex.Message}");
+        }
     }
 
     /// <summary>刷新车队卡片上的「当前操作车辆」提示。</summary>
@@ -3133,8 +6361,8 @@ public sealed class MainForm : Form
         string? robotId = ActiveRobotId;
         _fleetNote.Text = robotId is null
             ? "当前操作车辆：—（车队为空）"
-            : $"当前操作车辆：{robotId}（点击右侧车辆列表可切换）\r\n" +
-              "键盘 W/A/D 与空格+左键只作用于这一台";
+            : $"当前操作车辆：{robotId}\r\n" +
+              "可在监控页右侧“业务态势 → 车辆”中切换";
     }
 
     /// <summary>
@@ -3181,7 +6409,12 @@ public sealed class MainForm : Form
     /// 现在改为「第一个按下的键独占，直到它松开」，其间其它 W/A/D 一律忽略并写一条提示。
     /// </para>
     /// </remarks>
-    private async void HandleManualControl(ManualControlEventArgs e)
+    private void HandleManualControl(ManualControlEventArgs e) =>
+        RunGuardedUiOperation(
+            "手动控制",
+            () => HandleManualControlAsync(e));
+
+    private async Task HandleManualControlAsync(ManualControlEventArgs e)
     {
         if (e.IsPressed)
         {
@@ -3255,13 +6488,12 @@ public sealed class MainForm : Form
 
         if (action == ManualControlAction.Forward)
         {
-            // 两种朝向模式都保留当前速度，并把目标缩短到物理可停距离。
-            // 朝向模式只决定角约束，不能改变停车动力学。
+            // 松键必须形成一条真实的零值前进命令，由设备按自身能力停车。
             SimulationCommandTicket<bool> brakeTicket = _host.Submit(
-                scenario => scenario.Fleet.RequestManualForwardBrake(robotId));
+                new RequestManualForwardBrakeCommand(robotId));
             if (await AwaitBoolCommandAsync(brakeTicket, "前进制动"))
             {
-                _eventLog.Append("输入", $"{robotId} · 前进 松开，开始按制动力平滑停车");
+                _eventLog.Append("输入", $"{robotId} · 前进 松开，已发送停止命令");
             }
 
             return;
@@ -3269,10 +6501,18 @@ public sealed class MainForm : Form
 
         // 转向松开立即停止。自由模式保留真实角度；格网模式再吸附到最近的
         // 15° 输入栅格，既保留长按连续转向，又保证后续 W 的朝向可预测。
-        double turnedDegrees = 0.0;
-        SimulationCommandTicket<bool> endTurnTicket = _host.Submit(
-            scenario => scenario.Fleet.EndManualTurn(robotId, out turnedDegrees));
-        if (await AwaitBoolCommandAsync(endTurnTicket, "结束转向"))
+        SimulationCommandTicket<ManualTurnCommandResult> endTurnTicket =
+            _host.Submit(new EndManualTurnCommand(robotId));
+        ManualTurnCommandResult? ended =
+            await AwaitManualTurnCommandAsync(endTurnTicket, "结束转向");
+        if (ended is not { } turnOutcome)
+        {
+            return;
+        }
+
+        ManualCommandExecutionResult endedResult = turnOutcome.Result;
+        double turnedDegrees = turnOutcome.TurnedDegrees;
+        if (endedResult.IsAccepted)
         {
             _eventLog.Append(
                 "输入",
@@ -3287,6 +6527,15 @@ public sealed class MainForm : Form
                     startHeading,
                     turnedDegrees);
             }
+        }
+        else if (!string.Equals(
+                endedResult.Code,
+                "MANUAL_TURN_NOT_ACTIVE",
+                StringComparison.Ordinal))
+        {
+            _eventLog.Append(
+                "警示",
+                $"{robotId} · 结束转向失败 · {endedResult.Code} · {endedResult.Detail}");
         }
     }
 
@@ -3315,14 +6564,76 @@ public sealed class MainForm : Form
         SimulationCommandTicket<bool> ticket,
         string operation)
     {
+        long sceneGeneration = _sceneGeneration;
         try
         {
-            return await ticket.Task;
+            bool result = await ticket.Task;
+            return !IsDisposed && sceneGeneration == _sceneGeneration &&
+                result;
         }
         catch (Exception ex)
         {
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return false;
+            }
+
             _eventLog.Append("故障", $"{operation}命令 {ticket.CommandId} 失败 · {ex.Message}");
             return false;
+        }
+    }
+
+    private async Task<ManualTurnCommandResult?> AwaitManualTurnCommandAsync(
+        SimulationCommandTicket<ManualTurnCommandResult> ticket,
+        string operation)
+    {
+        long sceneGeneration = _sceneGeneration;
+        try
+        {
+            ManualTurnCommandResult result = await ticket.Task;
+            return !IsDisposed && sceneGeneration == _sceneGeneration
+                ? result
+                : null;
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return null;
+            }
+
+            _eventLog.Append(
+                "故障",
+                $"{operation}命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task<ManualDestinationCommandResult?>
+        AwaitManualDestinationCommandAsync(
+            SimulationCommandTicket<ManualDestinationCommandResult> ticket,
+            string operation)
+    {
+        long sceneGeneration = _sceneGeneration;
+        try
+        {
+            ManualDestinationCommandResult result =
+                await ticket.Task;
+            return !IsDisposed && sceneGeneration == _sceneGeneration
+                ? result
+                : null;
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed || sceneGeneration != _sceneGeneration)
+            {
+                return null;
+            }
+
+            _eventLog.Append(
+                "故障",
+                $"{operation}命令 {ticket.CommandId} 失败 · {ex.Message}");
+            return null;
         }
     }
 
@@ -3365,7 +6676,12 @@ public sealed class MainForm : Form
     /// 转向**不在这里续发**：持续旋转在 Core 内部按角速度推进，界面每帧再下发只会重置它。
     /// 这里只负责前进的起步与前视续约。
     /// </remarks>
-    private async void RepeatHeldManualActions()
+    private void RepeatHeldManualActions() =>
+        RunGuardedUiOperation(
+            "手动持续动作",
+            RepeatHeldManualActionsAsync);
+
+    private async Task RepeatHeldManualActionsAsync()
     {
         // 判据用「当前生效动作」而不是「有键按着」：被忽略的其它键同样按着，
         // 用它当开关会让一个从未启动的动作每帧把车推一下。
@@ -3394,8 +6710,10 @@ public sealed class MainForm : Form
             _host.EvaluateManualTakeover(robotId);
         if (!takeover.IsAllowed)
         {
-            _host.Post(
-                scenario => scenario.Fleet.ReleaseManualForwardLookahead(robotId));
+            PostManualRelease(
+                robotId,
+                ManualControlAction.Forward,
+                "任务接管拒绝后的前进释放");
             _manualInputState.ReleaseAll();
 
             string state = takeover.BlockingTaskState is { } taskState
@@ -3418,19 +6736,7 @@ public sealed class MainForm : Form
         {
             // 停稳且没有窗口：这是点按走完（或上一次被挡后松键），重新起步。
             await ApplyManualForward(robotId);
-            return;
         }
-
-        // 起步段已经在走、还没登记窗口：登记一次即可，之后交给 tick 自动续约。
-        // 按下当帧不登记，是为了让「按一下就松」保持单格语义。
-        double lookahead = Math.Max(
-            _host.Map.CellSizeMeters,
-            (_speedTrackBar.Value / 10.0) * ManualForwardLookaheadSeconds);
-        _host.Post(
-            scenario => scenario.Fleet.MaintainManualForwardLookahead(
-                robotId,
-                lookahead,
-                out _));
     }
 
     private async Task<bool> TryApplyManualStep(string robotId, ManualControlAction action)
@@ -3467,8 +6773,6 @@ public sealed class MainForm : Form
 
     private async Task<bool> ApplyManualForwardCoreAsync(string robotId)
     {
-        double speed = _speedTrackBar.Value / 10.0;
-
         if (!_freeHeadingMode)
         {
             if (!TryGetNearestHeadingDelta(
@@ -3477,15 +6781,25 @@ public sealed class MainForm : Form
                     toleranceDegrees: 0.1,
                     out double turnDegrees))
             {
-                ManualTakeoverDecision alignmentTakeover = default;
-                SimulationCommandTicket<bool> alignmentTicket = _host.Submit(
-                    scenario => scenario.TryPutManualCommand(
-                        robotId,
-                        new RobotCommand.Turn(turnDegrees),
-                        out alignmentTakeover,
-                        out _));
-                bool aligned = await AwaitBoolCommandAsync(alignmentTicket, "前进对齐");
-                if (aligned)
+                SimulationCommandTicket<ManualTurnCommandResult>
+                    alignmentTicket = _host.Submit(
+                        new PutManualCommandCommand(
+                            robotId,
+                            new RobotCommand.Turn(turnDegrees)));
+                ManualTurnCommandResult? alignment =
+                    await AwaitManualTurnCommandAsync(
+                        alignmentTicket,
+                        "前进对齐");
+                if (alignment is not { } alignmentOutcome)
+                {
+                    return false;
+                }
+
+                ManualCommandExecutionResult alignmentResult =
+                    alignmentOutcome.Result;
+                ManualTakeoverDecision alignmentTakeover =
+                    alignmentOutcome.Takeover;
+                if (alignmentResult.IsAccepted)
                 {
                     _eventLog.Append(
                         "输入",
@@ -3498,27 +6812,38 @@ public sealed class MainForm : Form
                 {
                     ReportManualTakeoverDenied("前进", alignmentTakeover);
                 }
+                else
+                {
+                    _eventLog.Append(
+                        "警示",
+                        $"{robotId} · 前进对齐被拒绝 · {alignmentResult.Code} · " +
+                        alignmentResult.Detail);
+                }
 
                 return false;
             }
         }
 
-        // 两种模式使用同一条连续位移语义：起步按当前速度估算，
-        // 按住后通过滚动前视跨格延伸，松键由受控制动收束。
-        double maxDistance = speed * ManualForwardRunSeconds;
-
-        ManualTakeoverDecision forwardTakeover = default;
-        double grantedMeters = 0.0;
-        SimulationCommandTicket<bool> forwardTicket = _host.Submit(
-            scenario => scenario.TryPutManualForwardRun(
-                robotId,
-                maxDistance,
-                out forwardTakeover,
-                out grantedMeters));
-        bool started = await AwaitBoolCommandAsync(forwardTicket, "前进");
-        if (started)
+        // 按键只表达“按住前进”。长行程由 Core 的设备命令策略生成，
+        // 不在这里用速度、加速度或固定米数拼造底盘命令。
+        SimulationCommandTicket<ManualTurnCommandResult> forwardTicket =
+            _host.Submit(new BeginManualForwardHoldCommand(robotId));
+        ManualTurnCommandResult? forward =
+            await AwaitManualTurnCommandAsync(forwardTicket, "前进");
+        if (forward is not { } forwardOutcome)
         {
-            _eventLog.Append("输入", $"{robotId} · 前进 {grantedMeters:0.00} m");
+            return false;
+        }
+
+        ManualCommandExecutionResult forwardResult =
+            forwardOutcome.Result;
+        ManualTakeoverDecision forwardTakeover =
+            forwardOutcome.Takeover;
+        if (forwardResult.IsAccepted)
+        {
+            _eventLog.Append(
+                "输入",
+                $"{robotId} · 前进 按住中（松开发送停止命令）");
             return true;
         }
 
@@ -3528,7 +6853,9 @@ public sealed class MainForm : Form
             return false;
         }
 
-        _eventLog.Append("警示", $"{robotId} · 前方被障碍或车辆挡住，前进被拒绝");
+        _eventLog.Append(
+            "警示",
+            $"{robotId} · 前进被拒绝 · {forwardResult.Code} · {forwardResult.Detail}");
         return false;
     }
 
@@ -3567,11 +6894,19 @@ public sealed class MainForm : Form
         }
 
         _manualTurnStartHeadingDegrees = Pose2D.ToNormalizedDegrees(CurrentTheta(robotId));
-        ManualTakeoverDecision takeover = default;
-        SimulationCommandTicket<bool> turnTicket = _host.Submit(
-            scenario => scenario.TryBeginManualTurn(robotId, direction, out takeover));
-        bool started = await AwaitBoolCommandAsync(turnTicket, "转向");
-        if (started)
+        SimulationCommandTicket<ManualTurnCommandResult> turnTicket =
+            _host.Submit(new BeginManualTurnCommand(robotId, direction));
+        ManualTurnCommandResult? turn =
+            await AwaitManualTurnCommandAsync(turnTicket, "转向");
+        if (turn is not { } turnOutcome)
+        {
+            _manualTurnStartHeadingDegrees = null;
+            return false;
+        }
+
+        ManualCommandExecutionResult turnResult = turnOutcome.Result;
+        ManualTakeoverDecision takeover = turnOutcome.Takeover;
+        if (turnResult.IsAccepted)
         {
             _eventLog.Append(
                 "输入",
@@ -3582,6 +6917,12 @@ public sealed class MainForm : Form
         if (!takeover.IsAllowed)
         {
             ReportManualTakeoverDenied("转向", takeover);
+        }
+        else
+        {
+            _eventLog.Append(
+                "警示",
+                $"{robotId} · 转向被拒绝 · {turnResult.Code} · {turnResult.Detail}");
         }
 
         _manualTurnStartHeadingDegrees = null;
@@ -3639,15 +6980,23 @@ public sealed class MainForm : Form
             return;
         }
 
-        ManualTakeoverDecision takeover = default;
-        SimulationCommandTicket<bool> correctionTicket = _host.Submit(
-            scenario => scenario.TryPutManualCommand(
+        SimulationCommandTicket<ManualTurnCommandResult> correctionTicket =
+            _host.Submit(new PutManualCommandCommand(
                 robotId,
-                new RobotCommand.Turn(correctionDegrees),
-                out takeover,
-                out _));
-        bool corrected = await AwaitBoolCommandAsync(correctionTicket, "转向修正");
-        if (corrected)
+                new RobotCommand.Turn(correctionDegrees)));
+        ManualTurnCommandResult? correction =
+            await AwaitManualTurnCommandAsync(
+                correctionTicket,
+                "转向修正");
+        if (correction is not { } correctionOutcome)
+        {
+            return;
+        }
+
+        ManualCommandExecutionResult correctionResult =
+            correctionOutcome.Result;
+        ManualTakeoverDecision takeover = correctionOutcome.Takeover;
+        if (correctionResult.IsAccepted)
         {
             _eventLog.Append(
                 "输入",
@@ -3657,6 +7006,13 @@ public sealed class MainForm : Form
         else if (!takeover.IsAllowed)
         {
             ReportManualTakeoverDenied("转向", takeover);
+        }
+        else
+        {
+            _eventLog.Append(
+                "警示",
+                $"{robotId} · 转向修正被拒绝 · {correctionResult.Code} · " +
+                correctionResult.Detail);
         }
     }
 
@@ -3800,36 +7156,122 @@ public sealed class MainForm : Form
         _ => "°/s",
     };
 
-    private async void ApplyMotionConfiguration()
+    private void ApplyMotionConfiguration() =>
+        RunGuardedUiOperation(
+            "运动参数调整",
+            ApplyMotionConfigurationAsync);
+
+    private async Task ApplyMotionConfigurationAsync()
     {
-        double speed = _speedTrackBar.Value / 10.0;
-        double acceleration = _accelerationTrackBar.Value / 10.0;
-        double angular = _angularSpeedTrackBar.Value;
+        if (_motionConfigInFlight)
+        {
+            _motionConfigPending = true;
+            _motionConfigPendingSceneGeneration = _sceneGeneration;
+            return;
+        }
 
-        UpdateMotionValueLabels();
-
-        SimulationCommandTicket<SortingCommandResult> ticket = _host.Submit(
-            scenario => scenario.TryConfigureMotion(speed, acceleration, angular));
-        SortingCommandResult result;
+        long sceneGeneration = _sceneGeneration;
+        _motionConfigInFlight = true;
         try
         {
-            result = await ticket.Task;
+            bool repeat = false;
+            do
+            {
+                _motionConfigPending = false;
+                double speed = _speedTrackBar.Value / 10.0;
+                double acceleration = _accelerationTrackBar.Value / 10.0;
+                double angular = _angularSpeedTrackBar.Value;
+
+                UpdateMotionValueLabels();
+
+                SimulationCommandTicket<SortingCommandResult> ticket =
+                    _host.Submit(
+                        new ConfigureMotionCommand(
+                            speed,
+                            acceleration,
+                            angular));
+                SortingCommandResult result;
+                try
+                {
+                    result = await ticket.Task;
+                }
+                catch (Exception ex)
+                {
+                    if (IsDisposed)
+                    {
+                        return;
+                    }
+
+                    if (sceneGeneration != _sceneGeneration)
+                    {
+                        if (_motionConfigPending &&
+                            _motionConfigPendingSceneGeneration ==
+                            _sceneGeneration)
+                        {
+                            sceneGeneration = _sceneGeneration;
+                            continue;
+                        }
+
+                        return;
+                    }
+
+                    _eventLog.Append(
+                        "故障",
+                        $"参数命令 {ticket.CommandId} 失败 · {ex.Message}");
+                    return;
+                }
+
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                if (sceneGeneration != _sceneGeneration)
+                {
+                    if (_motionConfigPending &&
+                        _motionConfigPendingSceneGeneration ==
+                        _sceneGeneration)
+                    {
+                        sceneGeneration = _sceneGeneration;
+                        continue;
+                    }
+
+                    return;
+                }
+
+                if (!result.IsAccepted)
+                {
+                    _eventLog.Append(
+                        "警示",
+                        $"运动参数被拒绝 · {result.Reason}");
+                    return;
+                }
+
+                _eventLog.Append(
+                    "参数",
+                    $"速度 {speed:0.0} m/s · 加速度 {acceleration:0.0} m/s² · " +
+                    $"角速度 {angular:0}°/s");
+                repeat = _motionConfigPending &&
+                    _motionConfigPendingSceneGeneration ==
+                    sceneGeneration;
+            }
+            while (repeat);
         }
         catch (Exception ex)
         {
-            _eventLog.Append("故障", $"参数命令 {ticket.CommandId} 失败 · {ex.Message}");
-            return;
+            if (!IsDisposed && sceneGeneration == _sceneGeneration)
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"运动参数调整失败 · {ex.Message}");
+            }
         }
-
-        if (!result.IsAccepted)
+        finally
         {
-            _eventLog.Append("警示", $"运动参数被拒绝 · {result.Reason}");
-            return;
+            _motionConfigPending = false;
+            _motionConfigPendingSceneGeneration = 0;
+            _motionConfigInFlight = false;
         }
-
-        _eventLog.Append(
-            "参数",
-            $"速度 {speed:0.0} m/s · 加速度 {acceleration:0.0} m/s² · 角速度 {angular:0}°/s");
     }
 
     private void UpdateMotionValueLabels()
@@ -3848,11 +7290,22 @@ public sealed class MainForm : Form
             return;
         }
 
+        LogWesGatewayDiagnosticChanges();
+
         if (_host.Fault is { } fault && !ReferenceEquals(_reportedHostFault, fault))
         {
             _reportedHostFault = fault;
             UpdateRunControlState();
-            _eventLog.Append("警示", $"仿真线程故障 · {fault.GetType().Name}: {fault.Message}");
+            SimulationFaultEvidence? evidence = _host.FaultEvidence;
+            string detail = evidence is null
+                ? $"{fault.GetType().Name}: {fault.Message}"
+                : $"{evidence.Code} · tick {evidence.TickCount}" +
+                  $" · 机器人 {FormatRobotIds(evidence.RobotIds)}" +
+                  $" · 迁移 #{evidence.FaultTransitionSequence}" +
+                  $" · {fault.GetType().Name}: {fault.Message}";
+            _eventLog.Append("警示", $"仿真线程故障 · {detail}");
+            RequestAutomaticTaskFlowArchive();
+            MaybeScheduleFaultEvidenceArchive(evidence);
         }
 
         if (_host.InvariantViolation is { } violation &&
@@ -3860,9 +7313,17 @@ public sealed class MainForm : Form
         {
             _reportedInvariantViolation = violation;
             UpdateRunControlState();
+            SimulationFaultEvidence? evidence = _host.FaultEvidence;
+            string audit = evidence is null
+                ? string.Empty
+                : $" · 机器人 {FormatRobotIds(evidence.RobotIds)}" +
+                  $" · 迁移 #{evidence.FaultTransitionSequence}";
             _eventLog.Append(
                 "故障",
-                $"系统不变量破坏 · {violation.Code} · tick {violation.TickCount} · {violation.Message}");
+                $"系统不变量破坏 · {violation.Code} · tick {violation.TickCount}" +
+                $"{audit} · {violation.Message}");
+            RequestAutomaticTaskFlowArchive();
+            MaybeScheduleFaultEvidenceArchive(evidence);
         }
 
         if (_runControl.CanAdvance)
@@ -3870,9 +7331,201 @@ public sealed class MainForm : Form
             RepeatHeldManualActions();
         }
 
+        ObserveFaultReplayExecution();
         RefreshEverything(_host.Snapshot);
         UpdateRunControlState();
     }
+
+    private void ObserveFaultReplayExecution()
+    {
+        SimulationFaultReplayExecution? replay =
+            _faultReplayExecution;
+        if (replay is null || replay.IsTerminal)
+        {
+            return;
+        }
+
+        SimulationFaultReplayExecution next;
+        SimulationFaultEvidence? observedEvidence = _host.FaultEvidence;
+        try
+        {
+            next = replay.Observe(
+                _runControl.State,
+                _host.Snapshot.Fleet.TickCount,
+                observedEvidence);
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or InvalidOperationException)
+        {
+            SimulationFaultReplayExecution failed =
+                replay.FailObservation(ex.Message);
+            _faultReplayExecution = failed;
+            _eventLog.Append(
+                "故障",
+                $"故障重放观察失败，已请求停止推进 · {failed.Summary}");
+            _ = PersistFaultReplayAuditAsync(
+                failed,
+                observedEvidence: null);
+            if (_runControl.CanAdvance)
+            {
+                _host.RequestStop();
+            }
+
+            return;
+        }
+
+        if (ReferenceEquals(next, replay))
+        {
+            return;
+        }
+
+        _faultReplayExecution = next;
+        if (!next.IsTerminal)
+        {
+            return;
+        }
+
+        _eventLog.Append(
+            next.IsSuccessful ? "系统" : "警示",
+            $"故障重放{ReplayStatusText(next.Status)} · {next.Summary}");
+        _ = PersistFaultReplayAuditAsync(
+            next,
+            observedEvidence);
+        if (next.Status ==
+                SimulationFaultReplayExecutionStatus.TimedOut
+            && _runControl.CanAdvance)
+        {
+            _host.RequestStop();
+        }
+    }
+
+    private async Task PersistFaultReplayAuditAsync(
+        SimulationFaultReplayExecution execution,
+        SimulationFaultEvidence? observedEvidence)
+    {
+        SimulationFaultEvidenceDocument? sourceEvidence =
+            _faultReplaySourceEvidence;
+        TaskRepositoryDocument? candidate =
+            _faultReplayCandidateDocument;
+        if (sourceEvidence is null || candidate is null)
+        {
+            _eventLog.Append(
+                "警示",
+                "故障重放终态缺少原始证据或候选仓库，未生成审计文件。");
+            MaybeScheduleAutomaticFaultEvidenceArchive(observedEvidence);
+            return;
+        }
+
+        if (_faultReplayAuditSaveInFlight)
+        {
+            _eventLog.Append(
+                "警示",
+                "已有故障重放审计正在写入，本次终态未重复排队。");
+            MaybeScheduleAutomaticFaultEvidenceArchive(observedEvidence);
+            return;
+        }
+
+        _faultReplayAuditSaveInFlight = true;
+        try
+        {
+            SimulationFaultReplayAudit audit =
+                SimulationFaultReplayAuditFactory.Create(
+                    sourceEvidence,
+                    candidate,
+                    execution,
+                    Guid.NewGuid().ToString("N"),
+                    observedEvidence);
+            string directory = GetFaultReplayAuditDirectory();
+            SimulationFaultReplayAuditSaveResult saved =
+                await _faultReplayAuditStore.SaveAsync(
+                    directory,
+                    audit);
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            _eventLog.Append(
+                "导出",
+                $"故障重放审计已保存 · {saved.Path}" +
+                $" · ID {audit.AuditId}" +
+                $" · {ReplayStatusText(execution.Status)}" +
+                $" · tick {execution.ObservedTick?.ToString() ?? "-"}");
+
+            if (observedEvidence is not null
+                && audit.ObservedSource is { } observedSource
+                && audit.ObservedCode is { } observedCode
+                && audit.ObservedTick is { } observedTick
+                && audit.ObservedFaultTransitionSequence is { } observedTransition)
+            {
+                _lastSavedReplayAuditReference =
+                    new SimulationFaultReplayAuditReference(
+                        audit.AuditId,
+                        audit.SchemaVersion,
+                        audit.Status,
+                        saved.SavedAtUtcTicks,
+                        observedSource,
+                        observedCode,
+                        observedTick,
+                        observedTransition);
+            }
+
+            MaybeScheduleAutomaticFaultEvidenceArchive(observedEvidence);
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed)
+            {
+                _eventLog.Append(
+                    "故障",
+                    "故障重放审计保存失败 · " +
+                    FormatExceptionChain(ex));
+            }
+
+            MaybeScheduleAutomaticFaultEvidenceArchive(observedEvidence);
+        }
+        finally
+        {
+            _faultReplayAuditSaveInFlight = false;
+            if (!IsDisposed)
+            {
+                UpdateRunControlState();
+            }
+        }
+    }
+
+    private static string GetFaultReplayAuditDirectory()
+    {
+        string root = Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            root = Path.GetTempPath();
+        }
+
+        return Path.Combine(
+            root,
+            "RcsRobotSimulation",
+            "fault-replay-audits");
+    }
+
+    private static string ReplayStatusText(
+        SimulationFaultReplayExecutionStatus status) =>
+        status switch
+        {
+            SimulationFaultReplayExecutionStatus.Succeeded => "成功",
+            SimulationFaultReplayExecutionStatus.DifferentFault => "命中不同故障",
+            SimulationFaultReplayExecutionStatus.TimedOut => "超时",
+            SimulationFaultReplayExecutionStatus.Stopped => "已停止",
+            SimulationFaultReplayExecutionStatus.ObservationFailed =>
+                "观察失败",
+            SimulationFaultReplayExecutionStatus.HostFaultWithoutEvidence =>
+                "宿主故障且无证据",
+            _ => "运行中",
+        };
+
+    private static string FormatRobotIds(IReadOnlyList<string> robotIds) =>
+        robotIds.Count == 0 ? "无" : string.Join(", ", robotIds);
 
     /// <summary>把当前快照刷到所有视图。切页不会中断刷新，因此在任务页也能看到任务推进。</summary>
     private void RefreshEverything(SortingRuntimeSnapshot runtimeSnapshot)
@@ -3881,7 +7534,12 @@ public sealed class MainForm : Form
         UpdateBusyChutes(runtimeSnapshot);
 
         Dictionary<string, AgvVisualState> visualStates = ResolveVisualStates(snapshot);
-        _canvas.UpdateFleetSnapshot(snapshot.Robots, visualStates, ActiveRobotId);
+        UpdateHeaderMetrics(runtimeSnapshot, visualStates);
+        _canvas.UpdateFleetSnapshot(
+            snapshot.Robots,
+            visualStates,
+            ActiveRobotId,
+            snapshot.DeadlockCycle);
         RefreshPathOverlay(snapshot);
 
         RefreshSidePanel(snapshot, visualStates);
@@ -3901,6 +7559,30 @@ public sealed class MainForm : Form
         }
 
         LogStateChanges(runtimeSnapshot);
+        MaybeScheduleAutomaticTaskFlowArchive(runtimeSnapshot);
+    }
+
+    private void UpdateHeaderMetrics(
+        SortingRuntimeSnapshot runtimeSnapshot,
+        IReadOnlyDictionary<string, AgvVisualState> visualStates)
+    {
+        FleetSnapshot fleet = runtimeSnapshot.Fleet;
+        int online = fleet.Robots.Count(robot =>
+            robot.HasValidCell &&
+            robot.State != DispatchState.ExecutionFailed);
+        int idle = visualStates.Count(pair =>
+            pair.Value == AgvVisualState.Idle);
+        int executingTasks = runtimeSnapshot.Tasks.Count(task =>
+            !task.IsTerminal &&
+            task.AssignedRobotId is not null);
+
+        _headerMetrics.UpdateMetrics(
+            fleet.Robots.Count,
+            online,
+            idle,
+            executingTasks,
+            runtimeSnapshot.Tasks.Count,
+            fleet.SimulatedSeconds);
     }
 
     /// <summary>
@@ -3974,6 +7656,13 @@ public sealed class MainForm : Form
             return AgvVisualState.Deadlocked;
         }
 
+        // 调度状态已经是 Idle 时，界面文字就是“空闲”，颜色必须同口径。
+        // 不能因为快照里还残留任务绑定而把一台空闲车画成“载货”。
+        if (robot.State == DispatchState.Idle)
+        {
+            return AgvVisualState.Idle;
+        }
+
         if (task is null)
         {
             return AgvVisualState.Idle;
@@ -3994,6 +7683,18 @@ public sealed class MainForm : Form
 
     private void RefreshSidePanel(FleetSnapshot snapshot, IReadOnlyDictionary<string, AgvVisualState> visualStates)
     {
+        foreach (string staleRobotId in _singleRobotEmergencyStops
+            .Where(robotId => !snapshot.Robots.Any(robot =>
+                string.Equals(
+                    robot.RobotId,
+                    robotId,
+                    StringComparison.Ordinal)))
+            .ToArray())
+        {
+            _singleRobotEmergencyStops.Remove(staleRobotId);
+        }
+
+        UpdateSingleRobotEmergencyButton();
         _sidePanelCard.Meta =
             $"{snapshot.Robots.Count} 车 · {_host.Snapshot.Tasks.Count} 任务";
         _sidePanel.SetTabCount(0, snapshot.Robots.Count.ToString());
@@ -4024,23 +7725,35 @@ public sealed class MainForm : Form
     /// 文字仍用调度状态（「申请预约」「等待让行」这类细分），颜色只用四档。
     /// 两者刻意不同：颜色负责「一眼分辨大类」，文字负责「同一大类里到底卡在哪一步」。
     /// </remarks>
-    private static IReadOnlyList<SidePanel.RowModel> BuildRobotRows(
+    private IReadOnlyList<SidePanel.RowModel> BuildRobotRows(
         FleetSnapshot snapshot,
         IReadOnlyDictionary<string, AgvVisualState> visualStates)
     {
         var rows = new List<SidePanel.RowModel>(snapshot.Robots.Count);
+        double secondsPerTick = snapshot.TickCount > 0
+            ? snapshot.SimulatedSeconds / snapshot.TickCount
+            : 0.0;
 
         foreach (AgvSnapshot robot in snapshot.Robots)
         {
-            string stateText = StateText(robot.State);
+            bool emergencyStopped =
+                _singleRobotEmergencyStops.Contains(robot.RobotId);
+            string stateText = emergencyStopped
+                ? "急停锁定"
+                : StateText(robot.State);
             AgvVisualState visual = visualStates.TryGetValue(robot.RobotId, out AgvVisualState v)
                 ? v
                 : AgvVisualState.Idle;
-            Color stateColor = VisualStateColor(visual);
+            Color stateColor = emergencyStopped
+                ? UiTheme.StateFault
+                : VisualStateColor(visual);
 
-            string sub = robot.GoalCell is { } goal
-                ? $"→ ({goal.Row}, {goal.Column}) · {robot.SpeedMps:0.00} m/s"
-                : $"待命 · {robot.SpeedMps:0.00} m/s";
+            string sub = emergencyStopped
+                ? "已锁定 · 等待人工恢复"
+                : BuildRobotSubText(
+                    robot,
+                    snapshot.TickCount,
+                    secondsPerTick);
 
             rows.Add(new SidePanel.RowModel(
                 robot.RobotId,
@@ -4054,6 +7767,104 @@ public sealed class MainForm : Form
         }
 
         return rows;
+    }
+
+    private static string BuildRobotSubText(
+        AgvSnapshot robot,
+        long currentTick,
+        double secondsPerTick)
+    {
+        if (robot.DeadlockRetreatTarget is { } retreatTarget)
+        {
+            string step = robot.DeadlockRetreatStep is { } stepCell
+                ? $"下一步 ({stepCell.Row}, {stepCell.Column})"
+                : "下一步未解析";
+            string reason = robot.DeadlockVictimReason ?? "旧快照未记录原因";
+            if (reason.Length > 160)
+            {
+                reason = reason[..159] + "…";
+            }
+
+            return
+                $"死锁退让 → ({retreatTarget.Row}, {retreatTarget.Column}) · " +
+                $"{step} · {reason}";
+        }
+
+        if (robot.WaitingForRobotId is not null ||
+            robot.WaitingSinceTick >= 0 ||
+            robot.BlockedCell is not null)
+        {
+            var parts = new List<string>(4);
+            if (robot.WaitingForRobotId is { } blocker)
+            {
+                parts.Add($"等待 {blocker}");
+            }
+            else if (robot.WaitingSinceTick >= 0)
+            {
+                parts.Add("等待前方资源");
+            }
+            else
+            {
+                parts.Add("阻塞观察");
+            }
+
+            if (robot.WaitingSinceTick >= 0)
+            {
+                parts.Add(FormatTickDuration(
+                    robot.WaitingSinceTick,
+                    currentTick,
+                    secondsPerTick));
+            }
+
+            if (robot.BlockedCell is { } blocked)
+            {
+                parts.Add($"阻塞格 ({blocked.Row}, {blocked.Column})");
+            }
+
+            if (robot.BlockedSinceTick >= 0 &&
+                robot.BlockedSinceTick != robot.WaitingSinceTick)
+            {
+                parts.Add("阻塞 " + FormatTickDuration(
+                    robot.BlockedSinceTick,
+                    currentTick,
+                    secondsPerTick));
+            }
+
+            return string.Join(" · ", parts);
+        }
+
+        if (robot.ExecutionRetryExhausted)
+        {
+            string code = robot.ExecutionOutcome?.Code ?? "未知";
+            return $"执行重试已耗尽 · {code} · " +
+                $"{robot.ExecutionRetryCount} 次";
+        }
+
+        return robot.GoalCell is { } goal
+            ? $"→ ({goal.Row}, {goal.Column}) · {robot.SpeedMps:0.00} m/s"
+            : $"待命 · {robot.SpeedMps:0.00} m/s";
+    }
+
+    private static string FormatTickDuration(
+        long startTick,
+        long currentTick,
+        double secondsPerTick)
+    {
+        if (startTick < 0 || currentTick < startTick)
+        {
+            return "计时未知";
+        }
+
+        if (!double.IsFinite(secondsPerTick) || secondsPerTick <= 0.0)
+        {
+            return $"自 tick {startTick}";
+        }
+
+        double seconds =
+            (currentTick - startTick) * secondsPerTick;
+        return seconds >= 60.0
+            ? $"{seconds / 60.0:0.0} min"
+            : $"{seconds:0.0} s";
     }
 
     private IReadOnlyList<SidePanel.RowModel> BuildTaskRows()
@@ -4119,6 +7930,8 @@ public sealed class MainForm : Form
             double elapsed = task.FinishedSeconds is { } finished
                 ? finished - task.CreatedSeconds
                 : snapshot.SimulatedSeconds - task.CreatedSeconds;
+            (string? FailureText, string? FailureDetail) failure =
+                DescribeTaskFailure(task);
 
             rows.Add(new TaskRowModel(
                 task.TaskId,
@@ -4129,11 +7942,13 @@ public sealed class MainForm : Form
                 Math.Max(elapsed, 0.0),
                 task.CycleSeconds,
                 TaskStateColor(task.State),
-                task.IsTerminal));
+                task.IsTerminal,
+                failure.FailureText,
+                failure.FailureDetail));
         }
 
         string emptyText = _taskFilter == TaskFilter.All && _taskSearchText.Length == 0
-            ? "暂无任务 · 任务页可派发下一单，或开启自动补单"
+            ? BuildTaskEmptyText()
             : "没有匹配当前筛选条件的任务";
         _taskTable.UpdateTasks(
             rows,
@@ -4141,6 +7956,48 @@ public sealed class MainForm : Form
             emptyText);
         _selectedTaskId = _taskTable.SelectedTaskId;
         UpdateCancelTaskState();
+    }
+
+    private static (string? FailureText, string? FailureDetail)
+        DescribeTaskFailure(SortingTaskSnapshot task)
+    {
+        var labels = new List<string>();
+        var details = new List<string>();
+        if (task.FailureCode is { } taskCode)
+        {
+            string label = task.State == TaskState.Failed
+                ? "失败"
+                : "最近失败";
+            labels.Add($"{label} {taskCode}");
+            details.Add(
+                $"任务 {taskCode} · {task.FailureDetail ?? "无详情"}");
+        }
+
+        if (task.ExecutionFailureCode is { } executionCode)
+        {
+            labels.Add($"执行失败 {executionCode}");
+            details.Add(
+                $"执行 {executionCode} · " +
+                $"{task.ExecutionFailureDetail ?? "无详情"}");
+        }
+
+        return labels.Count == 0
+            ? (null, null)
+            : (string.Join(" / ", labels), string.Join(Environment.NewLine, details));
+    }
+
+    private string BuildTaskEmptyText()
+    {
+        if (_autoIssueCheck.Checked)
+        {
+            return _runControl.IsActive
+                ? "自动补单已开启 · 等待首条模拟任务派发"
+                : "自动补单已开启 · 点击顶部“开始仿真”后自动派发任务";
+        }
+
+        return _runControl.IsActive
+            ? "暂无任务 · 点击“派发模拟任务”创建一条模拟任务"
+            : "仿真未运行 · 请先点击顶部“开始仿真”，再派发模拟任务";
     }
 
     private bool MatchesTaskFilter(SortingTaskSnapshot task)
@@ -4171,8 +8028,14 @@ public sealed class MainForm : Form
             ? _host.Snapshot.Tasks.FirstOrDefault(task => task.TaskId == taskId)
             : null;
 
-        _cancelTaskButton.Enabled =
-            _runControl.IsActive && selected is { IsTerminal: false };
+        bool canCancel =
+            !_taskCancelInFlight &&
+            _runControl.IsActive &&
+            selected is { IsTerminal: false };
+        _cancelTaskButton.Enabled = canCancel;
+        _cancelTaskButton.Variant = canCancel
+            ? UiButtonVariant.Danger
+            : UiButtonVariant.Secondary;
         if (selected is null)
         {
             _selectedTaskId = null;
@@ -4182,11 +8045,19 @@ public sealed class MainForm : Form
     private void RefreshThroughputBar(SortingRuntimeSnapshot runtimeSnapshot)
     {
         MetricsSnapshot metrics = runtimeSnapshot.Metrics;
-        int completed = (int)metrics.GetRequiredValue(MetricRegistry.CompletedTasksId);
-        int failed = (int)metrics.GetRequiredValue(MetricRegistry.FailedTasksId);
-        int cancelled = (int)metrics.GetRequiredValue(MetricRegistry.CancelledTasksId);
-        double throughput = metrics.GetRequiredValue(MetricRegistry.ThroughputId);
-        MetricSample cycle = metrics.GetRequiredSample(MetricRegistry.AverageCycleId);
+        int completed = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.CompletedTasksId);
+        int failed = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.FailedTasksId);
+        int cancelled = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.CancelledTasksId);
+        double throughput = RequireNonNegativeFiniteMetric(
+            metrics,
+            MetricRegistry.ThroughputId);
+        MetricSample cycle = RequireCycleMetric(metrics);
 
         _throughputLabel.Text =
             $"完成 {completed} · 失败 {failed} · 取消 {cancelled}   " +
@@ -4196,60 +8067,200 @@ public sealed class MainForm : Form
 
     private void RefreshStats(SortingRuntimeSnapshot runtimeSnapshot)
     {
-        MetricsSnapshot metrics = runtimeSnapshot.Metrics;
-        int completed = (int)metrics.GetRequiredValue(MetricRegistry.CompletedTasksId);
-        int failed = (int)metrics.GetRequiredValue(MetricRegistry.FailedTasksId);
-        int cancelled = (int)metrics.GetRequiredValue(MetricRegistry.CancelledTasksId);
-        double throughput = metrics.GetRequiredValue(MetricRegistry.ThroughputId);
-        MetricSample cycle = metrics.GetRequiredSample(MetricRegistry.AverageCycleId);
-        int deadlockRecoveries =
-            (int)metrics.GetRequiredValue(MetricRegistry.DeadlockRecoveryId);
-
-        _statCompleted.Update(
-            $"{completed}",
-            "单",
-            $"吞吐 {throughput:0.0} 单/min",
-            UiTheme.StateMoving);
-
-        _statFailed.Update(
-            $"{failed}",
-            $"取消 {cancelled}",
-            failed > 0 ? "存在不可完成任务，见事件流" : "无失败",
-            failed > 0 ? UiTheme.StateFault : UiTheme.TextMuted);
-
-        _statCycle.Update(
-            cycle.Value is { } average ? $"{average:0.0}" : "—",
-            cycle.Value is null ? string.Empty : "s",
-            "从任务创建到回流完成",
-            UiTheme.Accent);
-
-        _statDeadlock.Update(
-            $"{deadlockRecoveries}",
-            "次",
-            deadlockRecoveries > 0 ? "已自动退让解开" : "未发生死锁",
-            deadlockRecoveries > 0 ? UiTheme.StateWarn : UiTheme.TextMuted);
-
-        RefreshThroughputChart();
-        RefreshChuteFlow();
+        try
+        {
+            RefreshStatsCore(runtimeSnapshot);
+            _lastStatsFailureMessage = null;
+        }
+        catch (Exception ex)
+        {
+            ShowStatsUnavailable(ex);
+        }
     }
 
-    private void RefreshThroughputChart()
+    private void RefreshStatsCore(SortingRuntimeSnapshot runtimeSnapshot)
     {
-        var bars = new List<BarChart.Bar>(ThroughputBucketCount);
-        foreach (ThroughputBucketSnapshot bucket in _host.Snapshot.Metrics.ThroughputBuckets)
+        MetricsSnapshot metrics = runtimeSnapshot.Metrics;
+        int completed = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.CompletedTasksId);
+        int failed = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.FailedTasksId);
+        int cancelled = RequireNonNegativeIntMetric(
+            metrics,
+            MetricRegistry.CancelledTasksId);
+        double throughput = RequireNonNegativeFiniteMetric(
+            metrics,
+            MetricRegistry.ThroughputId);
+        MetricSample cycle = RequireCycleMetric(metrics);
+        int deadlockRecoveries =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.DeadlockRecoveryId);
+        int preparedPaths =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.PreparedPathId);
+        int acceptedPreparedPaths =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.PreparedPathAcceptedId);
+        int rejectedPreparedPaths =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.PreparedPathRejectedId);
+        int frontierPlans =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.FrontierPathPlanningId);
+        int acceptedFrontierPlans =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.FrontierPathAcceptedId);
+
+        _statOverview.Update(
+            completed,
+            throughput,
+            failed,
+            cancelled,
+            cycle,
+            deadlockRecoveries);
+
+        string attribution =
+            $"handoff 路径：准备 {preparedPaths} · 采用 {acceptedPreparedPaths} · " +
+            $"回退 {rejectedPreparedPaths}    执行前沿：规划 {frontierPlans} · " +
+            $"采用 {acceptedFrontierPlans}";
+        _pathPlanningAttribution.Text = attribution;
+        _pathPlanningAttribution.AccessibleName =
+            $"执行与规划归因：{attribution}";
+
+        RefreshThroughputChart(runtimeSnapshot);
+        RefreshChuteFlow(runtimeSnapshot);
+    }
+
+    private void ShowStatsUnavailable(Exception exception)
+    {
+        const string message = "统计快照不可用";
+        _statOverview.ShowUnavailable(message);
+        _pathPlanningAttribution.Text = message;
+        _pathPlanningAttribution.AccessibleName = message;
+        _throughputChart.SetEmptyText(message);
+        _throughputChart.SetBars(Array.Empty<BarChart.Bar>());
+        _throughputEmptyHint.Text = message;
+        _throughputEmptyHint.AccessibleName = message;
+        _throughputEmptyHint.Visible = true;
+        _chuteFlowList.SetRows(
+            0,
+            Array.Empty<SidePanel.RowModel>(),
+            message);
+
+        string detail = $"{exception.GetType().Name}: {exception.Message}";
+        if (!string.Equals(
+                _lastStatsFailureMessage,
+                detail,
+                StringComparison.Ordinal))
         {
-            bars.Add(new BarChart.Bar(
-                bucket.BucketStartSimTime < 0
-                    ? "0"
-                    : $"{bucket.BucketStartSimTime:0}",
-                bucket.CompletedTasks,
-                UiTheme.Accent));
+            _eventLog.Append("系统", $"统计页刷新失败 · {detail}");
+            _lastStatsFailureMessage = detail;
+        }
+    }
+
+    private static int RequireNonNegativeIntMetric(
+        MetricsSnapshot metrics,
+        string metricId)
+    {
+        double value = metrics.GetRequiredValue(metricId);
+        if (!double.IsFinite(value)
+            || value < 0.0
+            || value > int.MaxValue
+            || value != Math.Truncate(value))
+        {
+            throw new InvalidOperationException(
+                $"指标 {metricId} 不是可展示的非负整数。");
         }
 
-        _throughputChart.SetBars(bars);
+        return (int)value;
     }
 
-    private void RefreshChuteFlow()
+    private static double RequireNonNegativeFiniteMetric(
+        MetricsSnapshot metrics,
+        string metricId)
+    {
+        double value = metrics.GetRequiredValue(metricId);
+        if (!double.IsFinite(value) || value < 0.0)
+        {
+            throw new InvalidOperationException(
+                $"指标 {metricId} 不是非负有限数值。");
+        }
+
+        return value;
+    }
+
+    private static MetricSample RequireCycleMetric(MetricsSnapshot metrics)
+    {
+        MetricSample cycle =
+            metrics.GetRequiredSample(MetricRegistry.AverageCycleId);
+        if (cycle.SampleCount < 0
+            || cycle.Value is { } average &&
+                (!double.IsFinite(average) || average < 0.0))
+        {
+            throw new InvalidOperationException(
+                "平均周期指标包含非法值或样本数。");
+        }
+
+        return cycle;
+    }
+
+    private void RefreshThroughputChart(SortingRuntimeSnapshot runtimeSnapshot)
+    {
+        ThroughputBucketSnapshot[] sourceBuckets =
+            runtimeSnapshot.Metrics.ThroughputBuckets
+                .OrderBy(value => value.BucketStartSimTime)
+                .ToArray();
+        var bars = new List<BarChart.Bar>(ThroughputBucketCount);
+        if (sourceBuckets.Length > 0)
+        {
+            double interval = sourceBuckets[0].WidthSeconds;
+            double latestStart =
+                sourceBuckets[^1].BucketStartSimTime;
+            var valuesByStart =
+                sourceBuckets.ToDictionary(
+                    bucket => bucket.BucketStartSimTime,
+                    bucket => bucket.CompletedTasks);
+            for (int index = 0;
+                 index < ThroughputBucketCount;
+                 index++)
+            {
+                double start =
+                    latestStart -
+                    ((ThroughputBucketCount - 1 - index) * interval);
+                bool exists = start >= -1e-9;
+                string label = exists ? $"{start:0}" : "—";
+                int completed = exists &&
+                    valuesByStart.TryGetValue(
+                        Math.Max(start, 0.0),
+                        out int value)
+                    ? value
+                    : 0;
+                bars.Add(new BarChart.Bar(
+                    label,
+                    completed,
+                    UiTheme.Accent));
+            }
+        }
+
+        // 固定保留完整统计窗口，早期只有少数区间可计算时用占位槽，
+        // 避免两根柱子被自动拉满整张图而失去横向时间尺度。
+        bool hasData = bars.Any(bar => bar.Value > 0);
+        _throughputEmptyHint.Text = ThroughputEmptyHintText;
+        _throughputEmptyHint.AccessibleName = "暂无完成记录";
+        _throughputChart.SetEmptyText(ThroughputEmptyHintText);
+        _throughputEmptyHint.Visible = !hasData;
+        _throughputChart.SetBars(hasData ? bars : Array.Empty<BarChart.Bar>());
+    }
+
+    private void RefreshChuteFlow(SortingRuntimeSnapshot runtimeSnapshot)
     {
         // 每个格口累计接收了多少单，是「分流是否均衡」的唯一可观察证据。
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -4258,9 +8269,10 @@ public sealed class MainForm : Form
             counts[chute.Id] = 0;
         }
 
-        foreach (SortingTaskSnapshot task in _host.Snapshot.Tasks)
+        foreach (SortingTaskSnapshot task in runtimeSnapshot.Tasks)
         {
-            if (task.State is TaskState.Completed or TaskState.Returning && counts.ContainsKey(task.DropStationId))
+            if (task.DropCompletedSeconds is not null &&
+                counts.ContainsKey(task.DropStationId))
             {
                 counts[task.DropStationId]++;
             }
@@ -4304,9 +8316,21 @@ public sealed class MainForm : Form
         if (active is { } robot)
         {
             string stateText = StateText(robot.State);
+            string executionSuffix = robot.ExecutionOutcome switch
+            {
+                { Kind: PathExecutionOutcomeKind.Failed } outcome =>
+                    $" · 执行失败 {NormalizeExecutionCode(outcome.Code)}",
+                { Kind: PathExecutionOutcomeKind.Rejected } outcome =>
+                    $" · 指令被拒绝 {NormalizeExecutionCode(outcome.Code)}",
+                _ => string.Empty,
+            };
+            string cellText = robot.ValidCell is { } cell
+                ? $"格({cell.Row}, {cell.Column})"
+                : "格 —（位姿无效）";
             _robotLabel.Text =
-                $"机器人 {robot.RobotId} · {stateText} · 格({robot.Cell.Row}, {robot.Cell.Column}) · " +
-                $"朝向 {Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians):0}° · 速度 {robot.SpeedMps:0.00} m/s";
+                $"机器人 {robot.RobotId} · {stateText} · {cellText} · " +
+                $"朝向 {Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians):0}° · 速度 {robot.SpeedMps:0.00} m/s" +
+                executionSuffix;
 
             AgvVisualState visual = visualStates.TryGetValue(robot.RobotId, out AgvVisualState v)
                 ? v
@@ -4321,6 +8345,27 @@ public sealed class MainForm : Form
     private void LogStateChanges(SortingRuntimeSnapshot runtimeSnapshot)
     {
         FleetSnapshot snapshot = runtimeSnapshot.Fleet;
+        foreach (ObservedExecutionFailure observed in
+                 _executionFailures.Observe(snapshot.Robots))
+        {
+            string detail = string.IsNullOrWhiteSpace(observed.Outcome.Reason)
+                ? "执行层未提供详情"
+                : observed.Outcome.Reason;
+            string code = NormalizeExecutionCode(observed.Outcome.Code);
+            if (observed.Outcome.Kind == PathExecutionOutcomeKind.Failed)
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"{observed.RobotId} 执行失败 · {code} · {detail}");
+            }
+            else
+            {
+                _eventLog.Append(
+                    "警示",
+                    $"{observed.RobotId} 指令被拒绝 · {code} · {detail}");
+            }
+        }
+
         var marker = new System.Text.StringBuilder();
         foreach (AgvSnapshot robot in snapshot.Robots)
         {
@@ -4347,6 +8392,9 @@ public sealed class MainForm : Form
             }
         }
     }
+
+    private static string NormalizeExecutionCode(string? code) =>
+        string.IsNullOrWhiteSpace(code) ? "EXEC_FAILED" : code;
 
     private sealed class MapLayerMenuColors : ProfessionalColorTable
     {
@@ -4423,6 +8471,7 @@ public sealed class MainForm : Form
         DispatchState.Recovering => "恢复中",
         DispatchState.ManualDirect => "人工直连",
         DispatchState.DeadlockRecoveryFailed => "恢复失败",
+        DispatchState.ExecutionFailed => "执行失败",
         _ => state.ToString(),
     };
 
@@ -4438,6 +8487,7 @@ public sealed class MainForm : Form
         // 否则操作者看不出"这台车是我手动拽过去的"还是"调度器派它去的"。
         DispatchState.ManualDirect => UiTheme.Accent,
         DispatchState.DeadlockRecoveryFailed => UiTheme.StateFault,
+        DispatchState.ExecutionFailed => UiTheme.StateFault,
         _ => UiTheme.TextMuted,
     };
 
@@ -4445,7 +8495,9 @@ public sealed class MainForm : Form
     {
         TaskState.Created => UiTheme.TextMuted,
         TaskState.Assigned or TaskState.ToPickup or TaskState.ToDrop or TaskState.Returning => UiTheme.AccentText,
-        TaskState.Picking or TaskState.Dropping => UiTheme.AgvDropping,
+        TaskState.AwaitingReassignment => UiTheme.StateWarn,
+        TaskState.Picking or TaskState.Dropping =>
+            UiTheme.StateDroppingText,
         TaskState.Completed => UiTheme.AgvCarrying,
         TaskState.Failed => UiTheme.AgvDeadlocked,
         TaskState.Cancelled => UiTheme.TextMuted,
@@ -4457,20 +8509,20 @@ public sealed class MainForm : Form
     {
         AgvVisualState.Idle => UiTheme.AgvIdle,
         AgvVisualState.Carrying => UiTheme.AgvCarrying,
-        AgvVisualState.Dropping => UiTheme.AgvDropping,
+        AgvVisualState.Dropping => UiTheme.StateDroppingText,
         AgvVisualState.Deadlocked => UiTheme.AgvDeadlocked,
         _ => UiTheme.TextMuted,
     };
 
     // ---------------------------------------------------------------- 状态栏与提示
 
-    private const string HintText =
+    private const string MonitorHintText =
         "空格+左键设目的地 · 操控切格网/自由 · W 前进 · A/D 按住连续转向/短按最少15° · 1/2/3 切运动预设";
 
-    private const string HintTextCompact =
+    private const string MonitorHintTextCompact =
         "空格+左键设目的地 · 操控切模式 · W 前进 · A/D 连续转向/短按15°";
 
-    private const string HintTextNarrow =
+    private const string MonitorHintTextNarrow =
         "空格+左键设点 · W/A/D 控车";
 
     private void UpdateHintText()
@@ -4480,13 +8532,76 @@ public sealed class MainForm : Form
             return;
         }
 
-        Size full = TextRenderer.MeasureText(HintText, _hintLabel.Font);
-        Size compact = TextRenderer.MeasureText(HintTextCompact, _hintLabel.Font);
+        if (_runControl.State == SimulationRunState.Faulted)
+        {
+            string reason =
+                _host.InvariantViolation?.Code ??
+                _host.Fault?.GetType().Name ??
+                "UNKNOWN";
+            SimulationFaultEvidence? evidence = _host.FaultEvidence;
+            string audit = evidence is null
+                ? string.Empty
+                : $" · tick {evidence.TickCount}" +
+                  $" · 机器人 {FormatRobotIds(evidence.RobotIds)}" +
+                  $" · 迁移 #{evidence.FaultTransitionSequence}";
+            _hintLabel.Text =
+                $"仿真已停止 · {reason}{audit} · 点击故障按钮人工复位并重建场景";
+            return;
+        }
+
+        if (_faultReplayExecution is { IsTerminal: true } completedReplay
+            && _runControl.IsStopped)
+        {
+            _hintLabel.Text = completedReplay.Summary;
+            return;
+        }
+
+        if (_faultReplayExecution is { IsTerminal: false } activeReplay)
+        {
+            string controls = _runControl.State ==
+                    SimulationRunState.Paused
+                ? "可继续、单步或停止"
+                : "可暂停或停止";
+            _hintLabel.Text =
+                activeReplay.Summary +
+                $" · 当前 tick {_host.Snapshot.Fleet.TickCount}" +
+                $" · {controls}";
+            return;
+        }
+
+        if (_runControl.IsStopped && _postResetNotice is not null)
+        {
+            _hintLabel.Text = _postResetNotice;
+            return;
+        }
+
+        (string fullText, string compactText, string narrowText) = _activeView switch
+        {
+            ViewTasks => (
+                "先开始仿真再派发模拟任务 · 选择未完成任务后可取消",
+                "开始仿真后派发任务 · 选择任务后可取消",
+                "先开始仿真 · 再派发任务"),
+            ViewStats => (
+                "按 30 s 仿真时间统计 · 完成、失败、取消与死锁恢复口径见卡片说明",
+                "按 30 s 仿真时间统计",
+                "30 s 统计区间"),
+            ViewSettings => (
+                "设置即时生效 · 切换场地会重建场景并清空任务与统计",
+                "设置即时生效 · 切换场地会清空运行数据",
+                "设置即时生效"),
+            _ => (
+                MonitorHintText,
+                MonitorHintTextCompact,
+                MonitorHintTextNarrow),
+        };
+
+        Size full = TextRenderer.MeasureText(fullText, _hintLabel.Font);
+        Size compact = TextRenderer.MeasureText(compactText, _hintLabel.Font);
         string target = full.Width <= _hintLabel.Width
-            ? HintText
+            ? fullText
             : compact.Width <= _hintLabel.Width
-                ? HintTextCompact
-                : HintTextNarrow;
+                ? compactText
+                : narrowText;
 
         if (_hintLabel.Text != target)
         {
@@ -4501,6 +8616,36 @@ public sealed class MainForm : Form
         _cursorLabel.Text = e.Cell is { } cell
             ? $"网格 ({cell.Row}, {cell.Column})"
             : "网格 —";
+    }
+
+    private bool IsCurrentScene(long sceneGeneration) =>
+        !IsDisposed && sceneGeneration == _sceneGeneration;
+
+    private bool TryBeginMapFileOperation()
+    {
+        if (IsDisposed || _mapFileOperationInFlight)
+        {
+            return false;
+        }
+
+        _mapFileOperationInFlight = true;
+        _openMapButton.Enabled = false;
+        _saveMapButton.Enabled = false;
+        UseWaitCursor = true;
+        return true;
+    }
+
+    private void EndMapFileOperation()
+    {
+        _mapFileOperationInFlight = false;
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        _openMapButton.Enabled = true;
+        _saveMapButton.Enabled = true;
+        UseWaitCursor = false;
     }
 
     private void AppendStartupLog()
@@ -4537,6 +8682,12 @@ public sealed class MainForm : Form
         button.Variant = UiButtonVariant.Secondary;
     }
 
+    private static void StylePositiveButton(UiButton button, string text, int designWidth)
+    {
+        ApplyButtonBase(button, text, designWidth);
+        button.Variant = UiButtonVariant.Positive;
+    }
+
     private static void StyleDangerButton(UiButton button, string text, int designWidth)
     {
         ApplyButtonBase(button, text, designWidth);
@@ -4556,7 +8707,23 @@ public sealed class MainForm : Form
         button.Text = text;
         button.Font = UiTheme.FontBody;
         button.Cursor = Cursors.Hand;
+        ResizeButtonToText(button, text, designWidth);
+    }
 
+    private static void SetButtonText(
+        UiButton button,
+        string text,
+        int designWidth)
+    {
+        button.Text = text;
+        ResizeButtonToText(button, text, designWidth);
+    }
+
+    private static void ResizeButtonToText(
+        UiButton button,
+        string text,
+        int designWidth)
+    {
         int textWidth = TextRenderer.MeasureText(text, button.Font).Width;
         int width = Math.Max(UiTheme.Scale(designWidth), textWidth + UiTheme.Scale(20));
         button.Size = new Size(width, UiTheme.Scale(32));

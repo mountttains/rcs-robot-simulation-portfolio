@@ -3,9 +3,9 @@ namespace RobotSim.WinForms.Controls;
 /// <summary>统一的主题滑杆，支持鼠标拖动、方向键和可访问名称。</summary>
 internal sealed class UiSlider : Control
 {
-    private const int PreferredHeightDesign = 28;
-    private const int TrackHeightDesign = 4;
-    private const int ThumbSizeDesign = 16;
+    private const int PreferredHeightDesign = 34;
+    private const int TrackHeightDesign = 5;
+    private const int ThumbSizeDesign = 18;
 
     private int _minimum;
     private int _maximum = 100;
@@ -178,7 +178,7 @@ internal sealed class UiSlider : Control
         if (progress.Width > 0)
         {
             using var progressPath = RoundedRect(progress, trackHeight / 2);
-            using var progressBrush = new SolidBrush(Enabled ? UiTheme.Accent : UiTheme.MapBorder);
+            using var progressBrush = new SolidBrush(Enabled ? UiTheme.NavigationAccent : UiTheme.MapBorder);
             g.FillPath(progressBrush, progressPath);
         }
 
@@ -201,8 +201,8 @@ internal sealed class UiSlider : Control
             centerY - (thumbSize / 2),
             thumbSize,
             thumbSize);
-        using var thumbBrush = new SolidBrush(_hovered || Focused ? UiTheme.Card : Color.White);
-        using var thumbBorder = new Pen(Enabled ? UiTheme.Accent : UiTheme.MapBorder, 2f);
+        using var thumbBrush = new SolidBrush(_hovered || Focused ? UiTheme.Card : UiTheme.CardBorderSoft);
+        using var thumbBorder = new Pen(Enabled ? UiTheme.NavigationAccent : UiTheme.MapBorder, 2f);
         g.FillEllipse(thumbBrush, thumb);
         g.DrawEllipse(thumbBorder, thumb);
 

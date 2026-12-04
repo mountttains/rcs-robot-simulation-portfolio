@@ -7,7 +7,7 @@ using SkiaSharp;
 namespace RobotSim.WinForms.Rendering;
 
 /// <summary>
-/// 地图覆盖层渲染器：障碍格、规划路径、目的地标记。
+/// 地图覆盖层渲染器：规划路径与目的地标记。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -16,8 +16,8 @@ namespace RobotSim.WinForms.Rendering;
 /// 也不会因为覆盖层要重画就带着整张网格重算。
 /// </para>
 /// <para>
-/// 绘制顺序固定为「障碍 → 路径 → 目的地」。路径必须压在障碍之上（绕行线要能看清走过哪些格），
-/// 目的地必须最后画（它是当前动作的焦点，被任何东西盖住都会让人以为点击没生效）。
+/// 障碍格仍参与寻路与碰撞，但默认不绘制灰色设施块；视觉上保留空网格。
+/// 目的地必须最后画，避免被路径覆盖后让人误以为点击没有生效。
 /// </para>
 /// </remarks>
 internal sealed class SkiaOverlayRenderer : IDisposable
@@ -29,7 +29,10 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     private static readonly SKColor ObstacleStripe = SkiaPalette.Of(UiTheme.MapObstacleStripe);
 
     /// <summary>设施外轮廓与内部梁线。比填充色深，但低于路径和机器人。</summary>
-    private static readonly SKColor ObstacleEdge = new(137, 146, 160);
+    private static readonly SKColor ObstacleEdge = new(98, 120, 148);
+
+    /// <summary>设施上沿亮边，用来模拟仓架或墙体的薄高光。</summary>
+    private static readonly SKColor ObstacleHighlight = new(239, 247, 255, 210);
 
     /// <summary>连续设施外侧的短阴影，让货架与墙体从地面抬起来。</summary>
     private static readonly SKColor ObstacleShadow = new(40, 48, 60, 24);
@@ -42,19 +45,29 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// 已经占满了整张图的彩度，路线再用饱和色会和「绿色=载货」直接撞色，
     /// 让人分不清哪是车、哪是路线。降为淡蓝灰后路线退成“背景信息”。
     /// </remarks>
-    private static readonly SKColor PathColor = new(120, 158, 196, 105);
+    private static readonly SKColor PathColor = new(31, 105, 169, 230);
 
     /// <summary>目的地标记色。同样降饱和，只保留“这块格子”的指向性。</summary>
     private static readonly SKColor GoalColor = new(196, 132, 120, 170);
+    private static readonly SKColor RetreatColor = new(214, 158, 64, 220);
+    private static readonly SKColor DeadlockCycleColor = new(210, 82, 92, 220);
 
     private readonly SKPaint _obstacleFillPaint;
     private readonly SKPaint _obstacleStripePaint;
     private readonly SKPaint _obstacleEdgePaint;
+    private readonly SKPaint _obstacleHighlightPaint;
     private readonly SKPaint _obstacleShadowPaint;
     private readonly SKPaint _pathPaint;
     private readonly SKPaint _pathNodePaint;
     private readonly SKPaint _goalFillPaint;
     private readonly SKPaint _goalStrokePaint;
+    private readonly SKPaint _retreatLinePaint;
+    private readonly SKPaint _retreatTargetFillPaint;
+    private readonly SKPaint _retreatTargetStrokePaint;
+    private readonly SKPaint _retreatStepPaint;
+    private readonly SKPaint _deadlockCyclePaint;
+    private readonly SKPaint _obstacleCutoutEdgePaint;
+    private readonly bool _showObstacleGeometry = false;
     private GridMap? _cachedMap;
     private IReadOnlyList<ObstacleGroup> _obstacleGroups = Array.Empty<ObstacleGroup>();
     private bool _disposed;
@@ -72,7 +85,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         {
             Color = ObstacleStripe,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1.0f,
+            StrokeWidth = 1.35f,
             IsAntialias = false,
         };
 
@@ -82,6 +95,14 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1.0f,
             IsAntialias = false,
+        };
+
+        _obstacleHighlightPaint = new SKPaint
+        {
+            Color = ObstacleHighlight,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.2f,
+            IsAntialias = true,
         };
 
         _obstacleShadowPaint = new SKPaint
@@ -95,7 +116,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         {
             Color = PathColor,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1.4f,
+            StrokeWidth = 2.2f,
             IsAntialias = true,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
@@ -123,6 +144,50 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             Style = SKPaintStyle.Stroke,
             StrokeWidth = 1.6f,
             IsAntialias = false,
+        };
+
+        _retreatLinePaint = new SKPaint
+        {
+            Color = RetreatColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.0f,
+            StrokeCap = SKStrokeCap.Round,
+            IsAntialias = true,
+        };
+        _retreatTargetFillPaint = new SKPaint
+        {
+            Color = RetreatColor.WithAlpha(42),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+        _retreatTargetStrokePaint = new SKPaint
+        {
+            Color = RetreatColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.2f,
+            IsAntialias = true,
+        };
+        _retreatStepPaint = new SKPaint
+        {
+            Color = RetreatColor,
+            Style = SKPaintStyle.Fill,
+            IsAntialias = true,
+        };
+        _deadlockCyclePaint = new SKPaint
+        {
+            Color = DeadlockCycleColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.4f,
+            StrokeCap = SKStrokeCap.Round,
+            IsAntialias = true,
+        };
+
+        _obstacleCutoutEdgePaint = new SKPaint
+        {
+            Color = SkiaPalette.Of(UiTheme.MapObstacleEdge),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.8f,
+            IsAntialias = true,
         };
     }
 
@@ -165,11 +230,18 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         _obstacleFillPaint.Dispose();
         _obstacleStripePaint.Dispose();
         _obstacleEdgePaint.Dispose();
+        _obstacleHighlightPaint.Dispose();
         _obstacleShadowPaint.Dispose();
         _pathPaint.Dispose();
         _pathNodePaint.Dispose();
         _goalFillPaint.Dispose();
         _goalStrokePaint.Dispose();
+        _retreatLinePaint.Dispose();
+        _retreatTargetFillPaint.Dispose();
+        _retreatTargetStrokePaint.Dispose();
+        _retreatStepPaint.Dispose();
+        _deadlockCyclePaint.Dispose();
+        _obstacleCutoutEdgePaint.Dispose();
         _disposed = true;
     }
 
@@ -196,11 +268,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// <summary>只绘制地图固定设施。每帧调用一次，避免每台车的路径重复重画障碍。</summary>
     public void DrawMap(SKCanvas canvas, GridMap map, ViewTransform view)
     {
-        ArgumentNullException.ThrowIfNull(canvas);
-        ArgumentNullException.ThrowIfNull(map);
-        ArgumentNullException.ThrowIfNull(view);
-
-        DrawObstacles(canvas, map, view);
+        DrawObstacleCutouts(canvas, map, view);
     }
 
     /// <summary>只绘制机器人计划路径与目的地。</summary>
@@ -259,8 +327,87 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         }
     }
 
+    /// <summary>绘制活动死锁退让目标与下一小步。</summary>
+    public void DrawDeadlockRetreat(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        GridPosition? currentCell,
+        GridPosition targetCell,
+        GridPosition? stepCell)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        SKPoint target = GetCellCenter(map, view, targetCell);
+        if (currentCell is { } current)
+        {
+            canvas.DrawLine(
+                GetCellCenter(map, view, current),
+                target,
+                _retreatLinePaint);
+        }
+
+        SKRect targetRect = GetCellRect(map, view, targetCell);
+        canvas.DrawRect(targetRect, _retreatTargetFillPaint);
+        canvas.DrawRect(targetRect, _retreatTargetStrokePaint);
+
+        if (stepCell is { } step)
+        {
+            SKPoint stepCenter = GetCellCenter(map, view, step);
+            SKRect stepRect = GetCellRect(map, view, step);
+            float radius = Math.Max(
+                2.0f,
+                Math.Min(stepRect.Width, stepRect.Height) * 0.13f);
+            canvas.DrawCircle(stepCenter, radius, _retreatStepPaint);
+        }
+    }
+
+    /// <summary>绘制死锁环成员之间的闭合高亮。</summary>
+    public void DrawDeadlockCycle(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        IReadOnlyList<GridPosition> cycleCells)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+        ArgumentNullException.ThrowIfNull(cycleCells);
+        if (cycleCells.Count < 2)
+        {
+            return;
+        }
+
+        SKPoint[] centers = cycleCells
+            .Select(cell => GetCellCenter(map, view, cell))
+            .ToArray();
+        for (int index = 0; index < centers.Length; index++)
+        {
+            canvas.DrawLine(
+                centers[index],
+                centers[(index + 1) % centers.Length],
+                _deadlockCyclePaint);
+        }
+
+        foreach (GridPosition cell in cycleCells)
+        {
+            SKRect rect = GetCellRect(map, view, cell);
+            canvas.DrawCircle(
+                GetCellCenter(map, view, cell),
+                Math.Max(3.0f, Math.Min(rect.Width, rect.Height) * 0.34f),
+                _deadlockCyclePaint);
+        }
+    }
+
     private void DrawObstacles(SKCanvas canvas, GridMap map, ViewTransform view)
     {
+        if (!_showObstacleGeometry)
+        {
+            return;
+        }
+
         foreach (ObstacleGroup group in GetObstacleGroups(map))
         {
             // 先画偏移阴影，再画实心设施。连续格使用同一颜色且不描内部网格，
@@ -283,6 +430,41 @@ internal sealed class SkiaOverlayRenderer : IDisposable
 
             DrawFacilityEdges(canvas, map, view, group);
             DrawFacilityDetails(canvas, map, view, group);
+        }
+    }
+
+    private void DrawObstacleCutouts(SKCanvas canvas, GridMap map, ViewTransform view)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        foreach (ObstacleGroup group in GetObstacleGroups(map))
+        {
+            var cells = group.Cells.ToHashSet();
+            foreach (GridPosition cell in group.Cells)
+            {
+                SKRect rect = GetCellRect(map, view, cell);
+                if (!cells.Contains(new GridPosition(cell.Row - 1, cell.Column)))
+                {
+                    canvas.DrawLine(rect.Left, rect.Top, rect.Right, rect.Top, _obstacleCutoutEdgePaint);
+                }
+
+                if (!cells.Contains(new GridPosition(cell.Row + 1, cell.Column)))
+                {
+                    canvas.DrawLine(rect.Left, rect.Bottom, rect.Right, rect.Bottom, _obstacleCutoutEdgePaint);
+                }
+
+                if (!cells.Contains(new GridPosition(cell.Row, cell.Column - 1)))
+                {
+                    canvas.DrawLine(rect.Left, rect.Top, rect.Left, rect.Bottom, _obstacleCutoutEdgePaint);
+                }
+
+                if (!cells.Contains(new GridPosition(cell.Row, cell.Column + 1)))
+                {
+                    canvas.DrawLine(rect.Right, rect.Top, rect.Right, rect.Bottom, _obstacleCutoutEdgePaint);
+                }
+            }
         }
     }
 
@@ -370,6 +552,12 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             if (!cells.Contains(new GridPosition(cell.Row - 1, cell.Column)))
             {
                 canvas.DrawLine(rect.Left, rect.Top, rect.Right, rect.Top, _obstacleEdgePaint);
+                canvas.DrawLine(
+                    rect.Left + 1f,
+                    rect.Top + 1f,
+                    rect.Right - 1f,
+                    rect.Top + 1f,
+                    _obstacleHighlightPaint);
             }
 
             if (!cells.Contains(new GridPosition(cell.Row + 1, cell.Column)))
@@ -432,6 +620,23 @@ internal sealed class SkiaOverlayRenderer : IDisposable
                 // U 形与回字形围挡内部再压一层浅边，强化“连续围挡”而不是散点障碍。
                 bounds.Inflate(-2f, -2f);
                 canvas.DrawRect(bounds, _obstacleStripePaint);
+                break;
+            }
+
+            case ObstacleKind.Block:
+            {
+                // 实心设备区加一圈内沿和一条中心梁线，避免大块障碍退化成普通灰色色块。
+                bounds.Inflate(-2f, -2f);
+                canvas.DrawRect(bounds, _obstacleStripePaint);
+                if (bounds.Width >= bounds.Height)
+                {
+                    canvas.DrawLine(bounds.Left + 2f, bounds.MidY, bounds.Right - 2f, bounds.MidY, _obstacleStripePaint);
+                }
+                else
+                {
+                    canvas.DrawLine(bounds.MidX, bounds.Top + 2f, bounds.MidX, bounds.Bottom - 2f, _obstacleStripePaint);
+                }
+
                 break;
             }
         }

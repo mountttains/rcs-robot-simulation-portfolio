@@ -8,31 +8,25 @@ using SkiaSharp;
 namespace RobotSim.WinForms.Rendering;
 
 /// <summary>
-/// SkiaSharp 机器人渲染器：状态色圆环、圆心朝向线和机器人编号。
+/// SkiaSharp 机器人渲染器：半透明状态色圆面、车头指示线和机器人编号。
 /// </summary>
 /// <remarks>
 /// 本类只负责把快照画到画布上，不持有仿真状态，也不参与运动计算。
-/// 朝向线从圆心指向车头，避免圆内三角与外凸轮条让机器人在高密度地图里显得过小。
+/// 不使用外描边，避免 30×30 地图在缩小视图时出现一圈挤占格口的黑边。
 /// </remarks>
 internal sealed class SkiaRobotRenderer : IDisposable
 {
     /// <summary>机器人圆环直径相对格边长的比例。</summary>
-    private const float BodyScale = 0.84f;
-
-    /// <summary>圆环宽度占半径的比例。</summary>
-    private const float OutlineWidthScale = 0.09f;
-
-    /// <summary>圆环最小线宽，像素。</summary>
-    private const float OutlineMinWidth = 1.6f;
+    private const float BodyScale = 0.78f;
 
     /// <summary>朝向线长度占半径的比例。</summary>
     private const float HeadingLengthScale = 0.82f;
 
     /// <summary>朝向线宽度占半径的比例。</summary>
-    private const float HeadingWidthScale = 0.07f;
+    private const float HeadingWidthScale = 0.10f;
 
     /// <summary>编号字号相对半径的比例。</summary>
-    private const float LabelSizeScale = 0.38f;
+    private const float LabelSizeScale = 0.42f;
 
     /// <summary>编号字号下限，像素。低于该值不显示编号。</summary>
     private const float LabelMinSizePixels = 6.5f;
@@ -49,7 +43,6 @@ internal sealed class SkiaRobotRenderer : IDisposable
     ];
 
     private readonly SKPaint _bodyPaint;
-    private readonly SKPaint _outlinePaint;
     private readonly SKPaint _headingPaint;
     private readonly SKPaint _labelPaint;
     private readonly SKPaint _selectionPaint;
@@ -66,12 +59,6 @@ internal sealed class SkiaRobotRenderer : IDisposable
             IsAntialias = true,
         };
 
-        _outlinePaint = new SKPaint
-        {
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = true,
-        };
-
         _headingPaint = new SKPaint
         {
             Style = SKPaintStyle.Stroke,
@@ -81,14 +68,14 @@ internal sealed class SkiaRobotRenderer : IDisposable
 
         _labelPaint = new SKPaint
         {
-            Color = SkiaPalette.Of(UiTheme.TextPrimary),
+            Color = new SKColor(255, 255, 255, 235),
             Style = SKPaintStyle.Fill,
             IsAntialias = true,
         };
 
         _selectionPaint = new SKPaint
         {
-            Color = SkiaPalette.Of(UiTheme.Accent),
+            Color = SkiaPalette.Of(UiTheme.NavigationAccent).WithAlpha(235),
             Style = SKPaintStyle.Stroke,
             IsAntialias = true,
         };
@@ -122,16 +109,13 @@ internal sealed class SkiaRobotRenderer : IDisposable
 
         if (_lastStateColor != stateColor)
         {
-            _bodyPaint.Color = Blend(stateColor, SKColors.White, 0.92f);
-            _outlinePaint.Color = stateColor;
-            _headingPaint.Color = stateColor;
+            _bodyPaint.Color = stateColor.WithAlpha(238);
+            _headingPaint.Color = new SKColor(255, 255, 255, 245);
             _lastStateColor = stateColor;
         }
 
         var body = new SKRect(centerX - radius, centerY - radius, centerX + radius, centerY + radius);
         canvas.DrawOval(body, _bodyPaint);
-        _outlinePaint.StrokeWidth = Math.Max(radius * OutlineWidthScale, OutlineMinWidth);
-        canvas.DrawOval(body, _outlinePaint);
 
         float headingDegrees = (float)Pose2D.ToNormalizedDegrees(robot.Pose.ThetaRadians);
         canvas.Save();
@@ -139,6 +123,7 @@ internal sealed class SkiaRobotRenderer : IDisposable
         canvas.RotateDegrees(headingDegrees + 90f);
         _headingPaint.StrokeWidth = Math.Max(radius * HeadingWidthScale, 1.4f);
         canvas.DrawLine(0f, 0f, 0f, -radius * HeadingLengthScale, _headingPaint);
+
         canvas.Restore();
 
         DrawBadge(canvas, robot.RobotId, centerX, centerY, radius);
@@ -161,7 +146,6 @@ internal sealed class SkiaRobotRenderer : IDisposable
         }
 
         _bodyPaint.Dispose();
-        _outlinePaint.Dispose();
         _headingPaint.Dispose();
         _labelPaint.Dispose();
         _selectionPaint.Dispose();
@@ -193,11 +177,4 @@ internal sealed class SkiaRobotRenderer : IDisposable
         float originY = centerY + (radius * 0.46f);
         canvas.DrawText(text, originX, originY, SKTextAlign.Left, _labelFont, _labelPaint);
     }
-
-    private static SKColor Blend(SKColor from, SKColor to, float ratio) =>
-        new(
-            (byte)(from.Red + ((to.Red - from.Red) * ratio)),
-            (byte)(from.Green + ((to.Green - from.Green) * ratio)),
-            (byte)(from.Blue + ((to.Blue - from.Blue) * ratio)),
-            255);
 }

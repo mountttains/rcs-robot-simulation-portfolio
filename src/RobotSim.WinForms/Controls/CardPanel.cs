@@ -5,7 +5,7 @@ namespace RobotSim.WinForms.Controls;
 /// </summary>
 /// <remarks>
 /// <para>
-/// 视觉规格对齐模板 <c>.card</c>：白底 + 1px <c>#E6E8EC</c> 描边 + 4px 圆角。
+/// 视觉规格为冷蓝工业卡片：冰蓝底 + 1px 冷蓝描边 + 8px 圆角。
 /// 不用原生 <see cref="GroupBox"/>：它的标题压在边框上、无法扁平化，
 /// 而纯 Panel 又没有区域感。
 /// </para>
@@ -31,7 +31,7 @@ internal sealed class CardPanel : Panel
     /// 但若将来字号上调就会变成文字压在分隔线上。
     /// </summary>
     private static int HeaderHeight =>
-        Math.Max(TextRenderer.MeasureText("场地布局", UiTheme.FontTitle).Height + UiTheme.Scale(14), UiTheme.Scale(36));
+        Math.Max(TextRenderer.MeasureText("场地布局", UiTheme.FontTitle).Height + UiTheme.Scale(20), UiTheme.Scale(46));
 
     /// <summary>只有标题条、没有内容区时的最小高度。调用方给的高度小于它就会把卡片压成一团。</summary>
     public static int MinimumHeaderHeight => HeaderHeight;
@@ -47,7 +47,7 @@ internal sealed class CardPanel : Panel
             Dock = DockStyle.Top,
             Height = HeaderHeight,
             BackColor = UiTheme.Card,
-            Padding = new Padding(UiTheme.Scale(14), 0, UiTheme.Scale(14), 0),
+            Padding = new Padding(UiTheme.Scale(18), 0, UiTheme.Scale(18), 0),
         };
 
         _meta = new Label
@@ -95,7 +95,7 @@ internal sealed class CardPanel : Panel
         {
             Dock = DockStyle.Fill,
             BackColor = UiTheme.Card,
-            Padding = new Padding(UiTheme.Scale(12), UiTheme.Scale(8), UiTheme.Scale(12), UiTheme.Scale(10)),
+            Padding = new Padding(UiTheme.Scale(16), UiTheme.Scale(12), UiTheme.Scale(16), UiTheme.Scale(14)),
         };
 
         // Dock 顺序：Fill 先加、Top 后加，否则内容区会盖住标题条。
@@ -206,7 +206,7 @@ internal sealed class CardPanel : Panel
     /// 把元信息宽度调整为实测文字宽，但不超过标题条可用宽度的一半。
     /// </summary>
     /// <remarks>
-    /// 封顶是为了保证标题自身有位置：元信息与标题共处一条 40px 高的带里，
+    /// 封顶是为了保证标题自身有位置：元信息与标题共处一条 46px 高的带里，
     /// 元信息无限长会把标题挤成空白。超长时宁可由 Label 自己省略尾部（EndEllipsis），
     /// 也不让它顶出卡片边界。
     /// </remarks>
@@ -253,6 +253,18 @@ internal sealed class CardPanel : Panel
         using var path = KpiCard.RoundedRect(rect, UiTheme.CornerRadius);
         using var pen = new Pen(UiTheme.CardBorder);
         e.Graphics.DrawPath(pen, path);
+
+        // 冷色卡片顶部保留一条极弱的亮边，形成轻量玻璃层的边缘感；
+        // 不增加阴影或发光，避免干扰工业数据本身。
+        int inset = UiTheme.CornerRadius + 2;
+        using var highlight = new Pen(Color.FromArgb(190, 255, 255, 255));
+        e.Graphics.DrawLine(highlight, inset, 1, Math.Max(inset, Width - inset - 1), 1);
+
+        int markerX = UiTheme.Scale(9);
+        int markerHeight = UiTheme.Scale(24);
+        int markerY = Math.Max((_head.Height - markerHeight) / 2, 0);
+        using var marker = new SolidBrush(UiTheme.NavigationAccent);
+        e.Graphics.FillRectangle(marker, markerX, markerY, Math.Max(UiTheme.Scale(3), 2), markerHeight);
 
         // 标题条与内容区之间的分隔线。
         int dividerY = _head.Bottom - 1;

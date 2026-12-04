@@ -7,6 +7,8 @@ internal enum UiButtonVariant
     Secondary = 1,
     Danger = 2,
     Quiet = 3,
+    Blue = 4,
+    Positive = 5,
 }
 
 /// <summary>
@@ -22,7 +24,7 @@ internal sealed class UiButton : Button
         DoubleBuffered = true;
         AutoSize = false;
         Font = UiTheme.FontBody;
-        Height = UiTheme.Scale(32);
+        Height = UiTheme.Scale(38);
         Cursor = Cursors.Hand;
         FlatStyle = FlatStyle.Flat;
         UseVisualStyleBackColor = false;
@@ -60,12 +62,11 @@ internal sealed class UiButton : Button
                 break;
 
             case UiButtonVariant.Danger:
-                BackColor = UiTheme.Card;
-                ForeColor = UiTheme.StateFault;
-                FlatAppearance.BorderSize = 1;
-                FlatAppearance.BorderColor = UiTheme.StateFault;
-                FlatAppearance.MouseOverBackColor = UiTheme.StateFaultSoft;
-                FlatAppearance.MouseDownBackColor = UiTheme.Mix(UiTheme.StateFaultSoft, UiTheme.StateFault, 0.12);
+                BackColor = UiTheme.StateFault;
+                ForeColor = Color.White;
+                FlatAppearance.BorderSize = 0;
+                FlatAppearance.MouseOverBackColor = UiTheme.Mix(UiTheme.StateFault, Color.White, 0.10);
+                FlatAppearance.MouseDownBackColor = UiTheme.Mix(UiTheme.StateFault, Color.Black, 0.10);
                 break;
 
             case UiButtonVariant.Quiet:
@@ -74,6 +75,22 @@ internal sealed class UiButton : Button
                 FlatAppearance.BorderSize = 0;
                 FlatAppearance.MouseOverBackColor = UiTheme.SurfaceHover;
                 FlatAppearance.MouseDownBackColor = UiTheme.SurfacePressed;
+                break;
+
+            case UiButtonVariant.Blue:
+                BackColor = UiTheme.NavigationAccent;
+                ForeColor = Color.White;
+                FlatAppearance.BorderSize = 0;
+                FlatAppearance.MouseOverBackColor = UiTheme.Mix(UiTheme.NavigationAccent, Color.White, 0.12);
+                FlatAppearance.MouseDownBackColor = UiTheme.Mix(UiTheme.NavigationAccent, Color.Black, 0.12);
+                break;
+
+            case UiButtonVariant.Positive:
+                BackColor = UiTheme.StateMoving;
+                ForeColor = Color.White;
+                FlatAppearance.BorderSize = 0;
+                FlatAppearance.MouseOverBackColor = UiTheme.Mix(UiTheme.StateMoving, Color.White, 0.10);
+                FlatAppearance.MouseDownBackColor = UiTheme.Mix(UiTheme.StateMoving, Color.Black, 0.10);
                 break;
 
             default:
@@ -97,7 +114,7 @@ internal sealed class UiButton : Button
             return;
         }
 
-        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), UiTheme.Scale(5));
+        using var path = RoundedRect(new Rectangle(0, 0, Width, Height), UiTheme.Scale(6));
         Region?.Dispose();
         Region = new Region(path);
     }

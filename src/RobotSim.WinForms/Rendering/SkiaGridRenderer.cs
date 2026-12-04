@@ -26,6 +26,7 @@ internal sealed class SkiaGridRenderer : IDisposable
 
     private readonly SKPaint _minorLinePaint;
     private readonly SKPaint _referenceLinePaint;
+    private readonly SKPaint _surfacePaint;
     private readonly SKPaint _borderPaint;
     private bool _disposed;
 
@@ -35,10 +36,40 @@ internal sealed class SkiaGridRenderer : IDisposable
         // 否则旧版深色网格线在浅底上会变成一张「铁栅栏」，压住站点与机器人。
         _minorLinePaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapGrid), LineWidthPixels);
         _referenceLinePaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapGridBold), LineWidthPixels);
+        _surfacePaint = new SKPaint
+        {
+            Color = SkiaPalette.Of(UiTheme.MapBackground),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
         _borderPaint = CreateLinePaint(SkiaPalette.Of(UiTheme.MapBorder), BorderWidthPixels);
     }
 
-    /// <summary>把网格画到指定画布上。背景由调用方（控件）负责填充。</summary>
+    /// <summary>填充 30×30 地图内部底色。应在作业通道和业务区域之前调用。</summary>
+    public void DrawSurface(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        SKSize viewportSize)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+
+        float mapLeft = ToDevicePixels(view.WorldXToScreenX(0));
+        float mapTop = ToDevicePixels(view.WorldYToScreenY(0));
+        float mapRight = ToDevicePixels(view.WorldXToScreenX(map.WidthMeters));
+        float mapBottom = ToDevicePixels(view.WorldYToScreenY(map.HeightMeters));
+
+        var mapRect = new SKRect(mapLeft, mapTop, mapRight, mapBottom);
+        var viewportRect = new SKRect(0, 0, viewportSize.Width, viewportSize.Height);
+        if (mapRect.IntersectsWith(viewportRect))
+        {
+            canvas.DrawRect(mapRect, _surfacePaint);
+        }
+    }
+
+    /// <summary>把网格线画到已铺好的地图底面上。</summary>
     public void Draw(SKCanvas canvas, GridMap map, ViewTransform view, SKSize viewportSize)
     {
         ArgumentNullException.ThrowIfNull(canvas);
@@ -58,7 +89,6 @@ internal sealed class SkiaGridRenderer : IDisposable
             return;
         }
 
-        // 与 GDI+ 版一致：与视口求交后再裁剪线的端点，避免画出视口外的超长线段。
         SKRect visibleMapRect = SKRect.Intersect(mapRect, viewportRect);
         if (visibleMapRect.Width <= 0 || visibleMapRect.Height <= 0)
         {
@@ -68,6 +98,7 @@ internal sealed class SkiaGridRenderer : IDisposable
         bool drawMinorLines = map.CellSizeMeters * view.MetersToPixelsScale >= MinorLineMinimumSpacingPixels;
         WorldBounds visibleWorld = view.GetVisibleWorldBounds((int)viewportSize.Width, (int)viewportSize.Height);
 
+        // 网格只属于 30×30 地图；地图外保持白色画布。
         DrawColumnLines(canvas, map, view, visibleWorld, visibleMapRect, drawMinorLines);
         DrawRowLines(canvas, map, view, visibleWorld, visibleMapRect, drawMinorLines);
 
@@ -84,6 +115,7 @@ internal sealed class SkiaGridRenderer : IDisposable
 
         _minorLinePaint.Dispose();
         _referenceLinePaint.Dispose();
+        _surfacePaint.Dispose();
         _borderPaint.Dispose();
         _disposed = true;
     }

@@ -193,6 +193,7 @@ internal sealed class TaskListView : Panel
         TaskState.Assigned or TaskState.ToPickup or TaskState.ToDrop => UiTheme.StateMoving,
         TaskState.Picking or TaskState.Dropping => UiTheme.Accent,
         TaskState.Returning => UiTheme.StateWarn,
+        TaskState.AwaitingReassignment => UiTheme.StateWarn,
         TaskState.Completed => UiTheme.StateIdle,
         TaskState.Failed => UiTheme.StateFault,
         TaskState.Cancelled => UiTheme.TextMuted,

@@ -16,12 +16,12 @@ namespace RobotSim.WinForms.Controls;
 /// </remarks>
 internal sealed class KpiCard : Panel
 {
-    private const int CaptionHeightDesign = 20;
-    private const int ValueHeightDesign = 30;
-    private const int SubHeightDesign = 18;
+    private const int CaptionHeightDesign = 24;
+    private const int ValueHeightDesign = 42;
+    private const int SubHeightDesign = 22;
 
     /// <summary>卡片上下内边距之和（设计像素），参与 <see cref="RequiredHeight"/> 计算。</summary>
-    private const int VerticalPaddingDesign = 17;
+    private const int VerticalPaddingDesign = 24;
 
     private readonly Label _caption;
     private readonly Label _tag;
@@ -132,7 +132,7 @@ internal sealed class KpiCard : Panel
             Font = UiTheme.FontSmall,
             ForeColor = UiTheme.TextMuted,
             BackColor = Color.Transparent,
-            TextAlign = ContentAlignment.TopLeft,
+            TextAlign = ContentAlignment.MiddleLeft,
             AutoSize = false,
         };
 
@@ -193,7 +193,7 @@ internal sealed class KpiCard : Panel
     {
         base.OnPaint(e);
 
-        // 卡片描边 + 圆角：模板用 1px #E6E8EC + 4px 圆角。
+        // 卡片描边 + 圆角与主卡片保持一致。
         // 系统 Panel 无边框，必须自绘，否则四张 KPI 会变成四块白斑。
         e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
 
@@ -201,6 +201,10 @@ internal sealed class KpiCard : Panel
         using var path = RoundedRect(rect, UiTheme.CornerRadius);
         using var pen = new Pen(UiTheme.CardBorder);
         e.Graphics.DrawPath(pen, path);
+
+        int inset = UiTheme.CornerRadius + 2;
+        using var highlight = new Pen(Color.FromArgb(190, 255, 255, 255));
+        e.Graphics.DrawLine(highlight, inset, 1, Math.Max(inset, Width - inset - 1), 1);
     }
 
     internal static System.Drawing.Drawing2D.GraphicsPath RoundedRect(Rectangle rect, int radius)

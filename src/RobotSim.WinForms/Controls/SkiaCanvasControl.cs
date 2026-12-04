@@ -31,8 +31,8 @@ internal sealed class SkiaCanvasControl : SKControl
     /// <summary>滚轮每格（120 delta）对应的缩放倍数。</summary>
     private const double ZoomFactorPerWheelNotch = 1.15;
 
-    /// <summary>自适应视图时地图四周留出的像素边距。</summary>
-    private const double FitPaddingPixels = 24.0;
+    /// <summary>完整适配时地图与视口边缘的像素间距。</summary>
+    private const double FitPaddingPixels = 8.0;
 
     /// <summary>左键拖动超过该像素数才视为平移，否则当作一次点击。</summary>
     /// <remarks>
@@ -41,8 +41,8 @@ internal sealed class SkiaCanvasControl : SKControl
     /// </remarks>
     private const int PanDragThresholdPixels = 3;
 
-    /// <summary>画布背景色。取主题里的地图底色，换主题时不会与卡片拉开色差。</summary>
-    private static readonly SKColor BackgroundColor = SkiaPalette.Of(UiTheme.MapBackground);
+    /// <summary>地图范围之外的画布底色。保持白色，避免外围网格喧宾夺主。</summary>
+    private static readonly SKColor BackgroundColor = SkiaPalette.Of(UiTheme.MapCanvasBackground);
 
     private readonly SkiaGridRenderer _renderer = new();
     private readonly SkiaRobotRenderer _robotRenderer = new();
@@ -71,6 +71,7 @@ internal sealed class SkiaCanvasControl : SKControl
     /// </remarks>
     private readonly HashSet<MotionParameterKind> _heldPresetKeys = new();
     private IReadOnlyList<AgvSnapshot> _fleetRobots = Array.Empty<AgvSnapshot>();
+    private IReadOnlyList<string> _deadlockCycle = Array.Empty<string>();
 
     /// <summary>当前操作车辆编号。渲染时给它加选中框，让键盘生效对象在画布上可见。</summary>
     private string? _selectedRobotId;
@@ -92,8 +93,8 @@ internal sealed class SkiaCanvasControl : SKControl
     private StationMap _stations = StationMap.Empty;
     private ZoneMap _zones = ZoneMap.Empty;
     private IReadOnlyList<ZoneRect> _lanes = Array.Empty<ZoneRect>();
-    private Func<GridPosition, bool>? _isChuteBusy;
     private bool _showPaths = true;
+    private WorldBounds? _viewContentBounds;
 
     public SkiaCanvasControl()
     {
@@ -144,24 +145,27 @@ internal sealed class SkiaCanvasControl : SKControl
         ResetView();
     }
 
+    /// <summary>设置默认适配内容范围；null 表示完整地图。</summary>
+    public void SetViewContentBounds(WorldBounds? bounds)
+    {
+        _viewContentBounds = bounds;
+        ResetView();
+    }
+
     /// <summary>
-    /// 设置场地语义图层：站点、区域、通道，以及格口占用的查询委托。
+    /// 设置场地语义图层：站点、区域与工作通道。
     /// </summary>
     /// <remarks>
-    /// 占用状态用委托传进来而不是把任务表塞进控件：本控件是纯绘制件，
-    /// 一旦持有业务表就会与调度器形成双向依赖，换业务（比如改巡检）要改渲染。
-    /// 委托在每次重绘时调用，调用方须保证它足够轻量（只做一次集合查询）。
+    /// 本控件是纯绘制件，不持有任务表或调度状态。
     /// </remarks>
     public void SetSiteLayers(
         StationMap stations,
         ZoneMap zones,
-        IReadOnlyList<ZoneRect>? lanes = null,
-        Func<GridPosition, bool>? isChuteBusy = null)
+        IReadOnlyList<ZoneRect>? lanes = null)
     {
         _stations = stations ?? StationMap.Empty;
         _zones = zones ?? ZoneMap.Empty;
         _lanes = lanes ?? Array.Empty<ZoneRect>();
-        _isChuteBusy = isChuteBusy;
 
         Invalidate();
     }
@@ -186,6 +190,9 @@ internal sealed class SkiaCanvasControl : SKControl
 
     /// <summary>在地图上用「空格+左键」点击某格时触发；具体走路径还是直连由界面模式决定。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
+
+    /// <summary>普通左键单击机器人时触发。</summary>
+    public event EventHandler<string>? RobotSelected;
 
     /// <summary>请求取消当前目的地时触发（右键或 Esc），并携带明确来源。</summary>
     public event EventHandler<CancelRequestedEventArgs>? CancelRequested;
@@ -213,9 +220,11 @@ internal sealed class SkiaCanvasControl : SKControl
     public void UpdateFleetSnapshot(
         IReadOnlyList<AgvSnapshot>? robots,
         IReadOnlyDictionary<string, AgvVisualState>? visualStates = null,
-        string? selectedRobotId = null)
+        string? selectedRobotId = null,
+        IReadOnlyList<string>? deadlockCycle = null)
     {
         _fleetRobots = robots ?? Array.Empty<AgvSnapshot>();
+        _deadlockCycle = deadlockCycle ?? Array.Empty<string>();
         _robotVisualStates = visualStates ?? new Dictionary<string, AgvVisualState>(StringComparer.Ordinal);
 
         // 选中量单独存：《选中变化时也要重绘》，而它不属于快照。
@@ -269,12 +278,23 @@ internal sealed class SkiaCanvasControl : SKControl
             return;
         }
 
-        _view.FitToView(
-            Map.WidthMeters,
-            Map.HeightMeters,
-            ClientSize.Width,
-            ClientSize.Height,
-            FitPaddingPixels);
+        if (_viewContentBounds is { } bounds)
+        {
+            _view.FitBoundsToView(
+                bounds,
+                ClientSize.Width,
+                ClientSize.Height,
+                FitPaddingPixels);
+        }
+        else
+        {
+            _view.FitToView(
+                Map.WidthMeters,
+                Map.HeightMeters,
+                ClientSize.Width,
+                ClientSize.Height,
+                FitPaddingPixels);
+        }
 
         _hasUserAdjustedView = false;
         OnViewChanged();
@@ -297,16 +317,31 @@ internal sealed class SkiaCanvasControl : SKControl
         // SKControl 不会用 BackColor 填底，必须自己清屏，否则会看到上一帧残留。
         canvas.Clear(BackgroundColor);
 
-        // 图层顺序固定为「网格 → 场地语义 → 障碍/路径/目的地 → 机器人」，每一层的理由：
-        // 网格是最底层参考线；场地语义（区域框、通道、站点）压住网格但不能压住路径，
+        // 图层顺序固定为「作业通道/区域底色 → 网格 → 场地语义 → 障碍/路径/目的地 → 机器人」：
+        // 通道与业务区域只负责铺底，网格必须压在它们上方才能继续表达格坐标；
+        // 场地语义（区域框、通道边线、站点）压住网格但不能压住路径，
         // 否则「走去哪」的绿线会被站点方块截断；障碍与路径属于地图事实与计划，
         // 必须盖住站点方块（车不会开进障碍，视觉上也不该被站点盖住）；
         // 机器人最后画，任何标记都不该盖住它——盖住了就看不出它是否已经到位。
-        _renderer.Draw(canvas, Map, _view, new SKSize(e.Info.Width, e.Info.Height));
+        var viewportSize = new SKSize(e.Info.Width, e.Info.Height);
+        _renderer.DrawSurface(canvas, Map, _view, viewportSize);
+
+        if (_lanes.Count > 0 || _zones.Count > 0)
+        {
+            _siteRenderer.DrawBackdrop(canvas, Map, _view, _lanes, _zones);
+        }
+
+        _renderer.Draw(canvas, Map, _view, viewportSize);
 
         if (_stations.Count > 0 || _zones.Count > 0)
         {
-            _siteRenderer.Draw(canvas, Map, _view, _stations, _zones, _lanes, _isChuteBusy);
+            _siteRenderer.Draw(
+                canvas,
+                Map,
+                _view,
+                _stations,
+                _zones,
+                _lanes);
         }
 
         _overlayRenderer.DrawMap(canvas, Map, _view);
@@ -332,6 +367,21 @@ internal sealed class SkiaCanvasControl : SKControl
         // 不能拿来当运动轨迹，否则斜穿保护的侧格会把路线画成奇怪折返。
         if (_showPaths)
         {
+            GridPosition[] cycleCells = _deadlockCycle
+                .Select(robotId => _fleetRobots.FirstOrDefault(
+                    robot => string.Equals(
+                        robot.RobotId,
+                        robotId,
+                        StringComparison.Ordinal)))
+                .Where(robot => robot.HasValidCell && robot.ValidCell is not null)
+                .Select(robot => robot.ValidCell!.Value)
+                .ToArray();
+            _overlayRenderer.DrawDeadlockCycle(
+                canvas,
+                Map,
+                _view,
+                cycleCells);
+
             foreach (AgvSnapshot agv in _fleetRobots)
             {
                 if (agv.State == DispatchState.ManualDirect &&
@@ -343,6 +393,17 @@ internal sealed class SkiaCanvasControl : SKControl
                         _view,
                         agv.Pose,
                         target);
+                }
+
+                if (agv.DeadlockRetreatTarget is { } retreatTarget)
+                {
+                    _overlayRenderer.DrawDeadlockRetreat(
+                        canvas,
+                        Map,
+                        _view,
+                        agv.ValidCell,
+                        retreatTarget,
+                        agv.DeadlockRetreatStep);
                 }
             }
         }
@@ -386,6 +447,9 @@ internal sealed class SkiaCanvasControl : SKControl
 
         _hasUserAdjustedView = true;
         UpdateHoveredCell(e.Location);
+        Cursor = HitTestRobot(e.Location) is not null
+            ? Cursors.Hand
+            : Cursors.Default;
         OnViewChanged();
         Invalidate();
     }
@@ -460,6 +524,9 @@ internal sealed class SkiaCanvasControl : SKControl
         }
 
         UpdateHoveredCell(e.Location);
+        Cursor = HitTestRobot(e.Location) is not null
+            ? Cursors.Hand
+            : Cursors.Default;
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -473,18 +540,49 @@ internal sealed class SkiaCanvasControl : SKControl
             return;
         }
 
+        bool wasClick =
+            _isLeftButtonHeld &&
+            !_leftDragExceededThreshold;
         _isLeftButtonHeld = false;
         _leftDragExceededThreshold = false;
         Cursor = Cursors.Default;
 
-        // 普通左键拖动只平移，不设目的地：设目的地需要空格修饰键。
-        // 因此这里不做任何点击判定——拖完或单击都不产生副作用。
+        if (wasClick && HitTestRobot(e.Location) is { } robotId)
+        {
+            RobotSelected?.Invoke(this, robotId);
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
         UpdateHoveredCell(null);
+    }
+
+    private string? HitTestRobot(Point point)
+    {
+        float cellPixels =
+            (float)(Map.CellSizeMeters * _view.MetersToPixelsScale);
+        float radius = Math.Max(cellPixels * 0.55f, 5f);
+        float radiusSquared = radius * radius;
+        string? bestId = null;
+        float bestDistance = float.MaxValue;
+
+        foreach (AgvSnapshot robot in _fleetRobots)
+        {
+            ScreenPoint screen = _view.WorldToScreen(
+                new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters));
+            float dx = point.X - (float)screen.X;
+            float dy = point.Y - (float)screen.Y;
+            float distance = (dx * dx) + (dy * dy);
+            if (distance <= radiusSquared && distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestId = robot.RobotId;
+            }
+        }
+
+        return bestId;
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

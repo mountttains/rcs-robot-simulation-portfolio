@@ -1,3 +1,5 @@
+using RobotSim.WinForms.Controls;
+
 namespace RobotSim.WinForms.Forms;
 
 internal enum MapFileDialogMode
@@ -17,6 +19,7 @@ internal sealed class MapFilePathDialog : Form
 {
     private readonly MapFileDialogMode _mode;
     private readonly TextBox _path = new();
+    private readonly Label _error = new();
 
     private MapFilePathDialog(MapFileDialogMode mode, string? initialPath)
     {
@@ -27,21 +30,25 @@ internal sealed class MapFilePathDialog : Form
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(620, 154);
+        BackColor = UiTheme.Card;
+        Font = UiTheme.FontBody;
+        ClientSize = new Size(UiTheme.Scale(620), UiTheme.Scale(182));
 
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 3,
-            RowCount = 3,
-            Padding = new Padding(16),
+            RowCount = 4,
+            BackColor = UiTheme.Card,
+            Padding = new Padding(UiTheme.Scale(16)),
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(96)));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiTheme.Scale(82)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(38)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(28)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(30)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(42)));
 
         layout.Controls.Add(
             new Label
@@ -49,7 +56,9 @@ internal sealed class MapFilePathDialog : Form
                 Text = "地图文件路径",
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
-                Margin = new Padding(0, 6, 8, 6),
+                Font = UiTheme.FontBody,
+                ForeColor = UiTheme.SectionTitle,
+                Margin = new Padding(0, UiTheme.Scale(6), UiTheme.Scale(8), UiTheme.Scale(6)),
             },
             column: 0,
             row: 0);
@@ -57,6 +66,11 @@ internal sealed class MapFilePathDialog : Form
         _path.AccessibleName = "地图文件路径";
         _path.Dock = DockStyle.Fill;
         _path.Text = initialPath ?? string.Empty;
+        _path.PlaceholderText = "输入或选择 .json 地图文件";
+        _path.Font = UiTheme.FontBody;
+        _path.ForeColor = UiTheme.TextPrimary;
+        _path.BackColor = UiTheme.Card;
+        _path.BorderStyle = BorderStyle.FixedSingle;
         _path.Margin = new Padding(0, 2, 8, 8);
         layout.Controls.Add(_path, column: 1, row: 0);
 
@@ -65,8 +79,14 @@ internal sealed class MapFilePathDialog : Form
             Text = "浏览…",
             AccessibleName = "浏览地图文件",
             Dock = DockStyle.Fill,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = UiTheme.CardBorderSoft,
+            ForeColor = UiTheme.TextPrimary,
+            Font = UiTheme.FontBody,
+            UseVisualStyleBackColor = false,
             Margin = new Padding(0, 1, 0, 7),
         };
+        browse.FlatAppearance.BorderColor = UiTheme.CardBorder;
         browse.Click += (_, _) => Browse();
         layout.Controls.Add(browse, column: 2, row: 0);
 
@@ -76,11 +96,21 @@ internal sealed class MapFilePathDialog : Form
                 ? "加载失败时保留当前场景；支持 schema v1/v2。"
                 : "保存为 schema v2；相同内容使用稳定字段顺序。",
             AutoSize = true,
-            ForeColor = SystemColors.GrayText,
+            Font = UiTheme.FontSmall,
+            ForeColor = UiTheme.TextMuted,
             Margin = new Padding(0, 4, 0, 4),
         };
         layout.Controls.Add(hint, column: 1, row: 1);
         layout.SetColumnSpan(hint, 2);
+
+        _error.AutoSize = false;
+        _error.Dock = DockStyle.Fill;
+        _error.Font = UiTheme.FontSmall;
+        _error.ForeColor = UiTheme.StateFault;
+        _error.TextAlign = ContentAlignment.MiddleLeft;
+        _error.Margin = Padding.Empty;
+        layout.Controls.Add(_error, column: 1, row: 2);
+        layout.SetColumnSpan(_error, 2);
 
         var actions = new FlowLayoutPanel
         {
@@ -94,17 +124,31 @@ internal sealed class MapFilePathDialog : Form
             Text = "取消",
             DialogResult = DialogResult.Cancel,
             AutoSize = true,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = UiTheme.Card,
+            ForeColor = UiTheme.TextPrimary,
+            Font = UiTheme.FontBody,
+            UseVisualStyleBackColor = false,
         };
+        cancel.FlatAppearance.BorderColor = UiTheme.CardBorder;
         var confirm = new Button
         {
             Text = "确定",
             AccessibleName = "确定地图文件路径",
             AutoSize = true,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = UiTheme.Accent,
+            ForeColor = Color.White,
+            Font = UiTheme.FontBody,
+            UseVisualStyleBackColor = false,
         };
+        confirm.FlatAppearance.BorderColor = UiTheme.Accent;
+        confirm.FlatAppearance.MouseOverBackColor = UiTheme.AccentHover;
+        confirm.FlatAppearance.MouseDownBackColor = UiTheme.AccentPressed;
         confirm.Click += (_, _) => Confirm();
         actions.Controls.Add(cancel);
         actions.Controls.Add(confirm);
-        layout.Controls.Add(actions, column: 1, row: 2);
+        layout.Controls.Add(actions, column: 1, row: 3);
         layout.SetColumnSpan(actions, 2);
 
         AcceptButton = confirm;
@@ -153,6 +197,7 @@ internal sealed class MapFilePathDialog : Form
         if (picker.ShowDialog(this) == DialogResult.OK)
         {
             _path.Text = picker.FileName;
+            _error.Text = string.Empty;
         }
     }
 
@@ -192,12 +237,7 @@ internal sealed class MapFilePathDialog : Form
 
     private void ShowValidation(string message)
     {
-        MessageBox.Show(
-            this,
-            message,
-            "地图文件路径无效",
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Warning);
+        _error.Text = message;
         _path.Focus();
     }
 }

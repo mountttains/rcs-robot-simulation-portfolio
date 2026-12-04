@@ -10,12 +10,13 @@ namespace RobotSim.WinForms.Controls;
 /// </remarks>
 internal sealed class SegmentedControl : Control
 {
-    private const int ItemPaddingDesign = 11;
-    private const int HeightDesign = 26;
+    private const int ItemPaddingDesign = 14;
+    private const int HeightDesign = 34;
 
     private readonly List<string> _options = new();
     private int _selectedIndex;
     private int _hoverIndex = -1;
+    private bool _usePrimaryAccent;
 
     public SegmentedControl()
     {
@@ -38,6 +39,24 @@ internal sealed class SegmentedControl : Control
     /// <summary>当前选中项索引。未选为 -1。</summary>
     public int SelectedIndex => _selectedIndex;
 
+    /// <summary>是否使用橙色主操作强调；默认使用蓝色导航强调。</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(
+        System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool UsePrimaryAccent
+    {
+        get => _usePrimaryAccent;
+        set
+        {
+            if (_usePrimaryAccent == value)
+            {
+                return;
+            }
+
+            _usePrimaryAccent = value;
+            Invalidate();
+        }
+    }
+
     /// <summary>选中项变化时触发。</summary>
     public event EventHandler<int>? SelectionChanged;
 
@@ -50,7 +69,10 @@ internal sealed class SegmentedControl : Control
         _options.AddRange(options);
         _selectedIndex = _options.Count > 0 ? 0 : -1;
 
+        RebuildAccessibilityTargets();
         Width = MeasureTotalWidth();
+        LayoutAccessibilityTargets();
+        UpdateAccessibilityStates();
         Invalidate();
     }
 
@@ -63,6 +85,12 @@ internal sealed class SegmentedControl : Control
         }
 
         _selectedIndex = index;
+        UpdateAccessibilityStates();
+        AccessibilityNotifyClients(AccessibleEvents.Selection, index);
+        for (int i = 0; i < Controls.Count; i++)
+        {
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, i);
+        }
         Invalidate();
     }
 
@@ -110,7 +138,8 @@ internal sealed class SegmentedControl : Control
 
             if (selected)
             {
-                using var brush = new SolidBrush(UiTheme.AccentSoft);
+                using var brush = new SolidBrush(
+                    _usePrimaryAccent ? UiTheme.AccentSoft : UiTheme.NavigationAccentSoft);
                 g.FillRectangle(brush, slot);
                 selectedRect = slot;
             }
@@ -127,7 +156,9 @@ internal sealed class SegmentedControl : Control
                 g.DrawLine(separator, left, 1, left, Height - 2);
             }
 
-            Color foreground = selected ? UiTheme.AccentText : UiTheme.SectionTitle;
+            Color foreground = selected
+                ? (_usePrimaryAccent ? UiTheme.AccentText : UiTheme.NavigationAccent)
+                : UiTheme.SectionTitle;
             TextRenderer.DrawText(
                 g,
                 option,
@@ -156,6 +187,12 @@ internal sealed class SegmentedControl : Control
     {
         base.OnLostFocus(e);
         Invalidate();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        LayoutAccessibilityTargets();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -228,6 +265,12 @@ internal sealed class SegmentedControl : Control
     private void SelectIndexFromUser(int index)
     {
         _selectedIndex = index;
+        UpdateAccessibilityStates();
+        AccessibilityNotifyClients(AccessibleEvents.Selection, index);
+        for (int i = 0; i < Controls.Count; i++)
+        {
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, i);
+        }
         Invalidate();
         SelectionChanged?.Invoke(this, index);
     }
@@ -251,4 +294,152 @@ internal sealed class SegmentedControl : Control
 
     private int MeasureItemWidth(string option) =>
         TextRenderer.MeasureText(option, UiTheme.FontTitle).Width + UiTheme.Scale(ItemPaddingDesign * 2);
+
+    private Rectangle GetItemBounds(int index)
+    {
+        int left = 0;
+        for (int i = 0; i < index; i++)
+        {
+            left += MeasureItemWidth(_options[i]);
+        }
+
+        return new Rectangle(left, 0, MeasureItemWidth(_options[index]), Height);
+    }
+
+    private void RebuildAccessibilityTargets()
+    {
+        foreach (Control control in Controls.Cast<Control>().ToArray())
+        {
+            Controls.Remove(control);
+            control.Dispose();
+        }
+
+        for (int i = 0; i < _options.Count; i++)
+        {
+            var target = new SegmentAccessibilityTarget(this, i)
+            {
+                AccessibleName = _options[i],
+                AccessibleRole = AccessibleRole.RadioButton,
+                BackColor = Color.Transparent,
+                Cursor = Cursors.Hand,
+                TabStop = false,
+            };
+            Controls.Add(target);
+        }
+    }
+
+    private void LayoutAccessibilityTargets()
+    {
+        for (int i = 0; i < Controls.Count && i < _options.Count; i++)
+        {
+            Controls[i].Bounds = GetItemBounds(i);
+        }
+    }
+
+    private void UpdateAccessibilityStates()
+    {
+        for (int i = 0; i < Controls.Count && i < _options.Count; i++)
+        {
+            Controls[i].AccessibleDescription =
+                i == _selectedIndex ? "已选中" : "未选中";
+        }
+    }
+
+    private void SelectFromPointer(int index)
+    {
+        if (index < 0 || index == _selectedIndex)
+        {
+            return;
+        }
+
+        Focus();
+        SelectIndexFromUser(index);
+    }
+
+    private void SetHoverIndex(int index)
+    {
+        if (_hoverIndex == index)
+        {
+            return;
+        }
+
+        _hoverIndex = index;
+        Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
+        Invalidate();
+    }
+
+    private sealed class SegmentAccessibilityTarget(
+        SegmentedControl owner,
+        int index)
+        : Label
+    {
+        protected override AccessibleObject CreateAccessibilityInstance() =>
+            new SegmentItemAccessibleObject(owner, index, this);
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            owner.SelectFromPointer(index);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            owner.SetHoverIndex(index);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            owner.SetHoverIndex(-1);
+        }
+    }
+
+    private sealed class SegmentItemAccessibleObject(
+        SegmentedControl owner,
+        int index,
+        Control control)
+        : ControlAccessibleObject(control)
+    {
+        public override string? Name
+        {
+            get => owner._options[index];
+            set { }
+        }
+
+        public override AccessibleRole Role => AccessibleRole.RadioButton;
+
+        public override AccessibleStates State
+        {
+            get
+            {
+                AccessibleStates state =
+                    AccessibleStates.Selectable | AccessibleStates.Focusable;
+                if (index == owner._selectedIndex)
+                {
+                    state |= AccessibleStates.Checked | AccessibleStates.Selected;
+                }
+                if (owner.Focused && index == owner._selectedIndex)
+                {
+                    state |= AccessibleStates.Focused;
+                }
+                return state;
+            }
+        }
+
+        public override string? DefaultAction => "选择";
+
+        public override void DoDefaultAction() =>
+            owner.SelectFromPointer(index);
+
+        public override void Select(AccessibleSelection flags)
+        {
+            if ((flags & (AccessibleSelection.TakeFocus |
+                          AccessibleSelection.TakeSelection)) != 0)
+            {
+                owner.SelectFromPointer(index);
+            }
+        }
+    }
+
 }

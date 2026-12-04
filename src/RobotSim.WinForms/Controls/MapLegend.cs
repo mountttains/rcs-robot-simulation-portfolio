@@ -9,10 +9,10 @@ namespace RobotSim.WinForms.Controls;
 /// </remarks>
 internal sealed class MapLegend : Control
 {
-    private const int HeightDesign = 30;
-    private const int SwatchSizeDesign = 9;
-    private const int ItemGapDesign = 18;
-    private const int InnerGapDesign = 6;
+    private const int HeightDesign = 38;
+    private const int SwatchSizeDesign = 10;
+    private const int ItemGapDesign = 22;
+    private const int InnerGapDesign = 8;
 
     private readonly List<Item> _items = new();
     private string _hint = string.Empty;

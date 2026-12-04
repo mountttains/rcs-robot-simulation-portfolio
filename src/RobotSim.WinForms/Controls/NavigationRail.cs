@@ -6,11 +6,10 @@ internal enum NavigationIcon
     Tasks = 1,
     Analytics = 2,
     Settings = 3,
-    Wes = 4,
 }
 
 /// <summary>
-/// 左侧图标导航栏。承载「当前在看哪一页」，是五个视图的唯一入口。
+/// 左侧图标导航栏。承载「当前在看哪一页」，是四个 RCS 视图的唯一入口。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,8 +24,8 @@ internal enum NavigationIcon
 /// </remarks>
 internal sealed class NavigationRail : Panel
 {
-    /// <summary>导航栏宽度（设计像素）。模板是 72px。</summary>
-    public const int RailWidthDesign = 72;
+    /// <summary>导航栏宽度（设计像素）。使用大图标工业侧栏。</summary>
+    public const int RailWidthDesign = 96;
 
     /// <summary>导航项高度（设计像素）。</summary>
     /// <remarks>
@@ -34,21 +33,14 @@ internal sealed class NavigationRail : Panel
     /// 8pt 文字约 21px，加上间距已超过写死的值，导致文字下半截被裁。
     /// </remarks>
     private int ItemHeightDesign =>
-        Math.Max(UiTheme.Scale(54), UiTheme.Scale(20) + CaptionHeight + UiTheme.Scale(18));
+        Math.Max(UiTheme.Scale(64), UiTheme.Scale(24) + CaptionHeight + UiTheme.Scale(20));
 
     /// <summary>导航项横向宽度（设计像素）。左右各留 6px 让选中态浅底不贴边。</summary>
-    private const int ItemWidthDesign = 60;
-
-    /// <summary>顶部品牌标尺寸（设计像素）。</summary>
-    private const int LogoSizeDesign = 30;
-
-    /// <summary>品牌标与首个导航项之间的距离（设计像素）。</summary>
-    private const int LogoGapDesign = 12;
+    private const int ItemWidthDesign = 76;
 
     private readonly List<Item> _items = new();
     private readonly int _itemHeight;
     private readonly int _itemWidth;
-    private readonly int _logoSize;
     private int _hoverIndex = -1;
 
     /// <summary>文字区的实际像素高度。</summary>
@@ -59,10 +51,9 @@ internal sealed class NavigationRail : Panel
         SetStyle(ControlStyles.Selectable, true);
         _itemHeight = ItemHeightDesign;
         _itemWidth = UiTheme.Scale(ItemWidthDesign);
-        _logoSize = UiTheme.Scale(LogoSizeDesign);
 
         DoubleBuffered = true;
-        BackColor = UiTheme.Card;
+        BackColor = UiTheme.Shell;
         Width = UiTheme.Scale(RailWidthDesign);
         TabStop = true;
         AccessibleRole = AccessibleRole.PageTabList;
@@ -82,6 +73,7 @@ internal sealed class NavigationRail : Panel
     public int AddItem(NavigationIcon icon, string caption)
     {
         _items.Add(new Item(icon, caption));
+        RebuildAccessibilityTargets();
         Invalidate();
         return _items.Count - 1;
     }
@@ -95,6 +87,12 @@ internal sealed class NavigationRail : Panel
         }
 
         SelectedIndex = index;
+        UpdateAccessibilityStates();
+        AccessibilityNotifyClients(AccessibleEvents.Selection, index);
+        for (int i = 0; i < Controls.Count; i++)
+        {
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, i);
+        }
         Invalidate();
         SelectionChanged?.Invoke(this, index);
     }
@@ -108,47 +106,25 @@ internal sealed class NavigationRail : Panel
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-        DrawLogo(g);
-        DrawItems(g);
-
-        // 右边界线：与右侧内容区分开，否则白色导航栏与白色卡片会连成一片。
-        using var border = new Pen(UiTheme.CardBorder);
-        g.DrawLine(border, Width - 1, 0, Width - 1, Height);
-    }
-
-    private void DrawLogo(Graphics g)
-    {
-        int left = (Width - _logoSize) / 2;
-        int top = UiTheme.Scale(10);
-
-        using var path = RoundedRect(new Rectangle(left, top, _logoSize, _logoSize), UiTheme.Scale(6));
-        using var fill = new SolidBrush(UiTheme.Accent);
-        g.FillPath(fill, path);
-
-        // 品牌标里的图形：一个简化的小车轮廓。用直线与圆点拼，不引入图标字体依赖。
-        int cx = left + (_logoSize / 2);
-        int cy = top + (_logoSize / 2);
-        int bodyWidth = (int)(_logoSize * 0.52);
-        int bodyHeight = (int)(_logoSize * 0.30);
-
-        using var glyphPen = new Pen(Color.White, Math.Max(UiTheme.Scale(2), 1.4f))
+        var card = new Rectangle(
+            UiTheme.Scale(8),
+            UiTheme.Scale(8),
+            Math.Max(Width - UiTheme.Scale(16), 1),
+            Math.Max(Height - UiTheme.Scale(16), 1));
+        using (var cardPath = RoundedRect(card, UiTheme.Scale(12)))
+        using (var cardFill = new SolidBrush(UiTheme.Card))
+        using (var cardBorder = new Pen(UiTheme.CardBorder))
         {
-            StartCap = System.Drawing.Drawing2D.LineCap.Round,
-            EndCap = System.Drawing.Drawing2D.LineCap.Round,
-        };
+            g.FillPath(cardFill, cardPath);
+            g.DrawPath(cardBorder, cardPath);
+        }
 
-        var body = new Rectangle(cx - (bodyWidth / 2), cy - (bodyHeight / 2), bodyWidth, bodyHeight);
-        g.DrawRectangle(glyphPen, body);
-
-        int wheelRadius = Math.Max(UiTheme.Scale(1), 1);
-        using var glyphBrush = new SolidBrush(Color.White);
-        g.FillEllipse(glyphBrush, body.Left + UiTheme.Scale(2), body.Bottom - wheelRadius, wheelRadius * 2, wheelRadius * 2);
-        g.FillEllipse(glyphBrush, body.Right - UiTheme.Scale(2) - (wheelRadius * 2), body.Bottom - wheelRadius, wheelRadius * 2, wheelRadius * 2);
+        DrawItems(g);
     }
 
     private void DrawItems(Graphics g)
     {
-        int startY = UiTheme.Scale(10) + _logoSize + UiTheme.Scale(LogoGapDesign);
+        int startY = UiTheme.Scale(18);
         int itemLeft = (Width - _itemWidth) / 2;
 
         for (int i = 0; i < _items.Count; i++)
@@ -158,10 +134,19 @@ internal sealed class NavigationRail : Panel
             bool selected = i == SelectedIndex;
             bool hovered = i == _hoverIndex;
 
+            if (item.Icon == NavigationIcon.Settings && i > 0)
+            {
+                using var separator = new Pen(UiTheme.CardBorderSoft);
+                int separatorLeft = itemLeft + UiTheme.Scale(10);
+                int separatorRight = rect.Right - UiTheme.Scale(10);
+                int separatorY = rect.Top - UiTheme.Scale(5);
+                g.DrawLine(separator, separatorLeft, separatorY, separatorRight, separatorY);
+            }
+
             if (selected || hovered)
             {
                 using var path = RoundedRect(rect, UiTheme.Scale(6));
-                using var brush = new SolidBrush(selected ? UiTheme.AccentSoft : UiTheme.CardBorderSoft);
+                using var brush = new SolidBrush(selected ? UiTheme.NavigationAccentSoft : UiTheme.CardBorderSoft);
                 g.FillPath(brush, path);
             }
 
@@ -170,9 +155,9 @@ internal sealed class NavigationRail : Panel
                 // 选中项左侧竖条：模板用 2×22 的圆角条。放在导航栏边界上，
                 // 让「当前在哪一页」在不看文字颜色的情况下也能辨认。
                 int barWidth = Math.Max(UiTheme.Scale(2), 2);
-                int barHeight = UiTheme.Scale(22);
+                int barHeight = UiTheme.Scale(26);
                 var bar = new Rectangle(0, rect.Top + ((_itemHeight - barHeight) / 2), barWidth, barHeight);
-                using var brush = new SolidBrush(UiTheme.Accent);
+                using var brush = new SolidBrush(UiTheme.NavigationAccent);
                 g.FillRectangle(brush, bar);
             }
 
@@ -184,18 +169,18 @@ internal sealed class NavigationRail : Panel
                     Rectangle.Inflate(rect, -UiTheme.Scale(5), -UiTheme.Scale(5)));
             }
 
-            Color foreground = selected ? UiTheme.AccentText : (hovered ? UiTheme.SectionTitle : UiTheme.TextMuted);
+            Color foreground = selected ? UiTheme.NavigationAccent : (hovered ? UiTheme.SectionTitle : UiTheme.TextMuted);
 
             // 图标在上、文字在下，两块高度均由实测字体高度给足，不用估算常量。
-            int glyphHeight = UiTheme.Scale(22);
+            int glyphHeight = UiTheme.Scale(26);
             int captionHeight = CaptionHeight;
-            int contentHeight = glyphHeight + UiTheme.Scale(3) + captionHeight;
+            int contentHeight = glyphHeight + UiTheme.Scale(4) + captionHeight;
             int contentTop = rect.Top + Math.Max((rect.Height - contentHeight) / 2, 0);
 
             var glyphRect = new Rectangle(rect.Left, contentTop, rect.Width, glyphHeight);
             DrawNavigationIcon(g, item.Icon, glyphRect, foreground);
 
-            var captionRect = new Rectangle(rect.Left, glyphRect.Bottom + UiTheme.Scale(3), rect.Width, captionHeight);
+            var captionRect = new Rectangle(rect.Left, glyphRect.Bottom + UiTheme.Scale(4), rect.Width, captionHeight);
             TextRenderer.DrawText(
                 g,
                 item.Caption,
@@ -212,7 +197,7 @@ internal sealed class NavigationRail : Panel
         Rectangle bounds,
         Color color)
     {
-        int size = UiTheme.Scale(18);
+        int size = UiTheme.Scale(22);
         int left = bounds.Left + ((bounds.Width - size) / 2);
         int top = bounds.Top + ((bounds.Height - size) / 2);
         float width = Math.Max(1.6f, UiTheme.Scale(2) * 0.8f);
@@ -264,23 +249,6 @@ internal sealed class NavigationRail : Panel
                 break;
             }
 
-            case NavigationIcon.Wes:
-            {
-                int node = Math.Max(size / 6, 2);
-                int leftX = left + node;
-                int rightX = left + size - node;
-                int centerY = top + (size / 2);
-                g.DrawEllipse(pen, leftX - node, top + node, node * 2, node * 2);
-                g.DrawEllipse(
-                    pen,
-                    rightX - node,
-                    top + size - (node * 3),
-                    node * 2,
-                    node * 2);
-                g.DrawLine(pen, leftX + node, top + (node * 2), rightX - node, top + size - (node * 3));
-                break;
-            }
-
             default:
             {
                 int centerX = left + (size / 2);
@@ -314,24 +282,14 @@ internal sealed class NavigationRail : Panel
     {
         base.OnMouseMove(e);
 
-        int index = HitTest(e.Y);
-        if (index != _hoverIndex)
-        {
-            _hoverIndex = index;
-            Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
-            Invalidate();
-        }
+        SetHoverIndex(HitTest(e.Y));
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
 
-        if (_hoverIndex != -1)
-        {
-            _hoverIndex = -1;
-            Invalidate();
-        }
+        SetHoverIndex(-1);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -387,10 +345,17 @@ internal sealed class NavigationRail : Panel
         Invalidate();
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        LayoutAccessibilityTargets();
+        UpdateAccessibilityStates();
+    }
+
     /// <summary>把 y 坐标换算成导航项索引。不在任何项上时返回 -1。</summary>
     private int HitTest(int y)
     {
-        int startY = UiTheme.Scale(10) + _logoSize + UiTheme.Scale(LogoGapDesign);
+        int startY = UiTheme.Scale(18);
         int offset = y - startY;
 
         if (offset < 0)
@@ -400,6 +365,151 @@ internal sealed class NavigationRail : Panel
 
         int index = offset / _itemHeight;
         return index >= 0 && index < _items.Count ? index : -1;
+    }
+
+    private Rectangle GetItemBounds(int index)
+    {
+        int startY = UiTheme.Scale(18);
+        int itemLeft = (Width - _itemWidth) / 2;
+        return new Rectangle(
+            itemLeft,
+            startY + (index * _itemHeight),
+            _itemWidth,
+            _itemHeight);
+    }
+
+    private void RebuildAccessibilityTargets()
+    {
+        foreach (Control control in Controls.Cast<Control>().ToArray())
+        {
+            Controls.Remove(control);
+            control.Dispose();
+        }
+
+        for (int i = 0; i < _items.Count; i++)
+        {
+            var target = new PageAccessibilityTarget(this, i)
+            {
+                AccessibleName = _items[i].Caption,
+                AccessibleRole = AccessibleRole.PageTab,
+                BackColor = Color.Transparent,
+                Cursor = Cursors.Hand,
+                TabStop = false,
+            };
+            Controls.Add(target);
+        }
+
+        LayoutAccessibilityTargets();
+        UpdateAccessibilityStates();
+    }
+
+    private void LayoutAccessibilityTargets()
+    {
+        for (int i = 0; i < Controls.Count && i < _items.Count; i++)
+        {
+            Controls[i].Bounds = GetItemBounds(i);
+        }
+    }
+
+    private void UpdateAccessibilityStates()
+    {
+        for (int i = 0; i < Controls.Count && i < _items.Count; i++)
+        {
+            Controls[i].AccessibleDescription =
+                i == SelectedIndex ? "已选中" : "未选中";
+        }
+    }
+
+    private void SetHoverIndex(int index)
+    {
+        if (_hoverIndex == index)
+        {
+            return;
+        }
+
+        _hoverIndex = index;
+        Cursor = index >= 0 ? Cursors.Hand : Cursors.Default;
+        Invalidate();
+    }
+
+    private void SelectFromPointer(int index)
+    {
+        Focus();
+        Select(index);
+    }
+
+    private sealed class PageAccessibilityTarget(
+        NavigationRail owner,
+        int index)
+        : Label
+    {
+        protected override AccessibleObject CreateAccessibilityInstance() =>
+            new PageItemAccessibleObject(owner, index, this);
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            owner.SelectFromPointer(index);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            owner.SetHoverIndex(index);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            owner.SetHoverIndex(-1);
+        }
+    }
+
+    private sealed class PageItemAccessibleObject(
+        NavigationRail owner,
+        int index,
+        Control control)
+        : ControlAccessibleObject(control)
+    {
+        public override string? Name
+        {
+            get => owner._items[index].Caption;
+            set { }
+        }
+
+        public override AccessibleRole Role => AccessibleRole.PageTab;
+
+        public override AccessibleStates State
+        {
+            get
+            {
+                AccessibleStates state =
+                    AccessibleStates.Selectable | AccessibleStates.Focusable;
+                if (index == owner.SelectedIndex)
+                {
+                    state |= AccessibleStates.Selected;
+                }
+                if (owner.Focused && index == owner.SelectedIndex)
+                {
+                    state |= AccessibleStates.Focused;
+                }
+                return state;
+            }
+        }
+
+        public override string? DefaultAction => "切换页面";
+
+        public override void DoDefaultAction() =>
+            owner.SelectFromPointer(index);
+
+        public override void Select(AccessibleSelection flags)
+        {
+            if ((flags & (AccessibleSelection.TakeFocus |
+                          AccessibleSelection.TakeSelection)) != 0)
+            {
+                owner.SelectFromPointer(index);
+            }
+        }
     }
 
     private static System.Drawing.Drawing2D.GraphicsPath RoundedRect(Rectangle rect, int radius)

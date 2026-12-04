@@ -3,9 +3,9 @@ namespace RobotSim.WinForms.Controls;
 /// <summary>与浅色主题一致的开关键，替代系统蓝色 CheckBox。</summary>
 internal sealed class UiSwitch : Control
 {
-    private const int TrackWidthDesign = 38;
-    private const int TrackHeightDesign = 20;
-    private const int TextGapDesign = 10;
+    private const int TrackWidthDesign = 44;
+    private const int TrackHeightDesign = 22;
+    private const int TextGapDesign = 12;
 
     private bool _checked;
     private bool _hovered;
@@ -45,7 +45,7 @@ internal sealed class UiSwitch : Control
         AccessibleRole = AccessibleRole.CheckButton;
         TabStop = true;
         Cursor = Cursors.Hand;
-        Height = UiTheme.Scale(32);
+        Height = UiTheme.Scale(38);
         Controls.Add(_accessibilityProxy);
     }
 
@@ -86,7 +86,11 @@ internal sealed class UiSwitch : Control
         var track = new Rectangle(0, trackTop, trackWidth, trackHeight);
         Color trackColor = !Enabled
             ? UiTheme.TrackGray
-            : (_checked ? (_hovered ? UiTheme.AccentHover : UiTheme.Accent) : UiTheme.MapBorder);
+            : (_checked
+                ? (_hovered
+                    ? UiTheme.Mix(UiTheme.NavigationAccent, Color.White, 0.12)
+                    : UiTheme.NavigationAccent)
+                : UiTheme.MapBorder);
 
         using var trackPath = RoundedRect(track, trackHeight / 2);
         using var trackBrush = new SolidBrush(trackColor);
@@ -97,7 +101,7 @@ internal sealed class UiSwitch : Control
             ? track.Right - thumbSize - UiTheme.Scale(2)
             : track.Left + UiTheme.Scale(2);
         var thumb = new Rectangle(thumbLeft, trackTop + ((trackHeight - thumbSize) / 2), thumbSize, thumbSize);
-        using var thumbBrush = new SolidBrush(Enabled ? Color.White : UiTheme.CardBorderSoft);
+        using var thumbBrush = new SolidBrush(Enabled ? UiTheme.Card : UiTheme.CardBorderSoft);
         g.FillEllipse(thumbBrush, thumb);
 
         int textLeft = track.Right + UiTheme.Scale(TextGapDesign);

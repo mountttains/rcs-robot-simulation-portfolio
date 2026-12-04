@@ -5,10 +5,8 @@ namespace RobotSim.WinForms.Controls;
 /// </summary>
 /// <remarks>
 /// <para>
-/// 取值对齐 <c>docs/07-assets/ui-template/index.html</c> 的浅色稿：白卡片 + 1px 描边 +
-/// 4px 圆角，主强调色为橙红 <c>#E04E2C</c>。
-/// 该模板是设计输入而非最终形态，模板自身仍在调整，因此这里只搬结构性的量
-/// （层级、圆角、字号档位、间距），不搬逐个像素的取值。
+/// 采用冷蓝灰工业底色、冰蓝卡片与 1px 描边，主强调色使用安全橙
+/// <c>#C65022</c>。颜色只用于建立区域层级与操作优先级，不使用高饱和渐变或装饰性光效。
 /// </para>
 /// <para>
 /// **强调色与机器人机身色必须保持可区分**：机身按调度状态取 <c>RGB(58,116,214)</c> 一系的六种色，
@@ -20,45 +18,57 @@ namespace RobotSim.WinForms.Controls;
 internal static class UiTheme
 {
     // ---------- 基底 ----------
-    /// <summary>页面底色 <c>--bg</c>。偏冷的浅灰，与纯白卡片形成层次。</summary>
-    public static readonly Color Shell = Color.FromArgb(244, 245, 247);
+    /// <summary>页面底色 <c>--bg</c>。冷蓝灰底，与冰蓝卡片形成层次。</summary>
+    public static readonly Color Shell = Color.FromArgb(227, 236, 246);
+
+    /// <summary>顶部运行栏。深蓝底用于建立明确的平台级操作区。</summary>
+    public static readonly Color Header = Color.FromArgb(23, 75, 164);
+
+    /// <summary>深蓝顶栏上的次要文字。</summary>
+    public static readonly Color HeaderMuted = Color.FromArgb(205, 224, 250);
 
     /// <summary>卡片/面板底色 <c>--panel</c>。</summary>
-    public static readonly Color Card = Color.FromArgb(255, 255, 255);
+    public static readonly Color Card = Color.FromArgb(242, 248, 253);
 
     /// <summary>卡片描边 <c>--line</c>。</summary>
-    public static readonly Color CardBorder = Color.FromArgb(230, 232, 236);
+    public static readonly Color CardBorder = Color.FromArgb(205, 218, 233);
 
     /// <summary>更浅的分隔线 <c>--line-soft</c>，用于卡片内部行分隔与悬停底色。</summary>
-    public static readonly Color CardBorderSoft = Color.FromArgb(240, 242, 245);
+    public static readonly Color CardBorderSoft = Color.FromArgb(229, 236, 245);
 
     /// <summary>区域标题文字 <c>--ink-2</c>。</summary>
-    public static readonly Color SectionTitle = Color.FromArgb(90, 98, 110);
+    public static readonly Color SectionTitle = Color.FromArgb(66, 88, 111);
 
     /// <summary>正文文字 <c>--ink</c>。</summary>
-    public static readonly Color TextPrimary = Color.FromArgb(27, 30, 35);
+    public static readonly Color TextPrimary = Color.FromArgb(24, 35, 47);
 
     /// <summary>次要文字 <c>--ink-3</c>。白底上的对比度保持在 4.5:1 以上。</summary>
-    public static readonly Color TextMuted = Color.FromArgb(104, 113, 126);
+    public static readonly Color TextMuted = Color.FromArgb(83, 101, 120);
 
     // ---------- 强调与状态 ----------
-    /// <summary>主强调色 <c>--brand</c>。橙红，用于主按钮、选中态、当前导航项。</summary>
-    public static readonly Color Accent = Color.FromArgb(204, 64, 32);
+    /// <summary>主操作色 <c>--brand</c>。安全橙，只用于开始仿真、任务派发等主要动作。</summary>
+    public static readonly Color Accent = Color.FromArgb(198, 80, 34);
 
-    /// <summary>强调色的浅底 <c>--brand-soft</c>，用于选中导航项与分段控件选中块。</summary>
-    public static readonly Color AccentSoft = Color.FromArgb(252, 239, 234);
+    /// <summary>主操作色的浅底，用于分段控件选中块。</summary>
+    public static readonly Color AccentSoft = Color.FromArgb(252, 239, 232);
 
     /// <summary>强调色的浅描边 <c>--brand-line</c>。</summary>
-    public static readonly Color AccentLine = Color.FromArgb(245, 212, 201);
+    public static readonly Color AccentLine = Color.FromArgb(240, 202, 184);
+
+    /// <summary>导航与业务页签的蓝色选中态。与主操作橙色分工。</summary>
+    public static readonly Color NavigationAccent = Color.FromArgb(24, 91, 194);
+
+    /// <summary>导航与业务页签的浅蓝选中底色。</summary>
+    public static readonly Color NavigationAccentSoft = Color.FromArgb(229, 239, 252);
 
     /// <summary>浅色背景上的强调文字。比填充色更深，避免小字号对比不足。</summary>
-    public static readonly Color AccentText = Color.FromArgb(180, 56, 32);
+    public static readonly Color AccentText = Color.FromArgb(168, 59, 25);
 
     /// <summary>主按钮悬停色。比强调色略浅，避免悬停时整体过暗。</summary>
-    public static readonly Color AccentHover = Color.FromArgb(196, 62, 34);
+    public static readonly Color AccentHover = Color.FromArgb(186, 72, 30);
 
     /// <summary>主按钮按下色。只改变明度，不引入第二种强调色。</summary>
-    public static readonly Color AccentPressed = Color.FromArgb(180, 56, 32);
+    public static readonly Color AccentPressed = Color.FromArgb(170, 62, 25);
 
     /// <summary>机器人空闲色。与 <see cref="Accent"/> 拉开色相，避免与主按钮混淆。</summary>
     public static readonly Color StateIdle = Color.FromArgb(58, 116, 214);
@@ -81,20 +91,20 @@ internal static class UiTheme
     /// <summary>故障态的浅底 <c>--danger-soft</c>。</summary>
     public static readonly Color StateFaultSoft = Color.FromArgb(251, 236, 235);
 
-    /// <summary>列表选中行底色。是 <see cref="Accent"/> 的浅色调。</summary>
-    public static readonly Color SelectedRow = Color.FromArgb(252, 239, 234);
+    /// <summary>列表选中行底色。使用导航蓝浅色，避免与主操作橙色混用。</summary>
+    public static readonly Color SelectedRow = Color.FromArgb(229, 239, 252);
 
     /// <summary>表格行悬停底色 <c>#FAFBFC</c>。</summary>
     public static readonly Color RowHover = Color.FromArgb(250, 251, 252);
 
     /// <summary>进度条槽与占位块用的浅灰。</summary>
-    public static readonly Color TrackGray = Color.FromArgb(237, 239, 243);
+    public static readonly Color TrackGray = Color.FromArgb(219, 229, 240);
 
     /// <summary>浅色按钮的悬停底色。</summary>
-    public static readonly Color SurfaceHover = Color.FromArgb(248, 249, 251);
+    public static readonly Color SurfaceHover = Color.FromArgb(240, 246, 252);
 
     /// <summary>浅色按钮的按下底色。</summary>
-    public static readonly Color SurfacePressed = Color.FromArgb(242, 244, 247);
+    public static readonly Color SurfacePressed = Color.FromArgb(233, 241, 249);
 
     /// <summary>键盘焦点框颜色。</summary>
     public static readonly Color FocusRing = Color.FromArgb(52, 112, 196);
@@ -113,54 +123,72 @@ internal static class UiTheme
     /// <summary>卸货：黄色。</summary>
     public static readonly Color AgvDropping = Color.FromArgb(214, 160, 40);
 
+    /// <summary>浅色背景上的卸货/取货状态文字色，比机身黄色更深以满足正文对比度。</summary>
+    public static readonly Color StateDroppingText = Color.FromArgb(122, 78, 0);
+
     /// <summary>死锁：红色。</summary>
     public static readonly Color AgvDeadlocked = Color.FromArgb(196, 48, 48);
 
     // ---------- 地图区 ----------
-    /// <summary>地图画布底色 <c>--map-bg</c>。</summary>
-    public static readonly Color MapBackground = Color.FromArgb(249, 250, 252);
+    /// <summary>地图区域之外的画布底色。保持浅色，让深色地图像嵌在卡片里的独立工作面。</summary>
+    public static readonly Color MapCanvasBackground = Card;
+
+    /// <summary>地图实际场地的底色。中性深灰让作业区与站点形成清晰前景层次。</summary>
+    public static readonly Color MapBackground = Color.FromArgb(69, 76, 82);
 
     /// <summary>地图次要网格线 <c>--grid</c>。</summary>
-    public static readonly Color MapGrid = Color.FromArgb(228, 233, 240);
+    public static readonly Color MapGrid = Color.FromArgb(100, 109, 116);
 
-    /// <summary>地图粗网格线 <c>--grid-bold</c>。</summary>
-    public static readonly Color MapGridBold = Color.FromArgb(210, 218, 228);
+    /// <summary>地图每五格的参考线 <c>--grid-bold</c>。</summary>
+    public static readonly Color MapGridBold = Color.FromArgb(122, 133, 141);
 
     /// <summary>地图外边框，比粗网格再深一档，用于框出场地范围。</summary>
-    public static readonly Color MapBorder = Color.FromArgb(181, 188, 200);
+    public static readonly Color MapBorder = Color.FromArgb(46, 53, 58);
 
-    /// <summary>通道底纹 <c>--lane</c>。</summary>
-    public static readonly Color MapLane = Color.FromArgb(235, 245, 248);
+    /// <summary>作业通道底色。参考工业调度画面，以浅青色把机器人可行区域从底色中抬出来。</summary>
+    public static readonly Color LaneFill = Color.FromArgb(211, 248, 249);
 
-    /// <summary>通道描边 <c>--lane-line</c>。</summary>
-    public static readonly Color MapLaneLine = Color.FromArgb(199, 222, 232);
+    /// <summary>作业通道边缘，比底色深一档，避免多条通道相邻时边界消失。</summary>
+    public static readonly Color LaneLine = Color.FromArgb(117, 204, 213);
 
-    /// <summary>通道水印文字。</summary>
-    public static readonly Color MapLaneLabel = Color.FromArgb(127, 169, 187);
+    /// <summary>业务区域虚线框描边。与导航蓝同族。</summary>
+    public static readonly Color ZoneLine = Color.FromArgb(135, 211, 242);
 
-    /// <summary>业务区域虚线框描边。与强调色同族但更淡。</summary>
-    public static readonly Color ZoneLine = Color.FromArgb(240, 211, 192);
+    /// <summary>业务区域填充。用蓝色区分“上料/待命”等区域与青色作业通道。</summary>
+    public static readonly Color ZoneFill = Color.FromArgb(47, 139, 196);
 
-    /// <summary>业务区域虚线框填充。</summary>
-    public static readonly Color ZoneFill = Color.FromArgb(253, 247, 244);
+    /// <summary>第二个业务区域色。仅作视觉区分，不表达限速、禁入等调度语义。</summary>
+    public static readonly Color ZoneFillSecondary = Color.FromArgb(38, 142, 132);
+
+    /// <summary>第三个业务区域色。仅作视觉区分，供地图包含更多区域时使用。</summary>
+    public static readonly Color ZoneFillTertiary = Color.FromArgb(105, 91, 158);
 
     /// <summary>待命/停靠区域虚线框描边，中性灰。</summary>
     public static readonly Color StandbyLine = Color.FromArgb(214, 220, 228);
 
     /// <summary>待命/停靠区域填充。</summary>
-    public static readonly Color StandbyFill = Color.FromArgb(247, 248, 250);
+    public static readonly Color StandbyFill = Color.FromArgb(241, 246, 251);
 
-    /// <summary>障碍格填充。用中性灰而非深色，让浅色界面里的障碍不抢视线。</summary>
-    public static readonly Color MapObstacle = Color.FromArgb(211, 215, 222);
+    /// <summary>障碍格填充。冷蓝灰实体块，比空地更明确，但不抢机器人状态色。</summary>
+    public static readonly Color MapObstacle = Color.FromArgb(168, 188, 210);
 
     /// <summary>障碍格斜纹。</summary>
-    public static readonly Color MapObstacleStripe = Color.FromArgb(169, 176, 187);
+    public static readonly Color MapObstacleStripe = Color.FromArgb(102, 127, 158);
+
+    /// <summary>障碍镂空边缘。深色地图上必须比底色亮，否则墙体轮廓会消失。</summary>
+    public static readonly Color MapObstacleEdge = Color.FromArgb(150, 164, 174);
 
     /// <summary>格口空闲态填充。</summary>
-    public static readonly Color ChuteIdleFill = Color.FromArgb(234, 245, 240);
+    public static readonly Color ChuteIdleFill = Color.FromArgb(49, 139, 99);
 
     /// <summary>格口空闲态描边。</summary>
-    public static readonly Color ChuteIdleLine = Color.FromArgb(174, 220, 199);
+    public static readonly Color ChuteIdleLine = Color.FromArgb(27, 91, 65);
+
+    /// <summary>上料口橙色内芯。</summary>
+    public static readonly Color PickupFill = Color.FromArgb(242, 132, 25);
+
+    /// <summary>上料口黑色外框。</summary>
+    public static readonly Color PickupFrame = Color.FromArgb(18, 21, 24);
 
     // ---------- 字号 ----------
     /// <summary>
@@ -173,22 +201,22 @@ internal static class UiTheme
     private const string MonoFontFamilyName = "Consolas";
 
     /// <summary>品牌或页面级标题。</summary>
-    public static readonly Font FontPageTitle = new(FontFamilyName, 14F, FontStyle.Bold);
+    public static readonly Font FontPageTitle = new(FontFamilyName, 16F, FontStyle.Bold);
 
     /// <summary>卡片标题 / 区域标题。</summary>
-    public static readonly Font FontTitle = new(FontFamilyName, 10.5F, FontStyle.Bold);
+    public static readonly Font FontTitle = new(FontFamilyName, 11.5F, FontStyle.Bold);
 
     /// <summary>正文。</summary>
-    public static readonly Font FontBody = new(FontFamilyName, 9.5F, FontStyle.Regular);
+    public static readonly Font FontBody = new(FontFamilyName, 10F, FontStyle.Regular);
 
     /// <summary>小号辅助文字（表头、副标题、图例）。</summary>
-    public static readonly Font FontSmall = new(FontFamilyName, 9F, FontStyle.Regular);
+    public static readonly Font FontSmall = new(FontFamilyName, 9.5F, FontStyle.Regular);
 
     /// <summary>KPI 大号数值。</summary>
-    public static readonly Font FontMetric = new(FontFamilyName, 20F, FontStyle.Bold);
+    public static readonly Font FontMetric = new(FontFamilyName, 24F, FontStyle.Bold);
 
     /// <summary>等宽字体。用于编号与坐标。</summary>
-    public static readonly Font FontMono = new(MonoFontFamilyName, 9F, FontStyle.Regular);
+    public static readonly Font FontMono = new(MonoFontFamilyName, 10F, FontStyle.Regular);
 
     // ---------- DPI ----------
     /// <summary>
@@ -231,17 +259,17 @@ internal static class UiTheme
     }
 
     /// <summary>间距基准值（未缩放），需要实际像素时用 <see cref="Scale"/>。</summary>
-    private const int GapDesign = 6;
+    private const int GapDesign = 8;
 
-    private const int CardPaddingDesign = 8;
+    private const int CardPaddingDesign = 12;
 
     /// <summary>间距常量，保持各卡片内边距一致。</summary>
     public static int Gap => Scale(GapDesign);
 
     public static int CardPadding => Scale(CardPaddingDesign);
 
-    /// <summary>卡片圆角半径。模板统一用 4px。</summary>
-    public static int CornerRadius => Scale(4);
+    /// <summary>卡片圆角半径。工业卡片统一使用 8px。</summary>
+    public static int CornerRadius => Scale(8);
 
     /// <summary>把颜色按比例向白或黑混合，用于生成悬停/按下态，避免手写两套色值。</summary>
     public static Color Mix(Color color, Color target, double ratio)

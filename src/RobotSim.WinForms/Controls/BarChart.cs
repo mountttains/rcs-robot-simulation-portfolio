@@ -15,6 +15,8 @@ namespace RobotSim.WinForms.Controls;
 /// </remarks>
 internal sealed class BarChart : Control
 {
+    private const int MaxBars = 64;
+    private const int MaxLabelLength = 64;
     private const int AxisLabelHeightDesign = 18;
     private const int ValueLabelHeightDesign = 16;
     private const int TopPaddingDesign = 14;
@@ -36,15 +38,54 @@ internal sealed class BarChart : Control
 
         BackColor = UiTheme.Card;
         Font = UiTheme.FontSmall;
+        AccessibleRole = AccessibleRole.Graphic;
+        AccessibleName = _emptyText;
+        AccessibleDescription = _emptyText;
     }
 
     /// <summary>替换全部柱子。传空序列显示「暂无数据」。</summary>
     public void SetBars(IReadOnlyList<Bar> bars)
     {
         ArgumentNullException.ThrowIfNull(bars);
+        if (bars.Count > MaxBars)
+        {
+            throw new ArgumentException(
+                $"柱状图最多显示 {MaxBars} 个区间。",
+                nameof(bars));
+        }
+
+        foreach (Bar bar in bars)
+        {
+            if (string.IsNullOrWhiteSpace(bar.Label)
+                || bar.Label.Length > MaxLabelLength
+                || bar.Value < 0
+                || bar.Color.IsEmpty)
+            {
+                throw new ArgumentException(
+                    $"柱状图项目必须具有不超过 {MaxLabelLength} 字符的非空标签、" +
+                    "非负整数值和有效颜色。",
+                    nameof(bars));
+            }
+        }
 
         _bars.Clear();
         _bars.AddRange(bars);
+        if (_bars.Count == 0)
+        {
+            AccessibleName = _emptyText;
+            AccessibleDescription = _emptyText;
+        }
+        else
+        {
+            int latestValue = _bars[^1].Value;
+            int peakValue = _bars.Max(bar => bar.Value);
+            AccessibleName =
+                $"分时产能图，{_bars.Count} 个统计区间，最新 {latestValue}，峰值 {peakValue}";
+            AccessibleDescription = string.Join(
+                "；",
+                _bars.Select(bar => $"{bar.Label}：{bar.Value}"));
+        }
+
         Invalidate();
     }
 
@@ -52,6 +93,12 @@ internal sealed class BarChart : Control
     public void SetEmptyText(string text)
     {
         _emptyText = text ?? "暂无数据";
+        if (_bars.Count == 0)
+        {
+            AccessibleName = _emptyText;
+            AccessibleDescription = _emptyText;
+        }
+
         Invalidate();
     }
 
@@ -100,7 +147,7 @@ internal sealed class BarChart : Control
         for (int i = 0; i <= 2; i++)
         {
             int y = bottom - ((bottom - top) * i / 2);
-            int value = maxValue * i / 2;
+            int value = (int)Math.Round(maxValue * (i / 2.0));
 
             using var pen = new Pen(i == 0 ? UiTheme.CardBorder : UiTheme.CardBorderSoft);
             g.DrawLine(pen, left, y, Width - UiTheme.Scale(RightPaddingDesign), y);
@@ -126,8 +173,14 @@ internal sealed class BarChart : Control
         int plotHeight)
     {
         int gap = UiTheme.Scale(BarGapDesign);
-        int slotWidth = Math.Max((right - left) / Math.Max(_bars.Count, 1), 4);
-        int barWidth = Math.Max(slotWidth - gap, 3);
+        int slotWidth = Math.Max(plotWidth / Math.Max(_bars.Count, 1), 1);
+        if (_bars.Count > plotWidth)
+        {
+            return;
+        }
+
+        gap = Math.Min(gap, Math.Max(slotWidth - 1, 0));
+        int barWidth = Math.Max(slotWidth - gap, 1);
 
         for (int i = 0; i < _bars.Count; i++)
         {

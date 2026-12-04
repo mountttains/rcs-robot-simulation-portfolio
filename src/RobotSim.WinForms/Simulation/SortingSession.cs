@@ -60,7 +60,7 @@ public sealed class SortingSession
         Options = options;
     }
 
-    public FleetSimulation Fleet { get; }
+    internal FleetSimulation Fleet { get; }
 
     public GridMap Map { get; }
 
@@ -190,7 +190,9 @@ public sealed class SortingSession
             EmitTransition(task, now);
         }
 
-        _report = new SortingReport(views, _dispatcher.Metrics.GetSnapshot(now));
+        _report = new SortingReport(
+            views,
+            _dispatcher.CaptureThroughputSnapshot(now));
     }
 
     /// <summary>把一次状态变化翻译成事件流留痕。同一状态不重复写。</summary>

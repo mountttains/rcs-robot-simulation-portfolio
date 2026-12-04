@@ -1,3 +1,4 @@
+using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Map;
 using RobotSim.WinForms.Forms;
@@ -17,7 +18,9 @@ internal static class Program
         // 不给参数时用内置次序的第一个场地。非法 id 回落到第一个，不报错——
         // 启动参数属于便捷入口，不该因为它写错就把程序挡在门外。
         string? venueId = ParseVenueId(args);
-        ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst(venueId);
+        ShowcaseVenue venue = venueId is null
+            ? ShowcaseVenue.Default
+            : ShowcaseVenue.FindByIdOrFirst(venueId);
 
         // 可选的启动视图：--view <monitor|tasks|stats|settings>。
         // 主要给截图工具用：模拟点击在不同窗口状态下容易落空，
@@ -28,6 +31,17 @@ internal static class Program
         GridPosition? manualDirectCell = ParseManualDirectCell(args);
         int? wesTcpEventPort = ParsePortOption(args, "--wes-tcp-events");
         int? wesUdpObservationPort = ParsePortOption(args, "--wes-udp-observations");
+        bool testRejectDevice = HasFlag(args, "--test-device-reject");
+        DeviceCommandAcceptance? testDeviceFailure =
+            ParseDeviceFailure(args);
+        if (testDeviceFailure is null && testRejectDevice)
+        {
+            testDeviceFailure = DeviceCommandAcceptance.Rejected;
+        }
+
+        long? testDeviceFailureCount =
+            ParseDeviceFailureCount(args);
+        bool testInvariantFault = HasFlag(args, "--test-invariant-fault");
 
         Application.Run(new MainForm(
             venue,
@@ -36,7 +50,11 @@ internal static class Program
             uiBlockOnStartMs,
             manualDirectCell,
             wesTcpEventPort,
-            wesUdpObservationPort));
+            wesUdpObservationPort,
+            testRejectDevice,
+            testInvariantFault,
+            testDeviceFailure,
+            testDeviceFailureCount));
     }
 
     private static string? ParseVenueId(string[] args)
@@ -67,8 +85,7 @@ internal static class Program
                 "monitor" => 0,
                 "tasks" => 1,
                 "stats" => 2,
-                "wes" => 3,
-                "settings" => 4,
+                "settings" => 3,
                 _ => null,
             };
         }
@@ -146,6 +163,54 @@ internal static class Program
         return null;
     }
 
+    private static DeviceCommandAcceptance? ParseDeviceFailure(
+        string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (!string.Equals(
+                    args[i],
+                    "--test-device-failure",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            return args[i + 1].ToLowerInvariant() switch
+            {
+                "rejected" or "reject" =>
+                    DeviceCommandAcceptance.Rejected,
+                "timedout" or "timeout" =>
+                    DeviceCommandAcceptance.TimedOut,
+                "disconnected" or "disconnect" =>
+                    DeviceCommandAcceptance.Disconnected,
+                "unresponsive" =>
+                    DeviceCommandAcceptance.Unresponsive,
+                _ => null,
+            };
+        }
+
+        return null;
+    }
+
+    private static long? ParseDeviceFailureCount(string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(
+                    args[i],
+                    "--test-device-failure-count",
+                    StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(args[i + 1], out long count)
+                && count is >= 0 and <= 1_000_000)
+            {
+                return count;
+            }
+        }
+
+        return null;
+    }
+
     private static int? ParsePortOption(string[] args, string option)
     {
         for (int i = 0; i < args.Length - 1; i++)
@@ -160,4 +225,8 @@ internal static class Program
 
         return null;
     }
+
+    private static bool HasFlag(string[] args, string option) =>
+        args.Any(argument =>
+            string.Equals(argument, option, StringComparison.OrdinalIgnoreCase));
 }

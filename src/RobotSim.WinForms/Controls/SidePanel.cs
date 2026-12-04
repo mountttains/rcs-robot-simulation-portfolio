@@ -5,7 +5,7 @@ namespace RobotSim.WinForms.Controls;
 /// </summary>
 /// <remarks>
 /// <para>
-/// 页签用自绘的 40px 条而不是 <see cref="TabControl"/>：原生页签的边框、选中态、
+/// 页签用自绘的 48px 条而不是 <see cref="TabControl"/>：原生页签的边框、选中态、
 /// 内边距都受系统主题控制，在一张白卡片上会显得脏，而且没法做出模板里
 /// 「文字 + 灰色计数 + 下划线 2px」的形态。
 /// </para>
@@ -16,17 +16,22 @@ namespace RobotSim.WinForms.Controls;
 /// </remarks>
 internal sealed class SidePanel : Panel
 {
-    private const int TabBarHeightDesign = 40;
-    private const int RowHeightDesign = 44;
+    private const int TabBarHeightDesign = 48;
+    private const int RowHeightDesign = 54;
 
     private readonly List<Tab> _tabs = new();
     private readonly Panel _tabStrip;
     private readonly Panel _pageHost;
+    private readonly Panel _filterHost;
+    private readonly Panel _filterFrame;
+    private readonly TextBox _filterBox;
     private readonly int _tabBarHeight;
     private readonly int _rowHeight;
 
     private int _selectedIndex = -1;
     private Label? _emptyHint;
+    private IReadOnlyList<RowModel> _sourceRows = Array.Empty<RowModel>();
+    private string _sourceEmptyText = "暂无数据";
 
     public SidePanel()
     {
@@ -50,6 +55,76 @@ internal sealed class SidePanel : Panel
         _tabStrip.Paint += DrawTabStrip;
         _tabStrip.MouseDown += HandleTabStripClick;
 
+        _filterBox = new TextBox
+        {
+            Dock = DockStyle.None,
+            AutoSize = false,
+            Font = UiTheme.FontBody,
+            ForeColor = UiTheme.TextPrimary,
+            BackColor = UiTheme.Card,
+            BorderStyle = BorderStyle.None,
+            PlaceholderText = "筛选编号或状态",
+            AccessibleName = "筛选业务态势列表",
+        };
+        _filterBox.TextChanged += (_, _) =>
+        {
+            _lastSignature = null;
+            SyncRows(FilterRows(_sourceRows), EffectiveEmptyText(_sourceEmptyText));
+        };
+        _filterFrame = new Panel
+        {
+            BackColor = UiTheme.Card,
+            Height = UiTheme.Scale(42),
+        };
+        _filterFrame.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var bounds = new Rectangle(0, 0, _filterFrame.Width - 1, _filterFrame.Height - 1);
+            using var path = KpiCard.RoundedRect(bounds, UiTheme.Scale(5));
+            using var pen = new Pen(
+                _filterBox.Focused ? UiTheme.FocusRing : UiTheme.CardBorder,
+                _filterBox.Focused ? 1.5f : 1f);
+            e.Graphics.DrawPath(pen, path);
+        };
+        _filterBox.GotFocus += (_, _) => _filterFrame.Invalidate();
+        _filterBox.LostFocus += (_, _) => _filterFrame.Invalidate();
+        _filterFrame.Controls.Add(_filterBox);
+
+        _filterHost = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = _filterFrame.Height + UiTheme.Scale(18),
+            BackColor = UiTheme.Card,
+            Padding = new Padding(
+                UiTheme.Scale(16),
+                UiTheme.Scale(4),
+                UiTheme.Scale(16),
+                UiTheme.Scale(10)),
+        };
+        _filterHost.Controls.Add(_filterFrame);
+        void LayoutFilterBox()
+        {
+            int width = Math.Max(
+                _filterHost.ClientSize.Width - _filterHost.Padding.Horizontal,
+                20);
+            _filterFrame.SetBounds(
+                _filterHost.Padding.Left,
+                Math.Max(
+                    (_filterHost.ClientSize.Height - _filterFrame.Height) / 2,
+                    0),
+                width,
+                _filterFrame.Height);
+
+            int horizontalInset = UiTheme.Scale(12);
+            _filterBox.SetBounds(
+                horizontalInset,
+                0,
+                Math.Max(width - (horizontalInset * 2), 20),
+                _filterFrame.Height);
+        }
+        _filterHost.Resize += (_, _) => LayoutFilterBox();
+        LayoutFilterBox();
+
         _pageHost = new Panel
         {
             Dock = DockStyle.Fill,
@@ -58,11 +133,21 @@ internal sealed class SidePanel : Panel
         };
 
         Controls.Add(_pageHost);
+        Controls.Add(_filterHost);
         Controls.Add(_tabStrip);
     }
 
     /// <summary>当前选中的页签索引。<see cref="SelectionChanged"/> 由用户点击触发。</summary>
     public int SelectedIndex => _selectedIndex;
+
+    /// <summary>列表筛选框的占位文案。</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(
+        System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string FilterPlaceholder
+    {
+        get => _filterBox.PlaceholderText;
+        set => _filterBox.PlaceholderText = value ?? string.Empty;
+    }
 
     /// <summary>用户切换页签时触发。</summary>
     public event EventHandler<int>? SelectionChanged;
@@ -146,13 +231,17 @@ internal sealed class SidePanel : Panel
     /// </summary>
     public void SetRows(int tabIndex, IReadOnlyList<RowModel> rows, string emptyText)
     {
+        ArgumentNullException.ThrowIfNull(rows);
+
         if (tabIndex != _selectedIndex)
         {
             // 非当前页的数据先丢掉：面板只显示一页，缓存其它页会在切换时突然变成旧数据。
             return;
         }
 
-        SyncRows(rows, emptyText);
+        _sourceRows = rows;
+        _sourceEmptyText = emptyText;
+        SyncRows(FilterRows(_sourceRows), EffectiveEmptyText(emptyText));
     }
 
     private void BuildPage(int index)
@@ -166,6 +255,13 @@ internal sealed class SidePanel : Panel
         _rows.Clear();
         _emptyHint = null;
         _lastSignature = null;
+        _sourceRows = Array.Empty<RowModel>();
+        _sourceEmptyText = "暂无数据";
+
+        if (_filterBox.TextLength > 0)
+        {
+            _filterBox.Clear();
+        }
 
         _ = index;
     }
@@ -178,6 +274,7 @@ internal sealed class SidePanel : Panel
         // 签名用于判断「内容真的变了没有」。每帧重排 Label 位置会触发大量
         // 无效布局，30FPS 下表现为右侧面板持续抖动。
         var builder = new System.Text.StringBuilder(rows.Count * 40);
+        builder.Append(_filterBox.Text).Append('\u001e');
         foreach (RowModel row in rows)
         {
             builder.Append(row.Signature).Append('\u001f');
@@ -216,6 +313,28 @@ internal sealed class SidePanel : Panel
 
         SyncEmptyHint(rows.Count == 0, emptyText);
     }
+
+    private IReadOnlyList<RowModel> FilterRows(IReadOnlyList<RowModel> rows)
+    {
+        string filter = _filterBox.Text.Trim();
+        if (filter.Length == 0)
+        {
+            return rows;
+        }
+
+        return rows
+            .Where(row =>
+                row.Title.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                row.Sub.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                (row.Badge?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (row.Key?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false))
+            .ToArray();
+    }
+
+    private string EffectiveEmptyText(string emptyText) =>
+        _filterBox.Text.Trim().Length == 0
+            ? emptyText
+            : "没有匹配当前筛选条件的记录";
 
     private void SyncEmptyHint(bool visible, string text)
     {
@@ -276,8 +395,8 @@ internal sealed class SidePanel : Panel
 
         var dot = new Panel
         {
-            Width = UiTheme.Scale(6),
-            Height = UiTheme.Scale(6),
+            Width = UiTheme.Scale(8),
+            Height = UiTheme.Scale(8),
             BackColor = UiTheme.TextMuted,
         };
 
@@ -358,6 +477,21 @@ internal sealed class SidePanel : Panel
         {
             _emptyHint.Width = width;
         }
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+
+        if (!Visible || _sourceRows.Count == 0)
+        {
+            return;
+        }
+
+        // 行首次创建时父控件可能仍不可见，徽标的可见性会暂时返回 false，
+        // 若签名已缓存，页面真正显示后就再也不会重新计算宽度。
+        _lastSignature = null;
+        SyncRows(FilterRows(_sourceRows), EffectiveEmptyText(_sourceEmptyText));
     }
 
     private void HandleTabStripClick(object? sender, MouseEventArgs e)
@@ -469,7 +603,7 @@ internal sealed class SidePanel : Panel
             bool selected = i == _selectedIndex;
             int width = MeasureTabWidth(tab, i);
 
-            Color foreground = selected ? UiTheme.AccentText : UiTheme.TextMuted;
+            Color foreground = selected ? UiTheme.NavigationAccent : UiTheme.TextMuted;
 
             var titleRect = new Rectangle(left, 0, width, _tabBarHeight - UiTheme.Scale(2));
             string title = tab.Title;
@@ -491,8 +625,13 @@ internal sealed class SidePanel : Panel
                 // 选中态下划线 2px：与文字同色，长度只覆盖文字区域而不是整格。
                 int underlineWidth = Math.Max(width - UiTheme.Scale(12), 10);
                 int underlineX = left + ((width - underlineWidth) / 2);
-                using var brush = new SolidBrush(UiTheme.Accent);
-                g.FillRectangle(brush, underlineX, baseline - UiTheme.Scale(2), underlineWidth, Math.Max(UiTheme.Scale(2), 2));
+                using var brush = new SolidBrush(UiTheme.NavigationAccent);
+                g.FillRectangle(
+                    brush,
+                    underlineX,
+                    baseline - UiTheme.Scale(8),
+                    underlineWidth,
+                    Math.Max(UiTheme.Scale(2), 2));
             }
 
             left += width;
@@ -587,7 +726,7 @@ internal sealed class SidePanel : Panel
             }
 
             _selected = selected;
-            Color background = selected ? UiTheme.AccentSoft : UiTheme.Card;
+            Color background = selected ? UiTheme.SelectedRow : UiTheme.Card;
 
             _host.BackColor = background;
             _title.BackColor = background;
@@ -651,7 +790,7 @@ internal sealed class SidePanel : Panel
                 _host.Width = width;
             }
 
-            int inset = UiTheme.Scale(12);
+            int inset = UiTheme.Scale(14);
             int dotSize = _dot.Width;
             int textLeft = inset + dotSize + UiTheme.Scale(8);
             int badgeWidth = _badge.Visible
@@ -667,14 +806,14 @@ internal sealed class SidePanel : Panel
 
             int titleHeight = (_height / 2) - UiTheme.Scale(2);
             _title.Left = textLeft;
-            _title.Top = UiTheme.Scale(6);
+            _title.Top = UiTheme.Scale(7);
             _title.Width = textWidth;
             _title.Height = titleHeight;
 
             _badge.Left = width - inset - badgeWidth;
-            _badge.Top = (_height - UiTheme.Scale(24)) / 2;
+            _badge.Top = (_height - UiTheme.Scale(28)) / 2;
             _badge.Width = badgeWidth;
-            _badge.Height = UiTheme.Scale(24);
+            _badge.Height = UiTheme.Scale(28);
             _badge.Visible = badgeWidth > 0;
             _badge.Region?.Dispose();
             _badge.Region = badgeWidth > 0

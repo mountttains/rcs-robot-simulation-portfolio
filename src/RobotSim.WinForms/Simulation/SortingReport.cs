@@ -53,6 +53,7 @@ public static class TaskStateText
         TaskState.Failed => "已失败",
         TaskState.Cancelled => "已取消",
         TaskState.Returning => "回流中",
+        TaskState.AwaitingReassignment => "等待改派",
         _ => state.ToString(),
     };
 }
