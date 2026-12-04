@@ -387,9 +387,9 @@ public class ManualRunAndFleetGrowthTests
             }
         }
 
-        // 松键：撤销窗口，不再续约。此刻车一般正以接近上限的速度前进。
+        // 松键：发送零值停止命令，停止续约。此刻车一般正以接近上限的速度前进。
         double releaseX = fleet.GetSnapshot().Robots[0].Pose.XMeters;
-        Assert.True(fleet.ReleaseManualForwardLookahead("R01"));
+        Assert.True(fleet.RequestManualForwardBrake("R01"));
         Assert.False(fleet.HasManualForwardLookahead("R01"));
 
         for (int tick = 0; tick < 400; tick++)

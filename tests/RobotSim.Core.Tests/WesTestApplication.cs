@@ -52,7 +52,11 @@ internal sealed class WesTestApplication : IWesApplicationPort
                 "Created",
                 AssignedRobotId: null,
                 CreatedSimTime: 0.0,
-                FinishedSimTime: null);
+                FinishedSimTime: null,
+                Priority: command.Priority)
+            {
+                OwnerPrincipalId = command.PrincipalId,
+            };
             return WesCommandExecutionResult.Accept(rcsTaskId);
         }
     }
@@ -84,6 +88,8 @@ internal sealed class WesTestApplication : IWesApplicationPort
             {
                 State = "Cancelled",
                 FinishedSimTime = 1.0,
+                FailureCode = "TASK_CANCELLED",
+                FailureDetail = "外部任务已取消。",
             };
             return Task.FromResult(WesCommandExecutionResult.Accept(task.RcsTaskId));
         }
@@ -98,9 +104,9 @@ internal sealed class WesTestApplication : IWesApplicationPort
                 .OrderBy(task => task.RcsTaskId, StringComparer.Ordinal)
                 .ToArray();
             return new WesApplicationSnapshot(
-                Sequence: 1,
-                SampleTick: 20,
-                SampleSimTime: 1.0,
+                sequence: 1,
+                sampleTick: 20,
+                sampleSimTime: 1.0,
                 Array.AsReadOnly(tasks),
                 new[]
                 {
@@ -110,7 +116,7 @@ internal sealed class WesTestApplication : IWesApplicationPort
                         new GridPosition(2, 1),
                         "Idle",
                         SpeedMps: 0.0,
-                        CurrentTaskId: tasks.FirstOrDefault()?.RcsTaskId,
+                        CurrentTaskId: null,
                         Sequence: 1,
                         SampleSimTime: 1.0),
                 },

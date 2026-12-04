@@ -215,4 +215,48 @@ public sealed class PathfindingTests
         Assert.True(result.ExpandedNodes >= 1);
         Assert.True(result.ExpandedNodes < PathfindingTestMaps.Rows * PathfindingTestMaps.Columns);
     }
+
+    [Fact]
+    public void IPathPlanner端口对所有内置实现保持一致契约()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var start = new GridPosition(5, 5);
+        var goal = new GridPosition(5, 12);
+        var blocked = new HashSet<GridPosition> { new(5, 7) };
+        var penalties = new Dictionary<GridPosition, int>
+        {
+            [new GridPosition(6, 6)] = 250,
+        };
+        var request = new PathPlanningRequest(
+            map,
+            start,
+            goal,
+            InitialHeadingRadians: Math.PI / 2.0,
+            BlockedCells: blocked,
+            CellPenalties: penalties,
+            Motion: new PathMotionParameters(1.5, 2.0, 90.0));
+
+        foreach (PathfindingAlgorithm algorithm in Enum.GetValues<PathfindingAlgorithm>())
+        {
+            IPathPlanner planner = new PathfinderPlanner(algorithm);
+            Assert.Equal(algorithm.ToString(), planner.AlgorithmId);
+
+            PathResult first = planner.Plan(request);
+            PathResult second = planner.Plan(request);
+            AssertPathIsContiguous(start, goal, first);
+            AssertPathAvoidsObstacles(map, first);
+            Assert.DoesNotContain(new GridPosition(5, 7), first.Cells);
+            Assert.NotNull(first.EstimatedTravelSeconds);
+            Assert.Equal(first.Cells, second.Cells);
+            Assert.Equal(first.ObjectiveCost, second.ObjectiveCost);
+
+            PathResult failed = planner.Plan(request with
+            {
+                Goal = new GridPosition(-1, -1),
+            });
+            Assert.False(failed.Success);
+            Assert.Equal(PathFailureReason.OutOfBounds, failed.FailureReason);
+            Assert.Empty(failed.Cells);
+        }
+    }
 }

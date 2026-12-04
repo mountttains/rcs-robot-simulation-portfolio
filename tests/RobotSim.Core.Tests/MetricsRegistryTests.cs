@@ -41,15 +41,23 @@ public class MetricsRegistryTests
             TotalTurnDegrees: 180.0,
             WaitingRobotTicks: 9,
             ReservationRejectionCount: 3,
-            PathPlanningCount: 2,
+            PathPlanningCount: 9,
             TotalPathPlanningMilliseconds: 4.5,
             DeadlockRecoveryCount: 1,
-            DeadlockAutoRetryCount: 4);
+            DeadlockAutoRetryCount: 4,
+            ExecutionFailureCount: 6,
+            ExecutionRetryCount: 2,
+            PreparedPathCount: 9,
+            PreparedPathAcceptedCount: 6,
+            PreparedPathRejectedCount: 3,
+            FrontierPathPlanningCount: 7,
+            FrontierPathAcceptedCount: 6);
 
         MetricsSnapshot snapshot = MetricRegistry.CreateSnapshot(
             sequence: 7,
             throughput,
-            runtime);
+            runtime,
+            taskPreemptionCount: 5);
 
         Assert.Equal(MetricRegistry.SchemaVersion, snapshot.SchemaVersion);
         Assert.Equal(7, snapshot.SampleSequence);
@@ -63,6 +71,14 @@ public class MetricsRegistryTests
             snapshot.GetRequiredSample("STAT-TASK-CYCLE-AVG-001").SampleCount);
         Assert.Equal(12.5, snapshot.GetRequiredValue("STAT-FLEET-DISTANCE-001"));
         Assert.Equal(4.5, snapshot.GetRequiredValue("STAT-PLAN-ELAPSED-WALL-001"));
+        Assert.Equal(6, snapshot.GetRequiredValue("STAT-EXEC-FAILURE-001"));
+        Assert.Equal(2, snapshot.GetRequiredValue("STAT-EXEC-RETRY-001"));
+        Assert.Equal(9, snapshot.GetRequiredValue("STAT-EXEC-PATH-PREPARED-001"));
+        Assert.Equal(6, snapshot.GetRequiredValue("STAT-EXEC-PATH-ACCEPTED-001"));
+        Assert.Equal(3, snapshot.GetRequiredValue("STAT-EXEC-PATH-REJECTED-001"));
+        Assert.Equal(7, snapshot.GetRequiredValue("STAT-PLAN-FRONTIER-001"));
+        Assert.Equal(6, snapshot.GetRequiredValue("STAT-EXEC-FRONTIER-ACCEPTED-001"));
+        Assert.Equal(5, snapshot.GetRequiredValue("STAT-TASK-PREEMPTION-001"));
         Assert.Equal(
             MetricTimeBasis.WallClock,
             snapshot.GetRequiredSample("STAT-PLAN-ELAPSED-WALL-001")

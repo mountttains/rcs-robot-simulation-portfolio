@@ -82,6 +82,7 @@ public class TaskStateMachineTests
     [InlineData(TaskState.Picking, TaskState.Completed)]
     [InlineData(TaskState.ToDrop, TaskState.Completed)]
     [InlineData(TaskState.Dropping, TaskState.ToPickup)]
+    [InlineData(TaskState.AwaitingReassignment, TaskState.Picking)]
     public void SkippingStates_IsRejected(TaskState from, TaskState to)
     {
         Assert.False(TaskStateMachine.IsAllowed(from, to));
@@ -95,10 +96,22 @@ public class TaskStateMachineTests
                  {
                      TaskState.Created, TaskState.Assigned, TaskState.ToPickup,
                      TaskState.Picking, TaskState.ToDrop, TaskState.Dropping,
+                     TaskState.Returning, TaskState.AwaitingReassignment,
                  })
         {
             Assert.True(TaskStateMachine.IsAllowed(from, TaskState.Failed), $"{from} → Failed 应当允许。");
         }
+    }
+
+    [Fact]
+    public void Reassignment_RequiresExplicitToPickupAndAssignedEdges()
+    {
+        Assert.True(TaskStateMachine.IsAllowed(
+            TaskState.ToPickup,
+            TaskState.AwaitingReassignment));
+        Assert.True(TaskStateMachine.IsAllowed(
+            TaskState.AwaitingReassignment,
+            TaskState.Assigned));
     }
 
     [Fact]
@@ -163,6 +176,33 @@ public class TaskStateMachineTests
         SortingTask task = CreateTask();
 
         Assert.Throws<ArgumentOutOfRangeException>(() => TaskStateMachine.AdvanceDwell(task, -0.1));
+    }
+}
+
+public class TaskEventTraceTests
+{
+    [Fact]
+    public void Trace_IsBoundedAndKeepsMonotonicSequences()
+    {
+        var trace = new TaskEventTrace(capacity: 3);
+        var task = new SortingTask("T1", "P1", "D1", 0.0);
+
+        trace.RecordCreated(task, tickCount: 0, nowSeconds: 0.0);
+        for (int i = 1; i <= 4; i++)
+        {
+            trace.RecordTransition(
+                task,
+                TaskState.Created,
+                TaskState.Created,
+                tickCount: i,
+                nowSeconds: i * 0.05);
+        }
+
+        IReadOnlyList<TaskEvent> events = trace.Snapshot();
+        Assert.Equal(3, events.Count);
+        Assert.Equal(new long[] { 3, 4, 5 }, events.Select(item => item.Sequence));
+        Assert.Equal(2, events[0].TickCount);
+        Assert.Equal(4, events[^1].TickCount);
     }
 }
 

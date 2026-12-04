@@ -16,7 +16,11 @@ public class SortingDispatcherTests
 {
     private const double StepSeconds = 0.05;
 
-    private static (SortingDispatcher Dispatcher, FleetSimulation Fleet) CreateScenario()
+    private static (SortingDispatcher Dispatcher, FleetSimulation Fleet) CreateScenario(
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskPriorityPolicy? priorityPolicy = null,
+        ITaskPreemptionPolicy? preemptionPolicy = null,
+        IReadOnlyList<GridPosition>? standbyCells = null)
     {
         // 一张干净的小地图，上货格与卸货格口分居两侧。
         var map = new GridMap(30, 30, 0.55);
@@ -33,7 +37,19 @@ public class SortingDispatcherTests
         var robot = new AgvRobot("R01", new Pose2D(start.XMeters, start.YMeters, 0.0), 3.0, 6.0, 360.0);
         fleet.AddRobot(robot);
 
-        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            options: standbyCells is null
+                ? DispatchOptions.Default
+                : DispatchOptions.Default with
+                {
+                    StandbyCells = standbyCells,
+                },
+            returnPolicy: returnPolicy,
+            priorityPolicy: priorityPolicy,
+            preemptionPolicy: preemptionPolicy);
         return (dispatcher, fleet);
     }
 
@@ -101,6 +117,140 @@ public class SortingDispatcherTests
     }
 
     [Fact]
+    public void DefaultExecutionPort_PreparesOnlyFirstDispatchSlot()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0),
+            Station.Create("D1", StationKind.Drop, new GridPosition(5, 15), 2.0),
+        });
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            StepSeconds);
+        foreach ((string id, GridPosition cell) in new[]
+                 {
+                     ("R01", new GridPosition(10, 10)),
+                     ("R02", new GridPosition(10, 11)),
+                 })
+        {
+            WorldPosition center = map.GetCellCenter(cell);
+            fleet.AddRobot(new AgvRobot(
+                id,
+                new Pose2D(center.XMeters, center.YMeters, 0.0),
+                3.0,
+                6.0,
+                360.0));
+        }
+
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0, priority: 10);
+        SortingTask second = dispatcher.CreateTask("P1", "D1", 0.0, priority: 100);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.Equal(1, fleet.GetRuntimeMetrics().PreparedPathCount);
+        Assert.Equal(TaskState.ToPickup, first.State);
+        Assert.Equal(TaskState.ToPickup, second.State);
+        Assert.NotEqual(first.AssignedRobotId, second.AssignedRobotId);
+    }
+
+    [Fact]
+    public void FirstAwaitingFrontierPolicy_UsesFirstRobotAwaitingExecution()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0),
+            Station.Create("D1", StationKind.Drop, new GridPosition(5, 15), 2.0),
+        });
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            StepSeconds,
+            executionPreparationFrontierPolicy:
+                new FirstAwaitingExecutionFrontierPolicy());
+        foreach ((string id, GridPosition cell) in new[]
+                 {
+                     ("R01", new GridPosition(10, 10)),
+                     ("R02", new GridPosition(10, 11)),
+                 })
+        {
+            WorldPosition center = map.GetCellCenter(cell);
+            fleet.AddRobot(new AgvRobot(
+                id,
+                new Pose2D(center.XMeters, center.YMeters, 0.0),
+                3.0,
+                6.0,
+                360.0));
+        }
+
+        fleet.SetGoal("R01", new GridPosition(25, 25));
+        fleet.Step();
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 2);
+
+        Assert.Equal("R02", task.AssignedRobotId);
+        Assert.Equal(1, fleet.GetRuntimeMetrics().PreparedPathCount);
+    }
+
+    [Fact]
+    public void BeforePickupHigherPriority_PreemptsLowTaskAndReassignsRobot()
+    {
+        (SortingDispatcher dispatcher, FleetSimulation fleet) = CreateScenario(
+            priorityPolicy: new HighestPriorityThenFifoTaskPriorityPolicy(),
+            preemptionPolicy:
+                new BeforePickupHigherPriorityTaskPreemptionPolicy());
+        SortingTask low = dispatcher.CreateTask(
+            "P1",
+            "D1",
+            0.0,
+            priority: 10);
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 3,
+            stopWhen: _ => low.State == TaskState.ToPickup);
+        Assert.Equal("R01", low.AssignedRobotId);
+
+        double now = fleet.GetSnapshot().SimulatedSeconds;
+        SortingTask high = dispatcher.CreateTask(
+            "P1",
+            "D1",
+            now,
+            priority: 100);
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 30,
+            stopWhen: _ =>
+                high.State == TaskState.ToPickup &&
+                high.AssignedRobotId == "R01");
+
+        Assert.Equal(1, dispatcher.PreemptionCount);
+        Assert.Equal(TaskState.AwaitingReassignment, low.State);
+        Assert.Null(low.AssignedRobotId);
+        Assert.Equal("R01", high.AssignedRobotId);
+        Assert.Equal(TaskState.ToPickup, high.State);
+
+        SortingRuntimeSnapshot snapshot = SortingRuntimeSnapshot.Capture(
+            version: 1,
+            fleet,
+            dispatcher,
+            autoIssueEnabled: false,
+            ExperimentRecordExporterTests.CreateProfile());
+        Assert.Equal(1, snapshot.TaskPreemptionCount);
+        Assert.Equal(
+            1,
+            snapshot.Metrics.GetRequiredValue(
+                MetricRegistry.TaskPreemptionId));
+    }
+
+    [Fact]
     public void FullCycle_CompletesTaskAndCountsThroughput()
     {
         // 端到端：跑到任务完成。给足 tick 余量（含两次 2 秒停留）。
@@ -163,8 +313,24 @@ public class SortingDispatcherTests
             },
             seen);
 
-        // 分配确实发生过。
-        Assert.Equal("R01", task.AssignedRobotId);
+        IReadOnlyList<TaskEvent> events = dispatcher.GetTaskEvents();
+        Assert.Equal(TaskEventKind.Created, events[0].Kind);
+        Assert.Equal(TaskState.Completed, events[^1].ToState);
+        Assert.True(events.Zip(events.Skip(1))
+            .All(pair => pair.Second.Sequence > pair.First.Sequence));
+        Assert.Contains(
+            events,
+            taskEvent => taskEvent.Kind == TaskEventKind.Assigned &&
+                         taskEvent.TaskId == task.TaskId &&
+                         taskEvent.RobotId == "R01");
+        Assert.Contains(
+            events,
+            taskEvent =>
+                taskEvent.Kind == TaskEventKind.StateChanged &&
+                taskEvent.ToState == TaskState.Picking);
+
+        // 任务完成后按终态契约释放机器人绑定；分配事实由上面的任务事件证明。
+        Assert.Null(task.AssignedRobotId);
     }
 
     [Fact]
@@ -237,6 +403,77 @@ public class SortingDispatcherTests
         Assert.Equal(TaskState.Cancelled, task.State);
         Assert.Equal(0, dispatcher.Metrics.CompletedTasks);
         Assert.Equal(1, dispatcher.Metrics.CancelledTasks);
+    }
+
+    [Fact]
+    public void CancelAssignedTask_WithFourRobots_PreservesFleetInvariants()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0),
+            Station.Create("D10", StationKind.Drop, new GridPosition(22, 24), 2.0),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        foreach (GridPosition startCell in new[]
+                 {
+                     new GridPosition(10, 10),
+                     new GridPosition(10, 11),
+                     new GridPosition(11, 10),
+                     new GridPosition(11, 11),
+                 })
+        {
+            WorldPosition center = map.GetCellCenter(startCell);
+            fleet.AddRobot(new AgvRobot(
+                $"R{fleet.Robots.Count + 1:00}",
+                new Pose2D(center.XMeters, center.YMeters, 0.0),
+                3.0,
+                6.0,
+                360.0));
+        }
+
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            DispatchOptions.Default with
+            {
+                MaxTasksPerRobot = 1,
+                NoProgressTimeoutSeconds = 120.0,
+                StandbyCells = Array.Empty<GridPosition>(),
+                RelayAfterDrop = false,
+            });
+        SortingTask first = dispatcher.CreateTask("P1", "D10", 0.0);
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 10_000,
+            stopWhen: _ => first.IsTerminal);
+        Assert.True(
+            first.State == TaskState.Completed,
+            $"任务状态={first.State}，失败码={first.LastFailureCode}，" +
+            $"详情={first.LastFailureDetail}。");
+
+        SortingTask second = dispatcher.CreateTask("P1", "D10", fleet.SimulatedSeconds);
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 20,
+            stopWhen: _ => second.AssignedRobotId is not null);
+        Assert.NotNull(second.AssignedRobotId);
+
+        FleetSnapshot beforeCancel = fleet.GetSnapshot();
+        Assert.True(dispatcher.CancelTask(
+            second.TaskId,
+            beforeCancel.SimulatedSeconds,
+            beforeCancel.Robots));
+        Assert.Equal(TaskState.Cancelled, second.State);
+        Assert.Equal("TASK_CANCELLED", second.LastFailureCode);
+        Assert.False(string.IsNullOrWhiteSpace(second.LastFailureDetail));
+        Assert.Equal(1, dispatcher.Metrics.CancelledTasks);
+
+        FleetSnapshot afterCancel = fleet.GetSnapshot();
+        Assert.Empty(new InvariantSupervisor().Check(afterCancel));
     }
 
     [Fact]
@@ -334,5 +571,176 @@ public class SortingDispatcherTests
         int terminalTasks = dispatcher.Tasks.Count(t => t.IsTerminal);
 
         Assert.Equal(terminalTasks, snapshot.CompletedTasks + snapshot.FailedTasks + snapshot.CancelledTasks);
+    }
+
+    [Fact]
+    public void InjectedReturnPolicy_ControlsProductionReturnTarget()
+    {
+        var policy = new FixedReturnPolicy(new GridPosition(25, 25));
+        (SortingDispatcher dispatcher, FleetSimulation fleet) = CreateScenario(
+            policy,
+            standbyCells: new[] { new GridPosition(25, 25) });
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 4000,
+            stopWhen: _ => task.State == TaskState.Returning);
+
+        Assert.Equal(TaskState.Returning, task.State);
+        Assert.Equal(new GridPosition(25, 25), task.ReturnCell);
+        Assert.NotNull(policy.LastRequest);
+        Assert.Equal(new GridPosition(5, 15), policy.LastRequest!.DropCell);
+    }
+
+    [Fact]
+    public void InjectedPriorityPolicy_ControlsFirstAllocationAndPriorityIsPreserved()
+    {
+        var policy = new HighestPriorityThenFifoTaskPriorityPolicy();
+        (SortingDispatcher dispatcher, FleetSimulation fleet) = CreateScenario(
+            priorityPolicy: policy);
+        SortingTask low = dispatcher.CreateTask("P1", "D1", 0.0, priority: 1);
+        SortingTask high = dispatcher.CreateTask("P1", "D1", 0.0, priority: 50);
+
+        Run(dispatcher, fleet, maxTicks: 1);
+
+        Assert.Equal(1, low.Priority);
+        Assert.Equal(50, high.Priority);
+        Assert.NotNull(high.AssignedRobotId);
+        Assert.Null(low.AssignedRobotId);
+    }
+
+    [Fact]
+    public void StageArrival_RequiresMatchingExecutionOutcome()
+    {
+        (SortingDispatcher dispatcher, FleetSimulation fleet) = CreateScenario();
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+
+        dispatcher.Step(
+            fleet.GetSnapshot().Robots,
+            StepSeconds,
+            fleet.GetSnapshot().SimulatedSeconds);
+        Assert.Equal(TaskState.ToPickup, task.State);
+
+        AgvSnapshot robot = fleet.GetSnapshot().Robots[0];
+        var pickupCell = new GridPosition(5, 5);
+        AgvSnapshot displayedArrivedButCancelled = robot with
+        {
+            State = DispatchState.Arrived,
+            Cell = pickupCell,
+            ExecutionOutcome = new PathExecutionOutcome(
+                PathExecutionOutcomeKind.Cancelled,
+                pickupCell,
+                "test-cancel",
+                sequence: 1),
+        };
+
+        dispatcher.Step(new[] { displayedArrivedButCancelled }, StepSeconds, 0.05);
+
+        Assert.Equal(TaskState.ToPickup, task.State);
+
+        AgvSnapshot wrongCellArrival = displayedArrivedButCancelled with
+        {
+            ExecutionOutcome = new PathExecutionOutcome(
+                PathExecutionOutcomeKind.Arrived,
+                new GridPosition(6, 5),
+                sequence: 2),
+        };
+
+        dispatcher.Step(new[] { wrongCellArrival }, StepSeconds, 0.075);
+
+        Assert.Equal(TaskState.ToPickup, task.State);
+
+        AgvSnapshot actualArrival = displayedArrivedButCancelled with
+        {
+            ExecutionOutcome = new PathExecutionOutcome(
+                PathExecutionOutcomeKind.Arrived,
+                pickupCell,
+                sequence: 3),
+        };
+
+        dispatcher.Step(new[] { actualArrival }, StepSeconds, 0.10);
+
+        Assert.Equal(TaskState.Picking, task.State);
+        Assert.Equal(3, task.LastConsumedExecutionOutcomeSequence);
+    }
+
+    [Fact]
+    public void EmergencyHeldRobot_IsNotReassignedAndCanBeResumed()
+    {
+        (SortingDispatcher dispatcher, FleetSimulation fleet) = CreateScenario();
+        SortingTask active = dispatcher.CreateTask("P1", "D1", 0.0);
+        Run(dispatcher, fleet, maxTicks: 2);
+        Assert.Equal("R01", active.AssignedRobotId);
+
+        dispatcher.HoldRobotForEmergency("R01");
+        fleet.StopRobot("R01");
+        SortingTask waiting = dispatcher.CreateTask("P1", "D1", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 20);
+
+        Assert.Null(waiting.AssignedRobotId);
+        Assert.Equal("R01", active.AssignedRobotId);
+        Assert.True(dispatcher.TryReleaseRobotEmergencyHold(
+            "R01",
+            out string? failureReason));
+        Assert.Null(failureReason);
+    }
+
+    [Fact]
+    public void NonWalkableStations_UseAdjacentServiceCells()
+    {
+        var walkable = new HashSet<GridPosition>
+        {
+            new(2, 1),
+            new(2, 2),
+            new(2, 3),
+        };
+        var obstacles = new List<GridPosition>();
+        for (int row = 0; row < 5; row++)
+        {
+            for (int column = 0; column < 5; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (!walkable.Contains(cell))
+                {
+                    obstacles.Add(cell);
+                }
+            }
+        }
+
+        var map = new GridMap(5, 5, 0.55, obstacles);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(1, 1)),
+            Station.Create("D1", StationKind.Drop, new GridPosition(3, 3)),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        WorldPosition start = map.GetCellCenter(new GridPosition(2, 2));
+        fleet.AddRobot(new AgvRobot(
+            "R01",
+            new Pose2D(start.XMeters, start.YMeters, 0.0),
+            3.0,
+            6.0,
+            360.0));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+        Run(dispatcher, fleet, maxTicks: 40, stopWhen: _ => task.State == TaskState.Picking);
+
+        Assert.Equal(new GridPosition(2, 1), fleet.GetSnapshot().Robots[0].Cell);
+        Assert.Equal(TaskState.Picking, task.State);
+    }
+
+    private sealed class FixedReturnPolicy(GridPosition target) : ITaskReturnPolicy
+    {
+        public TaskReturnRequest? LastRequest { get; private set; }
+
+        public TaskReturnTarget? SelectReturnTarget(TaskReturnRequest request)
+        {
+            LastRequest = request;
+            return new TaskReturnTarget(target);
+        }
     }
 }

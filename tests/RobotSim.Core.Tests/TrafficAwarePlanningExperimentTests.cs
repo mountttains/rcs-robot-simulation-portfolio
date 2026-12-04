@@ -39,7 +39,11 @@ public sealed class TrafficAwarePlanningExperimentTests(ITestOutputHelper output
             Assert.Equal(aware.WaitingTicks, repeat.WaitingTicks);
             Assert.Equal(aware.Rejections, repeat.Rejections);
             Assert.Equal(aware.Recoveries, repeat.Recoveries);
-            Assert.Equal(0, aware.Conflicts);
+            Assert.True(
+                aware.Conflicts == 0,
+                aware.FirstConflict ??
+                aware.FirstOwnershipGap ??
+                $"{aware.Conflicts} 个不变量违反，但没有首项诊断。");
             records.Add(baseline);
             records.Add(aware);
         }
@@ -465,11 +469,17 @@ public sealed class TrafficAwarePlanningExperimentTests(ITestOutputHelper output
 
         object? ReadExecution(string name) =>
             execution.GetType().GetProperty(name)?.GetValue(execution);
+        object? deadlock = Read("Deadlock");
+        object? ReadDeadlock(string name) =>
+            deadlock?.GetType().GetProperty(name)?.GetValue(deadlock);
         var route = ReadExecution("ActivePath") as IReadOnlyList<GridPosition>;
+        object? retreatValue = ReadExecution("DeadlockRetreat");
+        string retreatDiagnostics = retreatValue is DeadlockRetreatState retreat
+            ? $"retreat={retreat.Target},step={retreat.Step},replan={retreat.RequiresReplan}"
+            : "retreat=-,step=-,replan=False";
         return
-            $"state={Read("State")},recovery={Read("RecoveryAttempts")}," +
-            $"retreat={Read("RetreatTarget")},step={Read("RetreatStep")}," +
-            $"replan={Read("RetreatRequiresReplan")}," +
+            $"state={Read("State")},recovery={ReadDeadlock("RecoveryAttempts")}," +
+            $"{retreatDiagnostics}," +
             $"index={ReadExecution("PathIndex")},segmentEnd={ReadExecution("SegmentEndIndex")}," +
             $"moving={ReadExecution("SegmentMoving")},turning={ReadExecution("NeedsTurn")}," +
             $"route={FormatCells(route ?? Array.Empty<GridPosition>())}";

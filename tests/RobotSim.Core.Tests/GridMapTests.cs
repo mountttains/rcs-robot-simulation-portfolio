@@ -32,6 +32,30 @@ public sealed class GridMapTests
     }
 
     [Fact]
+    public void Fingerprint_IsStableAcrossObstacleOrderAndChangesWithMapContent()
+    {
+        var obstacles = new[]
+        {
+            new GridPosition(2, 3),
+            new GridPosition(10, 7),
+            new GridPosition(20, 20),
+        };
+        GridMap first = new(30, 30, 0.55, obstacles);
+        GridMap reordered = new(30, 30, 0.55, obstacles.Reverse());
+        GridMap changed = new(
+            30,
+            30,
+            0.55,
+            obstacles.Append(new GridPosition(3, 3)));
+
+        string fingerprint = GridMapFingerprint.Compute(first);
+
+        Assert.Equal(64, fingerprint.Length);
+        Assert.Equal(fingerprint, GridMapFingerprint.Compute(reordered));
+        Assert.NotEqual(fingerprint, GridMapFingerprint.Compute(changed));
+    }
+
+    [Fact]
     public void GetCellCenter_ReturnsGeometricCenter()
     {
         GridMap map = CreateDefaultMap();
@@ -93,10 +117,12 @@ public sealed class GridMapTests
     {
         GridMap map = CreateDefaultMap();
 
-        // 地图世界范围是半开区间 [0, 30 * 0.55)。0.55 无法用二进制精确表示，
-        // 16.5 / 0.55 在双精度下为 29.999999999999996，向下取整得到最后一列 29。
-        // 这是浮点取整语义，而非“越界钳制”：真正的越界值仍被拒绝（见紧邻的断言）。
-        Assert.True(map.TryGetCell(new WorldPosition(16.5, 1.0), out GridPosition cell));
+        // 地图世界范围是半开区间 [0, 16.5)；最后一个可表示的内点必须落到
+        // 第 29 列。正向边界本身及更远值仍被拒绝，不做钳制。
+        double justInsideFarEdge = Math.BitDecrement(16.5);
+        Assert.True(map.TryGetCell(
+            new WorldPosition(justInsideFarEdge, 1.0),
+            out GridPosition cell));
         Assert.Equal(new GridPosition(1, 29), cell);
 
         Assert.False(map.TryGetCell(new WorldPosition(16.5 + 1e-9, 1.0), out _));

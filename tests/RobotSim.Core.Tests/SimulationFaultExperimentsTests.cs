@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.Reflection;
+using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Tasks;
 using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Tests;
@@ -18,7 +20,11 @@ public class SimulationFaultExperimentsTests
         FleetSimulation fleet = CreateFleet(
             ("R01", new GridPosition(5, 5)),
             ("R02", new GridPosition(5, 6)));
-        using var host = new SimulationHost(fleet, StepSeconds, maxStepsPerAdvance: 5);
+        using var host = new SimulationHost(
+            fleet,
+            StepSeconds,
+            maxStepsPerAdvance: 5,
+            faultReplayContextProvider: CreateReplayContext);
         host.Start();
         Assert.True(
             SpinWait.SpinUntil(() => host.Snapshot is not null, TimeSpan.FromSeconds(2)));
@@ -37,6 +43,29 @@ public class SimulationFaultExperimentsTests
         Assert.Equal(new[] { "R01", "R02" }, violation.RobotIds);
         Assert.NotNull(host.Snapshot);
         Assert.Equal(host.Snapshot!.Robots[0].Cell, host.Snapshot.Robots[1].Cell);
+        SimulationFaultEvidence evidence = Assert.IsType<SimulationFaultEvidence>(
+            host.FaultEvidence);
+        Assert.Equal(SimulationFaultSource.InvariantViolation, evidence.Source);
+        Assert.Equal(InvariantSupervisor.SameCellConflictCode, evidence.Code);
+        Assert.Equal(new[] { "R01", "R02" }, evidence.RobotIds);
+        Assert.NotNull(evidence.InvariantViolations);
+        Assert.Equal(2, evidence.InvariantViolations.Count);
+        Assert.Equal(
+            InvariantSupervisor.SameCellConflictCode,
+            evidence.InvariantViolations[0].Code);
+        Assert.Contains(
+            evidence.InvariantViolations,
+            violation =>
+                violation.Code == InvariantSupervisor.CurrentCellReservationCode);
+        SimulationFaultReplayContext replay = Assert.IsType<
+            SimulationFaultReplayContext>(evidence.ReplayContext);
+        Assert.Equal("fault-fixture", replay.ScenarioId);
+        Assert.Equal(new string('b', 64), replay.MapFingerprint);
+        Assert.Same(host.Snapshot, evidence.Snapshot);
+        SimulationRunTransition faultTransition =
+            host.RunControl.GetTransitions().Single(transition =>
+                transition.Sequence == evidence.FaultTransitionSequence);
+        Assert.Equal(SimulationRunState.Faulted, faultTransition.To);
 
         long stoppedAt = host.TotalSteps;
         Thread.Sleep(120);
@@ -71,6 +100,81 @@ public class SimulationFaultExperimentsTests
     }
 
     [Fact]
+    public void TaskBindingToMissingRobot_FaultsHostWithExplicitCode()
+    {
+        FleetSimulation fleet = CreateFleet(
+            ("R01", new GridPosition(5, 5)));
+        using var host = new SimulationHost(
+            fleet,
+            StepSeconds,
+            maxStepsPerAdvance: 5,
+            taskBindingProvider: () =>
+                new[]
+                {
+                    new SimulationTaskBindingSnapshot(
+                        "T0001",
+                        "ToPickup",
+                        IsTerminal: false,
+                        AssignedRobotId: "R99"),
+                });
+        host.Start();
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                () => host.RunState == SimulationRunState.Faulted,
+                TimeSpan.FromSeconds(2)),
+            "活动任务引用缺失机器人时，宿主未进入 Faulted。");
+        InvariantViolation violation = Assert.IsType<InvariantViolation>(
+            host.InvariantViolation);
+        Assert.Equal(InvariantSupervisor.TaskRobotExistsCode, violation.Code);
+        Assert.Equal(new[] { "R99" }, violation.RobotIds);
+        SimulationFaultEvidence evidence = Assert.IsType<SimulationFaultEvidence>(
+            host.FaultEvidence);
+        Assert.Equal(InvariantSupervisor.TaskRobotExistsCode, evidence.Code);
+    }
+
+    [Fact]
+    public void TaskEventStateMismatch_FaultsHostWithExplicitCode()
+    {
+        FleetSimulation fleet = CreateFleet(
+            ("R01", new GridPosition(5, 5)));
+        using var host = new SimulationHost(
+            fleet,
+            StepSeconds,
+            maxStepsPerAdvance: 5,
+            taskBindingProvider: () =>
+                new[]
+                {
+                    new SimulationTaskBindingSnapshot(
+                        "T0001",
+                        "ToPickup",
+                        IsTerminal: false,
+                        AssignedRobotId: "R01"),
+                },
+            taskEventProvider: () =>
+                new[]
+                {
+                    new SimulationTaskEventSnapshot(
+                        Sequence: 1,
+                        TickCount: 0,
+                        SimulatedSeconds: 0.0,
+                        TaskId: "T0001",
+                        ToState: "ToDrop",
+                        IsTerminalState: false),
+                });
+        host.Start();
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                () => host.RunState == SimulationRunState.Faulted,
+                TimeSpan.FromSeconds(2)),
+            "任务事件状态与当前任务状态不一致时，宿主未进入 Faulted。");
+        InvariantViolation violation = Assert.IsType<InvariantViolation>(
+            host.InvariantViolation);
+        Assert.Equal(InvariantSupervisor.TaskEventStateCode, violation.Code);
+    }
+
+    [Fact]
     public void SameCellEvidence_RequiresExplicitResetAndNewScene()
     {
         FleetSimulation fleet = CreateFleet(
@@ -89,10 +193,18 @@ public class SimulationFaultExperimentsTests
         Assert.False(host.RunControl.TryStartNewRun());
         Assert.False(host.RunControl.TryResume());
         Assert.False(host.RunControl.TryStep());
-        Assert.True(host.RunControl.TryResetFromFault());
+        Assert.True(host.ResetFromFault());
         Assert.Equal(SimulationRunState.Stopped, host.RunState);
         Assert.True(host.RunControl.RequiresNewScene);
         Assert.False(host.RunControl.TryStartNewRun());
+        SimulationFaultEvidence evidence = Assert.IsType<SimulationFaultEvidence>(
+            host.FaultEvidence);
+        Assert.True(evidence.IsManuallyReset);
+        SimulationRunTransition resetTransition =
+            host.RunControl.GetTransitions().Single(transition =>
+                transition.Sequence == evidence.ResetTransitionSequence);
+        Assert.Equal(SimulationRunState.Faulted, resetTransition.From);
+        Assert.Equal(SimulationRunState.Stopped, resetTransition.To);
 
         host.RunControl.ResetForNewScene();
         Assert.False(host.RunControl.RequiresNewScene);
@@ -185,33 +297,113 @@ public class SimulationFaultExperimentsTests
     public void InvariantSupervisor_MeasureCostAt2_5_20Robots()
     {
         var supervisor = new InvariantSupervisor();
-        const int iterations = 5000;
+        const int iterationsPerRound = 2000;
+        const int measuredRounds = 7;
 
         foreach (int robotCount in new[] { 2, 5, 20 })
         {
             FleetSnapshot snapshot = CreateUniqueSnapshot(robotCount);
-            for (int i = 0; i < 100; i++)
+            for (int i = 0; i < 200; i++)
             {
                 supervisor.Check(snapshot);
             }
 
-            long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-            var stopwatch = Stopwatch.StartNew();
+            var roundMicroseconds = new double[measuredRounds];
+            var allocatedBytes = new long[measuredRounds];
             int violationCount = 0;
-            for (int i = 0; i < iterations; i++)
+            for (int round = 0; round < measuredRounds; round++)
             {
-                violationCount += supervisor.Check(snapshot).Count;
+                long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+                var stopwatch = Stopwatch.StartNew();
+                for (int i = 0; i < iterationsPerRound; i++)
+                {
+                    violationCount += supervisor.Check(snapshot).Count;
+                }
+
+                stopwatch.Stop();
+                roundMicroseconds[round] =
+                    stopwatch.Elapsed.TotalMilliseconds * 1000.0 / iterationsPerRound;
+                allocatedBytes[round] =
+                    GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
             }
 
-            stopwatch.Stop();
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            double[] ordered = roundMicroseconds.OrderBy(value => value).ToArray();
+            double average = roundMicroseconds.Average();
+            double p50 = Percentile(ordered, 0.50);
+            double p95 = Percentile(ordered, 0.95);
 
             Assert.Equal(0, violationCount);
             Console.WriteLine(
-                $"[SIM-PERF] robots={robotCount} avgUs={stopwatch.Elapsed.TotalMilliseconds * 1000.0 / iterations:0.000} " +
-                $"allocatedBytes={allocated} iterations={iterations}");
+                $"[SIM-PERF] robots={robotCount} avgUs={average:0.000} " +
+                $"p50Us={p50:0.000} p95Us={p95:0.000} " +
+                $"allocatedBytesTotal={allocatedBytes.Sum()} " +
+                $"rounds={measuredRounds} iterationsPerRound={iterationsPerRound}");
         }
     }
+
+    private static double Percentile(double[] ordered, double percentile)
+    {
+        int index = (int)Math.Ceiling(percentile * ordered.Length) - 1;
+        return ordered[Math.Clamp(index, 0, ordered.Length - 1)];
+    }
+
+    private static SimulationFaultReplayContext CreateReplayContext() =>
+        new(
+            ScenarioId: "fault-fixture",
+            ScenarioName: "故障测试场地",
+            GenerationSeed: 20261203,
+            MapFingerprintAlgorithm: "SHA-256",
+            MapFingerprint: new string('b', 64),
+            MapRows: 30,
+            MapColumns: 30,
+            CellSizeMeters: 0.55,
+            ObstacleCount: 495,
+            WalkableCellCount: 405,
+            RobotCount: 2,
+            StepSeconds: StepSeconds,
+            PathPlanner: "AStar",
+            TrafficPolicy: "TrafficController",
+            TaskPolicies: new TaskPolicyProfile(
+                "NearestIdleRobotAssignmentPolicy",
+                "DefaultTaskReturnPolicy",
+                "FifoTaskPriorityPolicy",
+                "NeverPreemptTaskPreemptionPolicy",
+                "PreserveTaskExecutionFailurePolicy"),
+            NoProgressTimeoutSeconds: 120.0,
+            RelayAfterDrop: false,
+            ActiveTaskIds: new[] { "T0001" },
+            ExternalTasks: Array.Empty<SimulationFaultExternalTaskReference>(),
+            Robots: new[]
+            {
+                new SimulationFaultRobotConfiguration(
+                    "R01",
+                    1.5,
+                    2.0,
+                    90.0),
+                new SimulationFaultRobotConfiguration(
+                    "R02",
+                    1.5,
+                    2.0,
+                    90.0),
+            },
+            ActiveTasks: new[]
+            {
+                new SimulationFaultTaskState(
+                    "T0001",
+                    "P1",
+                    "D1",
+                    nameof(TaskState.Created),
+                    null,
+                    0,
+                    0.0,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null),
+            },
+            TaskEvents: Array.Empty<TaskEvent>());
 
     private static FleetSimulation CreateFleet(
         params (string Id, GridPosition Start)[] robots)

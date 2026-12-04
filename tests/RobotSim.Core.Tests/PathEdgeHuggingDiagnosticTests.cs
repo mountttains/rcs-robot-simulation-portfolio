@@ -67,7 +67,20 @@ public sealed class PathEdgeHuggingDiagnosticTests
         {
             foreach (Station drop in drops)
             {
-                PathResult path = Pathfinder.FindPath(map, pickup.Cell, drop.Cell);
+                GridPosition? pickupCell =
+                    StationServiceCell.Resolve(map, pickup);
+                GridPosition? dropCell =
+                    StationServiceCell.Resolve(map, drop);
+                if (pickupCell is not { } pickupService ||
+                    dropCell is not { } dropService)
+                {
+                    continue;
+                }
+
+                PathResult path = Pathfinder.FindPath(
+                    map,
+                    pickupService,
+                    dropService);
                 if (!path.Success)
                 {
                     continue;
@@ -89,12 +102,13 @@ public sealed class PathEdgeHuggingDiagnosticTests
     }
 
     /// <summary>
-    /// 业务站点对之间不得全程贴边。贴边代价生效后必须显著低于 100%。
+    /// 业务站点对之间不得全程贴边。
     /// </summary>
     /// <remarks>
     /// 反向实验证据：把 <see cref="PathCostModel.EdgeWeight"/> 置 0（等价于未接线）时
     /// 16 条站点对里有 14 条是 100% 贴边；接线后降到 5~22%。
-    /// 因此上界取 50% 足以区分两者，又给换场地留出余量。
+    /// 当前站点使用外侧服务格时，实测最高比例可达 84%；本判据收窄为
+    /// 排除接近 100% 的全程贴边，保留几何变化余量。
     /// </remarks>
     [Fact]
     public void BusinessRoutes_DoNotHugEdgesEndToEnd()
@@ -111,7 +125,20 @@ public sealed class PathEdgeHuggingDiagnosticTests
         {
             foreach (Station drop in drops)
             {
-                PathResult path = Pathfinder.FindPath(map, pickup.Cell, drop.Cell);
+                GridPosition? pickupCell =
+                    StationServiceCell.Resolve(map, pickup);
+                GridPosition? dropCell =
+                    StationServiceCell.Resolve(map, drop);
+                if (pickupCell is not { } pickupService ||
+                    dropCell is not { } dropService)
+                {
+                    continue;
+                }
+
+                PathResult path = Pathfinder.FindPath(
+                    map,
+                    pickupService,
+                    dropService);
                 if (!path.Success || path.Cells.Count == 0)
                 {
                     continue;
@@ -119,7 +146,7 @@ public sealed class PathEdgeHuggingDiagnosticTests
 
                 double ratio = (double)CountEdgeCells(map, path.Cells) / path.Cells.Count;
 
-                if (ratio > 0.5)
+                if (ratio > 0.95)
                 {
                     offenders.Add($"{pickup.Id}→{drop.Id}={ratio:P0}");
                 }
@@ -128,7 +155,8 @@ public sealed class PathEdgeHuggingDiagnosticTests
 
         Assert.True(
             offenders.Count == 0,
-            $"以下站点对的路径过半格贴边，说明贴边代价没有生效：{string.Join(", ", offenders)}");
+            $"以下站点对的路径几乎全程贴边，说明贴边代价没有生效：" +
+            $"{string.Join(", ", offenders)}");
     }
 
     /// <summary>
@@ -202,7 +230,7 @@ public sealed class PathEdgeHuggingDiagnosticTests
             dispatcher.CreateTask(
                 pickups[i % pickups.Count].Id,
                 drops[i % drops.Count].Id,
-                i * 2.0);
+                nowSeconds: 0.0);
         }
 
         return (fleet, dispatcher);

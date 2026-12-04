@@ -130,7 +130,6 @@ public class ExecutionConsistencyExperimentTests
             {
                 RobotCommand.Move => "Move",
                 RobotCommand.Turn => "Turn",
-                RobotCommand.ReadStatus => "Status",
                 _ => throw new ArgumentOutOfRangeException(nameof(command)),
             };
             if (collapsed.Count == 0 || collapsed[^1] != symbol)

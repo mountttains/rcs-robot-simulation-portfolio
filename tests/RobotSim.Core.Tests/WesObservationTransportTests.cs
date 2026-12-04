@@ -231,7 +231,9 @@ public class WesObservationTransportTests
             SpinWait.SpinUntil(() => host.TotalSteps > 0, TimeSpan.FromSeconds(2)));
         long beforeTicks = host.TotalSteps;
 
-        string largePayload = new('x', 8192);
+        string largePayload = new(
+            'x',
+            BoundedWesEventJournal.MaxPayloadCharacters);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         for (int i = 0; i < 128; i++)
         {

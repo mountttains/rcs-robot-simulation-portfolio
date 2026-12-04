@@ -19,14 +19,14 @@ public sealed class TrafficAwarePlanningTests
 
     private sealed class RecordingPlanner : IPathPlanner
     {
-        public PathfindingAlgorithm Algorithm => PathfindingAlgorithm.AStar;
+        public string AlgorithmId => nameof(PathfindingAlgorithm.AStar);
 
         public List<PathPlanningRequest> Requests { get; } = new();
 
         public PathResult Plan(PathPlanningRequest request)
         {
             Requests.Add(request);
-            return Pathfinder.FindPath(request, Algorithm);
+            return Pathfinder.FindPath(request, PathfindingAlgorithm.AStar);
         }
     }
 

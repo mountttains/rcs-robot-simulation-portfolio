@@ -64,6 +64,41 @@ public class FleetSimulationTests
     }
 
     [Fact]
+    public void SetGoal_WhenHoldingOnlyOwnCell_DoesNotAdvanceTrafficRevision()
+    {
+        GridMap map = CreateMap();
+        var start = new GridPosition(5, 5);
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+        long revision = fleet.Traffic.Revision;
+
+        fleet.SetGoal("R01", new GridPosition(5, 9));
+
+        Assert.Equal(revision, fleet.Traffic.Revision);
+        Assert.Equal(
+            new[] { start },
+            fleet.Traffic.GetHeldCells("R01").ToArray());
+    }
+
+    [Fact]
+    public void SetGoal_WhenHoldingPathCells_ReleasesExtrasAndAdvancesRevision()
+    {
+        GridMap map = CreateMap();
+        var start = new GridPosition(5, 5);
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+        Assert.True(fleet.Traffic.TryReserve(
+            "R01",
+            new[] { start, new GridPosition(5, 6) }).IsGranted);
+        long revision = fleet.Traffic.Revision;
+
+        fleet.SetGoal("R01", new GridPosition(5, 9));
+
+        Assert.True(fleet.Traffic.Revision > revision);
+        Assert.Equal(
+            new[] { start },
+            fleet.Traffic.GetHeldCells("R01").ToArray());
+    }
+
+    [Fact]
     public void AddRobot_DuplicateId_Throws()
     {
         GridMap map = CreateMap();
@@ -98,6 +133,80 @@ public class FleetSimulationTests
         FleetSnapshot final = fleet.GetSnapshot();
         Assert.Equal(DispatchState.Arrived, final.Robots[0].State);
         Assert.Equal(goal, final.Robots[0].Cell);
+        Assert.Equal(PathExecutionOutcomeKind.Arrived, final.Robots[0].ExecutionOutcome?.Kind);
+        Assert.Equal<GridPosition?>(goal, final.Robots[0].ExecutionOutcome?.Cell);
+    }
+
+    [Fact]
+    public void StopRobot_PublishesCancelledExecutionOutcome()
+    {
+        GridMap map = CreateMap();
+        var start = new GridPosition(12, 12);
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+
+        fleet.SetGoal("R01", new GridPosition(12, 20));
+        fleet.Step();
+        fleet.StopRobot("R01");
+
+        AgvSnapshot stopped = fleet.GetSnapshot().Robots[0];
+
+        Assert.Equal(DispatchState.Idle, stopped.State);
+        Assert.Equal(PathExecutionOutcomeKind.Cancelled, stopped.ExecutionOutcome?.Kind);
+        Assert.Equal("robot-stop", stopped.ExecutionOutcome?.Reason);
+    }
+
+    [Fact]
+    public void StopAll_RetainsEachCurrentCellReservation()
+    {
+        GridMap map = CreateMap();
+        FleetSimulation fleet = CreateFleet(
+            map,
+            ("R01", new GridPosition(12, 12)),
+            ("R02", new GridPosition(12, 14)));
+
+        fleet.SetGoal("R01", new GridPosition(12, 20));
+        fleet.SetGoal("R02", new GridPosition(12, 22));
+        for (int i = 0; i < 10; i++)
+        {
+            fleet.Step();
+        }
+
+        fleet.StopAll();
+
+        FleetSnapshot snapshot = fleet.GetSnapshot();
+        Assert.All(
+            snapshot.Robots,
+            robot => Assert.Equal(
+                new[] { robot.Cell },
+                (robot.ReservedPath ?? Array.Empty<GridPosition>()).ToArray()));
+        Assert.Empty(new InvariantSupervisor().Check(snapshot));
+    }
+
+    [Fact]
+    public void ManualTakeover_ClearsPreviousExecutionOutcome()
+    {
+        GridMap map = CreateMap();
+        var start = new GridPosition(12, 12);
+        var goal = new GridPosition(12, 13);
+        FleetSimulation fleet = CreateFleet(map, ("R01", start));
+        fleet.SetGoal("R01", goal);
+
+        for (int i = 0; i < 1000; i++)
+        {
+            fleet.Step();
+            if (fleet.GetSnapshot().Robots[0].State == DispatchState.Arrived)
+            {
+                break;
+            }
+        }
+
+        Assert.Equal(
+            PathExecutionOutcomeKind.Arrived,
+            fleet.GetSnapshot().Robots[0].ExecutionOutcome?.Kind);
+
+        Assert.True(fleet.PutManualCommand("R01", new RobotCommand.Turn(15.0)));
+
+        Assert.Null(fleet.GetSnapshot().Robots[0].ExecutionOutcome);
     }
 
     [Fact]

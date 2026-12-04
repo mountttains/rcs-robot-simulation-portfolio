@@ -380,10 +380,15 @@ public class TaskTimeoutTests
         Run(dispatcher, fleet, maxTicks: 400, stopWhen: _ => blocked.IsTerminal);
 
         SortingTask next = dispatcher.CreateTask("P2", "D2", fleet.GetSnapshot().SimulatedSeconds);
-        Run(dispatcher, fleet, maxTicks: 4000, stopWhen: _ => next.IsTerminal);
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 4000,
+            stopWhen: _ => next.State == TaskState.ToPickup);
 
         Assert.Equal(TaskState.Failed, blocked.State);
         Assert.Equal("R01", next.AssignedRobotId);
+        Run(dispatcher, fleet, maxTicks: 4000, stopWhen: _ => next.IsTerminal);
         Assert.Equal(TaskState.Completed, next.State);
     }
 
@@ -531,10 +536,20 @@ public class StandbyCellReturnTests
         // 落地断言：两车真的停在不同格上。
         Dictionary<string, GridPosition> cells = fleet.GetSnapshot().Robots
             .ToDictionary(r => r.RobotId, r => r.Cell);
+        string firstRobotId = dispatcher.GetTaskEvents()
+            .First(taskEvent =>
+                taskEvent.Kind == TaskEventKind.Assigned &&
+                taskEvent.TaskId == first.TaskId)
+            .RobotId!;
+        string secondRobotId = dispatcher.GetTaskEvents()
+            .First(taskEvent =>
+                taskEvent.Kind == TaskEventKind.Assigned &&
+                taskEvent.TaskId == second.TaskId)
+            .RobotId!;
 
-        Assert.Equal(first.ReturnCell!.Value, cells[first.AssignedRobotId!]);
-        Assert.Equal(second.ReturnCell!.Value, cells[second.AssignedRobotId!]);
-        Assert.NotEqual(cells[first.AssignedRobotId!], cells[second.AssignedRobotId!]);
+        Assert.Equal(first.ReturnCell!.Value, cells[firstRobotId]);
+        Assert.Equal(second.ReturnCell!.Value, cells[secondRobotId]);
+        Assert.NotEqual(cells[firstRobotId], cells[secondRobotId]);
     }
 
     [Fact]

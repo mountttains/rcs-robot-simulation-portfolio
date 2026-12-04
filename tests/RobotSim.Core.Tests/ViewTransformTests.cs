@@ -47,6 +47,22 @@ public sealed class ViewTransformTests
     }
 
     [Fact]
+    public void FitBoundsToView_CentersRequestedWorldRectangle()
+    {
+        var view = new ViewTransform();
+        var bounds = new WorldBounds(2.0, 3.0, 14.0, 9.0);
+
+        view.FitBoundsToView(bounds, 600, 300, 0.0);
+
+        ScreenPoint topLeft = view.WorldToScreen(new WorldPosition(2.0, 3.0));
+        ScreenPoint bottomRight = view.WorldToScreen(new WorldPosition(14.0, 9.0));
+        Assert.Equal(0.0, topLeft.X, Tolerance);
+        Assert.Equal(0.0, topLeft.Y, Tolerance);
+        Assert.Equal(600.0, bottomRight.X, Tolerance);
+        Assert.Equal(300.0, bottomRight.Y, Tolerance);
+    }
+
+    [Fact]
     public void WorldToScreen_And_ScreenToWorld_AreInverse()
     {
         ViewTransform view = CreateFittedView();

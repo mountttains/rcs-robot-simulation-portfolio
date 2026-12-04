@@ -3,7 +3,7 @@ using RobotSim.Core.Robots;
 namespace RobotSim.Core.Tests;
 
 /// <summary>
-/// 转向测试：恒定角速度、最短方向、精确吸附。
+/// 转向测试：恒定角速度、忠实执行有符号转角、精确到点与零值停止。
 /// </summary>
 public class RotationMotionTests
 {
@@ -34,12 +34,11 @@ public class RotationMotionTests
     }
 
     [Fact]
-    public void Advance_UsesShortestDirection()
+    public void Start_PreservesCommandedDirectionAndMagnitude()
     {
-        // 从 350° 转到 10° 应转 +20°，而不是 −340°。
         var rotation = new RotationMotion(90.0);
         double from = 350.0 * Math.PI / 180.0;
-        double delta = 20.0 * Math.PI / 180.0;
+        double delta = 340.0 * Math.PI / 180.0;
 
         rotation.Start(from, delta);
 
@@ -89,14 +88,27 @@ public class RotationMotionTests
     }
 
     [Fact]
-    public void Advance_FullTurnUsesZeroInsteadOfFullCircle()
+    public void Advance_FullTurnExecutesFullCircle()
     {
-        // 转 360° 的最短路径是 0°：真机上「转一圈」与「不转」终点相同，
-        // 而绕一圈要多花 4 秒，与操作员意图不符。
         var rotation = new RotationMotion(90.0);
         rotation.Start(0.0, 2.0 * Math.PI);
 
+        Assert.True(rotation.IsRotating);
+        Assert.Equal(2.0 * Math.PI, rotation.RemainingRadians, precision: 9);
+    }
+
+    [Fact]
+    public void StopPreservingCurrent_DoesNotSnap()
+    {
+        var rotation = new RotationMotion(90.0);
+        rotation.Start(0.0, Math.PI);
+        rotation.Advance(Delta);
+        double current = rotation.CurrentRadians;
+
+        rotation.StopPreservingCurrent();
+
         Assert.False(rotation.IsRotating);
+        Assert.Equal(current, rotation.CurrentRadians, precision: 12);
     }
 
     [Fact]

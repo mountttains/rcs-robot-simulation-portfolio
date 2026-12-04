@@ -1,5 +1,7 @@
 using RobotSim.Core.Dispatch;
+using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
+using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 
 namespace RobotSim.Core.Tests;
@@ -35,7 +37,7 @@ public class ExperimentRecordExporterTests
 
         string json = ExperimentRecordExporter.Serialize(manifest, snapshot);
 
-        Assert.Contains("rcs-experiment-v2", json);
+        Assert.Contains(ExperimentRecordFormat.CurrentVersion, json);
         Assert.Contains("\"experimentId\": \"EXP-0002\"", json);
         Assert.Contains("\"linkedAdrIds\": [", json);
         Assert.Contains("\"ADR-0002\"", json);
@@ -43,6 +45,9 @@ public class ExperimentRecordExporterTests
         Assert.Contains("\"generationSeed\": 20261201", json);
         Assert.Contains("\"pathPlanner\": \"Dijkstra\"", json);
         Assert.Contains("\"trafficPolicy\": \"TrafficController\"", json);
+        Assert.Contains("\"taskPolicies\"", json);
+        Assert.Contains("\"priorityPolicy\": \"FifoTaskPriorityPolicy\"", json);
+        Assert.Contains("\"preemptionPolicy\": \"NeverPreemptTaskPreemptionPolicy\"", json);
         Assert.Contains("\"trafficAwarePlanning\": true", json);
         Assert.Contains("\"tickCount\": 42", json);
         Assert.Contains("\"simulatedSeconds\": 2.1", json);
@@ -72,7 +77,9 @@ public class ExperimentRecordExporterTests
 
             Assert.True(File.Exists(path));
             Assert.False(File.Exists(path + ".tmp"));
-            Assert.Contains("rcs-experiment-v2", await File.ReadAllTextAsync(path));
+            Assert.Contains(
+                ExperimentRecordFormat.CurrentVersion,
+                await File.ReadAllTextAsync(path));
         }
         finally
         {
@@ -114,13 +121,34 @@ public class ExperimentRecordExporterTests
 
     private static SortingRuntimeSnapshot CreateSnapshot()
     {
+        var robot = new AgvSnapshot(
+            "R01",
+            new Pose2D(0.275, 0.275, 0.0),
+            DispatchState.Idle,
+            new GridPosition(0, 0),
+            SpeedMps: 0.0,
+            GoalCell: null,
+            WaitingForRobotId: null,
+            RemainingPath: Array.Empty<GridPosition>(),
+            ReservedPath: new[] { new GridPosition(0, 0) },
+            ExecutionOutcome: null);
         var fleet = new FleetSnapshot(
-            Array.Empty<AgvSnapshot>(),
+            new[] { robot },
             TickCount: 42,
             SimulatedSeconds: 2.1,
             DeadlockCycle: Array.Empty<string>());
         var throughput = new ThroughputSnapshot(0, 0, 0, 0.0, null);
-        var runtimeMetrics = new FleetRuntimeMetrics();
+        var runtimeMetrics = new FleetRuntimeMetrics(
+            TickCount: 42,
+            SimulatedSeconds: 2.1,
+            TotalDrivingDistanceMeters: 0.0,
+            TotalTurnDegrees: 0.0,
+            WaitingRobotTicks: 0,
+            ReservationRejectionCount: 0,
+            PathPlanningCount: 0,
+            TotalPathPlanningMilliseconds: 0.0,
+            DeadlockRecoveryCount: 0,
+            DeadlockAutoRetryCount: 0);
         return new SortingRuntimeSnapshot(
             Version: 9,
             Fleet: fleet,
@@ -128,6 +156,7 @@ public class ExperimentRecordExporterTests
             Throughput: throughput,
             RuntimeMetrics: runtimeMetrics,
             DeadlockRecoveryCount: 0,
+            TaskPreemptionCount: 0,
             AutoIssueEnabled: false,
             ExecutionProfile: CreateProfile(),
             Metrics: MetricRegistry.CreateSnapshot(9, throughput, runtimeMetrics));
@@ -146,7 +175,9 @@ public class ExperimentRecordExporterTests
                 WalkableCellCount: 828,
                 StationCount: 12,
                 ZoneCount: 2),
-            RobotCount: 4,
+            MapFingerprintAlgorithm: "SHA-256",
+            MapFingerprint: new string('a', 64),
+            RobotCount: 1,
             PathPlanner: "Dijkstra",
             TrafficPolicy: "TrafficController",
             FleetTuning: FleetTuningOptions.EfficiencyFirst,
@@ -156,6 +187,12 @@ public class ExperimentRecordExporterTests
                 StandbyCellCount: 4,
                 RelayAfterDrop: false,
                 AutoIssueEnabled: false),
+            TaskPolicies: new TaskPolicyProfile(
+                assignmentPolicy: "NearestIdleRobotAssignmentPolicy",
+                returnPolicy: "DefaultTaskReturnPolicy",
+                priorityPolicy: "FifoTaskPriorityPolicy",
+                preemptionPolicy: "NeverPreemptTaskPreemptionPolicy",
+                executionFailurePolicy: "PreserveTaskExecutionFailurePolicy"),
             MaxSpeedMps: 1.5,
             AccelerationMps2: 2.0,
             AngularSpeedDegPerSec: 90.0);

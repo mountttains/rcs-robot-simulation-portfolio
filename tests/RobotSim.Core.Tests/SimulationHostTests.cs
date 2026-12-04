@@ -154,6 +154,11 @@ public class SimulationHostTests
         FleetSimulation fleet = CreateFleet();
         using var host = new SimulationHost(fleet, StepSeconds, maxStepsPerAdvance: 5);
         host.Start();
+        Assert.True(
+            SpinWait.SpinUntil(
+                () => host.Snapshot is not null,
+                TimeSpan.FromSeconds(2)),
+            "宿主启动后未发布故障前基线快照。");
 
         host.Post(_ => throw new InvalidOperationException("注入故障"));
 
@@ -162,6 +167,13 @@ public class SimulationHostTests
             "后台命令异常未被发布为 Fault。");
         Assert.Equal("注入故障", host.Fault!.Message);
         Assert.Equal(SimulationRunState.Faulted, host.RunState);
+        SimulationFaultEvidence evidence = Assert.IsType<SimulationFaultEvidence>(
+            host.FaultEvidence);
+        Assert.Equal(SimulationFaultSource.HostException, evidence.Source);
+        Assert.Equal("HOST_EXCEPTION", evidence.Code);
+        Assert.Contains(nameof(InvalidOperationException), evidence.Message);
+        Assert.Equal(new[] { "R01" }, evidence.RobotIds);
+        Assert.NotNull(evidence.Snapshot);
         Assert.True(
             SpinWait.SpinUntil(() => !host.IsRunning, TimeSpan.FromSeconds(1)),
             "故障后后台线程未退出。");

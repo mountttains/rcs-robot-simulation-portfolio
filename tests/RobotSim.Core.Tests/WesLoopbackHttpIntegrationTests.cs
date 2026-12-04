@@ -3,9 +3,11 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Adapters.Wes;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
+using RobotSim.Core.Metrics;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
@@ -71,12 +73,17 @@ public class WesLoopbackHttpIntegrationTests
         Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
 
         HttpResponseMessage task = await SendGetAsync(client, "/api/v1/tasks/W-1");
-        Assert.Equal(HttpStatusCode.OK, task.StatusCode);
+        string taskBody = await task.Content.ReadAsStringAsync();
+        Assert.True(
+            task.StatusCode == HttpStatusCode.OK,
+            $"任务查询返回 {(int)task.StatusCode}：{taskBody}" +
+            $"；服务器：{fixture.LastRequestError ?? "-"}");
         using JsonDocument taskJson = JsonDocument.Parse(
-            await task.Content.ReadAsStringAsync());
+            taskBody);
         Assert.Equal(
             "Cancelled",
             taskJson.RootElement.GetProperty("state").GetString());
+        Assert.Equal(1, taskJson.RootElement.GetProperty("priority").GetInt32());
 
         HttpResponseMessage robots = await SendGetAsync(client, "/api/v1/robots");
         Assert.Equal(HttpStatusCode.OK, robots.StatusCode);
@@ -94,6 +101,30 @@ public class WesLoopbackHttpIntegrationTests
         Assert.Equal(
             "rcs-metrics-v1",
             metricsJson.RootElement.GetProperty("schemaVersion").GetString());
+        JsonElement[] samples = metricsJson.RootElement
+            .GetProperty("metrics")
+            .EnumerateArray()
+            .ToArray();
+        Assert.Equal(21, samples.Length);
+        Assert.Equal(
+            samples.Length,
+            samples.Select(sample =>
+                    sample.GetProperty("definition")
+                        .GetProperty("metricId")
+                        .GetString())
+                .Distinct(StringComparer.Ordinal)
+                .Count());
+
+        AssertMetricMetadata(
+            samples,
+            MetricRegistry.FrontierPathPlanningId,
+            MetricAggregation.Cumulative,
+            MetricSource.Planning);
+        AssertMetricMetadata(
+            samples,
+            MetricRegistry.FrontierPathAcceptedId,
+            MetricAggregation.Cumulative,
+            MetricSource.Planning);
     }
 
     [Fact]
@@ -236,7 +267,13 @@ public class WesLoopbackHttpIntegrationTests
             1.5,
             2.0,
             90.0));
-        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            executionPort: new FleetTaskExecutionPort(
+                fleet,
+                TaskPathPreparationMode.None));
         var application = new SortingWesApplicationAdapter(
             fleet,
             dispatcher,
@@ -270,6 +307,33 @@ public class WesLoopbackHttpIntegrationTests
 
             Core.Tasks.SortingTask task = Assert.Single(dispatcher.Tasks);
             Assert.Equal(TaskState.Created, task.State);
+            Assert.Equal(1, task.Priority);
+
+            FleetSnapshot fleetSnapshot = fleet.GetSnapshot();
+            dispatcher.Step(
+                fleetSnapshot.Robots,
+                0.05,
+                fleetSnapshot.SimulatedSeconds);
+            fleet.Step();
+
+            HttpResponseMessage metrics = await SendGetAsync(
+                client,
+                "/api/v1/metrics/summary");
+            Assert.Equal(HttpStatusCode.OK, metrics.StatusCode);
+            using JsonDocument metricsJson = JsonDocument.Parse(
+                await metrics.Content.ReadAsStringAsync());
+            JsonElement[] samples = metricsJson.RootElement
+                .GetProperty("metrics")
+                .EnumerateArray()
+                .ToArray();
+            JsonElement frontierPlanning = GetMetricSample(
+                samples,
+                MetricRegistry.FrontierPathPlanningId);
+            JsonElement frontierAccepted = GetMetricSample(
+                samples,
+                MetricRegistry.FrontierPathAcceptedId);
+            Assert.Equal(1, frontierPlanning.GetProperty("value").GetDouble());
+            Assert.Equal(1, frontierAccepted.GetProperty("value").GetDouble());
 
             HttpResponseMessage cancelled = await SendDeleteAsync(
                 client,
@@ -286,6 +350,131 @@ public class WesLoopbackHttpIntegrationTests
                 Directory.Delete(directory, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public async Task LoopbackTaskQuery_ReturnsExecutionFailureCode()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5)),
+            Station.Create("D1", StationKind.Drop, new GridPosition(5, 15)),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), 0.05);
+        WorldPosition center = map.GetCellCenter(new GridPosition(10, 10));
+        fleet.AddRobot(new AgvRobot(
+            "R01",
+            new Pose2D(center.XMeters, center.YMeters, 0.0),
+            1.5,
+            2.0,
+            90.0));
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            executionPort: new RejectingExecutionPort());
+        var application = new SortingWesApplicationAdapter(fleet, dispatcher, stations);
+        int port = GetFreeTestPort();
+        string prefix = $"http://127.0.0.1:{port}/";
+
+        await using var server = new WesLoopbackHttpServer(
+            new WesLoopbackServerOptions { Prefix = prefix },
+            new InMemoryWesReliabilityStore(),
+            application,
+            id => stations.FindById(id)?.Kind);
+        await server.StartAsync();
+
+        using var client = new HttpClient
+        {
+            BaseAddress = new Uri(prefix),
+            Timeout = TimeSpan.FromSeconds(5),
+        };
+        HttpResponseMessage created = await SendCreateAsync(
+            client,
+            CreateRequest("R-FAIL", "W-FAIL"),
+            idempotencyKey: "R-FAIL");
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+
+        fleet.Step();
+        FleetSnapshot fleetSnapshot = fleet.GetSnapshot();
+        dispatcher.Step(fleetSnapshot.Robots, 0.05, fleetSnapshot.SimulatedSeconds);
+
+        HttpResponseMessage queried = await SendGetAsync(client, "/api/v1/tasks/W-FAIL");
+        Assert.Equal(HttpStatusCode.OK, queried.StatusCode);
+        using JsonDocument json = JsonDocument.Parse(
+            await queried.Content.ReadAsStringAsync());
+        Assert.Equal("Failed", json.RootElement.GetProperty("state").GetString());
+        Assert.Equal(
+            "EXEC_REJECTED",
+            json.RootElement.GetProperty("failureCode").GetString());
+
+        await server.StopAsync();
+    }
+
+    [Fact]
+    public async Task LoopbackTaskQuery_ReturnsDeviceExecutionFailureWithoutTaskFailure()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5)),
+            Station.Create("D1", StationKind.Drop, new GridPosition(5, 15)),
+        });
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            0.05,
+            devicePortFactory: robot => new RejectingDevicePort(robot));
+        WorldPosition center = map.GetCellCenter(new GridPosition(10, 10));
+        fleet.AddRobot(new AgvRobot(
+            "R01",
+            new Pose2D(center.XMeters, center.YMeters, 0.0),
+            1.5,
+            2.0,
+            90.0));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        var application = new SortingWesApplicationAdapter(fleet, dispatcher, stations);
+        int port = GetFreeTestPort();
+        string prefix = $"http://127.0.0.1:{port}/";
+
+        await using var server = new WesLoopbackHttpServer(
+            new WesLoopbackServerOptions { Prefix = prefix },
+            new InMemoryWesReliabilityStore(),
+            application,
+            id => stations.FindById(id)?.Kind);
+        await server.StartAsync();
+
+        using var client = new HttpClient
+        {
+            BaseAddress = new Uri(prefix),
+            Timeout = TimeSpan.FromSeconds(5),
+        };
+        HttpResponseMessage created = await SendCreateAsync(
+            client,
+            CreateRequest("R-DEVICE", "W-DEVICE"),
+            idempotencyKey: "R-DEVICE");
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+
+        FleetSnapshot fleetSnapshot = fleet.GetSnapshot();
+        dispatcher.Step(fleetSnapshot.Robots, 0.05, fleetSnapshot.SimulatedSeconds);
+        fleet.Step();
+
+        HttpResponseMessage queried = await SendGetAsync(client, "/api/v1/tasks/W-DEVICE");
+        Assert.Equal(HttpStatusCode.OK, queried.StatusCode);
+        using JsonDocument json = JsonDocument.Parse(
+            await queried.Content.ReadAsStringAsync());
+        JsonElement task = json.RootElement;
+        Assert.NotEqual("Failed", task.GetProperty("state").GetString());
+        Assert.Equal(JsonValueKind.Null, task.GetProperty("failureCode").ValueKind);
+        Assert.Equal(
+            "DEVICE_REJECTED",
+            task.GetProperty("executionFailureCode").GetString());
+        Assert.False(
+            string.IsNullOrWhiteSpace(
+                task.GetProperty("executionFailureDetail").GetString()));
+
+        await server.StopAsync();
     }
 
     [Fact]
@@ -314,6 +503,42 @@ public class WesLoopbackHttpIntegrationTests
             Deadline: DateTimeOffset.UtcNow.AddMinutes(5),
             RequestedAt: DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["source"] = "integration-test" });
+
+    private static void AssertMetricMetadata(
+        IReadOnlyList<JsonElement> samples,
+        string metricId,
+        MetricAggregation aggregation,
+        MetricSource source)
+    {
+        JsonElement sample = GetMetricSample(samples, metricId);
+        Assert.Equal(0, sample.GetProperty("value").GetDouble());
+        Assert.Equal(1, sample.GetProperty("sampleCount").GetInt64());
+        JsonElement definition = sample.GetProperty("definition");
+        Assert.Equal("次", definition.GetProperty("unit").GetString());
+        Assert.Equal(
+            nameof(MetricTimeBasis.Count),
+            definition.GetProperty("timeBasis").GetString());
+        Assert.Equal(
+            aggregation.ToString(),
+            definition.GetProperty("aggregation").GetString());
+        Assert.Equal(
+            source.ToString(),
+            definition.GetProperty("source").GetString());
+        Assert.Equal(
+            nameof(MetricMaturity.Implemented),
+            definition.GetProperty("maturity").GetString());
+    }
+
+    private static JsonElement GetMetricSample(
+        IReadOnlyList<JsonElement> samples,
+        string metricId) =>
+        Assert.Single(samples, candidate =>
+            string.Equals(
+                candidate.GetProperty("definition")
+                    .GetProperty("metricId")
+                    .GetString(),
+                metricId,
+                StringComparison.Ordinal));
 
     private static async Task<HttpResponseMessage> SendCreateAsync(
         HttpClient client,
@@ -407,6 +632,8 @@ public class WesLoopbackHttpIntegrationTests
 
         public WesTestApplication Application { get; }
 
+        public string? LastRequestError => _server.LastRequestError;
+
         public string Prefix { get; }
 
         public static async Task<TestServer> StartAsync()
@@ -466,5 +693,29 @@ public class WesLoopbackHttpIntegrationTests
             listener.Stop();
             return port;
         }
+    }
+
+    private sealed class RejectingExecutionPort : ITaskExecutionCommandPort
+    {
+        public TaskExecutionHandoffResult Handoff(TaskExecutionHandoff handoff) =>
+            TaskExecutionHandoffResult.Rejected("EXEC_REJECTED", "注入拒绝");
+    }
+
+    private sealed class RejectingDevicePort : IRobotDevicePort
+    {
+        private readonly SimulationDeviceAdapter _inner;
+
+        public RejectingDevicePort(AgvRobot robot)
+        {
+            RobotId = robot.RobotId;
+            _inner = new SimulationDeviceAdapter(robot);
+        }
+
+        public string RobotId { get; }
+
+        public DeviceCommandResult TrySubmit(RobotCommand command) =>
+            new(DeviceCommandAcceptance.Rejected, "注入设备拒绝");
+
+        public DeviceRobotState CaptureState() => _inner.CaptureState();
     }
 }

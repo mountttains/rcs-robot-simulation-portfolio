@@ -66,15 +66,18 @@ public class DeadlockRecoveryTests
 
     private static FleetSimulation CreateDeadlockFleet(
         DeadlockVictimRule rule = DeadlockVictimRule.LongestWaiting,
-        int? seed = null)
+        int? seed = null,
+        IDeadlockVictimPolicy? victimPolicy = null)
     {
         GridMap map = CreateInterlockingMap();
 
-        var fleet = new FleetSimulation(map, new IntersectionMap(map), stepSeconds: 0.05)
-        {
-            VictimRule = rule,
-            VictimRandom = seed is { } value ? new Random(value) : null,
-        };
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            stepSeconds: 0.05,
+            deadlockVictimPolicy: victimPolicy);
+        fleet.VictimRule = rule;
+        fleet.VictimRandom = seed is { } value ? new Random(value) : null;
 
         fleet.AddRobot(CreateRobot(map, "R01", new GridPosition(4, 2)));
         fleet.AddRobot(CreateRobot(map, "R02", new GridPosition(5, 6)));
@@ -143,6 +146,22 @@ public class DeadlockRecoveryTests
             sawTwoRobotCycle,
             $"未检出同时包含 R01 与 R02 的等待环，实际观测：{DescribeCycles(cycles)}。"
             + "死锁恢复若没有真实环做前提，测试就不成立。");
+    }
+
+    [Fact]
+    public void InjectedVictimPolicy_ReceivesRealDeadlockCandidates()
+    {
+        var policy = new RecordingVictimPolicy();
+        FleetSimulation fleet = CreateDeadlockFleet(victimPolicy: policy);
+        SetDeadlockGoals(fleet);
+
+        RunDeadlockScenario(fleet, maxTicks: 400);
+
+        Assert.Same(policy, fleet.DeadlockVictimPolicy);
+        Assert.NotNull(policy.LastRequest);
+        Assert.Contains(
+            policy.LastRequest!.Value.Candidates,
+            candidate => candidate.RobotId == "R01");
     }
 
     [Fact]
@@ -433,4 +452,19 @@ public class DeadlockRecoveryTests
 
     private static string DescribeIds(IReadOnlyList<string> ids) =>
         ids.Count == 0 ? "（无）" : string.Join(",", ids);
+
+    private sealed class RecordingVictimPolicy : IDeadlockVictimPolicy
+    {
+        public DeadlockVictimSelectionRequest? LastRequest { get; private set; }
+
+        public RecoveryCandidate? SelectVictim(
+            DeadlockVictimSelectionRequest request)
+        {
+            LastRequest = request;
+            return DeadlockRecoveryPolicy.SelectVictim(
+                request.Candidates,
+                request.Rule,
+                request.Random);
+        }
+    }
 }

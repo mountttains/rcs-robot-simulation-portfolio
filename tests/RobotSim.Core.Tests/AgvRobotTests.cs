@@ -4,7 +4,7 @@ using RobotSim.Core.Simulation;
 namespace RobotSim.Core.Tests;
 
 /// <summary>
-/// 连续机器人测试：位姿积分、单槽覆盖、三类指令。
+/// 连续机器人测试：位姿积分、单槽覆盖、两类指令与零值停止。
 /// </summary>
 public class AgvRobotTests
 {
@@ -45,7 +45,7 @@ public class AgvRobotTests
         // 而不是让各条通道自己判断。要回到身后的格必须先原地掉头。
         Assert.Throws<ArgumentOutOfRangeException>(() => new RobotCommand.Move(-1.0));
 
-        // 零距合法：调用方按「本段长度 0」自行裁剪，不该在构造期崩溃。
+        // 零距合法：它是停止命令，不是无意义的负长度。
         var zero = new RobotCommand.Move(0.0);
         Assert.Equal(0.0, zero.DistanceMeters);
         Assert.False(zero.IsReverse);
@@ -248,15 +248,46 @@ public class AgvRobotTests
     }
 
     [Fact]
-    public void ReadStatus_DoesNotChangePose()
+    public void Move_ZeroWhileMoving_DeceleratesInsteadOfHardStop()
     {
-        var robot = CreateRobot(headingRadians: 0.5);
-        Pose2D before = robot.Pose;
+        var robot = CreateRobot(maxSpeed: 1.5, acceleration: 2.0);
+        robot.PutCommand(new RobotCommand.Move(10.0));
+        for (int i = 0; i < 20; i++)
+        {
+            robot.Advance(Delta);
+        }
 
-        robot.PutCommand(new RobotCommand.ReadStatus());
+        double speedBeforeStop = robot.SpeedMps;
+        Pose2D beforeStop = robot.Pose;
+        robot.PutCommand(new RobotCommand.Move(0.0));
+
+        Assert.True(speedBeforeStop > 0.5);
+        Assert.Equal(speedBeforeStop, robot.SpeedMps, precision: 12);
+        Assert.Equal(ActiveMotion.Moving, robot.ActiveMotion);
+
         RunUntilIdle(robot);
 
-        Assert.Equal(before, robot.Pose);
+        Assert.True(robot.Pose.XMeters > beforeStop.XMeters);
+        Assert.Equal(0.0, robot.SpeedMps, precision: 9);
+    }
+
+    [Fact]
+    public void Turn_ZeroWhileTurning_StopsAtCurrentAngle()
+    {
+        var robot = CreateRobot(headingRadians: 0.0, angularSpeed: 90.0);
+        robot.PutCommand(new RobotCommand.Turn(180.0));
+        for (int i = 0; i < 5; i++)
+        {
+            robot.Advance(Delta);
+        }
+
+        double headingBeforeStop = robot.Pose.ThetaRadians;
+        robot.PutCommand(new RobotCommand.Turn(0.0));
+
+        Assert.Equal(ActiveMotion.None, robot.ActiveMotion);
+        Assert.Equal(headingBeforeStop, robot.Pose.ThetaRadians, precision: 12);
+        robot.Advance(Delta);
+        Assert.Equal(headingBeforeStop, robot.Pose.ThetaRadians, precision: 12);
     }
 
     [Fact]

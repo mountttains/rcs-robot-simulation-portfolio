@@ -65,6 +65,8 @@ public sealed class ManualDirectMoveTests
         Assert.Equal(goal, robot.Cell);
         Assert.Equal(DispatchState.Idle, robot.State);
         Assert.Null(robot.ManualDirectTarget);
+        Assert.Equal(PathExecutionOutcomeKind.Arrived, robot.ExecutionOutcome?.Kind);
+        Assert.Equal<GridPosition?>(goal, robot.ExecutionOutcome?.Cell);
     }
 
     [Fact]

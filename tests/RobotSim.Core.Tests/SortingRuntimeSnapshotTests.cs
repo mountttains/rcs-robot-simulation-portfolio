@@ -66,7 +66,37 @@ public class SortingRuntimeSnapshotTests
         Assert.Null(before.Tasks[0].FinishedSeconds);
     }
 
-    private static (FleetSimulation Fleet, SortingDispatcher Dispatcher) CreateScenario()
+    [Fact]
+    public void Capture_PropagatesStructuredExecutionFailure()
+    {
+        var rejecting = new RejectingExecutionPort();
+        (FleetSimulation fleet, SortingDispatcher dispatcher) =
+            CreateScenario(rejecting);
+        dispatcher.CreateTask("P1", "D1", 0.0);
+
+        fleet.Step();
+        FleetSnapshot fleetSnapshot = fleet.GetSnapshot();
+        dispatcher.Step(
+            fleetSnapshot.Robots,
+            0.05,
+            fleetSnapshot.SimulatedSeconds);
+
+        SortingRuntimeSnapshot snapshot =
+            SortingRuntimeSnapshot.Capture(
+                1,
+                fleet,
+                dispatcher,
+                autoIssueEnabled: false,
+                ExperimentRecordExporterTests.CreateProfile());
+
+        SortingTaskSnapshot task = Assert.Single(snapshot.Tasks);
+        Assert.Equal(TaskState.Failed, task.State);
+        Assert.Equal("EXEC_REJECTED", task.FailureCode);
+        Assert.Equal("注入拒绝", task.FailureDetail);
+    }
+
+    private static (FleetSimulation Fleet, SortingDispatcher Dispatcher) CreateScenario(
+        ITaskExecutionCommandPort? executionPort = null)
     {
         var map = new GridMap(30, 30, 0.55);
         var stations = new StationMap(new[]
@@ -82,6 +112,18 @@ public class SortingRuntimeSnapshotTests
             3.0,
             6.0,
             360.0));
-        return (fleet, new SortingDispatcher(fleet, map, stations));
+        return (
+            fleet,
+            new SortingDispatcher(
+                fleet,
+                map,
+                stations,
+                executionPort: executionPort));
+    }
+
+    private sealed class RejectingExecutionPort : ITaskExecutionCommandPort
+    {
+        public TaskExecutionHandoffResult Handoff(TaskExecutionHandoff handoff) =>
+            TaskExecutionHandoffResult.Rejected("EXEC_REJECTED", "注入拒绝");
     }
 }
