@@ -3,9 +3,10 @@ namespace RobotSim.Core.Simulation;
 /// <summary>手动键按下时的处理结果。</summary>
 public enum ManualInputPressResult
 {
-    Accepted = 0,
-    Duplicate = 1,
-    BlockedByActiveAction = 2,
+    // A missing result must not look accepted.
+    Accepted = 1,
+    Duplicate = 2,
+    BlockedByActiveAction = 3,
 }
 
 /// <summary>
@@ -25,6 +26,7 @@ public sealed class ManualControlInputState
 
     public ManualInputPressResult TryPress(ManualControlAction action)
     {
+        ValidateAction(action);
         if (!_held.Add(action))
         {
             return ManualInputPressResult.Duplicate;
@@ -42,6 +44,7 @@ public sealed class ManualControlInputState
     /// <summary>命令未成立时撤销生效权，但保留物理键按下状态以等待真实 KeyUp。</summary>
     public void Deactivate(ManualControlAction action)
     {
+        ValidateAction(action);
         if (ActiveAction == action)
         {
             ActiveAction = null;
@@ -51,6 +54,7 @@ public sealed class ManualControlInputState
     /// <summary>处理一次 KeyUp；返回该动作此前是否确实处于生效状态。</summary>
     public bool TryRelease(ManualControlAction action, out bool wasActive)
     {
+        ValidateAction(action);
         wasActive = ActiveAction == action;
         if (wasActive)
         {
@@ -73,5 +77,16 @@ public sealed class ManualControlInputState
         _held.Clear();
         ActiveAction = null;
         return released;
+    }
+
+    private static void ValidateAction(ManualControlAction action)
+    {
+        if (!Enum.IsDefined(typeof(ManualControlAction), action))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(action),
+                action,
+                "手动控制动作必须是已定义值。");
+        }
     }
 }

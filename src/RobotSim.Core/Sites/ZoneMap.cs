@@ -26,11 +26,12 @@ public sealed class Zone
 
     private Zone(string id, string? name, string? kind, IReadOnlyList<GridPosition> cells)
     {
+        GridPosition[] snapshot = cells.ToArray();
         Id = id;
         Name = name;
         Kind = kind;
-        Cells = cells;
-        _cellSet = new HashSet<GridPosition>(cells);
+        Cells = Array.AsReadOnly(snapshot);
+        _cellSet = new HashSet<GridPosition>(snapshot);
     }
 
     /// <summary>区域标识，在同一张地图内唯一。</summary>
@@ -58,7 +59,6 @@ public sealed class Zone
     /// <param name="cellSet">区域格子。重复项自动去重，顺序无关。</param>
     public static Zone Create(string id, IEnumerable<GridPosition> cellSet, string? name = null, string? kind = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(cellSet);
 
         var ordered = cellSet
@@ -72,11 +72,69 @@ public sealed class Zone
             throw new ArgumentException($"区域 {id} 不包含任何格子。", nameof(cellSet));
         }
 
-        return new Zone(
+        var zone = new Zone(
             id,
             string.IsNullOrWhiteSpace(name) ? null : name,
             string.IsNullOrWhiteSpace(kind) ? null : kind,
             ordered);
+        zone.Validate();
+        return zone;
+    }
+
+    internal void Validate()
+    {
+        if (string.IsNullOrWhiteSpace(Id) ||
+            Id.Length > 128 ||
+            Id.Any(char.IsControl) ||
+            !string.Equals(
+                Id,
+                Id.Trim(),
+                StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "区域标识必须非空、最多 128 字符、不含控制字符且没有首尾空白。",
+                nameof(Id));
+        }
+
+        if (Name is { } name &&
+            (name.Length > 4_096 ||
+             name.Any(char.IsControl)))
+        {
+            throw new ArgumentException(
+                "区域名称最多 4096 字符且不含控制字符。",
+                nameof(Name));
+        }
+
+        if (Kind is { } kind &&
+            (kind.Length > 128 ||
+             kind.Any(char.IsControl)))
+        {
+            throw new ArgumentException(
+                "区域类型标签最多 128 字符且不含控制字符。",
+                nameof(Kind));
+        }
+
+        if (Cells.Count == 0 ||
+            Cells.Any(cell => cell.Row < 0 || cell.Column < 0))
+        {
+            throw new ArgumentException(
+                "区域必须包含格，且格坐标不能为负。",
+                nameof(Cells));
+        }
+
+        for (int index = 1; index < Cells.Count; index++)
+        {
+            GridPosition previous = Cells[index - 1];
+            GridPosition current = Cells[index];
+            if (previous.Row > current.Row
+                || previous.Row == current.Row &&
+                previous.Column >= current.Column)
+            {
+                throw new ArgumentException(
+                    "区域格必须按行列严格递增且不得重复。",
+                    nameof(Cells));
+            }
+        }
     }
 }
 
@@ -112,6 +170,7 @@ public sealed class ZoneMap
         foreach (Zone zone in zones)
         {
             ArgumentNullException.ThrowIfNull(zone);
+            zone.Validate();
 
             if (_byId.ContainsKey(zone.Id))
             {

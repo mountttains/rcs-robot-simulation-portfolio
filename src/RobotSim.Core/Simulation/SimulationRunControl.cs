@@ -34,11 +34,15 @@ public readonly record struct SimulationRunTransition(
 public sealed class SimulationRunControl
 {
     public const int TransitionCapacity = 128;
+    public const int MaxTransitionReasonCharacters = 4_096;
 
     private readonly object _gate = new();
     private readonly Queue<SimulationRunTransition> _transitions = new();
     private SimulationRunState _state = SimulationRunState.Stopped;
+    private string? _lastRejectionReason;
+    private bool _requiresNewScene;
     private long _nextTransitionSequence;
+    private long _droppedTransitionCount;
 
     /// <summary>当前运行状态。</summary>
     public SimulationRunState State
@@ -53,7 +57,16 @@ public sealed class SimulationRunControl
     }
 
     /// <summary>最近一次被拒绝的迁移原因；初始与成功后为 null。</summary>
-    public string? LastRejectionReason { get; private set; }
+    public string? LastRejectionReason
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _lastRejectionReason;
+            }
+        }
+    }
 
     /// <summary>是否处于未开始或已完成停止的稳定状态。</summary>
     public bool IsStopped => State == SimulationRunState.Stopped;
@@ -85,23 +98,44 @@ public sealed class SimulationRunControl
         }
     }
 
+    /// <summary>因迁移日志容量上限而淘汰的事件总数。</summary>
+    public long DroppedTransitionCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _droppedTransitionCount;
+            }
+        }
+    }
+
     /// <summary>
     /// 下一次开始前是否必须重建场景。
     /// </summary>
-    public bool RequiresNewScene { get; private set; }
+    public bool RequiresNewScene
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _requiresNewScene;
+            }
+        }
+    }
 
     /// <summary>尝试开始一次新的运行。仅 Stopped 且没有待处理场景重建请求时受理。</summary>
     public bool TryStartNewRun()
     {
         lock (_gate)
         {
-            if (_state != SimulationRunState.Stopped || RequiresNewScene)
+            if (_state != SimulationRunState.Stopped || _requiresNewScene)
             {
                 return Reject($"状态 {_state} 不能开始新运行。");
             }
 
             TransitionTo(SimulationRunState.Running);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -117,7 +151,7 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Paused);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -133,7 +167,7 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Running);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -149,7 +183,7 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Stepping);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -165,7 +199,7 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Paused);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -184,7 +218,7 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Stopping);
-            LastRejectionReason = null;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -200,19 +234,38 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Stopped);
-            RequiresNewScene = true;
-            LastRejectionReason = null;
+            _requiresNewScene = true;
+            _lastRejectionReason = null;
             return true;
         }
     }
 
     /// <summary>系统级异常或已证实的不变量破坏进入 Faulted；局部单车失败不得调用本方法。</summary>
-    public bool TryFault(string reason)
+    public bool TryFault(string reason) =>
+        TryFault(reason, onTransition: null);
+
+    /// <summary>
+    /// 进入 Faulted，并在状态锁内把首次迁移交给宿主关联故障证据。
+    /// 已处于 Faulted 时幂等返回，不追加自迁移，也不覆盖首个根因证据。
+    /// </summary>
+    public bool TryFault(
+        string reason,
+        Action<SimulationRunTransition>? onTransition)
     {
+        string normalizedReason = NormalizeTransitionReason(
+            reason,
+            "未提供故障原因");
         lock (_gate)
         {
-            TransitionTo(SimulationRunState.Faulted, reason);
-            LastRejectionReason = string.IsNullOrWhiteSpace(reason) ? null : reason;
+            if (_state == SimulationRunState.Faulted)
+            {
+                return true;
+            }
+
+            SimulationRunTransition transition =
+                TransitionTo(SimulationRunState.Faulted, normalizedReason);
+            _lastRejectionReason = null;
+            onTransition?.Invoke(transition);
             return true;
         }
     }
@@ -228,8 +281,8 @@ public sealed class SimulationRunControl
             }
 
             TransitionTo(SimulationRunState.Stopped);
-            RequiresNewScene = true;
-            LastRejectionReason = null;
+            _requiresNewScene = true;
+            _lastRejectionReason = null;
             return true;
         }
     }
@@ -239,31 +292,81 @@ public sealed class SimulationRunControl
     {
         lock (_gate)
         {
-            _state = SimulationRunState.Stopped;
-            RequiresNewScene = false;
-            LastRejectionReason = null;
+            if (_state != SimulationRunState.Stopped)
+            {
+                TransitionTo(
+                    SimulationRunState.Stopped,
+                    reason: "new-scene");
+            }
+
+            _requiresNewScene = false;
+            _lastRejectionReason = null;
         }
     }
 
-    private void TransitionTo(SimulationRunState next, string? reason = null)
+    private SimulationRunTransition TransitionTo(
+        SimulationRunState next,
+        string? reason = null)
     {
+        if (_nextTransitionSequence == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "仿真运行迁移序号已达到可表示上限。");
+        }
+
+        string? normalizedReason = reason is null
+            ? null
+            : NormalizeTransitionReason(reason, "未提供迁移原因");
         SimulationRunState previous = _state;
         _state = next;
-        _transitions.Enqueue(new SimulationRunTransition(
-            Interlocked.Increment(ref _nextTransitionSequence),
+        var transition = new SimulationRunTransition(
+            ++_nextTransitionSequence,
             previous,
             next,
-            reason));
+            normalizedReason);
+        _transitions.Enqueue(transition);
 
         while (_transitions.Count > TransitionCapacity)
         {
             _transitions.Dequeue();
+            if (_droppedTransitionCount < long.MaxValue)
+            {
+                _droppedTransitionCount++;
+            }
         }
+
+        return transition;
+    }
+
+    private static string NormalizeTransitionReason(
+        string? reason,
+        string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return fallback;
+        }
+
+        var builder = new System.Text.StringBuilder(
+            Math.Min(reason.Length, MaxTransitionReasonCharacters));
+        foreach (char character in reason)
+        {
+            if (builder.Length == MaxTransitionReasonCharacters - 1)
+            {
+                builder.Append('…');
+                break;
+            }
+
+            builder.Append(char.IsControl(character) ? ' ' : character);
+        }
+
+        string normalized = builder.ToString().Trim();
+        return normalized.Length == 0 ? fallback : normalized;
     }
 
     private bool Reject(string reason)
     {
-        LastRejectionReason = reason;
+        _lastRejectionReason = reason;
         return false;
     }
 }

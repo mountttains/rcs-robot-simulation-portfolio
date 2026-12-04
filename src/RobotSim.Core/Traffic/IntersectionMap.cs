@@ -26,6 +26,7 @@ public sealed class IntersectionMap
     private const int IntersectionNeighborThreshold = 3;
 
     private readonly HashSet<GridPosition> _intersections = new();
+    private readonly IReadOnlyCollection<GridPosition> _intersectionsView;
     private readonly GridMap _map;
 
     public IntersectionMap(GridMap map)
@@ -34,13 +35,15 @@ public sealed class IntersectionMap
 
         _map = map;
         Analyze();
+        _intersectionsView = Array.AsReadOnly(_intersections.ToArray());
     }
 
     /// <summary>路口总数。</summary>
     public int IntersectionCount => _intersections.Count;
 
     /// <summary>全部路口格。</summary>
-    public IReadOnlyCollection<GridPosition> Intersections => _intersections;
+    public IReadOnlyCollection<GridPosition> Intersections =>
+        _intersectionsView;
 
     /// <summary>某格是否为路口候选资源。</summary>
     public bool IsIntersection(GridPosition cell) => _intersections.Contains(cell);

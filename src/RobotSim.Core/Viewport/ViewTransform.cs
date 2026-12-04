@@ -138,6 +138,26 @@ public sealed class ViewTransform
         _offsetYPixels = (viewportHeightPixels - (contentHeightMeters * MetersToPixelsScale)) / 2.0;
     }
 
+    /// <summary>把指定世界坐标范围完整适配到视口并居中。</summary>
+    public void FitBoundsToView(
+        WorldBounds bounds,
+        int viewportWidthPixels,
+        int viewportHeightPixels,
+        double paddingPixels)
+    {
+        double width = bounds.RightMeters - bounds.LeftMeters;
+        double height = bounds.BottomMeters - bounds.TopMeters;
+        FitToView(
+            width,
+            height,
+            viewportWidthPixels,
+            viewportHeightPixels,
+            paddingPixels);
+        Pan(
+            -bounds.LeftMeters * MetersToPixelsScale,
+            -bounds.TopMeters * MetersToPixelsScale);
+    }
+
     private void KeepWorldPointAtScreenPosition(WorldPosition world, ScreenPoint screen)
     {
         double scale = MetersToPixelsScale;

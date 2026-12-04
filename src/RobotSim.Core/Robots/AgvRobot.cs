@@ -1,5 +1,3 @@
-using RobotSim.Core.Simulation;
-
 namespace RobotSim.Core.Robots;
 
 /// <summary>
@@ -55,7 +53,19 @@ public sealed class AgvRobot
         double accelerationMps2,
         double angularSpeedDegPerSec)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!IsValidRobotId(robotId))
+        {
+            throw new ArgumentException(
+                "机器人编号必须非空、最多 128 字符、不含控制字符且没有首尾空白。",
+                nameof(robotId));
+        }
+
+        if (!IsFinitePose(initialPose))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(initialPose),
+                "机器人初始位姿必须是有限坐标和朝向。");
+        }
 
         RobotId = robotId;
         Pose = initialPose;
@@ -98,12 +108,24 @@ public sealed class AgvRobot
     /// 覆盖时把当前动作整体重置——包括把速度清零、把未走完的距离丢弃。
     /// 这是真机行为：新的位移指令下车，底盘不再完成旧的位移。
     /// 保留旧速度会让新指令的第一段位移基于错误的初速。
+    /// 例外是零值停止命令：它不清零速度，而是让直线运动沿可实现的减速度停车，
+    /// 或让转向停在当前真实角度。
     /// </remarks>
     public void PutCommand(RobotCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
 
         _slot.Put(command);
+
+        if (command is RobotCommand.Move { DistanceMeters: 0.0 } or
+            RobotCommand.Turn { AngleDegrees: 0.0 })
+        {
+            _slot.Clear();
+            _hasPendingCommand = false;
+            ApplyZeroCommandStop();
+            return;
+        }
+
         _hasPendingCommand = true;
         ActiveMotion = ActiveMotion.None;
 
@@ -112,38 +134,30 @@ public sealed class AgvRobot
         _commandRemainingMeters = 0.0;
     }
 
-    /// <summary>是否仍有指令待执行（已入槽但未开始）。</summary>
-    public bool HasPendingCommand => _hasPendingCommand;
-
-    /// <summary>
-    /// 开始一次**持续旋转**（键盘按住转向），一直转到被 <see cref="Stop"/> 打断。
-    /// </summary>
-    /// <param name="direction">+1 顺时针，−1 逆时针。</param>
-    /// <remarks>
-    /// <para>
-    /// 与 <see cref="PutCommand"/> 的区别是**不吸附终点**：没有目标角度，松开那一刻的
-    /// 真实角度就是最终角度。用「转 15°」这种有限角度指令做不到按住连续转——
-    /// 转完就吸附，按住期间只能反复下发，而每次下发都会把当前转角扔掉。
-    /// </para>
-    /// <para>
-    /// 仍然清掉位移进度：边走边转不在本期范围内，转向必须从静止开始。
-    /// </para>
-    /// </remarks>
-    public void BeginContinuousTurn(int direction)
+    /// <summary>把同类型零值命令解释为停止请求。</summary>
+    private void ApplyZeroCommandStop()
     {
-        if (direction is not (1 or -1))
+        if (ActiveMotion == ActiveMotion.Moving && !LinearMotion.IsComplete)
         {
-            throw new ArgumentOutOfRangeException(nameof(direction), direction, "持续旋转方向只能是 1 或 -1。");
+            BeginControlledStop();
+            return;
         }
 
-        _slot.Clear();
-        _hasPendingCommand = false;
-        LinearMotion.Reset();
-        _commandRemainingMeters = 0.0;
+        if (ActiveMotion == ActiveMotion.Turning)
+        {
+            Rotation.StopPreservingCurrent();
+            ActiveMotion = ActiveMotion.None;
+            return;
+        }
 
-        Rotation.StartContinuous(Pose.ThetaRadians, direction);
-        ActiveMotion = ActiveMotion.Turning;
+        LinearMotion.Reset();
+        Rotation.StopPreservingCurrent();
+        _commandRemainingMeters = 0.0;
+        ActiveMotion = ActiveMotion.None;
     }
+
+    /// <summary>是否仍有指令待执行（已入槽但未开始）。</summary>
+    public bool HasPendingCommand => _hasPendingCommand;
 
     /// <summary>
     /// 机器人是否空闲。空闲 = 槽内无指令且当前动作已完成。
@@ -190,11 +204,6 @@ public sealed class AgvRobot
                 ActiveMotion = Rotation.IsRotating ? ActiveMotion.Turning : ActiveMotion.None;
                 break;
 
-            case RobotCommand.ReadStatus:
-                // 不改变状态，也不产生运动。
-                ActiveMotion = ActiveMotion.None;
-                break;
-
             default:
                 throw new NotSupportedException($"未处理的机器人指令：{command.GetType().Name}");
         }
@@ -225,8 +234,9 @@ public sealed class AgvRobot
 
         double forwardMeters = 0.0;
         double turnRadians = 0.0;
+        ActiveMotion motionDuringTick = ActiveMotion;
 
-        switch (ActiveMotion)
+        switch (motionDuringTick)
         {
             case ActiveMotion.Moving:
                 forwardMeters = AdvanceLinear(deltaSeconds);
@@ -241,7 +251,11 @@ public sealed class AgvRobot
                 break;
         }
 
-        return new RobotMotionDelta(forwardMeters, turnRadians, SpeedMps, ActiveMotion);
+        return new RobotMotionDelta(
+            forwardMeters,
+            turnRadians,
+            SpeedMps,
+            motionDuringTick);
     }
 
     /// <summary>把执行器返回的增量应用到操作层维护的位姿。</summary>
@@ -259,6 +273,20 @@ public sealed class AgvRobot
 
         return step;
     }
+
+    private static bool IsValidRobotId(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        value.Length <= 128 &&
+        value.All(character => !char.IsControl(character)) &&
+        string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
+
+    private static bool IsFinitePose(Pose2D pose) =>
+        double.IsFinite(pose.XMeters) &&
+        double.IsFinite(pose.YMeters) &&
+        double.IsFinite(pose.ThetaRadians);
 
     private double AdvanceRotation(double deltaSeconds)
     {
@@ -315,10 +343,9 @@ public sealed class AgvRobot
     /// <returns>确实存在正在执行的直线动作返回 true。</returns>
     /// <remarks>
     /// 与 <see cref="Stop"/> 不同，本方法不清零速度：下一 tick 会从当前速度开始，
-    /// 按运动学允许的减速度自然停车。这样键盘松键既不会继续跑完整个前视窗口，
-    /// 也不会产生速度瞬间归零的急刹。
+    /// 按运动学允许的减速度自然停车。零值命令由这里收束，不会产生速度瞬间归零的急刹。
     /// </remarks>
-    public bool BeginControlledStop()
+    private bool BeginControlledStop()
     {
         if (_hasPendingCommand ||
             ActiveMotion != ActiveMotion.Moving ||
@@ -344,27 +371,6 @@ public sealed class AgvRobot
     public void ReconfigureRotation(double angularSpeedDegPerSec) =>
         Rotation.Reconfigure(angularSpeedDegPerSec);
 
-    /// <summary>
-    /// 结束持续旋转：立即停在**当前真实角度**，不吸附到任何整角。
-    /// </summary>
-    /// <returns>确实打断了一次持续旋转返回 true。</returns>
-    public bool CancelContinuousTurn()
-    {
-        if (!Rotation.IsContinuous)
-        {
-            return false;
-        }
-
-        Rotation.Reset();
-
-        if (ActiveMotion == ActiveMotion.Turning)
-        {
-            ActiveMotion = ActiveMotion.None;
-        }
-
-        return true;
-    }
-
     /// <summary>紧急停止：丢弃当前指令，速度与转速归零，位姿保留。</summary>
     public void Stop()
     {
@@ -378,13 +384,13 @@ public sealed class AgvRobot
 
     /// <summary>读取当前进度与位姿副本。</summary>
     /// <remarks>
-    /// 当前 UI 与仿真推进同线程。以后接入独立仿真线程时，应由宿主发布整体快照，
-    /// 而不是让另一个线程零散读取这里的多个字段。
+    /// 生产仿真由后台宿主推进；UI 与其他只读消费者应读取宿主发布的整体
+    /// <c>FleetSnapshot</c>，不得在运行过程中从其他线程零散读取本对象的多个字段。
+    /// 本方法只服务于同一仿真线程内的执行/设备状态投影与独立模型判据。
     /// </remarks>
     public CommandProgress GetSnapshot()
     {
         double progress;
-        bool progressKnown = true;
 
         switch (ActiveMotion)
         {
@@ -394,19 +400,11 @@ public sealed class AgvRobot
                      _commandRemainingMeters);
                 break;
 
-            case ActiveMotion.Turning when !Rotation.IsContinuous:
-                double totalRadians = Math.Abs(Pose2D.ShortestDeltaRadians(
-                    Rotation.StartRadians,
-                    Rotation.TargetRadians));
+            case ActiveMotion.Turning:
+                double totalRadians = Math.Abs(Rotation.CommandedRadians);
                 progress = totalRadians <= 1e-9
                     ? 1.0
                     : 1.0 - (Math.Abs(Rotation.RemainingRadians) / totalRadians);
-                break;
-
-            case ActiveMotion.Turning:
-                // 持续旋转由按键/命令显式停止，没有确定的完成比例。
-                progress = 0.0;
-                progressKnown = false;
                 break;
 
             case ActiveMotion.None:
@@ -419,6 +417,30 @@ public sealed class AgvRobot
             Pose,
             _hasPendingCommand || ActiveMotion != ActiveMotion.None,
             Math.Clamp(progress, 0.0, 1.0),
-            progressKnown);
+            true);
+    }
+
+    internal RobotPhysicalCheckpoint CapturePhysicalCheckpoint() =>
+        new(
+            Pose,
+            ActiveMotion,
+            _hasPendingCommand,
+            _commandRemainingMeters,
+            LinearMotion.CaptureCheckpoint(),
+            Rotation.CaptureCheckpoint(),
+            _slot.CaptureCheckpoint());
+
+    internal void RestorePhysicalCheckpoint(
+        RobotPhysicalCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        Pose = checkpoint.Pose;
+        ActiveMotion = checkpoint.ActiveMotion;
+        _hasPendingCommand = checkpoint.HasPendingCommand;
+        _commandRemainingMeters =
+            checkpoint.CommandRemainingMeters;
+        LinearMotion.RestoreCheckpoint(checkpoint.LinearMotion);
+        Rotation.RestoreCheckpoint(checkpoint.Rotation);
+        _slot.RestoreCheckpoint(checkpoint.CommandSlot);
     }
 }

@@ -61,10 +61,18 @@ internal static class PathExecutionEstimator
             parameters.MaxSpeedMps,
             parameters.AccelerationMps2);
 
+        if (!double.IsFinite(moveSeconds))
+        {
+            return null;
+        }
+
         double turnSeconds =
             turnRadians / (parameters.AngularSpeedDegPerSec * Math.PI / 180.0);
+        double totalSeconds = moveSeconds + turnSeconds;
 
-        return moveSeconds + turnSeconds;
+        return double.IsFinite(totalSeconds) && totalSeconds >= 0.0
+            ? totalSeconds
+            : null;
     }
 
     private static double InitialTurnRadians(double? headingRadians, int firstDirection)

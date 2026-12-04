@@ -1,4 +1,5 @@
 using RobotSim.Core.Map;
+using RobotSim.Core.Tasks;
 
 namespace RobotSim.Core.Dispatch;
 
@@ -6,17 +7,17 @@ namespace RobotSim.Core.Dispatch;
 public enum ManualDestinationMode
 {
     /// <summary>逐格规划并由交通层授予通行资源。</summary>
-    PathNavigation = 0,
+    PathNavigation = 1,
 
     /// <summary>沿当前位姿到目标点的人工直线通道。</summary>
-    Direct = 1,
+    Direct = 2,
 }
 
 /// <summary>取消目的地请求的输入来源。</summary>
 public enum ManualCancelSource
 {
-    Escape = 0,
-    RightClick = 1,
+    Escape = 1,
+    RightClick = 2,
 }
 
 /// <summary>一次明确的路径导航或人工直连目的地命令。</summary>
@@ -29,10 +30,62 @@ public readonly record struct SetManualDestinationCommand(
 public readonly record struct CancelManualDestinationsCommand(ManualCancelSource Source);
 
 /// <summary>目的地命令的应用层执行结果。</summary>
-public readonly record struct ManualDestinationCommandResult(
-    bool IsAccepted,
-    ManualTakeoverDecision Takeover,
-    string? BlockedReason);
+public readonly record struct ManualDestinationCommandResult
+{
+    public ManualDestinationCommandResult(
+        bool isAccepted,
+        ManualTakeoverDecision takeover,
+        string? blockedReason)
+    {
+        bool takeoverRejectedWithTask =
+            !takeover.IsAllowed
+            && !string.IsNullOrWhiteSpace(takeover.BlockingRobotId)
+            && !string.IsNullOrWhiteSpace(takeover.BlockingTaskId)
+            && takeover.BlockingTaskState is { } blockingState
+            && Enum.IsDefined(blockingState)
+            && blockingState is not (
+                TaskState.Completed
+                or TaskState.Failed
+                or TaskState.Cancelled);
+        if (isAccepted)
+        {
+            if (!takeover.IsAllowed || blockedReason is not null)
+            {
+                throw new ArgumentException(
+                    "已受理目的地命令不能带有接管拒绝或阻塞原因。");
+            }
+        }
+        else if (takeover.IsAllowed)
+        {
+            blockedReason = blockedReason is null
+                ? throw new ArgumentException(
+                    "执行层拒绝必须提供阻塞原因。")
+                : ManualResultMetadata.RequireDetail(
+                    blockedReason,
+                    nameof(blockedReason));
+        }
+        else if (!takeoverRejectedWithTask)
+        {
+            throw new ArgumentException(
+                "任务接管拒绝必须携带有效阻塞任务。");
+        }
+        else if (blockedReason is not null)
+        {
+            throw new ArgumentException(
+                "任务接管拒绝应通过 takeover 表达，不得重复提供原因。");
+        }
+
+        IsAccepted = isAccepted;
+        Takeover = takeover;
+        BlockedReason = blockedReason;
+    }
+
+    public bool IsAccepted { get; }
+
+    public ManualTakeoverDecision Takeover { get; }
+
+    public string? BlockedReason { get; }
+}
 
 /// <summary>把 VIEW 的离散输入翻译为不依赖 WinForms 的语义命令。</summary>
 public static class ManualControlCommandAdapter

@@ -35,7 +35,8 @@ public readonly record struct ThroughputSnapshot(
 public sealed class ThroughputMetrics
 {
     private readonly HashSet<string> _countedTaskIds = new(StringComparer.Ordinal);
-    private readonly List<double> _cycleSeconds = new();
+    private long _cycleSampleCount;
+    private double _cycleMeanSeconds;
     private int _completedTasks;
     private int _failedTasks;
     private int _cancelledTasks;
@@ -52,51 +53,71 @@ public sealed class ThroughputMetrics
     /// <summary>
     /// 记录一次任务完成。**重复调用同一任务不会重复计数**。
     /// </summary>
-    /// <returns>本次是否真的计入了产能。false 表示该任务此前已计过。</returns>
+    /// <returns>
+    /// 本次是否真的计入了产能。false 表示任务尚未 Completed、任务编号此前已计过，
+    /// 或任务已进入其他计数类别。
+    /// </returns>
     public bool RecordCompleted(SortingTask task)
     {
         ArgumentNullException.ThrowIfNull(task);
 
+        if (task.State != TaskState.Completed)
+        {
+            return false;
+        }
+
         if (!_countedTaskIds.Add(task.TaskId))
         {
             return false;
         }
 
-        _completedTasks++;
+        _completedTasks = SaturatingIncrement(_completedTasks);
 
         if (task.CycleSeconds is { } cycle && double.IsFinite(cycle) && cycle >= 0.0)
         {
-            _cycleSeconds.Add(cycle);
+            _cycleSampleCount++;
+            _cycleMeanSeconds +=
+                (cycle - _cycleMeanSeconds) / _cycleSampleCount;
         }
 
         return true;
     }
 
-    /// <summary>记录一次任务失败。同一任务只计一次。</summary>
+    /// <summary>记录一次任务失败。任务必须已 Failed，且同一任务只计一次。</summary>
     public bool RecordFailed(SortingTask task)
     {
         ArgumentNullException.ThrowIfNull(task);
 
+        if (task.State != TaskState.Failed)
+        {
+            return false;
+        }
+
         if (!_countedTaskIds.Add(task.TaskId))
         {
             return false;
         }
 
-        _failedTasks++;
+        _failedTasks = SaturatingIncrement(_failedTasks);
         return true;
     }
 
-    /// <summary>记录一次任务取消。同一任务只计一次。</summary>
+    /// <summary>记录一次任务取消。任务必须已 Cancelled，且同一任务只计一次。</summary>
     public bool RecordCancelled(SortingTask task)
     {
         ArgumentNullException.ThrowIfNull(task);
 
+        if (task.State != TaskState.Cancelled)
+        {
+            return false;
+        }
+
         if (!_countedTaskIds.Add(task.TaskId))
         {
             return false;
         }
 
-        _cancelledTasks++;
+        _cancelledTasks = SaturatingIncrement(_cancelledTasks);
         return true;
     }
 
@@ -115,9 +136,15 @@ public sealed class ThroughputMetrics
         if (simulatedSeconds > 0.0)
         {
             perMinute = CompletedTasks / (simulatedSeconds / 60.0);
+            if (!double.IsFinite(perMinute))
+            {
+                perMinute = double.MaxValue;
+            }
         }
 
-        double? averageCycle = _cycleSeconds.Count > 0 ? _cycleSeconds.Average() : null;
+        double? averageCycle = _cycleSampleCount > 0
+            ? _cycleMeanSeconds
+            : null;
 
         return new ThroughputSnapshot(
             CompletedTasks,
@@ -125,16 +152,102 @@ public sealed class ThroughputMetrics
             _cancelledTasks,
             perMinute,
             averageCycle,
-            _cycleSeconds.Count);
+            (int)Math.Min(_cycleSampleCount, int.MaxValue));
     }
 
     /// <summary>清空全部统计。用于换场地或重跑。</summary>
     public void Reset()
     {
         _countedTaskIds.Clear();
-        _cycleSeconds.Clear();
+        _cycleSampleCount = 0;
+        _cycleMeanSeconds = 0.0;
         _completedTasks = 0;
         _failedTasks = 0;
         _cancelledTasks = 0;
     }
+
+    internal ThroughputMetricsState CaptureState() =>
+        new(
+            _countedTaskIds.ToArray(),
+            _cycleSampleCount,
+            _cycleMeanSeconds,
+            _completedTasks,
+            _failedTasks,
+            _cancelledTasks);
+
+    internal void RestoreState(ThroughputMetricsState state)
+    {
+        ValidateState(state);
+
+        _countedTaskIds.Clear();
+        foreach (string taskId in state.CountedTaskIds)
+        {
+            _countedTaskIds.Add(taskId);
+        }
+
+        _cycleSampleCount = state.CycleSampleCount;
+        _cycleMeanSeconds = state.CycleMeanSeconds;
+        _completedTasks = state.CompletedTasks;
+        _failedTasks = state.FailedTasks;
+        _cancelledTasks = state.CancelledTasks;
+    }
+
+    internal static void ValidateState(ThroughputMetricsState state)
+    {
+        if (state.CountedTaskIds is null
+            || state.CycleSampleCount < 0
+            || !double.IsFinite(state.CycleMeanSeconds)
+            || state.CycleMeanSeconds < 0.0
+            || state.CompletedTasks < 0
+            || state.FailedTasks < 0
+            || state.CancelledTasks < 0)
+        {
+            throw new ArgumentException(
+                "产能统计快照无效。",
+                nameof(state));
+        }
+
+        var taskIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string? taskId in state.CountedTaskIds)
+        {
+            if (string.IsNullOrWhiteSpace(taskId) ||
+                taskId.Length > TaskEventTrace.MaxIdentifierCharacters ||
+                taskId.Any(char.IsControl) ||
+                !string.Equals(
+                    taskId,
+                    taskId.Trim(),
+                    StringComparison.Ordinal) ||
+                !taskIds.Add(taskId))
+            {
+                throw new ArgumentException(
+                    "产能统计快照包含空白、超长、含控制字符、带首尾空白或重复的任务号。",
+                    nameof(state));
+            }
+        }
+
+        long terminalTasks =
+            (long)state.CompletedTasks +
+            state.FailedTasks +
+            state.CancelledTasks;
+        if (terminalTasks != state.CountedTaskIds.Length ||
+            state.CycleSampleCount > state.CompletedTasks ||
+            state.CycleSampleCount == 0 &&
+            state.CycleMeanSeconds != 0.0)
+        {
+            throw new ArgumentException(
+                "产能统计快照与任务计数或周期样本不一致。",
+                nameof(state));
+        }
+    }
+
+    private static int SaturatingIncrement(int value) =>
+        value == int.MaxValue ? int.MaxValue : value + 1;
 }
+
+internal readonly record struct ThroughputMetricsState(
+    string[] CountedTaskIds,
+    long CycleSampleCount,
+    double CycleMeanSeconds,
+    int CompletedTasks,
+    int FailedTasks,
+    int CancelledTasks);

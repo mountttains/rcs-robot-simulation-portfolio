@@ -61,6 +61,7 @@ public static class AStarPathfinder
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Map);
+        PathCostModel.ValidateCellPenalties(request.CellPenalties);
 
         GridMap map = request.Map;
         GridPosition start = request.Start;
@@ -160,11 +161,13 @@ public static class AStarPathfinder
                     continue;
                 }
 
-                int tentativeG = currentG
-                    + PathCostModel.StepCost
-                    + PathCostModel.TurnCost(current.Incoming, outgoing)
-                    + PathCostModel.EdgeCost(map, neighbor)
-                    + Math.Max(0, request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
+                int tentativeG = PathCostModel.AdvanceCost(
+                    currentG,
+                    current.Incoming,
+                    outgoing,
+                    map,
+                    neighbor,
+                    request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
 
                 if (gScore.TryGetValue(next, out int knownG) && tentativeG >= knownG)
                 {
@@ -175,7 +178,9 @@ public static class AStarPathfinder
                 cameFrom[next] = current;
 
                 // 排序键是 f = g + h，不是 g。这一行正是 A* 与 Dijkstra 的实质差别。
-                int f = tentativeG + Heuristic(neighbor, goal);
+                int f = PathCostModel.AddSaturating(
+                    tentativeG,
+                    Heuristic(neighbor, goal));
                 open.Enqueue(next, (f, enqueueSequence++));
             }
         }

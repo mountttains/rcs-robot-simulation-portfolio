@@ -1,4 +1,6 @@
+using System.Text.Json.Serialization;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Tasks;
 
 namespace RobotSim.Core.Metrics;
 
@@ -32,43 +34,283 @@ public enum MetricMaturity
 }
 
 /// <summary>一个指标的稳定定义。</summary>
-public sealed record MetricDefinition(
-    string MetricId,
-    string DisplayName,
-    string Unit,
-    MetricTimeBasis TimeBasis,
-    MetricAggregation Aggregation,
-    MetricSource Source,
-    MetricMaturity Maturity,
-    string? Numerator,
-    string? Denominator,
-    string Description);
+public sealed record MetricDefinition
+{
+    [JsonConstructor]
+    public MetricDefinition(
+        string MetricId,
+        string DisplayName,
+        string Unit,
+        MetricTimeBasis TimeBasis,
+        MetricAggregation Aggregation,
+        MetricSource Source,
+        MetricMaturity Maturity,
+        string? Numerator,
+        string? Denominator,
+        string Description)
+    {
+        if (!IsIdentifier(MetricId, 128)
+            || !IsMessage(DisplayName, 256)
+            || !IsMessage(Unit, 64)
+            || !Enum.IsDefined(TimeBasis)
+            || !Enum.IsDefined(Aggregation)
+            || !Enum.IsDefined(Source)
+            || !Enum.IsDefined(Maturity)
+            || (Numerator is not null && !IsMessage(Numerator, 512))
+            || (Denominator is not null && !IsMessage(Denominator, 512))
+            || !IsMessage(Description, 4_096))
+        {
+            throw new ArgumentException(
+                "指标定义包含无效标识、枚举、文本或分子/分母。");
+        }
+
+        this.MetricId = MetricId;
+        this.DisplayName = DisplayName;
+        this.Unit = Unit;
+        this.TimeBasis = TimeBasis;
+        this.Aggregation = Aggregation;
+        this.Source = Source;
+        this.Maturity = Maturity;
+        this.Numerator = Numerator;
+        this.Denominator = Denominator;
+        this.Description = Description;
+    }
+
+    [JsonRequired]
+    public string MetricId { get; init; }
+
+    [JsonRequired]
+    public string DisplayName { get; init; }
+
+    [JsonRequired]
+    public string Unit { get; init; }
+
+    [JsonRequired]
+    public MetricTimeBasis TimeBasis { get; init; }
+
+    [JsonRequired]
+    public MetricAggregation Aggregation { get; init; }
+
+    [JsonRequired]
+    public MetricSource Source { get; init; }
+
+    [JsonRequired]
+    public MetricMaturity Maturity { get; init; }
+
+    [JsonRequired]
+    public string? Numerator { get; init; }
+
+    [JsonRequired]
+    public string? Denominator { get; init; }
+
+    [JsonRequired]
+    public string Description { get; init; }
+
+    private static bool IsIdentifier(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= maxLength
+        && value.All(character => !char.IsControl(character))
+        && string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
+
+    private static bool IsMessage(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= maxLength
+        && value.All(character => !char.IsControl(character));
+}
 
 /// <summary>指标定义与某一拍观测值的组合。</summary>
-public readonly record struct MetricSample(
-    MetricDefinition Definition,
-    double? Value,
-    long SampleCount);
+public readonly record struct MetricSample
+{
+    [JsonConstructor]
+    public MetricSample(
+        MetricDefinition Definition,
+        double? Value,
+        long SampleCount)
+    {
+        if (Definition is null
+            || (Value is { } value && !double.IsFinite(value))
+            || SampleCount < 0)
+        {
+            throw new ArgumentException(
+                "指标样本必须包含定义、有限值和非负样本数。");
+        }
+
+        this.Definition = Definition;
+        this.Value = Value;
+        this.SampleCount = SampleCount;
+    }
+
+    [JsonRequired]
+    public MetricDefinition Definition { get; init; }
+
+    [JsonRequired]
+    public double? Value { get; init; }
+
+    [JsonRequired]
+    public long SampleCount { get; init; }
+}
 
 /// <summary>计算分时产能所需的终态事实；不依赖 TASK 的可变对象。</summary>
 public readonly record struct CompletedTaskMetricFact(
     string TaskId,
     double FinishedSimTime);
 
-public sealed record ThroughputBucketSnapshot(
-    double BucketStartSimTime,
-    double WidthSeconds,
-    int CompletedTasks);
+public sealed record ThroughputBucketSnapshot
+{
+    public ThroughputBucketSnapshot(
+        double bucketStartSimTime,
+        double widthSeconds,
+        int completedTasks)
+    {
+        if (!double.IsFinite(bucketStartSimTime)
+            || bucketStartSimTime < 0.0
+            || !double.IsFinite(widthSeconds)
+            || widthSeconds <= 0.0
+            || !double.IsFinite(bucketStartSimTime + widthSeconds)
+            || completedTasks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(bucketStartSimTime),
+                "产能分时桶包含非法起点、宽度或完成数。");
+        }
+
+        BucketStartSimTime = bucketStartSimTime;
+        WidthSeconds = widthSeconds;
+        CompletedTasks = completedTasks;
+    }
+
+    public double BucketStartSimTime { get; }
+
+    public double WidthSeconds { get; }
+
+    public int CompletedTasks { get; }
+}
 
 /// <summary>版本化、不可变的统一指标快照。</summary>
-public sealed record MetricsSnapshot(
-    string SchemaVersion,
-    long SampleSequence,
-    long SampleTick,
-    double SampleSimTime,
-    IReadOnlyList<MetricSample> Metrics,
-    IReadOnlyList<ThroughputBucketSnapshot> ThroughputBuckets)
+public sealed record MetricsSnapshot
 {
+    [JsonConstructor]
+    public MetricsSnapshot(
+        string SchemaVersion,
+        long SampleSequence,
+        long SampleTick,
+        double SampleSimTime,
+        IReadOnlyList<MetricSample> Metrics,
+        IReadOnlyList<ThroughputBucketSnapshot> ThroughputBuckets)
+    {
+        ArgumentNullException.ThrowIfNull(Metrics);
+        ArgumentNullException.ThrowIfNull(ThroughputBuckets);
+        if (!string.Equals(
+                SchemaVersion,
+                MetricRegistry.SchemaVersion,
+                StringComparison.Ordinal)
+            || SampleSequence < 0
+            || SampleTick < 0
+            || !double.IsFinite(SampleSimTime)
+            || SampleSimTime < 0.0
+            || Metrics.Count == 0
+            || Metrics.Count > 4_096
+            || ThroughputBuckets.Count >
+                MetricRegistry.MaxThroughputBucketCount
+            || Metrics.Any(sample => !IsValidSample(sample))
+            || !AreValidBuckets(ThroughputBuckets, SampleSimTime)
+            || Metrics
+                .Select(sample => sample.Definition.MetricId)
+                .Distinct(StringComparer.Ordinal)
+                .Count() != Metrics.Count)
+        {
+            throw new ArgumentException(
+                "指标快照包含非法版本、序号、时间或集合边界。");
+        }
+
+        this.SchemaVersion = SchemaVersion;
+        this.SampleSequence = SampleSequence;
+        this.SampleTick = SampleTick;
+        this.SampleSimTime = SampleSimTime;
+        this.Metrics = Array.AsReadOnly(Metrics.ToArray());
+        this.ThroughputBuckets =
+            Array.AsReadOnly(ThroughputBuckets.ToArray());
+    }
+
+    [JsonRequired]
+    public string SchemaVersion { get; init; }
+
+    [JsonRequired]
+    public long SampleSequence { get; init; }
+
+    [JsonRequired]
+    public long SampleTick { get; init; }
+
+    [JsonRequired]
+    public double SampleSimTime { get; init; }
+
+    [JsonRequired]
+    public IReadOnlyList<MetricSample> Metrics { get; init; }
+
+    [JsonRequired]
+    public IReadOnlyList<ThroughputBucketSnapshot> ThroughputBuckets { get; init; }
+
+    private static bool IsValidSample(MetricSample sample)
+    {
+        MetricDefinition? definition = sample.Definition;
+        return definition is not null
+            && IsIdentifier(definition.MetricId, 128)
+            && IsMessage(definition.DisplayName, 256)
+            && IsMessage(definition.Unit, 64)
+            && Enum.IsDefined(definition.TimeBasis)
+            && Enum.IsDefined(definition.Aggregation)
+            && Enum.IsDefined(definition.Source)
+            && Enum.IsDefined(definition.Maturity)
+            && (definition.Numerator is null
+                || IsMessage(definition.Numerator, 512))
+            && (definition.Denominator is null
+                || IsMessage(definition.Denominator, 512))
+            && IsMessage(definition.Description, 4_096)
+            && (sample.Value is not { } value || double.IsFinite(value))
+            && sample.SampleCount >= 0;
+    }
+
+    private static bool AreValidBuckets(
+        IReadOnlyList<ThroughputBucketSnapshot> buckets,
+        double sampleSimTime)
+    {
+        const double toleranceSeconds = 1e-9;
+        double? previousEnd = null;
+        foreach (ThroughputBucketSnapshot bucket in buckets)
+        {
+            if (bucket is null
+                || bucket.BucketStartSimTime >
+                    sampleSimTime + toleranceSeconds
+                || (previousEnd is { } end &&
+                    bucket.BucketStartSimTime < end - toleranceSeconds))
+            {
+                return false;
+            }
+
+            previousEnd =
+                bucket.BucketStartSimTime + bucket.WidthSeconds;
+        }
+
+        return true;
+    }
+
+    private static bool IsIdentifier(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= maxLength
+        && value.All(character => !char.IsControl(character))
+        && string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
+
+    private static bool IsMessage(string? value, int maxLength) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= maxLength
+        && value.All(character => !char.IsControl(character));
+
     public MetricSample GetRequiredSample(string metricId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(metricId);
@@ -99,13 +341,17 @@ public sealed record MetricsSnapshot(
 /// </summary>
 public static class MetricRegistry
 {
+    private const double TimeToleranceSeconds = 1e-9;
+
     public const string SchemaVersion = "rcs-metrics-v1";
     public const double DefaultThroughputBucketSeconds = 30.0;
     public const int DefaultThroughputBucketCount = 12;
+    public const int MaxThroughputBucketCount = 1_024;
 
     public const string CompletedTasksId = "STAT-TASK-COMPLETED-001";
     public const string FailedTasksId = "STAT-TASK-FAILED-001";
     public const string CancelledTasksId = "STAT-TASK-CANCELLED-001";
+    public const string TaskPreemptionId = "STAT-TASK-PREEMPTION-001";
     public const string ThroughputId = "STAT-TASK-THROUGHPUT-001";
     public const string AverageCycleId = "STAT-TASK-CYCLE-AVG-001";
     public const string DistanceId = "STAT-FLEET-DISTANCE-001";
@@ -116,6 +362,13 @@ public static class MetricRegistry
     public const string PlanningWallClockId = "STAT-PLAN-ELAPSED-WALL-001";
     public const string DeadlockRecoveryId = "STAT-TRAF-DEADLOCK-RECOVERY-001";
     public const string DeadlockRetryId = "STAT-TRAF-DEADLOCK-RETRY-001";
+    public const string ExecutionFailureId = "STAT-EXEC-FAILURE-001";
+    public const string ExecutionRetryId = "STAT-EXEC-RETRY-001";
+    public const string PreparedPathId = "STAT-EXEC-PATH-PREPARED-001";
+    public const string PreparedPathAcceptedId = "STAT-EXEC-PATH-ACCEPTED-001";
+    public const string PreparedPathRejectedId = "STAT-EXEC-PATH-REJECTED-001";
+    public const string FrontierPathPlanningId = "STAT-PLAN-FRONTIER-001";
+    public const string FrontierPathAcceptedId = "STAT-EXEC-FRONTIER-ACCEPTED-001";
 
     private static readonly MetricDefinition[] DefinitionsArray =
     {
@@ -152,6 +405,17 @@ public static class MetricRegistry
             null,
             null,
             "按唯一任务号去重后进入 Cancelled 终态的任务数。"),
+        new(
+            TaskPreemptionId,
+            "任务抢占次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Task,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "实际通过 TASK 抢占准入并完成停驻、解绑和重派的累计次数。"),
         new(
             ThroughputId,
             "吞吐量",
@@ -262,6 +526,83 @@ public static class MetricRegistry
             null,
             null,
             "失败态按冷却策略自动重试的累计次数。"),
+        new(
+            ExecutionFailureId,
+            "执行失败次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Simulation,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "设备拒绝、超时、断连或无响应触发执行失败收口的累计次数。"),
+        new(
+            ExecutionRetryId,
+            "执行失败重试次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Simulation,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "带自动目标的执行失败在冷却到期后实际开始重试的累计次数。"),
+        new(
+            PreparedPathId,
+            "执行路径准备次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Simulation,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "handoff 阶段成功准备并保存完整候选路径的次数。"),
+        new(
+            PreparedPathAcceptedId,
+            "执行路径采用次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Simulation,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "候选路径因目标、起点和交通版本仍匹配而在拍内被采用的次数。"),
+        new(
+            PreparedPathRejectedId,
+            "执行路径回退次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Simulation,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "候选路径因目标、起点或交通版本失配而被拒绝并回退重规划的次数。"),
+        new(
+            FrontierPathPlanningId,
+            "执行前沿路径规划次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Planning,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "机器人在逐车执行阶段、尚无活动路径时即时发起路径规划的次数。"),
+        new(
+            FrontierPathAcceptedId,
+            "执行前沿路径采用次数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Planning,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "机器人在逐车执行阶段即时规划成功并形成活动路径的次数。"),
     };
 
     private static readonly IReadOnlyDictionary<string, MetricDefinition> ById =
@@ -275,6 +616,7 @@ public static class MetricRegistry
         ThroughputSnapshot throughput,
         FleetRuntimeMetrics runtime,
         IReadOnlyList<CompletedTaskMetricFact>? completedTaskFacts = null,
+        int taskPreemptionCount = 0,
         double throughputBucketSeconds = DefaultThroughputBucketSeconds,
         int throughputBucketCount = DefaultThroughputBucketCount)
     {
@@ -283,11 +625,85 @@ public static class MetricRegistry
             throw new ArgumentOutOfRangeException(nameof(sequence));
         }
 
+        if (throughputBucketCount is < 1 or > MaxThroughputBucketCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(throughputBucketCount),
+                throughputBucketCount,
+                $"吞吐分时桶数量必须在 1..{MaxThroughputBucketCount} 内。");
+        }
+
+        ValidateRuntimeMetrics(runtime);
+        ValidateThroughput(throughput, runtime.SimulatedSeconds);
+        if (taskPreemptionCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(taskPreemptionCount));
+        }
+
+        var completedTaskTimes =
+            new Dictionary<string, double>(StringComparer.Ordinal);
+        IReadOnlyList<CompletedTaskMetricFact> normalizedCompletedTaskFacts =
+            Array.Empty<CompletedTaskMetricFact>();
+        if (completedTaskFacts is not null)
+        {
+            foreach (CompletedTaskMetricFact fact in completedTaskFacts)
+            {
+                if (string.IsNullOrWhiteSpace(fact.TaskId)
+                    || fact.TaskId.Length
+                        > TaskEventTrace.MaxIdentifierCharacters
+                    || fact.TaskId.Any(char.IsControl)
+                    || !string.Equals(
+                        fact.TaskId,
+                        fact.TaskId.Trim(),
+                        StringComparison.Ordinal)
+                    || !double.IsFinite(fact.FinishedSimTime)
+                    || fact.FinishedSimTime < 0.0
+                    || fact.FinishedSimTime
+                        > runtime.SimulatedSeconds + TimeToleranceSeconds)
+                {
+                    throw new ArgumentException(
+                        "完成任务事实包含非法任务号、非法时间或未来完成时间。",
+                        nameof(completedTaskFacts));
+                }
+
+                if (completedTaskTimes.TryGetValue(
+                        fact.TaskId,
+                        out double knownFinishedTime) &&
+                    Math.Abs(knownFinishedTime - fact.FinishedSimTime) >
+                    TimeToleranceSeconds)
+                {
+                    throw new ArgumentException(
+                        $"完成任务 {fact.TaskId} 包含冲突的完成时间。",
+                        nameof(completedTaskFacts));
+                }
+
+                completedTaskTimes[fact.TaskId] = fact.FinishedSimTime;
+            }
+
+            if (completedTaskTimes.Count != throughput.CompletedTasks)
+            {
+                throw new ArgumentException(
+                    "完成任务事实数量与产能完成计数不一致。",
+                    nameof(completedTaskFacts));
+            }
+
+            normalizedCompletedTaskFacts = Array.AsReadOnly(
+                completedTaskTimes
+                    .OrderBy(
+                        pair => pair.Key,
+                        StringComparer.Ordinal)
+                    .Select(pair => new CompletedTaskMetricFact(
+                        pair.Key,
+                        pair.Value))
+                    .ToArray());
+        }
+
         var samples = new[]
         {
             Sample(CompletedTasksId, throughput.CompletedTasks, throughput.CompletedTasks),
             Sample(FailedTasksId, throughput.FailedTasks, throughput.FailedTasks),
             Sample(CancelledTasksId, throughput.CancelledTasks, throughput.CancelledTasks),
+            Sample(TaskPreemptionId, taskPreemptionCount, 1),
             Sample(ThroughputId, throughput.ThroughputPerMinute, throughput.CompletedTasks),
             Sample(
                 AverageCycleId,
@@ -301,6 +717,13 @@ public static class MetricRegistry
             Sample(PlanningWallClockId, runtime.TotalPathPlanningMilliseconds, 1),
             Sample(DeadlockRecoveryId, runtime.DeadlockRecoveryCount, 1),
             Sample(DeadlockRetryId, runtime.DeadlockAutoRetryCount, 1),
+            Sample(ExecutionFailureId, runtime.ExecutionFailureCount, 1),
+            Sample(ExecutionRetryId, runtime.ExecutionRetryCount, 1),
+            Sample(PreparedPathId, runtime.PreparedPathCount, 1),
+            Sample(PreparedPathAcceptedId, runtime.PreparedPathAcceptedCount, 1),
+            Sample(PreparedPathRejectedId, runtime.PreparedPathRejectedCount, 1),
+            Sample(FrontierPathPlanningId, runtime.FrontierPathPlanningCount, 1),
+            Sample(FrontierPathAcceptedId, runtime.FrontierPathAcceptedCount, 1),
         };
 
         return new MetricsSnapshot(
@@ -310,7 +733,7 @@ public static class MetricRegistry
             runtime.SimulatedSeconds,
             Array.AsReadOnly(samples),
             BuildThroughputBuckets(
-                completedTaskFacts ?? Array.Empty<CompletedTaskMetricFact>(),
+                normalizedCompletedTaskFacts,
                 runtime.SimulatedSeconds,
                 throughputBucketSeconds,
                 throughputBucketCount));
@@ -329,6 +752,94 @@ public static class MetricRegistry
         return new MetricSample(ById[metricId], value, sampleCount);
     }
 
+    private static void ValidateThroughput(
+        ThroughputSnapshot throughput,
+        double simulatedSeconds)
+    {
+        if (throughput.CompletedTasks < 0
+            || throughput.FailedTasks < 0
+            || throughput.CancelledTasks < 0
+            || !double.IsFinite(throughput.ThroughputPerMinute)
+            || throughput.ThroughputPerMinute < 0.0
+            || throughput.AverageCycleSampleCount < 0
+            || throughput.AverageCycleSampleCount > throughput.CompletedTasks
+            || (throughput.AverageCycleSampleCount == 0)
+                != (throughput.AverageCycleSeconds is null)
+            || throughput.AverageCycleSeconds is { } averageCycle
+                && (!double.IsFinite(averageCycle) || averageCycle < 0.0))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(throughput),
+                "产能快照包含负计数、非法吞吐或非法周期。");
+        }
+
+        double expectedThroughput = simulatedSeconds > 0.0
+            ? throughput.CompletedTasks / (simulatedSeconds / 60.0)
+            : 0.0;
+        if (!double.IsFinite(expectedThroughput))
+        {
+            expectedThroughput = double.MaxValue;
+        }
+
+        double tolerance =
+            Math.Max(1.0, Math.Abs(expectedThroughput)) * 1e-9;
+        if (Math.Abs(throughput.ThroughputPerMinute - expectedThroughput)
+            > tolerance)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(throughput),
+                "吞吐量与完成计数或仿真时长不一致。");
+        }
+    }
+
+    private static void ValidateRuntimeMetrics(FleetRuntimeMetrics runtime)
+    {
+        if (runtime.TickCount < 0
+            || !double.IsFinite(runtime.SimulatedSeconds)
+            || runtime.SimulatedSeconds < 0.0
+            || !double.IsFinite(runtime.TotalDrivingDistanceMeters)
+            || runtime.TotalDrivingDistanceMeters < 0.0
+            || !double.IsFinite(runtime.TotalTurnDegrees)
+            || runtime.TotalTurnDegrees < 0.0
+            || runtime.WaitingRobotTicks < 0
+            || runtime.ReservationRejectionCount < 0
+            || runtime.PathPlanningCount < 0
+            || !double.IsFinite(runtime.TotalPathPlanningMilliseconds)
+            || runtime.TotalPathPlanningMilliseconds < 0.0
+            || runtime.DeadlockRecoveryCount < 0
+            || runtime.DeadlockAutoRetryCount < 0
+            || runtime.TrafficAwarePlanningCount < 0
+            || runtime.TrafficAwarePlanningFallbackCount < 0
+            || runtime.TrafficAwarePlanningCount
+                > runtime.PathPlanningCount
+            || runtime.TrafficAwarePlanningFallbackCount
+                > runtime.TrafficAwarePlanningCount
+            || runtime.ExecutionFailureCount < 0
+            || runtime.ExecutionRetryCount < 0
+            || runtime.PreparedPathCount < 0
+            || runtime.PreparedPathAcceptedCount < 0
+            || runtime.PreparedPathRejectedCount < 0
+            || runtime.PreparedPathAcceptedCount
+                > runtime.PreparedPathCount
+            || runtime.PreparedPathRejectedCount
+                > runtime.PreparedPathCount
+            || (runtime.PreparedPathCount != int.MaxValue &&
+                (long)runtime.PreparedPathAcceptedCount +
+                runtime.PreparedPathRejectedCount >
+                runtime.PreparedPathCount)
+            || runtime.FrontierPathPlanningCount < 0
+            || runtime.FrontierPathAcceptedCount < 0
+            || runtime.FrontierPathPlanningCount
+                > runtime.PathPlanningCount
+            || runtime.FrontierPathAcceptedCount
+                > runtime.FrontierPathPlanningCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(runtime),
+                "运行累计指标包含负值、非有限数值或不可能的包含关系。");
+        }
+    }
+
     private static IReadOnlyList<ThroughputBucketSnapshot> BuildThroughputBuckets(
         IReadOnlyList<CompletedTaskMetricFact> facts,
         double sampleSimTime,
@@ -345,16 +856,20 @@ public static class MetricRegistry
             throw new ArgumentOutOfRangeException(nameof(bucketCount));
         }
 
-        CompletedTaskMetricFact[] unique = facts
-            .GroupBy(fact => fact.TaskId, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .ToArray();
-        int currentBucket = (int)Math.Floor(sampleSimTime / bucketSeconds);
-        var buckets = new List<ThroughputBucketSnapshot>(bucketCount);
-        for (int index = currentBucket - bucketCount + 1;
-             index <= currentBucket;
-             index++)
+        CompletedTaskMetricFact[] unique = facts.ToArray();
+        double currentBucket =
+            Math.Floor(sampleSimTime / bucketSeconds);
+        if (!double.IsFinite(currentBucket))
         {
+            throw new ArgumentOutOfRangeException(
+                nameof(bucketSeconds),
+                "产能分时桶无法由当前仿真时间确定。");
+        }
+
+        var buckets = new List<ThroughputBucketSnapshot>(bucketCount);
+        for (int offset = bucketCount - 1; offset >= 0; offset--)
+        {
+            double index = currentBucket - offset;
             if (index < 0)
             {
                 continue;
@@ -362,6 +877,13 @@ public static class MetricRegistry
 
             double start = index * bucketSeconds;
             double end = start + bucketSeconds;
+            if (start > sampleSimTime + 1e-9)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(bucketSeconds),
+                    "产能分时桶起点晚于采样时间。");
+            }
+
             int completed = unique.Count(fact =>
                 fact.FinishedSimTime >= start
                 && fact.FinishedSimTime < end);

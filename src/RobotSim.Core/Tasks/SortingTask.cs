@@ -42,6 +42,9 @@ public enum TaskState
     /// 无可用待命点时不会进入本状态，卸货结束直接 Completed（原地转 Idle）。
     /// </summary>
     Returning = 9,
+
+    /// <summary>取货前执行失败，任务已释放原机器人并等待改派。**非终态**。</summary>
+    AwaitingReassignment = 10,
 }
 
 /// <summary>
@@ -59,15 +62,18 @@ public enum TaskState
 /// </remarks>
 public sealed class SortingTask
 {
+    private const int MaxIdentifierCharacters = 128;
+
     public SortingTask(
         string taskId,
         string pickupStationId,
         string dropStationId,
-        double createdSeconds)
+        double createdSeconds,
+        int priority = 0)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(pickupStationId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(dropStationId);
+        ValidateIdentifier(taskId, nameof(taskId));
+        ValidateIdentifier(pickupStationId, nameof(pickupStationId));
+        ValidateIdentifier(dropStationId, nameof(dropStationId));
 
         if (!double.IsFinite(createdSeconds) || createdSeconds < 0.0)
         {
@@ -77,6 +83,7 @@ public sealed class SortingTask
         TaskId = taskId;
         PickupStationId = pickupStationId;
         DropStationId = dropStationId;
+        Priority = priority;
         CreatedSeconds = createdSeconds;
         ProgressSeconds = createdSeconds;
         State = TaskState.Created;
@@ -87,6 +94,9 @@ public sealed class SortingTask
     public string PickupStationId { get; }
 
     public string DropStationId { get; }
+
+    /// <summary>业务优先级；默认值为 0，具体范围、抢占和老化规则尚未决策。</summary>
+    public int Priority { get; }
 
     /// <summary>创建时刻，单位秒（仿真时间）。</summary>
     public double CreatedSeconds { get; }
@@ -126,6 +136,42 @@ public sealed class SortingTask
     /// <summary>最近一次观察到的机器人所在格。仅用于判定「机器人是否有进展」。</summary>
     public GridPosition? LastSeenCell { get; internal set; }
 
+    /// <summary>TASK 最近消费的 EXEC 执行结果序号；0 表示尚未消费。</summary>
+    public long LastConsumedExecutionOutcomeSequence { get; internal set; }
+
+    /// <summary>
+    /// 最近消费到达结果的机器人编号。
+    /// </summary>
+    /// <remarks>
+    /// EXEC 结果序号按机器人控制器分别递增，不是全局序号。任务改派后必须同时比较机器人编号，
+    /// 否则新机器人的较小序号会被旧机器人的消费游标误判为重复结果。
+    /// </remarks>
+    public string? LastConsumedExecutionOutcomeRobotId { get; internal set; }
+
+    /// <summary>最近一次任务失败或拒绝的稳定原因码。</summary>
+    public string? LastFailureCode { get; internal set; }
+
+    /// <summary>最近一次失败的可读补充信息。</summary>
+    public string? LastFailureDetail { get; internal set; }
+
+    /// <summary>最近一次已处理的 EXEC 失败码；任务不因此自动进入 Failed。</summary>
+    public string? LastExecutionFailureCode { get; internal set; }
+
+    /// <summary>最近一次已处理的 EXEC 失败详情。</summary>
+    public string? LastExecutionFailureDetail { get; internal set; }
+
+    /// <summary>已处理执行失败的机器人编号；与序号共同避免重复处置。</summary>
+    public string? LastHandledExecutionFailureRobotId { get; internal set; }
+
+    /// <summary>最近一次已处理的执行结果序号。</summary>
+    public long LastHandledExecutionFailureSequence { get; internal set; }
+
+    /// <summary>卸货动作完成的仿真时刻；一旦写入不随后续回流或取消清除。</summary>
+    public double? DropCompletedSeconds { get; internal set; }
+
+    /// <summary>取货前因执行失败而释放并等待改派的次数。</summary>
+    public int ExecutionReassignmentCount { get; internal set; }
+
     /// <summary>是否为终态。终态任务不再接受任何推进。</summary>
     public bool IsTerminal => State is TaskState.Completed or TaskState.Failed or TaskState.Cancelled;
 
@@ -134,4 +180,22 @@ public sealed class SortingTask
 
     public override string ToString() =>
         $"{TaskId}:{State}({PickupStationId}→{DropStationId})";
+
+    private static void ValidateIdentifier(
+        string? value,
+        string parameterName)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            value.Length > MaxIdentifierCharacters ||
+            value.Any(char.IsControl) ||
+            !string.Equals(
+                value,
+                value.Trim(),
+                StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"任务标识不得超过 {MaxIdentifierCharacters} 字符、包含控制字符或首尾空白。",
+                parameterName);
+        }
+    }
 }

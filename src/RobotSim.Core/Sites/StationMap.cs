@@ -27,6 +27,8 @@ public enum StationKind
 /// <param name="DwellSeconds">在该站的停留时长，单位秒。卸货格口按评审口径取 2 秒。</param>
 public sealed record Station(string Id, StationKind Kind, GridPosition Cell, double DwellSeconds)
 {
+    private const int MaxIdentifierCharacters = 128;
+
     /// <summary>上货格默认停留时长。评审只给了卸货的 2 秒，装货按同口径处理并标注为可配置。</summary>
     public const double DefaultPickupDwellSeconds = 2.0;
 
@@ -36,8 +38,6 @@ public sealed record Station(string Id, StationKind Kind, GridPosition Cell, dou
     /// <summary>创建站点并校验参数。</summary>
     public static Station Create(string id, StationKind kind, GridPosition cell, double? dwellSeconds = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(id);
-
         double dwell = dwellSeconds ?? kind switch
         {
             StationKind.Pickup => DefaultPickupDwellSeconds,
@@ -45,12 +45,51 @@ public sealed record Station(string Id, StationKind Kind, GridPosition Cell, dou
             _ => 0.0,
         };
 
-        if (!double.IsFinite(dwell) || dwell < 0.0)
+        var station = new Station(id, kind, cell, dwell);
+        station.Validate();
+        return station;
+    }
+
+    /// <summary>校验站点结构；站点表接纳入口也会复用。</summary>
+    public void Validate()
+    {
+        if (string.IsNullOrWhiteSpace(Id) ||
+            Id.Length > MaxIdentifierCharacters ||
+            Id.Any(char.IsControl) ||
+            !string.Equals(
+                Id,
+                Id.Trim(),
+                StringComparison.Ordinal))
         {
-            throw new ArgumentOutOfRangeException(nameof(dwellSeconds), dwell, "停留时长必须是非负有限数值。");
+            throw new ArgumentException(
+                $"站点标识必须非空、最多 {MaxIdentifierCharacters} 字符、" +
+                "不含控制字符且没有首尾空白。",
+                nameof(Id));
         }
 
-        return new Station(id, kind, cell, dwell);
+        if (!Enum.IsDefined(Kind))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(Kind),
+                Kind,
+                "站点类型未定义。");
+        }
+
+        if (Cell.Row < 0 || Cell.Column < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(Cell),
+                Cell,
+                "站点格坐标不能为负。");
+        }
+
+        if (!double.IsFinite(DwellSeconds) || DwellSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(DwellSeconds),
+                DwellSeconds,
+                "停留时长必须是非负有限数值。");
+        }
     }
 }
 
@@ -82,6 +121,7 @@ public sealed class StationMap
         foreach (Station station in stations)
         {
             ArgumentNullException.ThrowIfNull(station);
+            station.Validate();
 
             if (_byId.ContainsKey(station.Id))
             {

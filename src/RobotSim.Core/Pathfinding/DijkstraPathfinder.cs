@@ -59,6 +59,7 @@ public static class DijkstraPathfinder
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Map);
+        PathCostModel.ValidateCellPenalties(request.CellPenalties);
 
         GridMap map = request.Map;
         GridPosition start = request.Start;
@@ -172,11 +173,13 @@ public static class DijkstraPathfinder
                     continue;
                 }
 
-                int tentative = bestKnown
-                    + PathCostModel.StepCost
-                    + PathCostModel.TurnCost(current.Incoming, outgoing)
-                    + PathCostModel.EdgeCost(map, neighbor)
-                    + Math.Max(0, request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
+                int tentative = PathCostModel.AdvanceCost(
+                    bestKnown,
+                    current.Incoming,
+                    outgoing,
+                    map,
+                    neighbor,
+                    request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
 
                 if (gScore.TryGetValue(next, out int known) && tentative >= known)
                 {

@@ -13,8 +13,33 @@ public sealed class RobotTrack
 {
     public RobotTrack(string robotId, AgvRobot vehicle, Pose2D initialPose)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(vehicle);
+        if (!IsValidRobotId(robotId))
+        {
+            throw new ArgumentException(
+                "机器人跟踪编号必须非空、最多 128 字符、" +
+                "不含控制字符且没有首尾空白。",
+                nameof(robotId));
+        }
+
+        if (!string.Equals(
+                robotId,
+                vehicle.RobotId,
+                StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "机器人跟踪编号必须与执行器编号一致。",
+                nameof(robotId));
+        }
+
+        if (!double.IsFinite(initialPose.XMeters) ||
+            !double.IsFinite(initialPose.YMeters) ||
+            !double.IsFinite(initialPose.ThetaRadians))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(initialPose),
+                "机器人初始位姿必须是有限坐标和朝向。");
+        }
 
         RobotId = robotId;
         Vehicle = vehicle;
@@ -29,4 +54,29 @@ public sealed class RobotTrack
 
     public void ApplyMotionDelta(RobotMotionDelta delta) =>
         TrackedPose = TrackedPose.ApplyMotion(delta);
+
+#if DEBUG
+    internal void SetTrackedPoseForDebug(Pose2D pose)
+    {
+        if (!double.IsFinite(pose.XMeters)
+            || !double.IsFinite(pose.YMeters)
+            || !double.IsFinite(pose.ThetaRadians))
+        {
+            throw new ArgumentException(
+                "Debug 跟踪位姿必须由有限数值组成。",
+                nameof(pose));
+        }
+
+        TrackedPose = pose;
+    }
+#endif
+
+    private static bool IsValidRobotId(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        value.Length <= 128 &&
+        value.All(character => !char.IsControl(character)) &&
+        string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
 }

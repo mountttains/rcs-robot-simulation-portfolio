@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+using System.Text.Json.Serialization;
 using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
@@ -48,6 +50,12 @@ public enum DispatchState
     /// 这是一个**显式失败态**，不参与后续调度，以免静默卡住而无法察觉。
     /// </summary>
     DeadlockRecoveryFailed = 6,
+
+    /// <summary>
+    /// 执行指令被设备端口拒绝、超时或断连：机器人已停机并发布执行失败，
+    /// 等待重新下达目标或人工处置。该状态只影响当前机器人。
+    /// </summary>
+    ExecutionFailed = 8,
 }
 
 /// <summary>汇报给 UI 的单机快照。</summary>
@@ -78,6 +86,20 @@ public enum DispatchState
 /// 不能把 <paramref name="ReservedPath"/> 当作运动轨迹；后者还包含斜穿时用于
 /// 车体足迹保护、但并不实际经过的侧格。
 /// </param>
+/// <param name="ExecutionOutcome">最近一次到达、取消或失败的不可变执行结果；接收新路径后清除。</param>
+/// <param name="ExecutionRetryCount">当前连续执行失败后已自动重试的次数。</param>
+/// <param name="HasValidCell">位姿是否可映射到地图格；false 时 <paramref name="Cell"/> 仅为兼容占位。</param>
+/// <param name="WaitingSinceTick">自动等待起始 tick；-1 表示未启动自动等待计时。</param>
+/// <param name="BlockedCell">当前持续阻塞格；无阻塞观察时为 null。</param>
+/// <param name="BlockedSinceTick">当前阻塞格持续计时的起始 tick；-1 表示未计时。</param>
+/// <param name="ExecutionRetryExhausted">
+/// 当前局部执行失败是否已无自动重试机会；仅在 ExecutionFailed 时可能为 true。
+/// </param>
+/// <param name="DeadlockRetreatTarget">活动死锁退让目标格；无退让时为 null。</param>
+/// <param name="DeadlockRetreatStep">下一步退让格；可直接前进到目标或尚未解析时为 null。</param>
+/// <param name="DeadlockRetreatRequiresReplan">完成退让后是否需要重规划。</param>
+/// <param name="DeadlockVictimReason">稳定记录为何选择该退让机器人。</param>
+[JsonConverter(typeof(AgvSnapshotJsonConverter))]
 public readonly record struct AgvSnapshot(
     string RobotId,
     Pose2D Pose,
@@ -90,19 +112,69 @@ public readonly record struct AgvSnapshot(
     int RecoveryAttempts = 0,
     IReadOnlyList<GridPosition>? ReservedPath = null,
     WorldPosition? ManualDirectTarget = null,
-    bool HasManualForwardLookahead = false);
+    bool HasManualForwardLookahead = false,
+    PathExecutionOutcome? ExecutionOutcome = null,
+    int ExecutionRetryCount = 0,
+    bool HasValidCell = true,
+    long WaitingSinceTick = -1,
+    GridPosition? BlockedCell = null,
+    long BlockedSinceTick = -1,
+    bool ExecutionRetryExhausted = false,
+    GridPosition? DeadlockRetreatTarget = null,
+    GridPosition? DeadlockRetreatStep = null,
+    bool DeadlockRetreatRequiresReplan = false,
+    string? DeadlockVictimReason = null)
+{
+    /// <summary>可映射的非负真实地图格；无法映射或畸形负格时为 null。</summary>
+    [JsonIgnore]
+    public GridPosition? ValidCell =>
+        HasValidCell && Cell.Row >= 0 && Cell.Column >= 0
+            ? Cell
+            : null;
+}
 
 /// <summary>多机仿真快照。</summary>
 /// <param name="Robots">全部机器人快照，按编号升序。</param>
 /// <param name="TickCount">已推进的仿真步数。</param>
 /// <param name="SimulatedSeconds">仿真时间。</param>
 /// <param name="DeadlockCycle">检测到的死锁环，无则为空。</param>
-public sealed record FleetSnapshot(
-    IReadOnlyList<AgvSnapshot> Robots,
-    long TickCount,
-    double SimulatedSeconds,
-    IReadOnlyList<string> DeadlockCycle)
+public sealed record FleetSnapshot
 {
+    [JsonConstructor]
+    public FleetSnapshot(
+        IReadOnlyList<AgvSnapshot> Robots,
+        long TickCount,
+        double SimulatedSeconds,
+        IReadOnlyList<string> DeadlockCycle)
+    {
+        ArgumentNullException.ThrowIfNull(Robots);
+        ArgumentNullException.ThrowIfNull(DeadlockCycle);
+        AgvSnapshot[] robots = Robots.ToArray();
+        string[] deadlockCycle = DeadlockCycle.ToArray();
+        if (deadlockCycle.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new ArgumentException(
+                "车队快照不能包含空白死锁环成员。");
+        }
+
+        this.Robots = Array.AsReadOnly(robots);
+        this.TickCount = TickCount;
+        this.SimulatedSeconds = SimulatedSeconds;
+        this.DeadlockCycle = Array.AsReadOnly(deadlockCycle);
+    }
+
+    [JsonRequired]
+    public IReadOnlyList<AgvSnapshot> Robots { get; init; }
+
+    [JsonRequired]
+    public long TickCount { get; init; }
+
+    [JsonRequired]
+    public double SimulatedSeconds { get; init; }
+
+    [JsonRequired]
+    public IReadOnlyList<string> DeadlockCycle { get; init; }
+
     /// <summary>
     /// 已进入明确失败态（死锁恢复无解）的机器人编号，按编号升序。
     /// </summary>
@@ -110,10 +182,11 @@ public sealed record FleetSnapshot(
     /// 与 <see cref="AgvSnapshot.State"/> 是同一事实的两种读法：
     /// 单机看状态，整体看这张表。不放进主构造参数，避免破坏既有构造调用。
     /// </remarks>
-    public IReadOnlyList<string> StuckRobotIds => Robots
-        .Where(r => r.State == DispatchState.DeadlockRecoveryFailed)
-        .Select(r => r.RobotId)
-        .ToArray();
+    public IReadOnlyList<string> StuckRobotIds => Array.AsReadOnly(
+        Robots
+            .Where(r => r.State == DispatchState.DeadlockRecoveryFailed)
+            .Select(r => r.RobotId)
+            .ToArray());
 }
 
 /// <summary>
@@ -131,13 +204,43 @@ public readonly record struct FleetRuntimeMetrics(
     int DeadlockRecoveryCount,
     int DeadlockAutoRetryCount,
     int TrafficAwarePlanningCount = 0,
-    int TrafficAwarePlanningFallbackCount = 0)
+    int TrafficAwarePlanningFallbackCount = 0,
+    int ExecutionFailureCount = 0,
+    int ExecutionRetryCount = 0,
+    int PreparedPathCount = 0,
+    int PreparedPathAcceptedCount = 0,
+    int PreparedPathRejectedCount = 0,
+    int FrontierPathPlanningCount = 0,
+    int FrontierPathAcceptedCount = 0)
 {
     public double AveragePathPlanningMilliseconds =>
         PathPlanningCount > 0
             ? TotalPathPlanningMilliseconds / PathPlanningCount
             : 0.0;
 }
+
+/// <summary>机器人运动参数的只读外部投影。</summary>
+public readonly record struct RobotMotionConfigurationSnapshot(
+    string RobotId,
+    double MaxSpeedMps,
+    double AccelerationMps2,
+    double AngularSpeedDegPerSec);
+
+/// <summary>批量 handoff 中一个机器人的目标。</summary>
+public readonly record struct BatchPathGoal(
+    string RobotId,
+    GridPosition GoalCell,
+    bool ClearBlockedCellObservation = false);
+
+/// <summary>批量 handoff 收集与提交之间必须保持不变的机器人上下文。</summary>
+public readonly record struct BatchHandoffRobotContext(
+    GridPosition CurrentCell,
+    GridPosition? GoalCell,
+    DispatchState State,
+    long TrafficRevision,
+    bool HasActivePath,
+    int PathIndex,
+    bool HasStagedPath);
 
 /// <summary>
 /// 多机调度引擎：路径规划 + 逐格预约 + 指令下发 + 死锁检测。
@@ -169,7 +272,7 @@ public readonly record struct FleetRuntimeMetrics(
 /// 机器人位姿始终由 <see cref="AgvRobot.Advance"/> 推进，不存在瞬移。
 /// </para>
 /// </remarks>
-public sealed class FleetSimulation
+public sealed class FleetSimulation : IDisposable
 {
     /// <summary>
     /// 单台车允许的连续死锁退让次数的**默认值**。实际生效值取自 <see cref="FleetTuningOptions"/>。
@@ -220,19 +323,47 @@ public sealed class FleetSimulation
 
     private readonly GridMap _map;
     private readonly ITrafficPolicy _traffic;
+    private readonly IDeadlockVictimPolicy _deadlockVictimPolicy;
+    private readonly RobotTaskPriorityLookup _robotTaskPriority;
+    private readonly IExecutionPreparationFrontierPolicy?
+        _executionPreparationFrontierPolicy;
     private readonly FleetTuningOptions _tuning;
     private readonly IPathPlanner _pathPlanner;
+    private readonly string _pathPlannerAlgorithmId;
+    private readonly string _executionPlannerPolicyId;
+    private readonly string _deadlockVictimPolicyId;
+    private readonly string _executionPreparationFrontierPolicyId;
     private readonly IPathExecutionPlanner _executionPlanner;
     private readonly Func<AgvRobot, IRobotDevicePort> _devicePortFactory;
+    private static readonly IEqualityComparer<IRobotDevicePort>
+        DevicePortReferenceComparer = ReferenceEqualityComparer.Instance;
+    private readonly object _lifecycleGate = new();
+    private readonly HashSet<IRobotDevicePort> _releasedDevicePorts =
+        new(DevicePortReferenceComparer);
+    private readonly List<(string RobotId, IRobotDevicePort Port)>
+        _pendingDevicePortReleases = new();
+    private bool _disposed;
+    private bool _disposeInProgress;
     private readonly List<AgvRobot> _robots = new();
+    private readonly IReadOnlyList<AgvRobot> _robotsView;
     private readonly Dictionary<string, RobotTrack> _tracks = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, IRobotDevicePort> _devicePorts =
-        new(StringComparer.Ordinal);
     private readonly Dictionary<string, RobotPlan> _plans = new();
+    private readonly SortedSet<string> _pendingBatchPathRobotIds =
+        new(StringComparer.Ordinal);
+    private readonly List<BatchPathGoal> _pendingBatchPathGoals = new();
+    private Dictionary<string, IReadOnlyList<GridPosition>>? _batchPlanningShadow;
+    private Dictionary<GridPosition, string>? _batchPlanningSegmentOwners;
     private long _tickCount;
     private double _simulatedSeconds;
     private int _deadlockRecoveryCount;
     private int _deadlockAutoRetryCount;
+    private int _executionFailureCount;
+    private int _executionRetryCount;
+    private int _preparedPathCount;
+    private int _preparedPathAcceptedCount;
+    private int _preparedPathRejectedCount;
+    private int _frontierPathPlanningCount;
+    private int _frontierPathAcceptedCount;
     private double _totalDrivingDistanceMeters;
     private double _totalTurnDegrees;
     private long _waitingRobotTicks;
@@ -241,6 +372,8 @@ public sealed class FleetSimulation
     private double _totalPathPlanningMilliseconds;
     private int _trafficAwarePlanningCount;
     private int _trafficAwarePlanningFallbackCount;
+    private DeadlockVictimRule _victimRule =
+        DeadlockVictimRule.LongestWaiting;
 
     public FleetSimulation(
         GridMap map,
@@ -250,10 +383,14 @@ public sealed class FleetSimulation
         IPathPlanner? pathPlanner = null,
         ITrafficPolicy? trafficPolicy = null,
         IPathExecutionPlanner? executionPlanner = null,
-        Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null)
+        Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
+        IDeadlockVictimPolicy? deadlockVictimPolicy = null,
+        RobotTaskPriorityLookup? robotTaskPriority = null,
+        IExecutionPreparationFrontierPolicy? executionPreparationFrontierPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(intersections);
+        _robotsView = _robots.AsReadOnly();
 
         if (!(stepSeconds > 0.0) || !double.IsFinite(stepSeconds))
         {
@@ -265,9 +402,36 @@ public sealed class FleetSimulation
 
         _map = map;
         _traffic = trafficPolicy ?? new TrafficController(intersections);
-        _pathPlanner = pathPlanner ?? new PathfinderPlanner();
+        _pathPlanner = pathPlanner ?? new AStarPathPlanner();
+        string? pathPlannerAlgorithmId = _pathPlanner.AlgorithmId;
+        ArgumentException.ThrowIfNullOrWhiteSpace(
+            pathPlannerAlgorithmId,
+            nameof(pathPlanner));
+        if (pathPlannerAlgorithmId.Length > 256 ||
+            pathPlannerAlgorithmId.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "路径规划端口的 AlgorithmId 不得超过 256 个字符且不得包含控制字符。",
+                nameof(pathPlanner));
+        }
+
+        _pathPlannerAlgorithmId = pathPlannerAlgorithmId.Trim();
+
         _executionPlanner = executionPlanner ?? new DefaultPathExecutionPlanner();
+        _executionPlannerPolicyId =
+            PolicyIdentityText.Describe(_executionPlanner);
         _devicePortFactory = devicePortFactory ?? (robot => new SimulationDeviceAdapter(robot));
+        _deadlockVictimPolicy =
+            deadlockVictimPolicy ?? new ConfiguredDeadlockVictimPolicy();
+        _deadlockVictimPolicyId =
+            PolicyIdentityText.Describe(_deadlockVictimPolicy);
+        _robotTaskPriority = robotTaskPriority ?? (_ => 0);
+        _executionPreparationFrontierPolicy = executionPreparationFrontierPolicy;
+        _executionPreparationFrontierPolicyId =
+            _executionPreparationFrontierPolicy is null
+                ? nameof(FirstAwaitingExecutionFrontierPolicy)
+                : PolicyIdentityText.Describe(
+                    _executionPreparationFrontierPolicy);
         StepSeconds = stepSeconds;
     }
 
@@ -275,16 +439,403 @@ public sealed class FleetSimulation
     public FleetTuningOptions Tuning => _tuning;
 
     /// <summary>当前路径规划端口。替换它即可切换候选算法，无需修改仿真推进主循环。</summary>
-    public IPathPlanner PathPlanner => _pathPlanner;
+    internal IPathPlanner PathPlanner => _pathPlanner;
+
+    /// <summary>当前路径规划算法稳定标识。</summary>
+    public string PathPlannerId => _pathPlanner.AlgorithmId;
 
     /// <summary>当前路径执行规划端口。替换它即可改变段拆分与动作生成，无需改推进主循环。</summary>
-    public IPathExecutionPlanner ExecutionPlanner => _executionPlanner;
+    internal IPathExecutionPlanner ExecutionPlanner => _executionPlanner;
+
+    /// <summary>当前路径执行规划实现的稳定追溯标识。</summary>
+    public string ExecutionPlannerPolicyId => _executionPlannerPolicyId;
+
+    /// <summary>当前死锁受害者策略的稳定追溯标识。</summary>
+    public string DeadlockVictimPolicyId =>
+        _deadlockVictimPolicy is ConfiguredDeadlockVictimPolicy
+            ? $"{_deadlockVictimPolicyId}(rule={VictimRule})"
+            : _deadlockVictimPolicyId;
+
+    /// <summary>当前路径准备前沿策略的稳定追溯标识。</summary>
+    public string ExecutionPreparationFrontierPolicyId =>
+        _executionPreparationFrontierPolicyId;
 
     /// <summary>仿真步长，单位秒。</summary>
     public double StepSeconds { get; }
 
     /// <summary>已推进步数。</summary>
     public long TickCount => _tickCount;
+
+    /// <summary>累计仿真时间，单位秒。</summary>
+    public double SimulatedSeconds => _simulatedSeconds;
+
+    /// <summary>
+    /// 仅在新建且尚未推进的车队上恢复任务仓库逻辑时钟与任务目标。
+    /// </summary>
+    /// <remarks>
+    /// 所有机器人、执行意图和交通预约先完成只读校验，任何一项不满足都会在
+    /// 修改时钟、目标或执行状态前拒绝。通过校验后只应用执行侧清理和目标安装，
+    /// 不再调用可失败的交通换约。
+    /// </remarks>
+    internal void RestoreTaskRepositoryClockAndGoals(
+        long tickCount,
+        double simulatedSeconds,
+        IReadOnlyList<(string RobotId, GridPosition Goal)> goals)
+    {
+        ArgumentNullException.ThrowIfNull(goals);
+        if (_tickCount != 0 || _simulatedSeconds != 0.0)
+        {
+            throw new InvalidOperationException(
+                "只能在尚未推进的新建车队上恢复任务仓库。");
+        }
+
+        if (tickCount < 0
+            || !double.IsFinite(simulatedSeconds)
+            || simulatedSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(tickCount),
+                "任务仓库恢复逻辑时钟包含非法值。");
+        }
+
+        var robotsById = _robots.ToDictionary(
+            robot => robot.RobotId,
+            StringComparer.Ordinal);
+        var applications =
+            new List<(RobotPlan Plan, AgvRobot Robot, GridPosition Goal)>(
+                goals.Count);
+        var targetedRobots = new HashSet<string>(StringComparer.Ordinal);
+        foreach ((string robotId, GridPosition goal) in goals)
+        {
+            if (!IsValidRobotId(robotId)
+                || !targetedRobots.Add(robotId)
+                || !_map.IsWithinBounds(goal)
+                || !_map.IsWalkable(goal)
+                || !robotsById.TryGetValue(robotId, out AgvRobot? robot)
+                || !_plans.TryGetValue(robotId, out RobotPlan? plan))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知、重复或不可通行的机器人恢复目标。",
+                    nameof(goals));
+            }
+
+            applications.Add((
+                plan,
+                robot,
+                goal));
+        }
+
+        foreach (AgvRobot robot in _robots)
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            GridPosition currentCell = CellOf(TrackedPoseOf(robot))
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的位姿不能映射到有效地图格。");
+            IReadOnlyList<GridPosition> held =
+                _traffic.GetHeldCellsCopy(robot.RobotId)
+                ?? throw new InvalidOperationException(
+                    $"交通策略为机器人 {robot.RobotId} 返回了 null 持有格副本。");
+            if (!robot.IsIdle
+                || plan.State != DispatchState.Idle
+                || plan.Execution.HasGoal
+                || plan.Execution.HasActivePath
+                || plan.Execution.HasManualForwardRun
+                || plan.Execution.HasDeadlockRetreat
+                || plan.Execution.TryGetExecutionOutcome(out _)
+                || plan.Execution.TryGetWaiting(out _)
+                || plan.Execution.TryGetBlockedCell(out _)
+                || plan.Execution.TryGetManualDirectTarget(out _)
+                || held.Count != 1
+                || held[0] != currentCell
+                || !string.Equals(
+                    _traffic.Table.GetOwner(currentCell),
+                    robot.RobotId,
+                    StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 存在未结束的执行意图或非当前格预约，" +
+                    "当前车队不是可恢复任务仓库的空现场。");
+            }
+        }
+
+        foreach (var application in applications)
+        {
+            ApplyAutomaticGoalSideEffects(
+                application.Plan,
+                application.Robot,
+                application.Goal,
+                clearBlockedCellObservation: false);
+        }
+
+        _tickCount = tickCount;
+        _simulatedSeconds = simulatedSeconds;
+    }
+
+    /// <summary>
+    /// 采集交通、自动/人工执行逻辑与仿真执行器现场。
+    /// </summary>
+    public FleetExecutionCheckpoint CaptureExecutionCheckpoint()
+    {
+        FleetSnapshot snapshot = GetSnapshot();
+        var robots = new List<RobotExecutionCheckpoint>(
+            snapshot.Robots.Count);
+        foreach (AgvSnapshot robotSnapshot in snapshot.Robots
+                     .OrderBy(robot => robot.RobotId, StringComparer.Ordinal))
+        {
+            AgvRobot robot = FindRobot(robotSnapshot.RobotId)
+                ?? throw new InvalidOperationException(
+                    $"未找到机器人 {robotSnapshot.RobotId}。");
+            RobotPlan plan = _plans[robot.RobotId];
+            GridPosition currentCell = robotSnapshot.ValidCell
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的位姿不能映射到有效地图格。");
+            if (!IsRestorableExecutionState(plan.State))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 处于不可恢复的调度状态。");
+            }
+
+            PathExecutionCheckpoint execution =
+                plan.Execution.CaptureCheckpoint(
+                    currentCell);
+            DeadlockRecoveryCheckpoint deadlock =
+                plan.Deadlock.CaptureCheckpoint();
+            RobotPhysicalCheckpoint physical =
+                robot.CapturePhysicalCheckpoint();
+            Pose2D trackedPose = TrackedPoseOf(robot);
+            if (!PosesEqual(physical.Pose, trackedPose)
+                || (physical.ActiveMotion != ActiveMotion.None
+                    || physical.HasPendingCommand)
+                    && !execution.HasActivePath
+                    && execution.ManualDirectTarget is null
+                    && execution.ManualForwardRun is null
+                    && execution.DeadlockRetreat is null
+                    && execution.ManualTurnStartRadians is null)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的物理动作没有对应的可恢复执行意图。");
+            }
+
+            IRobotDevicePort port = plan.Execution.DevicePort
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 没有设备端口。");
+            if (port is not IRobotDevicePortCheckpoint checkpointPort)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的设备端口不支持执行现场检查点。");
+            }
+
+            RobotDevicePortCheckpoint deviceCheckpoint =
+                checkpointPort.CaptureCheckpoint();
+            if (execution.WaitingSinceTick > snapshot.TickCount
+                || execution.BlockedSinceTick > snapshot.TickCount
+                || deadlock.DeadlockSinceTick > snapshot.TickCount)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的等待或死锁计时晚于当前 tick。");
+            }
+
+            robots.Add(new RobotExecutionCheckpoint(
+                robot.RobotId,
+                currentCell,
+                plan.State,
+                deadlock,
+                execution,
+                physical,
+                deviceCheckpoint));
+        }
+
+        if (_traffic is not ITrafficPolicyCheckpoint checkpointTraffic)
+        {
+            throw new InvalidOperationException(
+                $"交通策略 {TrafficPolicyId} 未实现检查点端口。");
+        }
+
+        return new FleetExecutionCheckpoint(
+            snapshot.TickCount,
+            snapshot.SimulatedSeconds,
+            checkpointTraffic.CaptureCheckpoint(),
+            Array.AsReadOnly(robots.ToArray()));
+    }
+
+    /// <summary>
+    /// 在已恢复 TASK、机器人布局与逻辑时钟的新车队上应用执行检查点。
+    /// </summary>
+    /// <remarks>
+    /// 所有机器人初始只持当前格。先原子恢复交通与机器人物理现场，再安装 EXEC
+    /// 状态；候选现场的位姿、设备端口或手动/退让意图任一不一致时整批拒绝。
+    /// </remarks>
+    public void RestoreExecutionCheckpoint(
+        FleetExecutionCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        if (checkpoint.TickCount != _tickCount
+            || Math.Abs(
+                checkpoint.SimulatedSeconds - _simulatedSeconds)
+                > 1e-9
+            || checkpoint.Robots.Count != _robots.Count)
+        {
+            throw new InvalidOperationException(
+                "执行检查点的时间或机器人数与当前车队不一致。");
+        }
+
+        if (_traffic is not ITrafficPolicyCheckpoint checkpointTraffic)
+        {
+            throw new InvalidOperationException(
+                $"交通策略 {TrafficPolicyId} 未实现检查点端口。");
+        }
+
+        var checkpointByRobot = checkpoint.Robots.ToDictionary(
+            robot => robot.RobotId,
+            StringComparer.Ordinal);
+        Dictionary<string, TrafficReservationHold> trafficHoldByRobot =
+            checkpoint.Traffic.Holds.ToDictionary(
+                hold => hold.RobotId,
+                StringComparer.Ordinal);
+        Dictionary<string, TrafficWaitDependency> trafficWaitByRobot =
+            checkpoint.Traffic.WaitFor.ToDictionary(
+                dependency => dependency.WaitingRobotId,
+                StringComparer.Ordinal);
+        if (trafficHoldByRobot.Count != _robots.Count)
+        {
+            throw new InvalidOperationException(
+                "交通检查点持有机器人数与当前车队不一致。");
+        }
+
+        foreach (AgvRobot robot in _robots)
+        {
+            if (!checkpointByRobot.TryGetValue(
+                    robot.RobotId,
+                    out RobotExecutionCheckpoint? checkpointRobot)
+                || checkpointRobot is null
+                || !IsRestorableExecutionState(
+                    checkpointRobot.DispatchState))
+            {
+                throw new InvalidOperationException(
+                    $"执行检查点缺少机器人 {robot.RobotId} 或包含不可恢复调度状态。");
+            }
+
+            RobotPlan plan = _plans[robot.RobotId];
+            GridPosition currentCell = CellOf(TrackedPoseOf(robot))
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的位姿不能映射到有效地图格。");
+            bool physicalMatches =
+                checkpointRobot.Physical is null
+                    ? checkpointRobot.Execution.SegmentPhase ==
+                        PathExecutionSegmentPhase.Unrequested
+                    : checkpointRobot.DevicePort is not null
+                        && PosesEqual(
+                            checkpointRobot.Physical.Pose,
+                            TrackedPoseOf(robot))
+                        && CellOf(checkpointRobot.Physical.Pose)
+                            == checkpointRobot.CurrentCell
+                        && string.Equals(
+                            checkpointRobot.DevicePort.RobotId,
+                            robot.RobotId,
+                            StringComparison.Ordinal);
+            if (!robot.IsIdle
+                || !IsRestorableExecutionState(plan.State)
+                || !IsHeldOnlyCell(robot.RobotId, currentCell)
+                || checkpointRobot.CurrentCell != currentCell
+                || !physicalMatches
+                || !trafficHoldByRobot.TryGetValue(
+                    robot.RobotId,
+                    out TrafficReservationHold? trafficHold)
+                || !trafficHold.Cells.Contains(currentCell))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的当前现场不允许整批执行检查点恢复。");
+            }
+
+            bool hasTrafficWait =
+                trafficWaitByRobot.TryGetValue(
+                    robot.RobotId,
+                    out TrafficWaitDependency? trafficWait);
+            if (checkpointRobot.DispatchState == DispatchState.Waiting !=
+                hasTrafficWait)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的调度等待与交通等待边不一致。");
+            }
+
+            if (hasTrafficWait
+                && checkpointRobot.Execution.WaitingForRobotId is { }
+                    waitingFor
+                && !trafficWait!.BlockingRobotIds.Contains(
+                    waitingFor,
+                    StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的等待归因不在交通等待边中。");
+            }
+
+            DeadlockRecoveryState.ValidateCheckpoint(
+                checkpointRobot.DeadlockRecovery);
+            if (checkpointRobot.DeadlockRecovery.DeadlockSinceTick
+                > _tickCount)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的死锁开始 tick 晚于当前 tick。");
+            }
+
+            plan.Execution.ValidateCheckpointRestore(
+                checkpointRobot.Execution,
+                currentCell,
+                _tickCount);
+        }
+
+        checkpointTraffic.RestoreCheckpoint(checkpoint.Traffic);
+        foreach (AgvRobot robot in _robots)
+        {
+            RobotExecutionCheckpoint checkpointRobot =
+                checkpointByRobot[robot.RobotId];
+            RobotPlan plan = _plans[robot.RobotId];
+            bool stopManualTurn =
+                checkpointRobot.Execution.ManualTurnStartRadians is not null;
+            if (checkpointRobot.Physical is { } physical
+                && checkpointRobot.DevicePort is { } deviceCheckpoint)
+            {
+                if (stopManualTurn)
+                {
+                    robot.Stop();
+                }
+                else
+                {
+                    robot.RestorePhysicalCheckpoint(physical);
+                }
+
+                IRobotDevicePort port = plan.Execution.DevicePort
+                    ?? throw new InvalidOperationException(
+                        $"机器人 {robot.RobotId} 在恢复时缺少设备端口。");
+                if (port is not IRobotDevicePortCheckpoint checkpointPort)
+                {
+                    throw new InvalidOperationException(
+                        $"机器人 {robot.RobotId} 的设备端口不支持执行现场检查点。");
+                }
+
+                checkpointPort.RestoreCheckpoint(deviceCheckpoint);
+            }
+
+            GridPosition currentCell = CellOf(TrackedPoseOf(robot))
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的位姿不能映射到有效地图格。");
+            plan.Execution.RestoreCheckpoint(
+                checkpointRobot.Execution,
+                currentCell,
+                _tickCount);
+            if (stopManualTurn)
+            {
+                plan.Execution.ClearManualTurnStart();
+            }
+
+            plan.Deadlock.RestoreCheckpoint(
+                checkpointRobot.DeadlockRecovery);
+            plan.SetDispatchState(
+                stopManualTurn
+                    ? DispatchState.Idle
+                    : checkpointRobot.DispatchState);
+        }
+    }
 
     /// <summary>累计执行过的死锁退让动作次数，用于诊断与验收。</summary>
     public int DeadlockRecoveryCount => _deadlockRecoveryCount;
@@ -298,6 +849,90 @@ public sealed class FleetSimulation
     /// 该值持续偏高说明阈值或退让判据仍有问题，值得单独排查。
     /// </remarks>
     public int DeadlockAutoRetryCount => _deadlockAutoRetryCount;
+
+    /// <summary>累计进入执行失败收口的次数。</summary>
+    public int ExecutionFailureCount => _executionFailureCount;
+
+    /// <summary>累计消耗的执行失败自动重试次数。</summary>
+    public int ExecutionRetryCount => _executionRetryCount;
+
+    public int PreparedPathCount => _preparedPathCount;
+
+    public int PreparedPathAcceptedCount => _preparedPathAcceptedCount;
+
+    public int PreparedPathRejectedCount => _preparedPathRejectedCount;
+
+    public int FrontierPathPlanningCount => _frontierPathPlanningCount;
+
+    public int FrontierPathAcceptedCount => _frontierPathAcceptedCount;
+
+    /// <summary>指定机器人是否被准备前沿策略选中。</summary>
+    public bool IsSelectedForExecutionPreparation(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (FindRobot(robotId) is null)
+        {
+            return false;
+        }
+
+        if (_executionPreparationFrontierPolicy is null)
+        {
+            return _robots.Count > 0 &&
+                   string.Equals(
+                       _robots[0].RobotId,
+                       robotId,
+                       StringComparison.Ordinal);
+        }
+
+        var candidates = new List<ExecutionPreparationCandidate>();
+        foreach (AgvRobot robot in _robots)
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            bool isCandidate = !plan.Execution.HasActivePath &&
+                               plan.Execution.HasGoal;
+            if (!isCandidate &&
+                !string.Equals(
+                    robot.RobotId,
+                    robotId,
+                    StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            long waitingSince = plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waitingObservation)
+                && waitingObservation.SinceTick >= 0
+                ? waitingObservation.SinceTick
+                : -1;
+            candidates.Add(new ExecutionPreparationCandidate(
+                robot.RobotId,
+                Math.Max(0, _robots.FindIndex(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        robot.RobotId,
+                        StringComparison.Ordinal))),
+                waitingSince >= 0 ? waitingSince : long.MaxValue,
+                _robotTaskPriority(robot.RobotId)));
+        }
+
+        IReadOnlyList<ExecutionPreparationCandidate> candidateSnapshot =
+            Array.AsReadOnly(candidates.ToArray());
+        ExecutionPreparationFrontierRequestValidation.Validate(
+            candidateSnapshot);
+        ExecutionPreparationCandidate selected =
+            _executionPreparationFrontierPolicy.SelectFrontier(
+                candidateSnapshot);
+        if (!candidateSnapshot.Contains(selected))
+        {
+            throw new InvalidOperationException(
+                "路径准备前沿策略返回了请求候选之外的机器人。");
+        }
+
+        return string.Equals(
+            selected.RobotId,
+            robotId,
+            StringComparison.Ordinal);
+    }
 
     /// <summary>读取累计运行指标。</summary>
     public FleetRuntimeMetrics GetRuntimeMetrics() =>
@@ -313,7 +948,14 @@ public sealed class FleetSimulation
             _deadlockRecoveryCount,
             _deadlockAutoRetryCount,
             _trafficAwarePlanningCount,
-            _trafficAwarePlanningFallbackCount);
+            _trafficAwarePlanningFallbackCount,
+            _executionFailureCount,
+            _executionRetryCount,
+            _preparedPathCount,
+            _preparedPathAcceptedCount,
+            _preparedPathRejectedCount,
+            _frontierPathPlanningCount,
+            _frontierPathAcceptedCount);
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -322,7 +964,22 @@ public sealed class FleetSimulation
     /// 可写是为了做反向实验：换成 <see cref="DeadlockVictimRule.Random"/> 后，
     /// 同一场景的恢复结果不再可复现，单测里的确定性判据应当 FAIL。
     /// </remarks>
-    public DeadlockVictimRule VictimRule { get; set; } = DeadlockVictimRule.LongestWaiting;
+    public DeadlockVictimRule VictimRule
+    {
+        get => _victimRule;
+        set
+        {
+            if (!Enum.IsDefined(value))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(VictimRule),
+                    value,
+                    "未定义的死锁受害者选择规则。");
+            }
+
+            _victimRule = value;
+        }
+    }
 
     /// <summary>
     /// 随机源。仅在 <see cref="VictimRule"/> 为 <see cref="DeadlockVictimRule.Random"/> 时使用。
@@ -330,10 +987,17 @@ public sealed class FleetSimulation
     /// <remarks>
     /// 必须由调用方按种子构造；不给就用确定性选择，绝不隐式引入不可复现行为。
     /// </remarks>
-    public Random? VictimRandom { get; set; }
+    internal Random? VictimRandom { get; set; }
 
     /// <summary>交通控制器，供测试与诊断读取。</summary>
-    public ITrafficPolicy Traffic => _traffic;
+    internal ITrafficPolicy Traffic => _traffic;
+
+    /// <summary>当前交通策略稳定标识。</summary>
+    public string TrafficPolicyId => TrafficPolicyIdentity.Describe(_traffic);
+
+    /// <summary>当前死锁受害者选择策略。</summary>
+    internal IDeadlockVictimPolicy DeadlockVictimPolicy =>
+        _deadlockVictimPolicy;
 
     /// <summary>
     /// 当前全部机器人的只读列表。
@@ -342,22 +1006,53 @@ public sealed class FleetSimulation
     /// 仅供**直接下发硬件指令**的入口使用（键盘控制、测试）。
     /// 正常调度不应绕过 <see cref="SetGoal"/> 自己碰机器人，否则预约就不成立。
     /// </remarks>
-    public IReadOnlyList<AgvRobot> Robots => _robots;
+    internal IReadOnlyList<AgvRobot> Robots => _robotsView;
 
-    /// <summary>操作层机器人注册表。编号与推算位姿以本表为准。</summary>
-    public IReadOnlyCollection<RobotTrack> Tracks => _tracks.Values;
+    /// <summary>当前车队规模。</summary>
+    public int RobotCount => _robots.Count;
 
-    /// <summary>读取指定机器人的设备端口；当前生产实现为仿真适配器。</summary>
-    public IRobotDevicePort GetDevicePort(string robotId)
+    /// <summary>判断机器人编号是否属于当前车队。</summary>
+    public bool ContainsRobot(string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
-        return _devicePorts.TryGetValue(robotId, out IRobotDevicePort? port)
-            ? port
-            : throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+        return _robots.Any(robot =>
+            string.Equals(robot.RobotId, robotId, StringComparison.Ordinal));
     }
 
-    private DeviceCommandResult SubmitDeviceCommand(AgvRobot robot, RobotCommand command) =>
-        GetDevicePort(robot.RobotId).TrySubmit(command);
+    /// <summary>复制按编号排序的机器人标识快照。</summary>
+    public IReadOnlyList<string> CaptureRobotIds() =>
+        Array.AsReadOnly(_robots
+            .Select(robot => robot.RobotId)
+            .Order(StringComparer.Ordinal)
+            .ToArray());
+
+    /// <summary>复制按编号排序的机器人运动配置快照。</summary>
+    public IReadOnlyList<RobotMotionConfigurationSnapshot>
+        CaptureRobotMotionConfigurations() =>
+        Array.AsReadOnly(_robots
+            .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
+            .Select(robot => new RobotMotionConfigurationSnapshot(
+                robot.RobotId,
+                robot.LinearMotion.MaxSpeedMps,
+                robot.LinearMotion.AccelerationMps2,
+                robot.Rotation.AngularSpeedDegPerSec))
+            .ToArray());
+
+    /// <summary>操作层机器人注册表。编号与推算位姿以本表为准。</summary>
+    internal IReadOnlyCollection<RobotTrack> Tracks => _tracks.Values;
+
+    /// <summary>读取指定机器人的设备端口；当前生产实现为仿真适配器。</summary>
+    internal IRobotDevicePort GetDevicePort(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (_plans.TryGetValue(robotId, out RobotPlan? plan) &&
+            plan.Execution.DevicePort is { } port)
+        {
+            return port;
+        }
+
+        throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+    }
 
     /// <summary>读取某机器人的操作层推算位姿。</summary>
     public Pose2D GetTrackedPose(string robotId)
@@ -367,6 +1062,21 @@ public sealed class FleetSimulation
             ? track.TrackedPose
             : throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
     }
+
+#if DEBUG
+    /// <summary>仅用于 Debug 不变量故障烟测，令两台机器人共享跟踪位姿。</summary>
+    public void CollapseTrackedPosesForDebug()
+    {
+        RobotTrack[] tracks = _tracks.Values
+            .OrderBy(track => track.RobotId, StringComparer.Ordinal)
+            .Take(2)
+            .ToArray();
+        if (tracks.Length == 2)
+        {
+            tracks[1].SetTrackedPoseForDebug(tracks[0].TrackedPose);
+        }
+    }
+#endif
 
     /// <summary>尝试读取操作层推算位姿，找不到机器人时返回 false。</summary>
     public bool TryGetTrackedPose(string robotId, out Pose2D pose)
@@ -383,28 +1093,23 @@ public sealed class FleetSimulation
         return false;
     }
 
+    private Pose2D TrackedPoseOf(AgvRobot robot) =>
+        _tracks[robot.RobotId].TrackedPose;
+
     /// <summary>立即停止全部机器人：清空指令槽并丢弃目标。</summary>
     public void StopAll()
     {
         foreach (AgvRobot robot in _robots)
         {
-            robot.Stop();
-            _traffic.Release(robot.RobotId);
-
             RobotPlan plan = _plans[robot.RobotId];
-            plan.Goal = null;
-            plan.Execution.Clear();
-            plan.State = DispatchState.Idle;
-            plan.WaitingFor = null;
-            plan.WaitingSinceTick = -1;
-            plan.RecoveryAttempts = 0;
-            plan.RetreatTarget = null;
-            plan.RetreatStep = null;
-            plan.RetreatCooldownUntilTick = 0;
-            plan.ReservationShrunk = false;
-            plan.ManualDirectTarget = null;
-            plan.ManualForwardRun = null;
-            plan.ManualMotion = false;
+            plan.Execution.CancelForFleetStop(
+                robot.RobotId,
+                _traffic,
+                "stop-all",
+                CellOf(TrackedPoseOf(robot)));
+            robot.Stop();
+            plan.SetDispatchState(DispatchState.Idle);
+            plan.Deadlock.ResetForNewContext();
         }
     }
 
@@ -434,7 +1139,7 @@ public sealed class FleetSimulation
     /// </para>
     /// </remarks>
     public bool PutManualCommand(string robotId, RobotCommand command) =>
-        PutManualCommand(robotId, command, out _);
+        TryPutManualCommand(robotId, command).IsAccepted;
 
     /// <summary>
     /// 下发一条**手动**硬件指令，并返回被谁挡住。
@@ -446,10 +1151,25 @@ public sealed class FleetSimulation
     /// </remarks>
     public bool PutManualCommand(string robotId, RobotCommand command, out string? blockingRobotId)
     {
+        ManualCommandExecutionResult result =
+            TryPutManualCommand(robotId, command);
+        blockingRobotId = result.BlockingRobotId;
+        return result.IsAccepted;
+    }
+
+    /// <summary>下发 Move/Turn 并返回稳定受理或拒绝结果。</summary>
+    public ManualCommandExecutionResult TryPutManualCommand(
+        string robotId,
+        RobotCommand command)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(command);
-
-        blockingRobotId = null;
+        if (command is not (RobotCommand.Move or RobotCommand.Turn))
+        {
+            throw new ArgumentException(
+                "手动通道只接受 Move 或 Turn 指令。",
+                nameof(command));
+        }
 
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
@@ -458,26 +1178,37 @@ public sealed class FleetSimulation
 
         // 失败态的车不参与调度，也不接受手动指令：它已经停机并只占着脚下这一格，
         // 让它动起来会让「已判停」这个状态名不副实。
-        if (plan.State == DispatchState.DeadlockRecoveryFailed)
+        if (plan.State is
+            DispatchState.DeadlockRecoveryFailed or
+            DispatchState.ExecutionFailed)
         {
-            return false;
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_ROBOT_UNAVAILABLE",
+                $"机器人 {robotId} 当前处于 {plan.State}，不接受手动命令。");
         }
 
-        if (CellOf(robot.Pose) is not { } currentCell)
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
         {
-            return false;
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_POSE_INVALID",
+                $"机器人 {robotId} 当前位姿不在有效地图格内。");
         }
 
         // 手动接管：放弃原目标与路径，避免调度器与手动操作各下发一半。
         ClearPlanForManualTakeover(plan);
-        plan.ManualMotion = true;
 
         if (command is RobotCommand.Move move)
         {
-            if (!TryReserveManualStep(robot, plan, currentCell, move.DistanceMeters, out string? blocker))
+            if (!plan.Execution.TryReserveManualStep(
+                    robot.RobotId,
+                    TrackedPoseOf(robot),
+                    currentCell,
+                    move.DistanceMeters,
+                    _traffic,
+                    out string? blocker))
             {
-                // 被挡时只把「谁挡住」写进 WaitingFor 供界面一行提示，
-                // 但**不**写 BlockedCell / BlockedSinceTick。两类记录区别很具体：
+                // 被挡时只把「谁挡住」写进 EXEC 的等待归因供界面一行提示，
+                // 但**不**写 EXEC 的 BlockedCell / BlockedSinceTick。两类记录区别很具体：
                 //
                 //   WaitingFor  —— 一次性事实，给人和日志看；
                 //   BlockedCell —— 看门狗计时的锤点。写下它，1200 tick 后同一格仍未变，
@@ -485,27 +1216,53 @@ public sealed class FleetSimulation
                 //
                 // 等待关系（Wait-For 边）也不写：手动通道没有重试循环，
                 // 「正在等」这个状态不存在，写进去会让死锁环把人工操作当成一环。
-                plan.WaitingFor = blocker;
-                plan.State = DispatchState.Waiting;
-                blockingRobotId = blocker;
-                return false;
+                plan.Execution.RecordManualForwardBlocked(blocker);
+                plan.SetDispatchState(DispatchState.Waiting);
+                return ManualCommandExecutionResult.Rejected(
+                    blocker is null
+                        ? "MANUAL_PATH_BLOCKED"
+                        : "MANUAL_BLOCKED_BY_ROBOT",
+                    blocker is null
+                        ? "前方格不可通行或已被占用。"
+                        : $"前方格被机器人 {blocker} 占用。",
+                    blocker);
             }
 
-            plan.State = DispatchState.Executing;
-            DeviceCommandResult result = SubmitDeviceCommand(robot, command);
+            DeviceCommandResult result = plan.Execution.SubmitCommand(command);
             if (!result.IsAccepted)
             {
-                plan.State = DispatchState.Idle;
+                RejectManualCommand(robot, plan, result);
+                string code = DeviceFailureCodes.From(result.Acceptance);
+                return ManualCommandExecutionResult.Rejected(
+                    code,
+                    string.IsNullOrWhiteSpace(result.Reason)
+                        ? code
+                        : result.Reason);
             }
 
-            return result.IsAccepted;
+            plan.SetDispatchState(DispatchState.Executing);
+            return ManualCommandExecutionResult.Accepted;
         }
 
         // 转向：只保留脚下这一格。
-        _traffic.Release(robotId);
-        _traffic.TryReserve(robotId, new[] { currentCell });
-        plan.State = DispatchState.Idle;
-        return SubmitDeviceCommand(robot, command).IsAccepted;
+        RequireCurrentCellReservation(
+            robotId,
+            currentCell,
+            "手动转向");
+        DeviceCommandResult turnResult = plan.Execution.SubmitCommand(command);
+        if (!turnResult.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, turnResult);
+            string code = DeviceFailureCodes.From(turnResult.Acceptance);
+            return ManualCommandExecutionResult.Rejected(
+                code,
+                string.IsNullOrWhiteSpace(turnResult.Reason)
+                    ? code
+                    : turnResult.Reason);
+        }
+
+        plan.SetDispatchState(DispatchState.Idle);
+        return ManualCommandExecutionResult.Accepted;
     }
 
     /// <summary>
@@ -514,7 +1271,7 @@ public sealed class FleetSimulation
     /// <remarks>
     /// <para>
     /// 提成一处是因为此前有九处各写一遍，字段清单一旦分叉就会漏。已经漏过一次：
-    /// <see cref="RobotPlan.ManualDirectTarget"/> 在手动接管时没被清，
+    /// <see cref="PathExecutionState.ManualDirectTarget"/> 在手动接管时没被清，
     /// 于是「先人工直连、再按 W」会留下一个过期的直连目标，
     /// 切换目的地后车会朝那个旧点开过去。
     /// </para>
@@ -525,70 +1282,8 @@ public sealed class FleetSimulation
     /// </remarks>
     private static void ClearPlanForManualTakeover(RobotPlan plan)
     {
-        plan.Goal = null;
-        plan.Execution.Clear();
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.BlockedCell = null;
-        plan.BlockedSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatRequiresReplan = false;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
-        plan.ManualForwardRun = null;
-        plan.ManualDirectTarget = null;
-    }
-
-    /// <summary>
-    /// 为手动位移申请目标格；通过则返回 true。
-    /// </summary>
-    /// <remarks>
-    /// 只处理前进：本阶段机器人不支持倒车（<see cref="RobotCommand.Move"/> 在构造处拒绝负距），
-    /// 因此目标格恒为「沿朝向轴前方一格」。
-    /// </remarks>
-    private bool TryReserveManualStep(
-        AgvRobot robot,
-        RobotPlan plan,
-        GridPosition currentCell,
-        double distanceMeters,
-        out string? blockingRobotId)
-    {
-        blockingRobotId = null;
-
-        // 走不到一格就不换格，无需申请：把脚下这一格续上即可。
-        if (!(Math.Abs(distanceMeters) >= _map.CellSizeMeters))
-        {
-            _traffic.Release(robot.RobotId);
-            _traffic.TryReserve(robot.RobotId, new[] { currentCell });
-            return true;
-        }
-
-        // 目标格 = 沿朝向轴前进一格。
-        (double dirX, double dirY) = robot.Pose.Direction;
-        WorldPosition ahead = new(
-            robot.Pose.XMeters + (dirX * _map.CellSizeMeters),
-            robot.Pose.YMeters + (dirY * _map.CellSizeMeters));
-
-        if (!_map.TryGetCell(ahead, out GridPosition nextCell) || !_map.IsWalkable(nextCell))
-        {
-            return false;
-        }
-
-        // recordWaitRelation: false —— 手动通道不参与死锁检测，见 PutManualCommand 的注解。
-        ReservationResult reservation = _traffic.TryReserve(
-            robot.RobotId, new[] { currentCell, nextCell }, recordWaitRelation: false);
-
-        if (!reservation.IsGranted)
-        {
-            // 被挡时仍要占住脚下这一格：否则「申请失败」会顺手把它变成不占位的车。
-            _traffic.TryReserve(robot.RobotId, new[] { currentCell }, recordWaitRelation: false);
-            blockingRobotId = reservation.BlockingRobotId;
-            return false;
-        }
-
-        return true;
+        plan.Execution.ResetForManualTakeover();
+        plan.Deadlock.ResetForNewContext();
     }
 
     /// <summary>
@@ -616,6 +1311,14 @@ public sealed class FleetSimulation
                 nameof(robot));
         }
 
+        if (!_map.IsWalkable(cell))
+        {
+            throw new ArgumentException(
+                $"机器人 {robot.RobotId} 的起始格 " +
+                $"{cell.Row}行{cell.Column}列 不可通行。",
+                nameof(robot));
+        }
+
         if (!_traffic.Table.IsFree(cell))
         {
             throw new ArgumentException(
@@ -623,22 +1326,74 @@ public sealed class FleetSimulation
                 nameof(robot));
         }
 
-        _robots.Add(robot);
-        _tracks[robot.RobotId] = new RobotTrack(robot.RobotId, robot, robot.Pose);
-        IRobotDevicePort devicePort = _devicePortFactory(robot)
-            ?? throw new InvalidOperationException(
-                $"机器人 {robot.RobotId} 的设备端口工厂返回 null。");
-        if (!string.Equals(devicePort.RobotId, robot.RobotId, StringComparison.Ordinal))
+        IRobotDevicePort? devicePort = null;
+        bool reservationAcquired = false;
+        try
         {
-            throw new InvalidOperationException(
-                $"设备端口编号 {devicePort.RobotId} 与机器人 {robot.RobotId} 不一致。");
+            devicePort = _devicePortFactory(robot)
+                ?? throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 的设备端口工厂返回 null。");
+            if (!string.Equals(
+                    devicePort.RobotId,
+                    robot.RobotId,
+                    StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"设备端口编号 {devicePort.RobotId} 与机器人 {robot.RobotId} 不一致。");
+            }
+
+            var track = new RobotTrack(robot.RobotId, robot, robot.Pose);
+            var plan = new RobotPlan(_map, _executionPlanner, devicePort);
+
+            // 初始格立即占住：否则开局那一瞬间别的车可以「合法」挤进同一格。
+            RequireCurrentCellReservation(
+                robot.RobotId,
+                cell,
+                "新增机器人");
+            reservationAcquired = true;
+
+            _robots.Add(robot);
+            _tracks[robot.RobotId] = track;
+            _plans[robot.RobotId] = plan;
         }
+        catch (Exception failure)
+        {
+            var cleanupFailures = new List<Exception>();
+            _robots.Remove(robot);
+            _tracks.Remove(robot.RobotId);
+            _plans.Remove(robot.RobotId);
+            if (reservationAcquired)
+            {
+                try
+                {
+                    if (!_traffic.Release(robot.RobotId))
+                    {
+                        cleanupFailures.Add(new InvalidOperationException(
+                            $"交通策略未能释放在回滚中移除的机器人 " +
+                            $"{robot.RobotId} 的预约。"));
+                    }
+                }
+                catch (Exception cleanupFailure)
+                {
+                    cleanupFailures.Add(cleanupFailure);
+                }
+            }
 
-        _devicePorts[robot.RobotId] = devicePort;
-        _plans[robot.RobotId] = new RobotPlan();
+            TryReleaseDevicePort(
+                devicePort,
+                robot.RobotId,
+                "新增机器人回滚时",
+                cleanupFailures);
 
-        // 初始格立即占住：否则开局那一瞬间别的车可以「合法」挤进同一格。
-        _traffic.TryReserve(robot.RobotId, new[] { cell });
+            if (cleanupFailures.Count > 0)
+            {
+                throw new AggregateException(
+                    "新增机器人提交失败且清理未完全成功。",
+                    new[] { failure }.Concat(cleanupFailures));
+            }
+
+            throw;
+        }
     }
 
     /// <summary>某格当前是否有机器人占着。供界面选空位加车使用。</summary>
@@ -692,289 +1447,33 @@ public sealed class FleetSimulation
             return false;
         }
 
-        // 自动调度或已有直连中的车都可以改派。先停住当前运动，再从当前真实位姿
-        // 重新扫描新直线；新路线校验和换约成功之前不清理旧目标，因此新目标不可达时
-        // 仍可恢复旧直连，不会把机器人留在“无目标但已停机”的中间态。
+        // 自动调度或已有直连中的车都可以改派。先从当前真实位姿扫描并原子换约；
+        // 只有新目标确实可执行时才停车并替换旧计划。拒绝命令不得无故打断旧运动。
+        if (!plan.Execution.TryReserveManualDirectMove(
+                robotId,
+                TrackedPoseOf(robot),
+                targetCell,
+                _traffic,
+                out WorldPosition target,
+                out blockedReason))
+        {
+            return false;
+        }
+
         if (!robot.IsIdle)
         {
             robot.Stop();
         }
 
-        if (CellOf(robot.Pose) is not { } currentCell)
-        {
-            blockedReason = "当前位姿在地图范围之外";
-            return false;
-        }
-
-        if (currentCell == targetCell)
-        {
-            blockedReason = "目标即当前所在格";
-            return false;
-        }
-
-        WorldPosition target = _map.GetCellCenter(targetCell);
-
-        double dx = target.XMeters - robot.Pose.XMeters;
-        double dy = target.YMeters - robot.Pose.YMeters;
-        double distance = Math.Sqrt((dx * dx) + (dy * dy));
-
-        if (distance < 1e-9)
-        {
-            blockedReason = "目标即当前位姿";
-            return false;
-        }
-
-        SweptRun run = TraceRun(
-            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
-            (dx / distance, dy / distance),
-            distance,
-            robotId);
-
-        if (run.BlockingReason is { } reason)
-        {
-            blockedReason = reason;
-            return false;
-        }
-
-        if (run.ReachableMeters < distance - BoundaryToleranceMeters)
-        {
-            blockedReason = "直线超出地图范围";
-            return false;
-        }
-
-        // 一次扫过太多格会让沿线独占把场地锁住，而且「全程通畅」几乎不可能成立。
-        if (run.Cells.Count > MaxManualDirectCells)
-        {
-            blockedReason = $"直线经过约 {run.Cells.Count} 格，超出直连上限 {MaxManualDirectCells} 格";
-            return false;
-        }
-
-        ReservationResult reservation = _traffic.TryReserve(robotId, run.Cells, recordWaitRelation: false);
-        if (!reservation.IsGranted)
-        {
-            blockedReason = reservation.BlockingRobotId is { } blocker
-                ? $"直线经过 {blocker} 占用的格"
-                : "沿线通行申请被拒绝";
-            return false;
-        }
-
         // 放弃自动调度与人工计划的一切：目标、路径、等待关系、退让状态、旧的直连目标。
         // 不清的话调度器会拿旧路径继续下发，与直连指令互相覆盖。
         ClearPlanForManualTakeover(plan);
-        plan.ManualMotion = true;
 
-        plan.State = DispatchState.ManualDirect;
-        plan.ManualDirectTarget = target;
+        plan.SetDispatchState(DispatchState.ManualDirect);
+        plan.Execution.BeginManualDirect(target);
 
         return true;
     }
-
-    /// <summary>
-    /// 沿给定方向扫描一段行程所经过的格，并给出「可以安全前进多远」。
-    /// </summary>
-    /// <param name="origin">起点世界坐标。</param>
-    /// <param name="unitDirection">单位方向向量。可以不是格方向：任意朝向都要能走。</param>
-    /// <param name="maxDistanceMeters">本次最多扫多远。</param>
-    /// <param name="robotId">申请者。自己已占的格不算冲突。</param>
-    /// <remarks>
-    /// <para>
-    /// **逐格边界推进（Amanatides–Woo 体素遍历）而不是按固定步长采样。** 采样步长再小
-    /// 也可能整个跳过「线段只擦过极短一段」的格，而这里漏一格就意味着车会从墙里或
-    /// 另一台车上穿过去。逐边界推进天然不重复、不遗漏，代价只是一个循环。
-    /// </para>
-    /// <para>
-    /// **同时跨行跨列（对角）时额外检查两个侧格，并把它们一并纳入本次扫过的格。**
-    /// 零宽线段穿过两格公共顶点时，数学上并没有进入侧格；但车体有宽度，斜穿时确实压在两格上。
-    /// 只检查不预约还会留下 TOCTOU：别的车能在本车穿越途中合法开进侧格。
-    /// </para>
-    /// <para>
-    /// **可安全距离取「最后一个安全格的格心在方向轴上的投影」，不取格边界。**
-    /// 停在边界上时 <c>floor</c> 反算可能落到尚未获准进入的那一格，下一步续约就会
-    /// 从别人的地上起步——这正是「贴着墙走突然穿墙」以及「两车同格」的共同成因。
-    /// </para>
-    /// </remarks>
-    private SweptRun TraceRun(
-        WorldPosition origin,
-        (double X, double Y) unitDirection,
-        double maxDistanceMeters,
-        string robotId)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
-
-        var cells = new List<GridPosition>();
-
-        double dirX = unitDirection.X;
-        double dirY = unitDirection.Y;
-
-        if (!(maxDistanceMeters > 0.0) || !double.IsFinite(maxDistanceMeters))
-        {
-            return new SweptRun(cells, default, 0.0, "行程长度必须是有限正数", null);
-        }
-
-        if (Math.Abs(dirX) < 1e-12 && Math.Abs(dirY) < 1e-12)
-        {
-            return new SweptRun(cells, default, 0.0, "方向向量为零", null);
-        }
-
-        if (!_map.TryGetCell(origin, out GridPosition startCell))
-        {
-            return new SweptRun(cells, default, 0.0, "起点在地图范围之外", null);
-        }
-
-        if (!_map.IsWalkable(startCell))
-        {
-            return new SweptRun(
-                cells, startCell, 0.0,
-                $"起点格 {startCell.Row}行{startCell.Column}列 不可通行", null);
-        }
-
-        double cellSize = _map.CellSizeMeters;
-
-        int row = startCell.Row;
-        int column = startCell.Column;
-        int stepRow = dirY > 0.0 ? 1 : dirY < 0.0 ? -1 : 0;
-        int stepColumn = dirX > 0.0 ? 1 : dirX < 0.0 ? -1 : 0;
-
-        double tMaxRow = double.PositiveInfinity;
-        double tDeltaRow = double.PositiveInfinity;
-        if (stepRow != 0)
-        {
-            double nextRowBoundary = (stepRow > 0 ? row + 1 : row) * cellSize;
-            tMaxRow = (nextRowBoundary - origin.YMeters) / dirY;
-            tDeltaRow = cellSize / Math.Abs(dirY);
-        }
-
-        double tMaxColumn = double.PositiveInfinity;
-        double tDeltaColumn = double.PositiveInfinity;
-        if (stepColumn != 0)
-        {
-            double nextColumnBoundary = (stepColumn > 0 ? column + 1 : column) * cellSize;
-            tMaxColumn = (nextColumnBoundary - origin.XMeters) / dirX;
-            tDeltaColumn = cellSize / Math.Abs(dirX);
-        }
-
-        var seen = new HashSet<GridPosition> { startCell };
-        cells.Add(startCell);
-
-        GridPosition endCell = startCell;
-        string? stopReason = null;
-        string? blockingRobotId = null;
-
-        while (true)
-        {
-            bool crossRow;
-            bool crossColumn;
-            double boundaryDistance;
-
-            if (tMaxRow < tMaxColumn - BoundaryToleranceMeters)
-            {
-                crossRow = true;
-                crossColumn = false;
-                boundaryDistance = tMaxRow;
-            }
-            else if (tMaxColumn < tMaxRow - BoundaryToleranceMeters)
-            {
-                crossRow = false;
-                crossColumn = true;
-                boundaryDistance = tMaxColumn;
-            }
-            else
-            {
-                // 两个边界在同一时刻到达：斜穿顶点。45° 时浮点差在 1e-15 量级，必须合并。
-                crossRow = true;
-                crossColumn = true;
-                boundaryDistance = Math.Min(tMaxRow, tMaxColumn);
-            }
-
-            if (boundaryDistance > maxDistanceMeters + BoundaryToleranceMeters)
-            {
-                break;
-            }
-
-            int nextRow = row + (crossRow ? stepRow : 0);
-            int nextColumn = column + (crossColumn ? stepColumn : 0);
-
-            var stepCells = new List<GridPosition>(3) { new(nextRow, nextColumn) };
-
-            if (crossRow && crossColumn)
-            {
-                stepCells.Add(new GridPosition(nextRow, column));
-                stepCells.Add(new GridPosition(row, nextColumn));
-            }
-
-            foreach (GridPosition cell in stepCells)
-            {
-                if (!_map.IsWalkable(cell))
-                {
-                    stopReason = $"前方 {cell.Row}行{cell.Column}列 不可通行";
-                    break;
-                }
-
-                string? owner = _traffic.Table.GetOwner(cell);
-                if (owner is not null && !string.Equals(owner, robotId, StringComparison.Ordinal))
-                {
-                    stopReason = $"{owner} 占用了 {cell.Row}行{cell.Column}列";
-                    blockingRobotId = owner;
-                    break;
-                }
-            }
-
-            if (stopReason is not null)
-            {
-                break;
-            }
-
-            foreach (GridPosition cell in stepCells)
-            {
-                if (seen.Add(cell))
-                {
-                    cells.Add(cell);
-                }
-            }
-
-            row = nextRow;
-            column = nextColumn;
-            endCell = new GridPosition(row, column);
-
-            if (crossRow)
-            {
-                tMaxRow += tDeltaRow;
-            }
-
-            if (crossColumn)
-            {
-                tMaxColumn += tDeltaColumn;
-            }
-        }
-
-        // 没跨出起点格 = 整段都在这一个格里，走满不会越界。
-        double reachable = endCell == startCell
-            ? maxDistanceMeters
-            : Math.Min(
-                maxDistanceMeters,
-                Math.Max(0.0, ProjectOnto(origin, unitDirection, _map.GetCellCenter(endCell))));
-
-        return new SweptRun(cells, endCell, reachable, stopReason, blockingRobotId);
-    }
-
-    /// <summary>
-    /// 判定「同时跨行跨列」的容差，单位米。
-    /// </summary>
-    /// <remarks>
-    /// 45° 斜行时两个边界理论上同时到达，浮点上只差 1e-15 量级；容差取 1e-9 米
-    /// （格边长的十亿分之一量级）足以合并它，又远小于任何真实的角度偏差。
-    /// </remarks>
-    private const double BoundaryToleranceMeters = 1e-9;
-
-    /// <summary>
-    /// 一次人工直连允许扫过的格数上限。
-    /// </summary>
-    /// <remarks>
-    /// 取 40 格：分拣中心对角线约 42 格，略小于它——即「大致覆盖半张地图」的直连被允许，
-    /// 再长就拒绝。这条上限是**安全阀**而不是精确指标：一次扫过几十格会让沿线独占
-    /// 把整个场地锁住，而且「全程通畅」这个前提几乎不可能成立。
-    /// </remarks>
-    private const int MaxManualDirectCells = 40;
 
     /// <summary>
     /// 推进人工直连导航：朝目标点转向、直线推进、到达后交还调度。
@@ -996,17 +1495,26 @@ public sealed class FleetSimulation
     /// </remarks>
     private bool AdvanceManualDirect(AgvRobot robot, RobotPlan plan)
     {
-        if (plan.ManualDirectTarget is not { } target)
+        if (!plan.Execution.TryGetManualDirectTarget(out WorldPosition target))
         {
             // 目标丢失（例如被 StopAll 清过）：直接退出直连。
-            // 人工运动标记一并清掉，否则下一次 SetGoal 会误判「上一段还是手动」而多发一次停机。
-            plan.ManualMotion = false;
-            plan.State = DispatchState.Idle;
+            plan.SetDispatchState(DispatchState.Idle);
             return false;
         }
 
-        double offsetX = target.XMeters - robot.Pose.XMeters;
-        double offsetY = target.YMeters - robot.Pose.YMeters;
+        Pose2D trackedPose = TrackedPoseOf(robot);
+        if (CellOf(trackedPose) is null)
+        {
+            FailExecution(
+                robot,
+                plan,
+                PathExecutionController.InvalidPoseFailureCode,
+                $"机器人 {robot.RobotId} 的人工直连位姿无法映射到有效地图格。");
+            return false;
+        }
+
+        double offsetX = target.XMeters - trackedPose.XMeters;
+        double offsetY = target.YMeters - trackedPose.YMeters;
         double remaining = Math.Sqrt((offsetX * offsetX) + (offsetY * offsetY));
 
         // 到达：半格以内就算到了。见方法注释。
@@ -1023,17 +1531,21 @@ public sealed class FleetSimulation
         }
 
         double desired = Math.Atan2(offsetY, offsetX);
-        double turnDegrees = Pose2D.ShortestDeltaRadians(robot.Pose.ThetaRadians, desired) * 180.0 / Math.PI;
+        double turnDegrees = Pose2D.ShortestDeltaRadians(
+            trackedPose.ThetaRadians,
+            desired) * 180.0 / Math.PI;
 
         // 朝向未对准：先转。这一步不移动，所以下一 tick 会重新进来。
         if (Math.Abs(turnDegrees) > 1.0)
         {
-            SubmitDeviceCommand(robot, new RobotCommand.Turn(turnDegrees));
-            return true;
+            return TrySubmitExecutionCommand(
+                robot,
+                plan,
+                new RobotCommand.Turn(turnDegrees));
         }
 
         // 朝向已对准：位移取朝向轴上的投影。
-        (double dirX, double dirY) = robot.Pose.Direction;
+        (double dirX, double dirY) = trackedPose.Direction;
         double distance = Math.Max(0.0, (offsetX * dirX) + (offsetY * dirY));
 
         if (distance <= 1e-6)
@@ -1044,22 +1556,21 @@ public sealed class FleetSimulation
             return false;
         }
 
-        SubmitDeviceCommand(robot, new RobotCommand.Move(distance));
-        return true;
+        return TrySubmitExecutionCommand(
+            robot,
+            plan,
+            new RobotCommand.Move(distance));
     }
 
     /// <summary>直连到达：把预约收缩到落点格，状态交还给普通调度。</summary>
     private void ArriveFromManualDirect(AgvRobot robot, RobotPlan plan)
     {
-        plan.ManualDirectTarget = null;
-        plan.ManualMotion = false;
-        plan.State = DispatchState.Idle;
-
-        _traffic.Release(robot.RobotId);
-
-        if (CellOf(robot.Pose) is { } landed)
+        if (plan.Execution.CompleteManualDirectArrival(
+                robot.RobotId,
+                _traffic,
+                CellOf(TrackedPoseOf(robot))))
         {
-            _traffic.TryReserve(robot.RobotId, new[] { landed });
+            plan.SetDispatchState(DispatchState.Idle);
         }
     }
 
@@ -1090,7 +1601,7 @@ public sealed class FleetSimulation
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
-        (double dirX, double dirY) = robot.Pose.Direction;
+        (double dirX, double dirY) = TrackedPoseOf(robot).Direction;
 
         if (TryResolveStep(dirX, dirY, out _, out _, out _))
         {
@@ -1122,6 +1633,11 @@ public sealed class FleetSimulation
     /// 车会让那个任务永远停在「已派车」状态。这条约束由
     /// <see cref="Dispatch.SortingDispatcher.ReleaseRobot"/> 侧保证。
     /// </para>
+    /// <para>
+    /// 资源型设备端口在核心登记删除后释放。若释放失败，机器人已确实移除，
+    /// 端口引用进入待释放队列，异常会明确说明这一点，供宿主进入可观察故障
+    /// 并在后续整场景释放时重试，而不是把半清理说成成功或丢失端口所有权。
+    /// </para>
     /// </remarks>
     public bool RemoveRobot(string robotId)
     {
@@ -1134,13 +1650,161 @@ public sealed class FleetSimulation
         }
 
         robot.Stop();
-        _traffic.Release(robotId);
+        ReleaseTraffic(robotId, "移除机器人");
 
+        IRobotDevicePort? devicePort = _plans[robotId].Execution.DevicePort;
         _robots.Remove(robot);
         _tracks.Remove(robotId);
-        _devicePorts.Remove(robotId);
         _plans.Remove(robotId);
+        var releaseFailures = new List<Exception>();
+        TryReleaseDevicePort(
+            devicePort,
+            robotId,
+            "从车队移除后",
+            releaseFailures);
+        if (releaseFailures.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "DEVICE_PORT_RELEASE_FAILED: 机器人 " +
+                $"{robotId} 已从车队移除，但设备端口释放失败。",
+                releaseFailures.Count == 1
+                    ? releaseFailures[0]
+                    : new AggregateException(releaseFailures));
+        }
+
         return true;
+    }
+
+    private static void DisposeDevicePort(IRobotDevicePort? devicePort)
+    {
+        if (devicePort is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 撤销车队中全部剩余机器人端口。成功后的重复调用无副作用；
+    /// 部分端口释放失败时抛出聚合异常，并允许后续调用再次收敛。
+    /// </summary>
+    public void Dispose()
+    {
+        (string RobotId, IRobotDevicePort Port)[] ports;
+        lock (_lifecycleGate)
+        {
+            while (_disposeInProgress)
+            {
+                Monitor.Wait(_lifecycleGate);
+            }
+
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposeInProgress = true;
+            try
+            {
+                ports = _plans
+                    .Select(pair => (
+                        RobotId: pair.Key,
+                        Port: pair.Value.Execution.DevicePort))
+                    .Where(item => item.Port is not null)
+                    .Select(item => (
+                        RobotId: item.RobotId,
+                        Port: item.Port!))
+                    .Concat(_pendingDevicePortReleases)
+                    .Where(item => !_releasedDevicePorts.Contains(item.Port))
+                    .DistinctBy(
+                        item => item.Port,
+                        DevicePortReferenceComparer)
+                    .ToArray();
+            }
+            catch
+            {
+                _disposeInProgress = false;
+                Monitor.PulseAll(_lifecycleGate);
+                throw;
+            }
+        }
+
+        var failures = new List<Exception>();
+        try
+        {
+            foreach ((string robotId, IRobotDevicePort port) in ports)
+            {
+                TryReleaseDevicePort(
+                    port,
+                    robotId,
+                    "整场景释放时",
+                    failures);
+            }
+        }
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                _disposed = failures.Count == 0;
+                _disposeInProgress = false;
+                Monitor.PulseAll(_lifecycleGate);
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new AggregateException(
+                "车队释放时有设备端口撤销失败。",
+                failures);
+        }
+    }
+
+    private void TryReleaseDevicePort(
+        IRobotDevicePort? devicePort,
+        string robotId,
+        string operation,
+        List<Exception> failures)
+    {
+        if (devicePort is null)
+        {
+            return;
+        }
+
+        lock (_lifecycleGate)
+        {
+            if (_releasedDevicePorts.Contains(devicePort))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            DisposeDevicePort(devicePort);
+        }
+        catch (Exception exception)
+        {
+            lock (_lifecycleGate)
+            {
+                if (!_pendingDevicePortReleases.Any(item =>
+                        ReferenceEquals(item.Port, devicePort)))
+                {
+                    _pendingDevicePortReleases.Add((robotId, devicePort));
+                }
+            }
+
+            failures.Add(new InvalidOperationException(
+                "DEVICE_PORT_RELEASE_FAILED: " +
+                $"{operation}无法释放机器人 {robotId} 的设备端口。",
+                exception));
+            return;
+        }
+
+        lock (_lifecycleGate)
+        {
+            _releasedDevicePorts.Add(devicePort);
+            _pendingDevicePortReleases.RemoveAll(item =>
+                ReferenceEquals(item.Port, devicePort));
+        }
     }
 
     /// <summary>
@@ -1199,12 +1863,143 @@ public sealed class FleetSimulation
         double lookaheadMeters,
         out double grantedMeters)
     {
+        ManualForwardRunExecutionResult result =
+            TryPutManualForwardRun(
+                robotId,
+                maxDistanceMeters,
+                lookaheadMeters);
+        grantedMeters = result.GrantedMeters;
+        return result.IsAccepted;
+    }
+
+    /// <summary>
+    /// 开始一次真实键盘长按前进：底盘只收到一条长行程 Move，松键时收到 Move(0)。
+    /// </summary>
+    /// <remarks>
+    /// 本次调用只预约为刹停和下一格确认所需的安全窗口，不把整张地图锁给长按。
+    /// 仿真 tick 会在窗口内续约；窗口末端接近制动距离时，主动向设备发送零值命令。
+    /// </remarks>
+    public ManualCommandExecutionResult TryBeginManualForwardHold(string robotId)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
-        grantedMeters = 0.0;
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+
+        RobotPlan plan = _plans[robotId];
+        if (plan.State is
+            DispatchState.DeadlockRecoveryFailed or
+            DispatchState.ExecutionFailed)
+        {
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_ROBOT_UNAVAILABLE",
+                $"机器人 {robotId} 当前处于 {plan.State}，不接受手动前进。");
+        }
+
+        if (plan.State == DispatchState.ManualDirect && !robot.IsIdle)
+        {
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_DIRECT_ACTIVE",
+                "人工直连尚未停稳，不能切换为手动前进。");
+        }
+
+        Pose2D trackedPose = TrackedPoseOf(robot);
+        if (CellOf(trackedPose) is not { } currentCell)
+        {
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_POSE_INVALID",
+                $"机器人 {robotId} 当前位姿不在有效地图格内。");
+        }
+
+        ClearPlanForManualTakeover(plan);
+
+        (double dirX, double dirY) = trackedPose.Direction;
+        double lookaheadMeters = ManualForwardSafetyWindow(robot);
+        ManualSweptRun run = plan.Execution.TraceManualRun(
+            new WorldPosition(trackedPose.XMeters, trackedPose.YMeters),
+            (dirX, dirY),
+            lookaheadMeters,
+            robotId,
+            _traffic);
+
+        if (run.EndCell == currentCell || run.ReachableMeters <= 1e-6)
+        {
+            RequireCurrentCellReservation(
+                robotId,
+                currentCell,
+                "手动前进未启动");
+            plan.SetDispatchState(DispatchState.Idle);
+            plan.Execution.RecordManualForwardBlocked(run.BlockingRobotId);
+            return ManualCommandExecutionResult.Rejected(
+                run.BlockingRobotId is null
+                    ? "MANUAL_PATH_BLOCKED"
+                    : "MANUAL_BLOCKED_BY_ROBOT",
+                run.BlockingRobotId is null
+                    ? "前方格不可通行或已被占用。"
+                    : $"前方格被机器人 {run.BlockingRobotId} 占用。",
+                run.BlockingRobotId);
+        }
+
+        ReservationResult reservation = TryReserveTraffic(
+            robotId,
+            run.Cells,
+            recordWaitRelation: false);
+        if (!reservation.IsGranted)
+        {
+            RequireCurrentCellReservation(
+                robotId,
+                currentCell,
+                "手动前进被抢");
+            plan.SetDispatchState(DispatchState.Idle);
+            plan.Execution.RecordManualForwardBlocked(
+                reservation.BlockingRobotId);
+            return ManualCommandExecutionResult.Rejected(
+                reservation.BlockingRobotId is null
+                    ? "MANUAL_PATH_BLOCKED"
+                    : "MANUAL_BLOCKED_BY_ROBOT",
+                reservation.BlockingRobotId is null
+                    ? "前方格不可通行或已被占用。"
+                    : $"前方格被机器人 {reservation.BlockingRobotId} 占用。",
+                reservation.BlockingRobotId);
+        }
+
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            ManualMotionCommandPolicy.CreateForwardHold());
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            string code = DeviceFailureCodes.From(result.Acceptance);
+            return ManualCommandExecutionResult.Rejected(
+                code,
+                string.IsNullOrWhiteSpace(result.Reason)
+                    ? code
+                    : result.Reason);
+        }
+
+        plan.Execution.BeginManualForwardRun(new ManualForwardRunState(
+            Math.Sign(dirY),
+            Math.Sign(dirX),
+            (dirX, dirY),
+            run.EndCell,
+            lookaheadMeters,
+            IsHoldCommand: true));
+        plan.SetDispatchState(DispatchState.Executing);
+        return ManualCommandExecutionResult.Accepted;
+    }
+
+    /// <summary>手动前进并返回稳定受理或拒绝结果。</summary>
+    public ManualForwardRunExecutionResult TryPutManualForwardRun(
+        string robotId,
+        double maxDistanceMeters,
+        double lookaheadMeters = 0.0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
         if (!(maxDistanceMeters > 0.0) || !double.IsFinite(maxDistanceMeters))
         {
-            return false;
+            return ManualForwardRunExecutionResult.Rejected(
+                "MANUAL_DISTANCE_INVALID",
+                "手动前进距离必须是正有限数。");
         }
 
         if (lookaheadMeters < 0.0 || !double.IsFinite(lookaheadMeters))
@@ -1223,7 +2018,9 @@ public sealed class FleetSimulation
         // 失败态的车不接受手动前进：它已停机并只占着一格，让它动起来会让「已判停」名不副实。
         if (plan.State == DispatchState.DeadlockRecoveryFailed)
         {
-            return false;
+            return ManualForwardRunExecutionResult.Rejected(
+                "MANUAL_ROBOT_UNAVAILABLE",
+                $"机器人 {robotId} 当前处于 {plan.State}，不接受手动前进。");
         }
 
         // 正在人工直连中的车不能按 W 接管：它正沿另一条直线开，
@@ -1231,7 +2028,9 @@ public sealed class FleetSimulation
         // 这与「自动调度中可按 W 接管」不同——自动段本来就允许被打断。
         if (plan.State == DispatchState.ManualDirect && !robot.IsIdle)
         {
-            return false;
+            return ManualForwardRunExecutionResult.Rejected(
+                "MANUAL_DIRECT_ACTIVE",
+                "人工直连尚未停稳，不能切换为手动前进。");
         }
 
         // 自动段或手动转向中按 W：先硬停，再按当前位置扫格。
@@ -1241,63 +2040,127 @@ public sealed class FleetSimulation
             robot.Stop();
         }
 
-        if (CellOf(robot.Pose) is not { } currentCell)
+        Pose2D trackedPose = TrackedPoseOf(robot);
+        if (CellOf(trackedPose) is not { } currentCell)
         {
-            return false;
+            return ManualForwardRunExecutionResult.Rejected(
+                "MANUAL_POSE_INVALID",
+                $"机器人 {robotId} 当前位姿不在有效地图格内。");
         }
 
         // 手动接管：放弃原目标与路径。与 PutManualCommand 同口径。
         ClearPlanForManualTakeover(plan);
-        plan.ManualMotion = true;
 
         // 沿**当前真实朝向**扫一段：不要求朝向落在 0°/45°/90° 上。
         // 机器人是连续位姿，能停在任意角度；禁止非八方向前进等于给能力加了一条
         // 机器人本身并不存在的限制。
-        (double dirX, double dirY) = robot.Pose.Direction;
+        (double dirX, double dirY) = trackedPose.Direction;
 
         // 长按时首段就直接铺满前视窗口：起步那一条 Move 已经覆盖整窗，
         // 不必等下一 tick 才扩张，否则起步瞬间仍在按「一格」的刹车曲线走。
         double requestMeters = Math.Max(maxDistanceMeters, lookaheadMeters);
 
-        SweptRun run = TraceRun(
-            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
+        ManualSweptRun run = plan.Execution.TraceManualRun(
+            new WorldPosition(trackedPose.XMeters, trackedPose.YMeters),
             (dirX, dirY),
             requestMeters,
-            robotId);
+            robotId,
+            _traffic);
 
         // 一格都进不去：仍占住脚下格，保持「不占位的车不存在」这个不变量。
-        // 不在这里清 <see cref="RobotPlan.ManualMotion"/>：这条不是「手动前进自然结束」，
+        // 不在这里清手动前进窗口：这条不是「手动前进自然结束」，
         // 而是「本次没动成」——前视窗口可能还在（用户仍按着），手动通道的意图依然有效。
         if (run.EndCell == currentCell || run.ReachableMeters <= 1e-6)
         {
-            _traffic.Release(robotId);
-            _traffic.TryReserve(robotId, new[] { currentCell }, recordWaitRelation: false);
-            plan.State = DispatchState.Idle;
-            plan.WaitingFor = run.BlockingRobotId;
-            return false;
+            RequireCurrentCellReservation(
+                robotId,
+                currentCell,
+                "手动前进未启动");
+
+            plan.SetDispatchState(DispatchState.Idle);
+            plan.Execution.RecordManualForwardBlocked(run.BlockingRobotId);
+            return ManualForwardRunExecutionResult.Rejected(
+                run.BlockingRobotId is null
+                    ? "MANUAL_PATH_BLOCKED"
+                    : "MANUAL_BLOCKED_BY_ROBOT",
+                run.BlockingRobotId is null
+                    ? "前方格不可通行或已被占用。"
+                    : $"前方格被机器人 {run.BlockingRobotId} 占用。",
+                run.BlockingRobotId);
         }
 
-        ReservationResult reservation = _traffic.TryReserve(robotId, run.Cells, recordWaitRelation: false);
+        ReservationResult reservation = TryReserveTraffic(
+            robotId,
+            run.Cells,
+            recordWaitRelation: false);
         if (!reservation.IsGranted)
         {
             // 扫描时是空的，落表时被别人抢先：把行程缩到脚下这一格。
-            _traffic.Release(robotId);
-            _traffic.TryReserve(robotId, new[] { currentCell }, recordWaitRelation: false);
-            plan.State = DispatchState.Idle;
-            plan.WaitingFor = reservation.BlockingRobotId;
-            return false;
+            RequireCurrentCellReservation(
+                robotId,
+                currentCell,
+                "手动前进被抢");
+
+            plan.SetDispatchState(DispatchState.Idle);
+            plan.Execution.RecordManualForwardBlocked(
+                reservation.BlockingRobotId);
+            return ManualForwardRunExecutionResult.Rejected(
+                reservation.BlockingRobotId is null
+                    ? "MANUAL_PATH_BLOCKED"
+                    : "MANUAL_BLOCKED_BY_ROBOT",
+                reservation.BlockingRobotId is null
+                    ? "前方格不可通行或已被占用。"
+                    : $"前方格被机器人 {reservation.BlockingRobotId} 占用。",
+                reservation.BlockingRobotId);
         }
 
-        plan.State = DispatchState.Executing;
-        SubmitDeviceCommand(robot, new RobotCommand.Move(run.ReachableMeters));
-        plan.ManualForwardRun = new ManualForwardRun(
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            new RobotCommand.Move(run.ReachableMeters));
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            string code = DeviceFailureCodes.From(result.Acceptance);
+            return ManualForwardRunExecutionResult.Rejected(
+                code,
+                string.IsNullOrWhiteSpace(result.Reason)
+                    ? code
+                    : result.Reason);
+        }
+
+        plan.SetDispatchState(DispatchState.Executing);
+        plan.Execution.BeginManualForwardRun(new ManualForwardRunState(
             Math.Sign(dirY),
             Math.Sign(dirX),
             (dirX, dirY),
             run.EndCell,
-            lookaheadMeters);
-        grantedMeters = run.ReachableMeters;
-        return true;
+            lookaheadMeters));
+        return ManualForwardRunExecutionResult.Accepted(
+            run.ReachableMeters);
+    }
+
+    private void RejectManualCommand(
+        AgvRobot robot,
+        RobotPlan plan,
+        DeviceCommandResult result)
+    {
+        string code = DeviceFailureCodes.From(result.Acceptance);
+        string detail = string.IsNullOrWhiteSpace(result.Reason)
+            ? "设备拒绝手动指令。"
+            : result.Reason;
+        PathExecutionController.ValidateFailureOutcome(code, detail);
+        GridPosition cell = CellOf(TrackedPoseOf(robot))
+            ?? throw new InvalidOperationException(
+                $"机器人 {robot.RobotId} 设备拒绝后位姿不在有效地图格内。");
+        RequireCurrentCellReservation(
+            robot.RobotId,
+            cell,
+            "普通手动拒绝");
+        robot.Stop();
+        plan.SetDispatchState(DispatchState.Idle);
+        plan.Execution.RejectManualCommand(
+            code,
+            detail,
+            cell);
     }
 
     /// <summary>
@@ -1343,15 +2206,20 @@ public sealed class FleetSimulation
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
         RobotPlan plan = _plans[robotId];
-        if (plan.State == DispatchState.DeadlockRecoveryFailed ||
-            plan.ManualForwardRun is not { } run)
+        if ((plan.State is
+                 DispatchState.DeadlockRecoveryFailed or
+                 DispatchState.ExecutionFailed) ||
+            !plan.Execution.TryGetManualForwardRun(out ManualForwardRunState run))
         {
             return false;
         }
 
         // 登记窗口：即使这一次补不上（前方已到障碍），后续 tick 仍会继续尝试，
         // 障碍让开后不必等用户重新按键。
-        plan.ManualForwardRun = run with { LookaheadMeters = lookaheadMeters };
+        if (!plan.Execution.SetManualForwardLookahead(lookaheadMeters))
+        {
+            return false;
+        }
 
         if (robot.IsIdle)
         {
@@ -1369,24 +2237,21 @@ public sealed class FleetSimulation
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
-        if (!_plans.TryGetValue(robotId, out RobotPlan? plan) ||
-            plan.ManualForwardRun is not { } run ||
-            run.LookaheadMeters <= 0.0)
+        if (!_plans.TryGetValue(robotId, out RobotPlan? plan))
         {
             return false;
         }
 
-        plan.ManualForwardRun = run with { LookaheadMeters = 0.0 };
-        return true;
+        return plan.Execution.ReleaseManualForwardLookahead();
     }
 
     /// <summary>
-    /// 键盘松键：撤销前视窗口，并把当前位移目标缩短到可自然停车的位置。
+    /// 键盘松键：向设备端口发送前进零值停止命令，并撤销前视续约。
     /// </summary>
-    /// <returns>确实存在手动前进动作并进入受控制动返回 true。</returns>
+    /// <returns>确实存在手动前进运行并完成制动或提前取消时返回 true。</returns>
     /// <remarks>
     /// 与 <see cref="ReleaseManualForwardLookahead"/> 的区别：后者只停止续约，
-    /// 已承诺的窗口仍会走完；本方法保留当前速度，但立即从松键时刻开始计算停车距离。
+    /// 本方法形成一条真实 `Move(0)` 命令。设备按自身减速度停车；停稳后预约收缩到当前格。
     /// </remarks>
     public bool RequestManualForwardBrake(string robotId)
     {
@@ -1396,13 +2261,32 @@ public sealed class FleetSimulation
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
         if (!_plans.TryGetValue(robotId, out RobotPlan? plan) ||
-            plan.ManualForwardRun is not { } run)
+            !plan.Execution.TryGetManualForwardRun(out _))
         {
             return false;
         }
 
-        plan.ManualForwardRun = run with { LookaheadMeters = 0.0 };
-        return robot.BeginControlledStop();
+        if (!SubmitManualForwardStop(robot, plan, clearLookahead: true))
+        {
+            return false;
+        }
+
+        plan.Execution.MarkManualForwardReleaseRequested();
+        if (!robot.IsIdle)
+        {
+            return true;
+        }
+
+        if (!plan.Execution.CompleteManualForwardRelease(
+                robot.RobotId,
+                _traffic,
+                CellOf(TrackedPoseOf(robot))))
+        {
+            return false;
+        }
+
+        plan.SetDispatchState(DispatchState.Idle);
+        return true;
     }
 
     /// <summary>当前是否登记着滚动前视窗口（即「键还按着」）。</summary>
@@ -1415,7 +2299,7 @@ public sealed class FleetSimulation
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
         return _plans.TryGetValue(robotId, out RobotPlan? plan) &&
-               plan.ManualForwardRun is { LookaheadMeters: > 0.0 };
+               plan.Execution.HasManualForwardLookahead;
     }
 
     /// <summary>每 tick 的续约：把前视窗口内尚缺的空闲格补进当前这条位移。</summary>
@@ -1425,9 +2309,22 @@ public sealed class FleetSimulation
     /// </remarks>
     private void RenewManualForwardLookahead(AgvRobot robot, RobotPlan plan)
     {
-        if (plan.ManualForwardRun is not { LookaheadMeters: > 0.0 } run ||
-            robot.IsIdle ||
-            plan.State == DispatchState.DeadlockRecoveryFailed)
+        if (!plan.Execution.TryGetManualForwardRun(
+                out ManualForwardRunState run) ||
+            (plan.State is
+                 DispatchState.DeadlockRecoveryFailed or
+                 DispatchState.ExecutionFailed))
+        {
+            return;
+        }
+
+        if (run.IsHoldCommand)
+        {
+            MaintainManualForwardHold(robot, plan, run);
+            return;
+        }
+
+        if (run.LookaheadMeters <= 0.0 || robot.IsIdle)
         {
             return;
         }
@@ -1435,10 +2332,191 @@ public sealed class FleetSimulation
         TryExtendManualForward(robot, plan, run.LookaheadMeters, out _);
     }
 
+    /// <summary>维护长按前进的预约窗口，并在窗口末端前发送零值停止命令。</summary>
+    private void MaintainManualForwardHold(
+        AgvRobot robot,
+        RobotPlan plan,
+        ManualForwardRunState run)
+    {
+        if (run.ReleaseRequested || run.StopRequested || robot.IsIdle)
+        {
+            return;
+        }
+
+        if (run.LookaheadMeters > 0.0)
+        {
+            TryExtendManualForward(robot, plan, run.LookaheadMeters, out _);
+        }
+
+        if (!plan.Execution.TryGetManualForwardRun(out run))
+        {
+            return;
+        }
+
+        double distanceToWindowEnd = AxialProjection(
+            TrackedPoseOf(robot),
+            _map.GetCellCenter(run.EndCell));
+        double brakingDistance =
+            (robot.SpeedMps * robot.SpeedMps) /
+            (2.0 * robot.LinearMotion.AccelerationMps2);
+        double commandMargin =
+            Math.Max(_map.CellSizeMeters * 0.25, robot.LinearMotion.MaxSpeedMps * StepSeconds * 2.0);
+
+        if (distanceToWindowEnd <= brakingDistance + commandMargin)
+        {
+            SubmitManualForwardStop(robot, plan, clearLookahead: false);
+        }
+    }
+
+    /// <summary>向设备端口发送前进零值停止命令。</summary>
+    private bool SubmitManualForwardStop(
+        AgvRobot robot,
+        RobotPlan plan,
+        bool clearLookahead)
+    {
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            ManualMotionCommandPolicy.CreateForwardStop());
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            return false;
+        }
+
+        if (clearLookahead)
+        {
+            plan.Execution.ClearManualForwardLookahead();
+        }
+
+        plan.Execution.MarkManualForwardStopRequested();
+        plan.SetDispatchState(
+            robot.IsIdle
+                ? DispatchState.Idle
+                : DispatchState.Executing);
+        return true;
+    }
+
+    /// <summary>长按前进所需的安全预约窗口：覆盖加速到上限并完成刹停。</summary>
+    private double ManualForwardSafetyWindow(AgvRobot robot)
+    {
+        double maxSpeed = robot.LinearMotion.MaxSpeedMps;
+        double stoppingDistance =
+            (maxSpeed * maxSpeed) /
+            (2.0 * robot.LinearMotion.AccelerationMps2);
+        return Math.Max(
+            _map.CellSizeMeters * 3.0,
+            (maxSpeed * 1.0) + stoppingDistance + _map.CellSizeMeters);
+    }
+
+    /// <summary>前方重新可通行时，用同一条长行程命令重启长按动作。</summary>
+    private bool TryResumeManualForwardHold(
+        AgvRobot robot,
+        RobotPlan plan,
+        ManualForwardRunState run)
+    {
+        Pose2D trackedPose = TrackedPoseOf(robot);
+        if (CellOf(trackedPose) is not { } currentCell)
+        {
+            return false;
+        }
+
+        (double dirX, double dirY) = run.Direction;
+        double lookahead = Math.Max(
+            run.LookaheadMeters,
+            ManualForwardSafetyWindow(robot));
+        ManualSweptRun next = plan.Execution.TraceManualRun(
+            new WorldPosition(trackedPose.XMeters, trackedPose.YMeters),
+            (dirX, dirY),
+            lookahead,
+            robot.RobotId,
+            _traffic);
+        if (next.EndCell == currentCell || next.ReachableMeters <= 1e-6)
+        {
+            plan.Execution.RecordManualForwardBlocked(next.BlockingRobotId);
+            return false;
+        }
+
+        ReservationResult reservation = TryReserveTraffic(
+            robot.RobotId,
+            next.Cells,
+            recordWaitRelation: false);
+        if (!reservation.IsGranted)
+        {
+            plan.Execution.RecordManualForwardBlocked(
+                reservation.BlockingRobotId);
+            return false;
+        }
+
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            ManualMotionCommandPolicy.CreateForwardHold());
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            return false;
+        }
+
+        plan.Execution.UpdateManualForwardRun(run with
+        {
+            EndCell = next.EndCell,
+            LookaheadMeters = lookahead,
+            StopRequested = false,
+            ReleaseRequested = false,
+        });
+        plan.SetDispatchState(DispatchState.Executing);
+        return true;
+    }
+
+    /// <summary>推进键盘长按前进通道，处理松键收尾和前方恢复通行后的重新起步。</summary>
+    private bool AdvanceManualForwardHold(
+        AgvRobot robot,
+        RobotPlan plan,
+        ManualForwardRunState run)
+    {
+        if (CellOf(TrackedPoseOf(robot)) is null)
+        {
+            FailExecution(
+                robot,
+                plan,
+                PathExecutionController.InvalidPoseFailureCode,
+                $"机器人 {robot.RobotId} 的手动前进位姿无法映射到有效地图格。");
+            return false;
+        }
+
+        if (!robot.IsIdle)
+        {
+            plan.SetDispatchState(DispatchState.Executing);
+            return true;
+        }
+
+        if (run.ReleaseRequested)
+        {
+            ShrinkReservationToCurrentCell(robot, plan);
+            if (!plan.Execution.CompleteManualForwardRelease(
+                    robot.RobotId,
+                    _traffic,
+                    CellOf(TrackedPoseOf(robot))))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 松键停稳后无法收缩手动前进预约。");
+            }
+
+            plan.SetDispatchState(DispatchState.Idle);
+            return true;
+        }
+
+        if (TryResumeManualForwardHold(robot, plan, run))
+        {
+            return true;
+        }
+
+        // 前方仍不可通行：保留长按意图，下一 tick 继续尝试。
+        plan.SetDispatchState(DispatchState.Executing);
+        return true;
+    }
+
     /// <summary>
-    /// 沿当前朝向把窗口内缺失的空闲格补进预约，并延长同一条位移目标。
+    /// 沿当前朝向把窗口内缺失的空闲格补进预约。
     /// </summary>
-    /// <returns>确实追加了行程返回 true。</returns>
+    /// <returns>确实扩展了安全窗口返回 true。</returns>
     /// <remarks>
     /// 延长的距离取「新扫到终点相对当前位姿在朝向轴上的投影」，不取「新增格数 × 步长」：
     /// 任意角度下格步长不再是常量（同一段行程跨过的行、列格数不同），按格数算会超程或欠程。
@@ -1451,13 +2529,14 @@ public sealed class FleetSimulation
     {
         grantedAdditionalMeters = 0.0;
 
-        if (plan.ManualForwardRun is not { } run)
+        if (!plan.Execution.TryGetManualForwardRun(out ManualForwardRunState run))
         {
             return false;
         }
 
+        Pose2D trackedPose = TrackedPoseOf(robot);
         WorldPosition endCenter = _map.GetCellCenter(run.EndCell);
-        double reservedAhead = AxialProjection(robot.Pose, endCenter);
+        double reservedAhead = AxialProjection(trackedPose, endCenter);
         double lookaheadRemaining = lookaheadMeters - reservedAhead;
         if (lookaheadRemaining <= 1e-9)
         {
@@ -1472,14 +2551,20 @@ public sealed class FleetSimulation
         WorldPosition scanOrigin = endCenter;
         double scanDistance = Math.Max(_map.CellSizeMeters * 2.0, lookaheadRemaining + _map.CellSizeMeters);
 
-        SweptRun next = TraceRun(scanOrigin, run.Direction, scanDistance, robot.RobotId);
+        ManualSweptRun next = plan.Execution.TraceManualRun(
+            scanOrigin,
+            run.Direction,
+            scanDistance,
+            robot.RobotId,
+            _traffic);
         if (next.Cells.Count <= 1)
         {
+            plan.Execution.RecordManualForwardBlocked(next.BlockingRobotId);
             return false;
         }
 
         double newReachable = ProjectOnto(
-            new WorldPosition(robot.Pose.XMeters, robot.Pose.YMeters),
+            new WorldPosition(trackedPose.XMeters, trackedPose.YMeters),
             run.Direction,
             _map.GetCellCenter(next.EndCell));
 
@@ -1487,12 +2572,21 @@ public sealed class FleetSimulation
         {
             return false;
         }
-        if (next.EndCell == run.EndCell || next.ReachableMeters <= reservedAhead + 1e-9)
+        if (next.EndCell == run.EndCell || next.ReachableMeters <= 1e-9)
         {
             return false;
         }
 
-        var previousHold = new List<GridPosition>(_traffic.GetHeldCells(robot.RobotId));
+        var previousHold = new List<GridPosition>(
+            ReadHeldCells(robot.RobotId));
+        if (previousHold.Count == 0
+            || CellOf(trackedPose) is not { } currentCell
+            || !previousHold.Contains(currentCell))
+        {
+            throw new InvalidOperationException(
+                $"机器人 {robot.RobotId} 手动续约前没有有效的当前格预约。");
+        }
+
         var extendedHold = new List<GridPosition>(previousHold);
         foreach (GridPosition cell in next.Cells)
         {
@@ -1502,13 +2596,23 @@ public sealed class FleetSimulation
             }
         }
 
-        ReservationResult reservation = _traffic.TryReserve(
+        ReservationResult reservation = TryReserveTraffic(
             robot.RobotId,
             extendedHold,
             recordWaitRelation: false);
         if (!reservation.IsGranted)
         {
+            plan.Execution.RecordManualForwardBlocked(
+                reservation.BlockingRobotId);
             return false;
+        }
+
+        if (run.IsHoldCommand)
+        {
+            plan.Execution.CompleteManualForwardRenewal(
+                run with { EndCell = next.EndCell });
+            plan.SetDispatchState(DispatchState.Executing);
+            return true;
         }
 
         double additionalDistance = newReachable - reservedAhead;
@@ -1516,17 +2620,22 @@ public sealed class FleetSimulation
         {
             // 同一线程内正常情况下不会走到这里；若机器人状态已变，
             // 把刚扩展的预约恢复成延长前版本，避免多锁前方格。
-            _traffic.TryReserve(robot.RobotId, previousHold, recordWaitRelation: false);
+            ReservationResult rollback = TryReserveTraffic(
+                robot.RobotId,
+                previousHold,
+                recordWaitRelation: false);
+            if (!rollback.IsGranted)
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {robot.RobotId} 手动续约回滚失败，无法恢复原预约。");
+            }
+
             return false;
         }
 
-        plan.ManualForwardRun = run with { EndCell = next.EndCell };
-        plan.State = DispatchState.Executing;
-
-        // 续约成功后必须清掉收缩标记：被挡停稳时曾把预约收缩到脚下这一格，
-        // 不清的话最后停稳那次收缩会被这个标志挡掉，整条走廊永久被锁。
-        plan.ReservationShrunk = false;
-
+        plan.Execution.CompleteManualForwardRenewal(
+            run with { EndCell = next.EndCell });
+        plan.SetDispatchState(DispatchState.Executing);
         grantedAdditionalMeters = additionalDistance;
         return true;
     }
@@ -1539,7 +2648,7 @@ public sealed class FleetSimulation
     /// <remarks>
     /// <para>
     /// **只用于「对齐建议」与诊断，不再作为手动前进的前提。** 手动前进走
-    /// <see cref="TraceRun"/>，沿真实朝向扫格，任意角度都成立。
+    /// 由 EXEC 的 <see cref="ManualRunScanner"/> 沿真实朝向扫格，任意角度都成立。
     /// </para>
     /// <para>
     /// 容差取 0.03（分量差）而不是更宽的值：这里不是「就近取整」而是「必须真的朝向那个方向」，
@@ -1604,31 +2713,14 @@ public sealed class FleetSimulation
 
         RobotPlan plan = _plans[robotId];
 
+        plan.Execution.CancelForRobotStop(
+            robot.RobotId,
+            _traffic,
+            "robot-stop",
+            CellOf(TrackedPoseOf(robot)));
         robot.Stop();
-
-        plan.Goal = null;
-        plan.Execution.Clear();
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.BlockedCell = null;
-        plan.BlockedSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
-        plan.ManualDirectTarget = null;
-        plan.ManualForwardRun = null;
-        plan.ManualMotion = false;
-        plan.State = DispatchState.Idle;
-
-        _traffic.Release(robotId);
-
-        // 车还站在这里，这一格必须继续占住。
-        if (CellOf(robot.Pose) is { } parked)
-        {
-            _traffic.TryReserve(robotId, new[] { parked });
-        }
+        plan.Deadlock.ResetForNewContext();
+        plan.SetDispatchState(DispatchState.Idle);
     }
 
     /// <summary>
@@ -1647,72 +2739,796 @@ public sealed class FleetSimulation
     /// 两边的预约互相对不上。
     /// </para>
     /// <para>
-    /// **换目标要释放旧路线预约，但脚下这一格必须立刻重占。** 只 Release 不重占会制造
-    /// 「不占位的车」——它在等待让行期间 held == 0，于是别的车完全合法地把这一格
-    /// 当成自己的路径格开进来，表现为「两车同格」甚至「穿过停在原地的车」。
+    /// **换目标要用一次交通换约把预约原子收缩到脚下这一格。** 先 Release 再重占会制造
+    /// 「短暂不占位」或释放成功、重占失败时的中间态；交通策略拒绝时必须保持原目标、
+    /// 原执行状态和原预约不变。
     /// </para>
     /// </remarks>
-    public void SetGoal(string robotId, GridPosition goal)
+    public void SetGoal(
+        string robotId,
+        GridPosition goal,
+        bool clearBlockedCellObservation = false)
     {
         RobotPlan plan = GetPlanOrThrow(robotId);
+        if (!_map.IsWithinBounds(goal) || !_map.IsWalkable(goal))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(goal),
+                goal,
+                "自动目标必须位于地图内且可通行。");
+        }
 
+        AgvRobot? robot = FindRobot(robotId);
+        GridPosition? ownCell = robot is null
+            ? null
+            : CellOf(TrackedPoseOf(robot));
+
+        // 交通换约先完成：失败时目标、执行状态、机器人动作和旧预约都保持不变。
+        if (ownCell is { } reclaimed)
+        {
+            RequireCurrentCellReservation(
+                robotId,
+                reclaimed,
+                "自动换目标");
+        }
+        else
+        {
+            ReleaseTraffic(robotId, "自动换目标");
+        }
+
+        ApplyAutomaticGoalSideEffects(
+            plan,
+            robot,
+            goal,
+            clearBlockedCellObservation);
+    }
+
+    /// <summary>
+    /// 释放已失败机器人的旧任务目标，保留其执行失败状态与结果。
+    /// </summary>
+    /// <remarks>
+    /// 用于 TASK 改派：旧机器人不得继续驶向已改派任务的站点，也不得因
+    /// 目标切换被伪装成健康空闲车。本操作不改变交通预约和运行状态。
+    /// </remarks>
+    public bool ReleaseTaskExecutionGoal(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        RobotPlan plan = GetPlanOrThrow(robotId);
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException(
+                $"未找到机器人 {robotId}。",
+                nameof(robotId));
+        if (!robot.IsIdle)
+        {
+            return false;
+        }
+
+        if (plan.State is not (
+                DispatchState.ExecutionFailed or
+                DispatchState.DeadlockRecoveryFailed))
+        {
+            return false;
+        }
+
+        plan.Execution.ReleaseGoalForTaskReassignment();
+        return true;
+    }
+
+    /// <summary>
+    /// 在交通预约已可靠收缩到当前格后，应用目标切换的执行副作用。
+    /// </summary>
+    private void ApplyAutomaticGoalSideEffects(
+        RobotPlan plan,
+        AgvRobot? robot,
+        GridPosition goal,
+        bool clearBlockedCellObservation)
+    {
         // 换目标会清空活动路径并释放旧预约，因此必须先停掉仍在执行的位移。
         // 旧实现只停手动动作，自动段继续跑但已丢掉路径与预约，车会进入
         // “物理位置移动、交通表只锁旧格”的脱节状态，最终可能穿过等待车辆。
         // 自动段中途改目标也先停车；随后从实际位置重新规划，是此处唯一安全语义。
-        if (FindRobot(robotId) is { IsIdle: false } movingRobot)
+        if (robot is { } currentRobot)
         {
-            movingRobot.Stop();
+            if (!currentRobot.IsIdle)
+            {
+                currentRobot.Stop();
+            }
+
         }
 
-        plan.Goal = goal;
-        plan.Execution.Clear();
-        plan.State = DispatchState.Idle;
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-        plan.RecoveryAttempts = 0;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatCooldownUntilTick = 0;
-        plan.ReservationShrunk = false;
-        plan.ManualForwardRun = null;
-        plan.ManualMotion = false;
-
-        // 人工直连中又被下达了自动目标：放弃直连，回到逐格调度。
-        // 不清理的话车会停在 ManualDirect 状态且同时持有 Goal，两个通道都不动它。
-        plan.ManualDirectTarget = null;
-
-        // 换目标要释放旧预约，否则旧路径上的格永远被占着。
-        _traffic.Release(robotId);
-
-        // 但**脚下这一格必须立刻重新占住**：机器人还站在这里。
-        // 只 Release 不重占会制造「不占位的车」——它在等待让行期间 held == 0，
-        // 于是别的车完全合法地把这一格当成自己的路径格开进来，
-        // 表现为「两车同格」甚至「穿过停在原地的车」。
-        if (FindRobot(robotId) is { } ownRobot && CellOf(ownRobot.Pose) is { } ownCell)
+        plan.Execution.ResetForAutomaticGoal(goal);
+        if (clearBlockedCellObservation)
         {
-            _traffic.TryReserve(robotId, new[] { ownCell });
+            plan.Execution.ClearBlockedCellObservation();
         }
+
+        plan.SetDispatchState(DispatchState.Idle);
+        plan.Deadlock.ResetForNewContext();
     }
 
     /// <summary>
-    /// 开始一次手动持续转向：按住期间一直转，直到 <see cref="EndManualTurn"/>。
+    /// 设置目标并准备一条带当前交通版本的完整路径。
+    /// </summary>
+    /// <remarks>
+    /// 路径只进入 EXEC 的待提交槽；真正的活动路径安装仍发生在下一次 SIM 调度遍历中。
+    /// 若目标等于当前格或规划失败，返回 null，但目标仍由原 Fleet 时序处理。
+    /// </remarks>
+    public PreparedPathPlan? SetGoalWithPreparedPath(
+        string robotId,
+        GridPosition goal,
+        bool requireTrafficRevision = true,
+        bool requireClearPath = false,
+        bool clearBlockedCellObservation = false)
+    {
+        SetGoal(
+            robotId,
+            goal,
+            clearBlockedCellObservation);
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+        if (CellOf(TrackedPoseOf(robot)) is not { } start || start == goal)
+        {
+            return null;
+        }
+
+        PathResult path = PlanPath(robot, start, goal);
+        _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+        if (!path.Success)
+        {
+            return null;
+        }
+
+        var prepared = new PreparedPathPlan(
+            start,
+            goal,
+            _traffic.Revision,
+            Array.AsReadOnly(path.Cells.ToArray()),
+            requireTrafficRevision,
+            requireClearPath);
+        _plans[robotId].Execution.StagePath(prepared);
+        _preparedPathCount = SaturatingIncrement(_preparedPathCount);
+        return prepared;
+    }
+
+    /// <summary>
+    /// 在不改变目标、活动路径或交通预约的情况下，为 handoff 准备候选路径。
+    /// </summary>
+    /// <remarks>
+    /// 只对已停止的机器人尝试准备。移动中的机器人必须先由目标 handoff 停车，
+    /// 再从实际停止位置规划；否则候选起点可能在提交前失效。
+    /// </remarks>
+    public PreparedPathPlan? TryPrepareHandoffPath(
+        string robotId,
+        GridPosition goal)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        AgvRobot? robot = FindRobot(robotId);
+        if (robot is null ||
+            !robot.IsIdle ||
+            CellOf(TrackedPoseOf(robot)) is not { } start ||
+            start == goal)
+        {
+            return null;
+        }
+
+        PathResult path = PlanPath(robot, start, goal);
+        _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+        if (!path.Success)
+        {
+            return null;
+        }
+
+        return new PreparedPathPlan(
+            start,
+            goal,
+            _traffic.Revision,
+            Array.AsReadOnly(path.Cells.ToArray()));
+    }
+
+    /// <summary>只读校验目标 handoff 是否可受理。</summary>
+    public bool TryValidateHandoffGoal(
+        string robotId,
+        GridPosition goal,
+        out string? rejection)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        rejection = null;
+        AgvRobot? robot = FindRobot(robotId);
+        if (robot is null)
+        {
+            rejection = $"执行层找不到机器人 {robotId}。";
+            return false;
+        }
+
+        if (!_map.IsWalkable(goal))
+        {
+            rejection = $"目标格 {goal} 不可通行。";
+            return false;
+        }
+
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
+        {
+            rejection =
+                $"机器人 {robotId} 的当前位姿不在有效地图格内。";
+            return false;
+        }
+
+        if (_traffic.Table.GetOwner(currentCell) is { } owner &&
+            !string.Equals(owner, robotId, StringComparison.Ordinal))
+        {
+            rejection =
+                $"机器人 {robotId} 的当前格由 {owner} 持有。";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>读取批量 handoff 的机器人上下文快照，不修改执行或交通状态。</summary>
+    public bool TryCaptureBatchHandoffContext(
+        string robotId,
+        out BatchHandoffRobotContext context)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        context = default;
+        if (!_plans.TryGetValue(robotId, out RobotPlan? plan))
+        {
+            return false;
+        }
+
+        AgvRobot? robot = FindRobot(robotId);
+        if (robot is null ||
+            CellOf(TrackedPoseOf(robot)) is not { } currentCell)
+        {
+            return false;
+        }
+
+        plan.Execution.TryGetGoal(out GridPosition goal);
+        bool hasActivePath = plan.Execution.TryGetActivePath(
+            out _,
+            out int pathIndex);
+        context = new BatchHandoffRobotContext(
+            currentCell,
+            plan.Execution.HasGoal ? goal : null,
+            plan.State,
+            _traffic.Revision,
+            hasActivePath,
+            pathIndex,
+            plan.Execution.PeekStagedPath() is not null);
+        return true;
+    }
+
+    /// <summary>
+    /// 先应用整批目标；候选路径在下一拍死锁恢复完成后统一准备。
+    /// </summary>
+    /// <remarks>
+    /// 路径仍处于 staging；下一拍逐车预约前由
+    /// <see cref="InstallPendingBatchPaths"/> 一次性安装。
+    /// </remarks>
+    public void ApplyBatchPathGoals(IReadOnlyList<BatchPathGoal> goals)
+    {
+        ArgumentNullException.ThrowIfNull(goals);
+        EnsureBatchPathGoalsCanBeApplied();
+
+        BatchPathGoal[] snapshot = goals.ToArray();
+        var robotIds = new HashSet<string>(StringComparer.Ordinal);
+        var applications =
+            new List<(BatchPathGoal Goal, RobotPlan Plan, AgvRobot Robot)>(
+                snapshot.Length);
+        foreach (BatchPathGoal goal in snapshot)
+        {
+            if (!robotIds.Add(goal.RobotId))
+            {
+                throw new ArgumentException(
+                    $"同一批次重复移交机器人 {goal.RobotId}。",
+                    nameof(goals));
+            }
+
+            if (!TryValidateHandoffGoal(
+                    goal.RobotId,
+                    goal.GoalCell,
+                    out string? rejection))
+            {
+                throw new ArgumentException(rejection, nameof(goals));
+            }
+
+            AgvRobot robot = FindRobot(goal.RobotId)
+                ?? throw new ArgumentException(
+                    $"执行层找不到机器人 {goal.RobotId}。",
+                    nameof(goals));
+            if (CellOf(TrackedPoseOf(robot)) is null)
+            {
+                throw new ArgumentException(
+                    $"机器人 {goal.RobotId} 的当前位姿不在有效地图格内。",
+                    nameof(goals));
+            }
+
+            applications.Add((
+                goal,
+                GetPlanOrThrow(goal.RobotId),
+                robot));
+        }
+
+        foreach (BatchPathGoal parkGoal in snapshot.Where(goal =>
+                     goal.ClearBlockedCellObservation))
+        {
+            if (snapshot.Any(goal =>
+                    !string.Equals(
+                        goal.RobotId,
+                        parkGoal.RobotId,
+                        StringComparison.Ordinal) &&
+                    goal.GoalCell == parkGoal.GoalCell))
+            {
+                throw new ArgumentException(
+                    $"机器人 {parkGoal.RobotId} 的驻车格 " +
+                    $"({parkGoal.GoalCell.Row}, {parkGoal.GoalCell.Column}) " +
+                    "与同一批次其它目标冲突。",
+                    nameof(goals));
+            }
+        }
+
+        (BatchPathGoal Goal, RobotPlan Plan, AgvRobot Robot)[] ordered =
+            applications
+                .OrderBy(application => _robots.FindIndex(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        application.Goal.RobotId,
+                        StringComparison.Ordinal)))
+                .ThenBy(
+                    application => application.Goal.RobotId,
+                    StringComparer.Ordinal)
+                .ToArray();
+
+        if (ordered.Length > 0)
+        {
+            var requests = new List<TrafficReservationRequest>(
+                ordered.Length);
+            foreach (var application in ordered)
+            {
+                BatchPathGoal goal = application.Goal;
+                GridPosition currentCell = CellOf(application.Robot.Pose)
+                    ?? throw new ArgumentException(
+                        $"机器人 {goal.RobotId} 的当前位姿不在有效地图格内。",
+                        nameof(goals));
+                IReadOnlyList<GridPosition> held =
+                    _traffic.GetHeldCellsCopy(goal.RobotId);
+                if (held is null)
+                {
+                    throw new InvalidOperationException(
+                        $"交通策略为机器人 {goal.RobotId} 返回了 null 持有格副本。");
+                }
+
+                if (held.Count == 1 &&
+                    held[0] == currentCell &&
+                    string.Equals(
+                        _traffic.Table.GetOwner(currentCell),
+                        goal.RobotId,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                requests.Add(new TrafficReservationRequest(
+                    goal.RobotId,
+                    new[] { currentCell }));
+            }
+
+            if (requests.Count > 0)
+            {
+                if (_traffic is not ITrafficPolicyBatchReservation transactional)
+                {
+                    throw new InvalidOperationException(
+                        "当前交通策略不支持批量目标所需的原子预约提交，批次已在产生执行副作用前拒绝。");
+                }
+
+                (string RobotId, GridPosition[] Cells)[] heldBefore =
+                    CaptureBatchHeldCells(requests);
+                IReadOnlyDictionary<string, string[]> waitBefore =
+                    CaptureWaitEdges();
+                long revisionBeforeBatch = _traffic.Revision;
+                TrafficBatchReservationResult reservation =
+                    transactional.TryReserveBatch(requests);
+                reservation.ValidateFor(requests, nameof(reservation));
+                if (!reservation.IsGranted)
+                {
+                    if (_traffic.Revision != revisionBeforeBatch)
+                    {
+                        throw new InvalidOperationException(
+                            "批量交通预约拒绝后不得改变交通版本。");
+                    }
+
+                    EnsureBatchHeldCellsUnchanged(heldBefore);
+                    EnsureWaitEdgesUnchanged(waitBefore);
+                    string failedRobotId =
+                        requests[reservation.FailedRequestIndex].RobotId;
+                    throw new InvalidOperationException(
+                        $"批量目标无法把 {failedRobotId} 的交通预约原子收缩到当前格，" +
+                        "全部目标和执行状态保持不变。");
+                }
+
+                if (revisionBeforeBatch == long.MaxValue ||
+                    _traffic.Revision != revisionBeforeBatch + 1)
+                {
+                    throw new InvalidOperationException(
+                        "成功的批量交通预约必须恰好推进一次交通版本。");
+                }
+
+                foreach (TrafficReservationRequest request in requests)
+                {
+                    IReadOnlyList<GridPosition> heldAfter =
+                        _traffic.GetHeldCellsCopy(request.RobotId) ??
+                        throw new InvalidOperationException(
+                            $"交通策略在批量成功后返回了 null 持有格副本：{request.RobotId}。");
+                    if (!new HashSet<GridPosition>(heldAfter)
+                            .SetEquals(request.Cells))
+                    {
+                        throw new InvalidOperationException(
+                            $"交通策略批量成功后未把机器人 {request.RobotId} " +
+                            "的持有格收敛到请求集合。");
+                    }
+                }
+
+                IReadOnlyDictionary<string, string[]> waitAfter =
+                    CaptureWaitEdges();
+                foreach (TrafficReservationRequest request in requests)
+                {
+                    if (waitAfter.ContainsKey(request.RobotId))
+                    {
+                        throw new InvalidOperationException(
+                            $"交通策略批量成功后仍保留机器人 " +
+                            $"{request.RobotId} 的等待边。");
+                    }
+                }
+            }
+        }
+
+        // 交通事务成功后，执行状态更新不再调用外部策略。
+        for (int index = 0; index < ordered.Length; index++)
+        {
+            var application = ordered[index];
+            try
+            {
+                ApplyAutomaticGoalSideEffects(
+                    application.Plan,
+                    application.Robot,
+                    application.Goal.GoalCell,
+                    application.Goal.ClearBlockedCellObservation);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    "BATCH_GOAL_SIDE_EFFECT_FAILED: 交通事务已提交，" +
+                    $"机器人 {application.Goal.RobotId} 在批次第 " +
+                    $"{index + 1}/{ordered.Length} 项应用目标副作用时失败；" +
+                    $"此前已应用 {index} 项。",
+                    ex);
+            }
+        }
+
+        _pendingBatchPathGoals.Clear();
+        _pendingBatchPathGoals.AddRange(
+            ordered.Select(application => application.Goal));
+    }
+
+    private (string RobotId, GridPosition[] Cells)[] CaptureBatchHeldCells(
+        IReadOnlyList<TrafficReservationRequest> requests) =>
+        requests.Select(request =>
+        {
+            IReadOnlyList<GridPosition> held =
+                _traffic.GetHeldCellsCopy(request.RobotId) ??
+                throw new InvalidOperationException(
+                    $"交通策略返回了 null 持有格副本：{request.RobotId}。");
+            return (request.RobotId, held.ToArray());
+        }).ToArray();
+
+    private void EnsureBatchHeldCellsUnchanged(
+        IReadOnlyList<(string RobotId, GridPosition[] Cells)> before)
+    {
+        foreach ((string robotId, GridPosition[] expected) in before)
+        {
+            IReadOnlyList<GridPosition> actual =
+                _traffic.GetHeldCellsCopy(robotId) ??
+                throw new InvalidOperationException(
+                    $"交通策略在批量拒绝后返回了 null 持有格副本：{robotId}。");
+            if (!new HashSet<GridPosition>(actual).SetEquals(expected))
+            {
+                throw new InvalidOperationException(
+                    $"交通策略拒绝批量预约后改变了机器人 {robotId} 的持有格。");
+            }
+        }
+    }
+
+    private void EnsureWaitEdgesUnchanged(
+        IReadOnlyDictionary<string, string[]> expected)
+    {
+        IReadOnlyDictionary<string, string[]> actual = CaptureWaitEdges();
+        if (actual.Count != expected.Count ||
+            !actual.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(expected.Keys))
+        {
+            throw new InvalidOperationException(
+                "交通策略拒绝批量预约后改变了等待边集合。");
+        }
+
+        foreach ((string robotId, IReadOnlyList<string> blockers) in expected)
+        {
+            if (actual[robotId] is not { } actualBlockers ||
+                !new HashSet<string>(actualBlockers, StringComparer.Ordinal)
+                    .SetEquals(blockers))
+            {
+                throw new InvalidOperationException(
+                    $"交通策略拒绝批量预约后改变了机器人 {robotId} 的等待边。");
+            }
+        }
+    }
+
+    private IReadOnlyDictionary<string, string[]> CaptureWaitEdges()
+    {
+        IReadOnlyDictionary<string, IReadOnlyList<string>> raw =
+            _traffic.GetWaitForEdgesCopy() ??
+            throw new InvalidOperationException(
+                "交通策略返回了 null 等待边副本。");
+        return raw.ToDictionary(
+            pair => pair.Key,
+            pair => pair.Value?.ToArray() ??
+                throw new InvalidOperationException(
+                    $"交通策略为等待者 {pair.Key} 返回了 null 阻塞方列表。"),
+            StringComparer.Ordinal);
+    }
+
+    internal void EnsureBatchPathGoalsCanBeApplied()
+    {
+        if (_pendingBatchPathRobotIds.Count > 0 ||
+            _pendingBatchPathGoals.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "上一批候选路径尚未被下一拍消费。");
+        }
+    }
+
+    /// <summary>在下一拍死锁恢复后、逐车预约前统一准备候选路径。</summary>
+    private void PreparePendingBatchPaths()
+    {
+        if (_pendingBatchPathGoals.Count == 0)
+        {
+            return;
+        }
+
+        _batchPlanningShadow =
+            new Dictionary<string, IReadOnlyList<GridPosition>>(
+                StringComparer.Ordinal);
+        _batchPlanningSegmentOwners =
+            new Dictionary<GridPosition, string>();
+        try
+        {
+            foreach (BatchPathGoal goal in _pendingBatchPathGoals)
+            {
+                AgvRobot robot = FindRobot(goal.RobotId)
+                    ?? throw new InvalidOperationException(
+                        $"批量 handoff 后找不到机器人 {goal.RobotId}。");
+                if (!robot.IsIdle ||
+                    CellOf(TrackedPoseOf(robot)) is not { } start ||
+                    start == goal.GoalCell)
+                {
+                    continue;
+                }
+
+                PathResult path = PlanPath(robot, start, goal.GoalCell);
+                _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+                if (!path.Success)
+                {
+                    continue;
+                }
+
+                IReadOnlyList<GridPosition> immutablePath =
+                    Array.AsReadOnly(path.Cells.ToArray());
+                var prepared = new PreparedPathPlan(
+                    start,
+                    goal.GoalCell,
+                    _traffic.Revision,
+                    immutablePath);
+                PathExecutionController execution =
+                    _plans[goal.RobotId].Execution;
+                ExecutionSegmentPlan firstSegment = execution.PlanSegment(
+                    immutablePath,
+                    0,
+                    _tuning.SegmentReservationCells);
+                execution.StagePath(prepared);
+                _batchPlanningShadow[goal.RobotId] = immutablePath;
+                bool canReserveFirstSegment = firstSegment.Cells.All(cell =>
+                    _traffic.Table.GetOwner(cell) is not { } trafficOwner ||
+                    string.Equals(
+                        trafficOwner,
+                        goal.RobotId,
+                        StringComparison.Ordinal));
+                canReserveFirstSegment &= firstSegment.Cells.All(cell =>
+                    !_batchPlanningSegmentOwners.TryGetValue(
+                        cell,
+                        out string? batchOwner) ||
+                    string.Equals(
+                        batchOwner,
+                        goal.RobotId,
+                        StringComparison.Ordinal));
+                if (canReserveFirstSegment)
+                {
+                    foreach (GridPosition cell in firstSegment.Cells)
+                    {
+                        _batchPlanningSegmentOwners[cell] = goal.RobotId;
+                    }
+                }
+
+                _pendingBatchPathRobotIds.Add(goal.RobotId);
+                _preparedPathCount = SaturatingIncrement(_preparedPathCount);
+            }
+        }
+        finally
+        {
+            _pendingBatchPathGoals.Clear();
+            _batchPlanningShadow = null;
+            _batchPlanningSegmentOwners = null;
+        }
+    }
+
+    /// <summary>在逐车预约前一次性安装同一批候选路径。</summary>
+    private void InstallPendingBatchPaths()
+    {
+        if (_pendingBatchPathRobotIds.Count == 0)
+        {
+            return;
+        }
+
+        var candidates = new List<(RobotPlan Plan, PreparedPathPlan Path)>(
+            _pendingBatchPathRobotIds.Count);
+        bool allCompatible = true;
+        foreach (string robotId in _pendingBatchPathRobotIds)
+        {
+            RobotPlan plan = _plans[robotId];
+            PreparedPathPlan? prepared = plan.Execution.PeekStagedPath();
+            AgvRobot? robot = FindRobot(robotId);
+            GridPosition? currentCell = robot is null
+                ? null
+                : CellOf(TrackedPoseOf(robot));
+            bool compatible =
+                prepared is not null &&
+                plan.Execution.TryGetGoal(out GridPosition currentGoal) &&
+                currentGoal == prepared.GoalCell &&
+                currentCell == prepared.StartCell &&
+                prepared.RequireTrafficRevision &&
+                prepared.TrafficRevision == _traffic.Revision;
+            if (!compatible)
+            {
+                allCompatible = false;
+            }
+
+            if (prepared is not null)
+            {
+                candidates.Add((plan, prepared));
+            }
+        }
+
+        if (allCompatible)
+        {
+            foreach ((RobotPlan plan, PreparedPathPlan path) in candidates)
+            {
+                plan.Execution.InstallExecutablePath(path.Cells);
+                plan.Execution.ClearStagedPath();
+            }
+
+            _preparedPathAcceptedCount = SaturatingAdd(
+                _preparedPathAcceptedCount,
+                candidates.Count);
+        }
+        else
+        {
+            foreach ((RobotPlan plan, _) in candidates)
+            {
+                plan.Execution.ClearStagedPath();
+            }
+
+            _preparedPathRejectedCount = SaturatingAdd(
+                _preparedPathRejectedCount,
+                candidates.Count);
+        }
+
+        _pendingBatchPathRobotIds.Clear();
+    }
+
+    /// <summary>
+    /// 安装调用方已确认的完整路径，不发起新的路径搜索。
+    /// </summary>
+    public bool TrySetGoalWithConfirmedPath(
+        string robotId,
+        PreparedPathPlan path,
+        out string? rejection,
+        bool clearBlockedCellObservation = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(path);
+        rejection = null;
+
+        AgvRobot robot = FindRobot(robotId)
+            ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
+        {
+            rejection = "当前位姿在地图范围之外。";
+            return false;
+        }
+
+        if (path.StartCell != currentCell)
+        {
+            rejection =
+                $"确认路径起点 {path.StartCell} 与当前格 {currentCell} 不一致。";
+            return false;
+        }
+
+        if (path.Cells is null ||
+            path.Cells.Count == 0 ||
+            path.Cells[0] != path.StartCell ||
+            path.Cells[^1] != path.GoalCell)
+        {
+            rejection = "确认路径的首尾格与起点或目标不一致。";
+            return false;
+        }
+
+        if (path.TrafficRevision < 0)
+        {
+            rejection = "确认路径的交通版本不能为负。";
+            return false;
+        }
+
+        if (path.Cells.Any(cell => !_map.IsWalkable(cell)))
+        {
+            rejection = "确认路径包含不可通行格。";
+            return false;
+        }
+
+        for (int i = 1; i < path.Cells.Count; i++)
+        {
+            GridPosition previous = path.Cells[i - 1];
+            GridPosition current = path.Cells[i];
+            if (Math.Abs((long)previous.Row - current.Row) +
+                Math.Abs((long)previous.Column - current.Column) != 1)
+            {
+                rejection = "确认路径不是四邻接连续格序列。";
+                return false;
+            }
+        }
+
+        SetGoal(
+            robotId,
+            path.GoalCell,
+            clearBlockedCellObservation);
+        // 调用方可确认路线，但不能用准备模式标志绕过执行前的交通版本门禁。
+        _plans[robotId].Execution.StagePath(path with
+        {
+            RequireTrafficRevision = true,
+            RequireClearPath = false,
+        });
+        _preparedPathCount = SaturatingIncrement(_preparedPathCount);
+        return true;
+    }
+
+    /// <summary>
+    /// 开始一次手动长按转向：按下发送长转角，松开发送零值停止。
     /// </summary>
     /// <param name="robotId">目标机器人。</param>
     /// <param name="direction">+1 顺时针（右转），−1 逆时针（左转）。</param>
     /// <returns>确实开始旋转返回 true。</returns>
     /// <remarks>
+    /// 按下时向设备端口发送一条很大的有符号转角；松开时再发送 Turn(0)。
+    /// 命令仍属于 <see cref="RobotCommand.Turn"/>，不绕过设备边界。
     /// <para>
-    /// **不走 <see cref="PutManualCommand"/> 的 <see cref="RobotCommand.Turn"/>**：那条指令带固定角度，
-    /// 转完就吸附到目标角度。按住需要的是「没有终点、松开才停」，因此由
-    /// <see cref="AgvRobot.BeginContinuousTurn"/> 直接接管转向模型。
-    /// </para>
-    /// <para>
-    /// 转向不改变占据的格，所以不需要向交通层申请新格；但仍要放掉旧的整段预约并占住脚下这一格：
-    /// 否则一条已经不再需要的走廊会被这台车锁着，而后车完全有权开进它脚下。
+    /// 转向不改变占据的格，所以不需要申请新格；但仍要把旧段原子收缩到脚下这一格：
+    /// 否则一条已经不再需要的走廊会被这台车锁着。
     /// </para>
     /// </remarks>
-    public bool BeginManualTurn(string robotId, int direction)
+    public bool BeginManualTurn(string robotId, int direction) =>
+        TryBeginManualTurn(robotId, direction).IsAccepted;
+
+    /// <summary>开始手动长按转向并返回稳定受理或拒绝结果。</summary>
+    public ManualCommandExecutionResult TryBeginManualTurn(
+        string robotId,
+        int direction)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
@@ -1725,66 +3541,136 @@ public sealed class FleetSimulation
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
         RobotPlan plan = _plans[robotId];
-        if (plan.State == DispatchState.DeadlockRecoveryFailed)
+        if (plan.State is
+            DispatchState.DeadlockRecoveryFailed or
+            DispatchState.ExecutionFailed)
         {
-            return false;
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_ROBOT_UNAVAILABLE",
+                $"机器人 {robotId} 当前处于 {plan.State}，不接受手动转向。");
         }
 
-        if (CellOf(robot.Pose) is not { } currentCell)
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
         {
-            return false;
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_POSE_INVALID",
+                $"机器人 {robotId} 当前位姿不在有效地图格内。");
         }
 
+        ReservationResult reservation = TryReserveTraffic(
+            robotId,
+            new[] { currentCell },
+            recordWaitRelation: false);
+        if (!reservation.IsGranted)
+        {
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_RESERVATION_FAILED",
+                reservation.BlockingRobotId is null
+                    ? "无法保留机器人当前格。"
+                    : $"当前格被机器人 {reservation.BlockingRobotId} 占用。",
+                reservation.BlockingRobotId);
+        }
+
+        bool hadManualTurnStart =
+            plan.Execution.TryGetManualTurnStart(out double manualTurnStart);
         ClearPlanForManualTakeover(plan);
-        plan.ManualMotion = true;
+        if (hadManualTurnStart)
+        {
+            plan.Execution.TrackManualTurnStart(manualTurnStart);
+        }
+        else
+        {
+            plan.Execution.TrackManualTurnStart(
+                TrackedPoseOf(robot).ThetaRadians);
+        }
 
         // 持续转向期间不能报空闲：快照会被界面当成「没在做事」，
         // 而调度器也把 Idle 当成可分配任务的车，会在人正在转车头时派一单下来。
-        plan.State = DispatchState.Executing;
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            ManualMotionCommandPolicy.CreateTurnHold(direction));
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            string code = DeviceFailureCodes.From(result.Acceptance);
+            return ManualCommandExecutionResult.Rejected(
+                code,
+                string.IsNullOrWhiteSpace(result.Reason)
+                    ? code
+                    : result.Reason);
+        }
 
-        _traffic.Release(robotId);
-        _traffic.TryReserve(robotId, new[] { currentCell }, recordWaitRelation: false);
-
-        robot.BeginContinuousTurn(direction);
-        return true;
+        plan.SetDispatchState(DispatchState.Executing);
+        return ManualCommandExecutionResult.Accepted;
     }
 
     /// <summary>
-    /// 结束手动持续转向：立即停在**当前真实角度**，不吸附到任何整角。
+    /// 结束手动长按转向：发送 Turn(0)，停在当前真实角度。
     /// </summary>
     /// <param name="robotId">目标机器人。</param>
     /// <param name="turnedDegrees">本次实际转过的角度，单位度，带符号（正为顺时针）。</param>
     /// <returns>确实打断了一次持续旋转返回 true。</returns>
     public bool EndManualTurn(string robotId, out double turnedDegrees)
     {
+        return TryEndManualTurn(robotId, out turnedDegrees).IsAccepted;
+    }
+
+    /// <summary>结束手动长按转向并返回稳定结果。</summary>
+    public ManualCommandExecutionResult TryEndManualTurn(
+        string robotId,
+        out double turnedDegrees)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         turnedDegrees = 0.0;
 
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
+        RobotPlan plan = _plans[robotId];
 
-        if (!robot.Rotation.IsContinuous)
+        if (!robot.Rotation.IsRotating ||
+            robot.ActiveMotion != ActiveMotion.Turning)
         {
-            return false;
+            return ManualCommandExecutionResult.Rejected(
+                "MANUAL_TURN_NOT_ACTIVE",
+                "机器人当前没有进行手动转向。");
         }
 
-        // 取有符号净转角：按住期间可能改过方向，绝对值相加会报错净方向。
-        turnedDegrees = robot.Rotation.ContinuousNetRadians * 180.0 / Math.PI;
+        double startRadians =
+            plan.Execution.TryGetManualTurnStart(out double trackedStart)
+                ? trackedStart
+                : robot.Rotation.StartRadians;
+        turnedDegrees = Pose2D.ShortestDeltaRadians(
+            startRadians,
+            TrackedPoseOf(robot).ThetaRadians) * 180.0 / Math.PI;
 
-        robot.CancelContinuousTurn();
+        DeviceCommandResult result = plan.Execution.SubmitCommand(
+            ManualMotionCommandPolicy.CreateTurnStop());
+        if (!result.IsAccepted)
+        {
+            RejectManualCommand(robot, plan, result);
+            string code = DeviceFailureCodes.From(result.Acceptance);
+            return ManualCommandExecutionResult.Rejected(
+                code,
+                string.IsNullOrWhiteSpace(result.Reason)
+                    ? code
+                    : result.Reason);
+        }
 
-        // 松开即结束：人工运动标记必须一起清。留着它会让之后每一次
-        // <see cref="SetGoal"/> 都以为「上一段是手动」，对一台已经停稳的车多发一次停机。
-        RobotPlan plan = _plans[robotId];
-        plan.ManualMotion = false;
-        plan.State = DispatchState.Idle;
-
-        return true;
+        plan.Execution.ClearManualTurnStart();
+        plan.SetDispatchState(DispatchState.Idle);
+        return ManualCommandExecutionResult.Accepted;
     }
 
     /// <summary>推进一步：死锁恢复 → 规划 → 预约 → 下发 → 推进物理。</summary>
     public void Step()
     {
+        if (_tickCount == long.MaxValue ||
+            !double.IsFinite(_simulatedSeconds) ||
+            _simulatedSeconds > double.MaxValue - StepSeconds)
+        {
+            throw new InvalidOperationException(
+                "仿真 tick 或仿真时间已达到可表示上限。");
+        }
+
         // 非环阻塞的兜底必须放在最前：PlanDeadlockRecovery 在「没有环」时会立刻 return，
         // 而恰恰是这种情况下等待方会被无声地永久挂住。
         EnforceBlockedStallWatchdog();
@@ -1792,6 +3678,11 @@ public sealed class FleetSimulation
         // 死锁恢复要在调度循环之前决定：本 tick 的退让动作必须优先于新的前进申请，
         // 否则被阻塞方会在受害者释放格之前又白白失败一次。
         PlanDeadlockRecovery();
+
+        // 同一批候选必须在任何机器人开始新增预约前一起安装；
+        // 否则先执行的车会推进交通版本，使后执行车的候选全部失配。
+        PreparePendingBatchPaths();
+        InstallPendingBatchPaths();
 
         // 顺序很重要：先集中完成全部调度决策与预约，再统一推进物理。
         // 若一边推进一边预约，先处理的车会在别人还没申请时就占掉资源，
@@ -1813,22 +3704,29 @@ public sealed class FleetSimulation
         {
             if (_plans[robot.RobotId].State == DispatchState.Waiting)
             {
-                _waitingRobotTicks++;
+                _waitingRobotTicks =
+                    SaturatingIncrement(_waitingRobotTicks);
             }
         }
 
         foreach (AgvRobot robot in _robots)
         {
-            Pose2D before = robot.Pose;
+            Pose2D before = TrackedPoseOf(robot);
             RobotMotionDelta delta = robot.AdvanceMotion(StepSeconds);
             _tracks[robot.RobotId].ApplyMotionDelta(delta);
             robot.ApplyMotionDelta(delta);
             Pose2D after = _tracks[robot.RobotId].TrackedPose;
 
-            _totalDrivingDistanceMeters += before.DistanceTo(after);
-            _totalTurnDegrees += Math.Abs(
-                Pose2D.ShortestDeltaRadians(before.ThetaRadians, after.ThetaRadians)) *
-                180.0 / Math.PI;
+            _totalDrivingDistanceMeters = SaturatingAdd(
+                _totalDrivingDistanceMeters,
+                before.DistanceTo(after));
+            _totalTurnDegrees = SaturatingAdd(
+                _totalTurnDegrees,
+                Math.Abs(
+                    Pose2D.ShortestDeltaRadians(
+                        before.ThetaRadians,
+                        after.ThetaRadians)) *
+                180.0 / Math.PI);
         }
 
         _tickCount++;
@@ -1852,13 +3750,13 @@ public sealed class FleetSimulation
     /// </remarks>
     private void PlanDeadlockRecovery()
     {
-        IReadOnlyList<string> cycle = _traffic.FindDeadlockCycle();
+        IReadOnlyList<string> cycle = ReadDeadlockCycle();
 
         if (cycle.Count == 0)
         {
             foreach (RobotPlan plan in _plans.Values)
             {
-                plan.DeadlockSinceTick = -1;
+                plan.Deadlock.ClearCycle();
             }
 
             return;
@@ -1867,7 +3765,7 @@ public sealed class FleetSimulation
         EnforceCycleStallWatchdog(cycle);
 
         // 已有一台在退让：等它退完再谈下一个环。
-        if (_plans.Values.Any(p => p.RetreatTarget is not null))
+        if (_plans.Values.Any(p => p.Execution.HasDeadlockRetreat))
         {
             return;
         }
@@ -1881,13 +3779,16 @@ public sealed class FleetSimulation
                 continue;
             }
 
-            if (plan.State is DispatchState.DeadlockRecoveryFailed or DispatchState.Arrived)
+            if (plan.State is
+                DispatchState.DeadlockRecoveryFailed or
+                DispatchState.ExecutionFailed or
+                DispatchState.Arrived)
             {
                 continue;
             }
 
             // 冷却期间的受害者不重复退让：退完先让一步，给阻塞方时间开过去。
-            if (_tickCount < plan.RetreatCooldownUntilTick)
+            if (plan.Deadlock.IsRetreatCoolingDown(_tickCount))
             {
                 continue;
             }
@@ -1899,20 +3800,61 @@ public sealed class FleetSimulation
                 continue;
             }
 
-            if (!TryFindRetreatTarget(robot, plan, id, cycle, out RetreatIntent intent))
+            if (!TryFindRetreatTarget(
+                    robot,
+                    plan,
+                    id,
+                    cycle,
+                    out DeadlockRetreatState retreat,
+                    out RetreatRiskMetrics retreatRisk))
             {
                 continue;
             }
 
-            long waitingSince = plan.WaitingSinceTick >= 0 ? plan.WaitingSinceTick : _tickCount;
-            int remaining = plan.Execution.ActivePath is { } route
-                ? Math.Max(0, route.Count - 1 - plan.Execution.PathIndex)
-                : 0;
+            long waitingSince = plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waitingObservation)
+                && waitingObservation.SinceTick >= 0
+                ? waitingObservation.SinceTick
+                : _tickCount;
+            int remaining = plan.Execution.RemainingPathCellCount;
+            PostRetreatPathMetrics postRetreat =
+                _deadlockVictimPolicy
+                    is IPostRetreatRiskAwareDeadlockVictimPolicy
+                    ? EstimatePostRetreatPath(robot, plan, retreat, id, cycle)
+                    : default;
             candidateList.Add(new RecoveryCandidate(
-                id, waitingSince, remaining, intent.Target, intent.Step, intent.RequiresReplan));
+                id,
+                waitingSince,
+                remaining,
+                retreat.Target,
+                retreat.Step ?? retreat.Target,
+                retreat.RequiresReplan,
+                retreatRisk.EndpointOverlapCells,
+                retreatRisk.PathOverlapCells,
+                retreatRisk.ReentryPressure,
+                postRetreat.Cost,
+                postRetreat.OverlapCells,
+                postRetreat.ReentryPressure,
+                postRetreat.PlanningFailed,
+                _robotTaskPriority(id),
+                Math.Max(0, _robots.FindIndex(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        id,
+                        StringComparison.Ordinal))),
+                ReadHeldCells(id).Count));
         }
 
-        RecoveryCandidate? picked = DeadlockRecoveryPolicy.SelectVictim(candidateList, VictimRule, VictimRandom);
+        RecoveryCandidate[] candidateSnapshot = candidateList.ToArray();
+        var request = new DeadlockVictimSelectionRequest(
+            Array.AsReadOnly(candidateSnapshot),
+            VictimRule,
+            VictimRandom,
+            _tickCount,
+            Array.AsReadOnly(cycle.ToArray()));
+        DeadlockRecoveryPolicy.ValidateSelectionRequest(request);
+
+        RecoveryCandidate? picked = _deadlockVictimPolicy.SelectVictim(request);
         if (picked is not { } victim)
         {
             // 本 tick 无人可退（没走过路、退让无益、或还在冷却）。保持现状等下一 tick，
@@ -1920,19 +3862,46 @@ public sealed class FleetSimulation
             return;
         }
 
+        if (Array.IndexOf(candidateSnapshot, victim) < 0)
+        {
+            throw new InvalidOperationException(
+                $"死锁受害者策略返回了请求之外的候选 {victim.RobotId}。");
+        }
+
         RobotPlan victimPlan = _plans[victim.RobotId];
-        victimPlan.RetreatTarget = victim.SafeTarget;
-        victimPlan.RetreatStep = victim.FirstStep;
-        victimPlan.RetreatRequiresReplan = victim.RequiresReplan;
-        victimPlan.State = DispatchState.Recovering;
-        victimPlan.RecoveryAttempts++;
+        if (victimPlan.Deadlock.RecoveryAttempts == int.MaxValue)
+        {
+            FailRobot(victim.RobotId, victimPlan);
+            return;
+        }
+
+        if (!victimPlan.Execution.TryBeginDeadlockRetreat(
+                new DeadlockRetreatState(
+                    victim.SafeTarget,
+                    victim.FirstStep,
+                    victim.RequiresReplan,
+                    DescribeDeadlockVictimSelection(victim))))
+        {
+            return;
+        }
+
+        victimPlan.SetDispatchState(DispatchState.Recovering);
+        victimPlan.Deadlock.RecordAttempt();
 
         // 连续退让无效果：判定恢复无解，转入可观测失败态，不再无限重试。
-        if (victimPlan.RecoveryAttempts > _tuning.MaxRecoveryAttempts)
+        if (victimPlan.Deadlock.RecoveryAttempts > _tuning.MaxRecoveryAttempts)
         {
             FailRobot(victim.RobotId, victimPlan);
         }
     }
+
+    private string DescribeDeadlockVictimSelection(
+        RecoveryCandidate victim) =>
+        string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"{DeadlockVictimPolicyId};waitSince={victim.WaitingSinceTick};" +
+            $"remaining={victim.RemainingPathCells};order={victim.DispatchOrder};" +
+            $"held={victim.HeldReservationCells}");
 
     /// <summary>
     /// 找出一格可以退的**安全格**，并给出下一小步的落点。
@@ -1956,11 +3925,13 @@ public sealed class FleetSimulation
         RobotPlan plan,
         string selfId,
         IReadOnlyList<string> cycle,
-        out RetreatIntent intent)
+        out DeadlockRetreatState intent,
+        out RetreatRiskMetrics risk)
     {
         intent = default;
+        risk = default;
 
-        if (CellOf(robot.Pose) is not { } currentCell)
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
         {
             return false;
         }
@@ -1978,19 +3949,19 @@ public sealed class FleetSimulation
             return false;
         }
 
-        IReadOnlyList<GridPosition>? route = plan.Execution.ActivePath;
+        plan.Execution.TryGetActivePath(
+            out IReadOnlyList<GridPosition> route,
+            out int routeIndex);
 
         // 第一档：退到既定路径上**已经走过**的格，路径一字不改，代价最小。
-        if (route is { Count: > 0 } &&
-            plan.Execution.PathIndex >= 1 &&
-            plan.Execution.PathIndex < route.Count)
+        if (routeIndex >= 1)
         {
-            GridPosition first = route[plan.Execution.PathIndex - 1];
+            GridPosition first = route[routeIndex - 1];
             if (IsAdjacent(currentCell, first) &&
                 _map.IsWalkable(first) &&
                 IsRetreatCellFree(first, selfId))
             {
-                for (int i = plan.Execution.PathIndex - 1; i >= 0; i--)
+                for (int i = routeIndex - 1; i >= 0; i--)
                 {
                     GridPosition cell = route[i];
                     if (!_map.IsWalkable(cell) || IsRetreatCellBlocked(cell, blocked) || !IsRetreatCellFree(cell, selfId))
@@ -1998,7 +3969,15 @@ public sealed class FleetSimulation
                         continue;
                     }
 
-                    intent = new RetreatIntent(cell, first, RequiresReplan: false);
+                    intent = new DeadlockRetreatState(
+                        cell,
+                        first,
+                        RequiresReplan: false);
+                    risk = MeasureRetreatRisk(
+                        selfId,
+                        cycle,
+                        route,
+                        intent);
                     return true;
                 }
             }
@@ -2024,13 +4003,20 @@ public sealed class FleetSimulation
             }
 
             // 退到自己路径的前方等于没退，排除。
-            if (route is { Count: > 0 } &&
-                IsOnRouteAhead(route, plan.Execution.PathIndex, neighbor))
+            if (IsOnRouteAhead(route, routeIndex, neighbor))
             {
                 continue;
             }
 
-            intent = new RetreatIntent(neighbor, neighbor, RequiresReplan: true);
+            intent = new DeadlockRetreatState(
+                neighbor,
+                neighbor,
+                RequiresReplan: true);
+            risk = MeasureRetreatRisk(
+                selfId,
+                cycle,
+                route,
+                intent);
             return true;
         }
 
@@ -2050,9 +4036,206 @@ public sealed class FleetSimulation
     private bool IsRetreatCellBlocked(GridPosition cell, HashSet<GridPosition> peersRemainingCells) =>
         !_tuning.RetreatIntoPeersPath && peersRemainingCells.Contains(cell);
 
+    private RetreatRiskMetrics MeasureRetreatRisk(
+        string selfId,
+        IReadOnlyList<string> cycle,
+        IReadOnlyList<GridPosition>? ownRoute,
+        DeadlockRetreatState retreat)
+    {
+        var retreatCells = new HashSet<GridPosition>();
+        if (!retreat.RequiresReplan &&
+            ownRoute is { Count: > 0 })
+        {
+            int targetIndex = IndexOf(ownRoute, retreat.Target);
+            int stepIndex = retreat.Step is { } step
+                ? IndexOf(ownRoute, step)
+                : -1;
+            if (targetIndex >= 0 && stepIndex >= 0)
+            {
+                int from = Math.Min(targetIndex, stepIndex);
+                int to = Math.Max(targetIndex, stepIndex);
+                for (int i = from; i <= to; i++)
+                {
+                    retreatCells.Add(ownRoute[i]);
+                }
+            }
+        }
+
+        retreatCells.Add(retreat.Target);
+        if (retreat.Step is { } firstStep)
+        {
+            retreatCells.Add(firstStep);
+        }
+
+        bool targetOnPeerRoute = false;
+        bool firstStepOnPeerRoute = false;
+        int pathOverlap = 0;
+        int reentryPressure = 0;
+        foreach (string otherId in cycle)
+        {
+            if (string.Equals(otherId, selfId, StringComparison.Ordinal) ||
+                !_plans.TryGetValue(otherId, out RobotPlan? other) ||
+                !other.Execution.TryGetActivePath(
+                    out IReadOnlyList<GridPosition> otherRoute,
+                    out int otherPathIndex))
+            {
+                continue;
+            }
+
+            int from = Math.Clamp(
+                otherPathIndex,
+                0,
+                otherRoute.Count - 1);
+            for (int i = from; i < otherRoute.Count; i++)
+            {
+                GridPosition cell = otherRoute[i];
+                if (cell == retreat.Target)
+                {
+                    targetOnPeerRoute = true;
+                }
+                if (retreat.Step is { } step && cell == step)
+                {
+                    firstStepOnPeerRoute = true;
+                }
+                if (!retreatCells.Contains(cell))
+                {
+                    continue;
+                }
+
+                pathOverlap++;
+                reentryPressure += otherRoute.Count - i;
+            }
+        }
+
+        int endpointOverlap =
+            (targetOnPeerRoute ? 1 : 0) +
+            (retreat.Step is { } first &&
+             first != retreat.Target &&
+             firstStepOnPeerRoute ? 1 : 0);
+        return new RetreatRiskMetrics(
+            endpointOverlap,
+            pathOverlap,
+            reentryPressure);
+    }
+
+    private static int IndexOf(
+        IReadOnlyList<GridPosition> cells,
+        GridPosition target)
+    {
+        for (int i = 0; i < cells.Count; i++)
+        {
+            if (cells[i] == target)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>估算退让位置重新规划回原目标的路径风险。</summary>
+    private PostRetreatPathMetrics EstimatePostRetreatPath(
+        AgvRobot robot,
+        RobotPlan plan,
+        DeadlockRetreatState retreat,
+        string selfId,
+        IReadOnlyList<string> cycle)
+    {
+        if (!plan.Execution.TryGetGoal(out GridPosition goal) ||
+            goal == retreat.Target)
+        {
+            return new PostRetreatPathMetrics(0, 0, 0, false);
+        }
+
+        var request = new PathPlanningRequest(
+            _map,
+            retreat.Target,
+            goal,
+            InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
+            Motion: new PathMotionParameters(
+                robot.LinearMotion.MaxSpeedMps,
+                robot.LinearMotion.AccelerationMps2,
+                robot.Rotation.AngularSpeedDegPerSec));
+        PathResult result = PlanWithPathPort(request);
+
+        if (_tuning.TrafficAwarePlanning)
+        {
+            TrafficPlanningContext context =
+                CollectTrafficPlanningContext(selfId);
+            result = PlanWithPathPort(request with
+            {
+                BlockedCells = context.BlockedCells.ToFrozenSet(),
+                CellPenalties = context.CellPenalties.ToFrozenDictionary(),
+            });
+            if (!result.Success &&
+                context.BlockedCells.Count > 0 &&
+                result.FailureReason == PathFailureReason.Unreachable)
+            {
+                result = PlanWithPathPort(
+                    request with { BlockedCells = null });
+            }
+        }
+
+        if (!result.Success)
+        {
+            return new PostRetreatPathMetrics(
+                Cost: int.MaxValue,
+                OverlapCells: 0,
+                ReentryPressure: 0,
+                PlanningFailed: true);
+        }
+
+        (int overlapCells, int pressure) =
+            MeasurePathOverlap(selfId, cycle, result.Cells);
+        return new PostRetreatPathMetrics(
+            Math.Max(0, result.Cells.Count - 1),
+            overlapCells,
+            pressure,
+            PlanningFailed: false);
+    }
+
+    private (int OverlapCells, int ReentryPressure) MeasurePathOverlap(
+        string selfId,
+        IReadOnlyList<string> cycle,
+        IReadOnlyList<GridPosition> path)
+    {
+        var pathCells = new HashSet<GridPosition>(path);
+        int overlap = 0;
+        int pressure = 0;
+        foreach (string otherId in cycle)
+        {
+            if (string.Equals(otherId, selfId, StringComparison.Ordinal) ||
+                !_plans.TryGetValue(otherId, out RobotPlan? other) ||
+                !other.Execution.TryGetActivePath(
+                    out IReadOnlyList<GridPosition> otherRoute,
+                    out int otherPathIndex))
+            {
+                continue;
+            }
+
+            int from = Math.Clamp(
+                otherPathIndex,
+                0,
+                otherRoute.Count - 1);
+            for (int i = from; i < otherRoute.Count; i++)
+            {
+                if (!pathCells.Contains(otherRoute[i]))
+                {
+                    continue;
+                }
+
+                overlap++;
+                pressure += otherRoute.Count - i;
+            }
+        }
+
+        return (overlap, pressure);
+    }
+
     /// <summary>两格是否四邻接相邻。用曼哈顿距离判定，与网格邻接口径一致。</summary>
     private static bool IsAdjacent(GridPosition a, GridPosition b) =>
-        Math.Abs(a.Row - b.Row) + Math.Abs(a.Column - b.Column) == 1;
+        Math.Abs((long)a.Row - b.Row) +
+        Math.Abs((long)a.Column - b.Column) == 1;
 
     /// <summary>环内其它车剩余路径的并集。退让落点必须落在它之外。</summary>
     private HashSet<GridPosition> CollectCycleRemainingCells(string selfId, IReadOnlyList<string> cycle)
@@ -2067,10 +4250,12 @@ public sealed class FleetSimulation
             }
 
             if (_plans.TryGetValue(otherId, out RobotPlan? other) &&
-                other.Execution.ActivePath is { Count: > 0 } otherRoute)
+                other.Execution.TryGetActivePath(
+                    out IReadOnlyList<GridPosition> otherRoute,
+                    out int otherPathIndex))
             {
                 int from = Math.Clamp(
-                    other.Execution.PathIndex,
+                    otherPathIndex,
                     0,
                     otherRoute.Count - 1);
                 for (int i = from; i < otherRoute.Count; i++)
@@ -2114,60 +4299,77 @@ public sealed class FleetSimulation
     /// </remarks>
     private bool TryAdvanceRetreat(AgvRobot robot, RobotPlan plan)
     {
-        plan.State = DispatchState.Recovering;
-
+        plan.SetDispatchState(DispatchState.Recovering);
         if (!robot.IsIdle)
         {
             return false;
         }
 
-        if (plan.RetreatTarget is not { } target ||
-            plan.Execution.ActivePath is not { } route)
+        Pose2D trackedPose = TrackedPoseOf(robot);
+        if (CellOf(trackedPose) is not { } currentCell)
         {
-            AbortRetreat(plan);
+            FailExecution(
+                robot,
+                plan,
+                PathExecutionController.InvalidPoseFailureCode,
+                $"机器人 {robot.RobotId} 的退让位姿无法映射到有效地图格。");
             return false;
         }
 
-        if (CellOf(robot.Pose) is not { } currentCell)
+        if (!plan.Execution.TryResolveDeadlockRetreatStep(
+                currentCell,
+                out DeadlockRetreatState retreat,
+                out GridPosition step))
         {
-            AbortRetreat(plan);
+            AbortRetreat(plan, currentCell);
             return false;
         }
 
-        if (currentCell == target)
+        if (currentCell == retreat.Target)
         {
-            CompleteRetreat(robot, plan, target);
+            CompleteRetreat(robot, plan, retreat);
             return false;
         }
 
         // 退让是逐格后退，不是一次跳好几格：每一格都要重新申请、都要真实跑完。
-        GridPosition step = plan.RetreatStep ?? FindPreviousCellOnRoute(route, currentCell) ?? target;
-
-        ReservationResult reservation = _traffic.TryReserve(robot.RobotId, new[] { currentCell, step });
+        ReservationResult reservation = TryReserveTraffic(
+            robot.RobotId,
+            new[] { currentCell, step });
         if (!reservation.IsGranted)
         {
             // 目标已被抢走：本次退让作废，下一 tick 重新选受害者。
             // 先把预约收回到脚下这一格再放弃：Turn 分支会带着「脚下+目标」两格的预约
             // 停在原地等下一 tick 掉头，若此刻直接 Abort，车会以 Waiting 状态占着
             // 两格不放，阻塞方照样拿不到资源，环还解不开。
-            _traffic.TryReserve(robot.RobotId, new[] { currentCell });
-            AbortRetreat(plan);
+            RequireCurrentCellReservation(
+                robot.RobotId,
+                currentCell,
+                "退让放弃收尾");
+            AbortRetreat(plan, currentCell);
             return false;
         }
 
         WorldPosition center = _map.GetCellCenter(step);
         double desired = Math.Atan2(
-            center.YMeters - robot.Pose.YMeters,
-            center.XMeters - robot.Pose.XMeters);
+            center.YMeters - trackedPose.YMeters,
+            center.XMeters - trackedPose.XMeters);
 
-        double deltaDegrees = Pose2D.ShortestDeltaRadians(robot.Pose.ThetaRadians, desired) * 180.0 / Math.PI;
+        double deltaDegrees = Pose2D.ShortestDeltaRadians(
+            trackedPose.ThetaRadians,
+            desired) * 180.0 / Math.PI;
 
         if (Math.Abs(deltaDegrees) <= 1.0)
         {
             // 车头已对准退让格：前进，距离取沿轴的投影（正）。
-            SubmitDeviceCommand(
+            bool submitted = TrySubmitExecutionCommand(
                 robot,
-                new RobotCommand.Move(Math.Max(0.0, AxialProjection(robot.Pose, center))));
+                plan,
+                new RobotCommand.Move(
+                    Math.Max(0.0, AxialProjection(trackedPose, center))));
+            if (!submitted)
+            {
+                return false;
+            }
         }
         else
         {
@@ -2175,75 +4377,47 @@ public sealed class FleetSimulation
             // 这包括「退让格在正后方」——本阶段机器人不支持倒车（见 RobotCommand.Move），
             // 要回到身后的格必须先掉头。掉头比倒车多花一次转向，但它与真机能力一致，
             // 也让「车头永远指向即将行进的方向」成为可依赖的视觉不变量。
-            SubmitDeviceCommand(robot, new RobotCommand.Turn(deltaDegrees));
+            _ = TrySubmitExecutionCommand(
+                robot,
+                plan,
+                new RobotCommand.Turn(deltaDegrees));
             return false;
         }
 
-        _deadlockRecoveryCount++;
+        _deadlockRecoveryCount = SaturatingIncrement(_deadlockRecoveryCount);
         return false;
     }
 
     /// <summary>退让到位后的收尾：把路径索引退回去、预约收缩到脚下这一格、进入让行冷却。</summary>
-    private void CompleteRetreat(AgvRobot robot, RobotPlan plan, GridPosition target)
+    private void CompleteRetreat(
+        AgvRobot robot,
+        RobotPlan plan,
+        DeadlockRetreatState retreat)
     {
-        bool requiresReplan = plan.RetreatRequiresReplan;
-
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatRequiresReplan = false;
-        plan.Execution.ResetSegment();
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
-
-        if (requiresReplan)
-        {
-            // 退到了路径外：旧路径已不连续，必须重新规划。
-            // 这不违背「界面路径稳定」——那条约束针对的是正常行进，
-            // 而退让本身已经让位置回退了，旧路径不可能还成立。
-            plan.Execution.Clear();
-            plan.ReservationShrunk = false;
-        }
-        else if (plan.Execution.ActivePath is { } route)
-        {
-            // 既定路径不变，只把索引退回到安全格。
-            for (int i = 0; i < route.Count; i++)
-            {
-                if (route[i] == target)
-                {
-                    plan.Execution.RewindTo(i);
-                    break;
-                }
-            }
-        }
+        plan.Execution.CompleteDeadlockRetreat(retreat);
 
         // 只留脚下这一格：前方全放给阻塞方，否则环还在。
-        _traffic.TryReserve(robot.RobotId, new[] { target });
+        RequireCurrentCellReservation(
+            robot.RobotId,
+            retreat.Target,
+            "死锁退让到达");
 
-        plan.RetreatCooldownUntilTick = _tickCount + _tuning.RetreatCooldownTicks;
-        plan.State = DispatchState.Recovering;
+        plan.Deadlock.BeginRetreatCooldown(
+            _tickCount,
+            _tuning.RetreatCooldownTicks);
+        plan.SetDispatchState(DispatchState.Recovering);
     }
 
     /// <summary>退让放弃：收回标志，让这台车下一 tick 还能被重新选中。</summary>
-    private static void AbortRetreat(RobotPlan plan)
+    private static void AbortRetreat(
+        RobotPlan plan,
+        GridPosition currentCell)
     {
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.RetreatRequiresReplan = false;
-        plan.State = DispatchState.Waiting;
-    }
-
-    /// <summary>在路径上找某格的前一格；找不到返回 null。</summary>
-    private static GridPosition? FindPreviousCellOnRoute(IReadOnlyList<GridPosition> route, GridPosition cell)
-    {
-        for (int i = 1; i < route.Count; i++)
-        {
-            if (route[i] == cell)
-            {
-                return route[i - 1];
-            }
-        }
-
-        return null;
+        plan.Execution.AbortDeadlockRetreat(currentCell);
+        plan.SetDispatchState(
+            plan.Execution.HasGoal
+                ? DispatchState.AwaitingReservation
+                : DispatchState.Idle);
     }
 
     /// <summary>
@@ -2255,23 +4429,28 @@ public sealed class FleetSimulation
     /// </remarks>
     private void ShrinkReservationToCurrentCell(AgvRobot robot, RobotPlan plan)
     {
-        if (plan.ReservationShrunk)
+        if (plan.Execution.IsReservationShrunk)
         {
             return;
         }
 
-        if (CellOf(robot.Pose) is { } cell)
-        {
-            _traffic.TryReserve(robot.RobotId, new[] { cell });
-            plan.ReservationShrunk = true;
-        }
+        GridPosition cell = CellOf(TrackedPoseOf(robot))
+            ?? throw new InvalidOperationException(
+                $"机器人 {robot.RobotId} 到达收尾时位姿不在有效地图格内。");
+        plan.Execution.RequireReservationShrunkToCurrentCell(
+            robot.RobotId,
+            _traffic,
+            cell);
     }
 
     /// <summary>把某台车转入明确的失败态：停机、释放预约、只保留当前格。</summary>
     /// <remarks>
     /// <para>
-    /// 失败态是**可观测**的，不是终态：停放 <see cref="FleetTuningOptions.FailedRetryCooldownTicks"/>
-    /// 之后由 <see cref="TryAdvanceDispatch"/> 自动清除，重新从当前位置规划。
+    /// 失败态是**可观测**的局部状态，不自动升级全局故障：在冷却启用且
+    /// <see cref="FleetTuningOptions.MaxExecutionRetryAttempts"/> 尚有余量时，
+    /// <see cref="TryAdvanceDispatch"/> 会清除失败态并从当前位置重新规划；预算耗尽后
+    /// 保持 <see cref="DispatchState.ExecutionFailed"/>，由 TASK 无进展超时或注入的
+    /// 执行失败处置策略收敛。
     /// </para>
     /// <para>
     /// **为什么必须能自动清**：早前失败态是永久的——车停下、仍在调度里但被
@@ -2281,38 +4460,110 @@ public sealed class FleetSimulation
     /// 远优于「永久报废」。
     /// </para>
     /// <para>
-    /// 自动清除时**清掉路径保留目标**：车已经退到别处，旧路径的 PathIndex 不再可信，
-    /// 必须从当前位置重新规划，否则会朝一个已经走不到的方向继续下发指令。
+    /// 自动重试开始时**清掉路径保留目标**：车已经停在失败位置，旧路径的 PathIndex
+    /// 不再可信，必须从当前位置重新规划，否则会朝一个已经走不到的方向继续下发指令。
     /// </para>
     /// </remarks>
     private void FailRobot(string robotId, RobotPlan plan)
     {
         AgvRobot? robot = FindRobot(robotId);
-        robot?.Stop();
-
-        GridPosition? cell = robot is null ? null : CellOf(robot.Pose);
-        _traffic.Release(robotId);
+        GridPosition? cell =
+            robot is null ? null : CellOf(TrackedPoseOf(robot));
 
         // 车还停在原地，这一格必须继续占住，否则别人会「合法」地开进来。
         if (cell is { } parked)
         {
-            _traffic.TryReserve(robotId, new[] { parked });
+            RequireCurrentCellReservation(
+                robotId,
+                parked,
+                "死锁恢复失败收尾");
+        }
+        else
+        {
+            ReleaseTraffic(robotId, "死锁恢复失败收尾");
         }
 
-        plan.State = DispatchState.DeadlockRecoveryFailed;
-        plan.RetreatTarget = null;
-        plan.RetreatStep = null;
-        plan.WaitingFor = null;
-        plan.WaitingSinceTick = -1;
+        robot?.Stop();
+        plan.SetDispatchState(DispatchState.DeadlockRecoveryFailed);
+        plan.Execution.FailDeadlockRecovery(
+            "DEADLOCK_RECOVERY_FAILED",
+            "deadlock-recovery-failed",
+            cell);
 
-        // 路径作废：停机位置与 PathIndex 已经不匹配，重启时必须重新规划。
-        plan.Execution.Clear();
-        plan.ReservationShrunk = false;
-        plan.ManualForwardRun = null;
-        plan.ManualDirectTarget = null;
-        plan.ManualMotion = false;
+        plan.Deadlock.DeferRetryUntil(
+            SaturatingTickAdd(
+                _tickCount,
+                _tuning.FailedRetryCooldownTicks));
+    }
 
-        plan.FailedUntilTick = _tickCount + _tuning.FailedRetryCooldownTicks;
+    /// <summary>
+    /// 收敛一次底层执行失败：停止当前机器人、释放多余预约并发布稳定执行结果。
+    /// </summary>
+    /// <remarks>
+    /// 该失败不升级为全局 SIM Faulted，也不自动解释为任务失败。任务层如何重派、
+    /// 隔离或等待人工处置仍属待决策略；本方法只保证执行事实不会静默丢失。
+    /// </remarks>
+    private void FailExecution(
+        AgvRobot robot,
+        RobotPlan plan,
+        string code,
+        string? detail)
+    {
+        PathExecutionController.ValidateFailureOutcome(code, detail);
+        GridPosition? cell = CellOf(TrackedPoseOf(robot));
+        if (cell is { } parked)
+        {
+            try
+            {
+                RequireCurrentCellReservation(
+                    robot.RobotId,
+                    parked,
+                    "执行失败收尾");
+            }
+            catch (InvalidOperationException exception)
+            {
+                throw new InvalidOperationException(
+                    $"{exception.Message} 原始执行失败 {code}: " +
+                    $"{detail ?? "无详情"}",
+                    exception);
+            }
+        }
+        else
+        {
+            ReleaseTraffic(robot.RobotId, "执行失败收尾");
+        }
+
+        robot.Stop();
+        plan.Execution.FailExecution(
+            robot.RobotId,
+            _traffic,
+            cell,
+            code,
+            detail,
+            SaturatingTickAdd(
+                _tickCount,
+                _tuning.FailedRetryCooldownTicks));
+        plan.SetDispatchState(DispatchState.ExecutionFailed);
+        _executionFailureCount = SaturatingIncrement(_executionFailureCount);
+    }
+
+    private bool TrySubmitExecutionCommand(
+        AgvRobot robot,
+        RobotPlan plan,
+        RobotCommand command)
+    {
+        DeviceCommandResult result = plan.Execution.SubmitCommand(command);
+        if (result.IsAccepted)
+        {
+            return true;
+        }
+
+        FailExecution(
+            robot,
+            plan,
+            DeviceFailureCodes.From(result.Acceptance),
+            result.Reason);
+        return false;
     }
 
     /// <summary>
@@ -2344,21 +4595,16 @@ public sealed class FleetSimulation
             RobotPlan plan = entry.Value;
 
             // 退让中、已失败、已到达都不计：它们本来就不该被这条规则判停。
-            if (plan.State is not DispatchState.Waiting ||
-                plan.BlockedCell is not { } blockedCell)
+            BlockedCellObservation observation =
+                plan.Execution.ObserveWaitForBlockedCell(
+                    isWaiting: plan.State == DispatchState.Waiting,
+                    _tickCount);
+            if (!observation.HasBlockedCell)
             {
-                plan.BlockedCell = null;
-                plan.BlockedSinceTick = -1;
                 continue;
             }
 
-            if (plan.BlockedSinceTick < 0)
-            {
-                plan.BlockedSinceTick = _tickCount;
-                continue;
-            }
-
-            if (_tickCount - plan.BlockedSinceTick < _tuning.BlockedStallTicks)
+            if (_tickCount - observation.SinceTick < _tuning.BlockedStallTicks)
             {
                 continue;
             }
@@ -2367,7 +4613,7 @@ public sealed class FleetSimulation
 
             // 记账：把这次判停写进最后失败原因，界面与日志能看出是「被同一格卡住」
             // 而不是规划失败——两者的处置完全不同，混在一起就没法诊断。
-            plan.LastFailure = PathFailureReason.Unreachable;
+            plan.Execution.RecordFailureReason(PathFailureReason.Unreachable);
         }
     }
 
@@ -2385,13 +4631,13 @@ public sealed class FleetSimulation
 
             if (!nowInCycle.Contains(entry.Key))
             {
-                plan.DeadlockSinceTick = -1;
+                plan.Deadlock.ClearCycle();
                 continue;
             }
 
-            if (plan.DeadlockSinceTick < 0)
+            if (plan.Deadlock.DeadlockSinceTick < 0)
             {
-                plan.DeadlockSinceTick = _tickCount;
+                plan.Deadlock.BeginCycleIfNeeded(_tickCount);
                 continue;
             }
 
@@ -2400,10 +4646,181 @@ public sealed class FleetSimulation
                 continue;
             }
 
-            if (_tickCount - plan.DeadlockSinceTick >= _tuning.DeadlockStallTicks)
+            if (plan.Deadlock.CycleAge(_tickCount) >= _tuning.DeadlockStallTicks)
             {
                 FailRobot(entry.Key, plan);
             }
+        }
+    }
+
+    private ReservationResult TryReserveTraffic(
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        bool recordWaitRelation = true)
+    {
+        ReservationResult result = _traffic.TryReserve(
+            robotId,
+            segment,
+            recordWaitRelation);
+        result.ValidateFor(robotId, nameof(result));
+        if (result.BlockingCell is { } blockingCell &&
+            (!_map.IsWithinBounds(blockingCell) ||
+             !_map.IsWalkable(blockingCell)))
+        {
+            throw new InvalidOperationException(
+                $"交通策略为机器人 {robotId} 返回了越界或不可通行阻塞格 " +
+                $"({blockingCell.Row}, {blockingCell.Column})。");
+        }
+
+        if (result.BlockingRobotId is { } blockingRobotId &&
+            !_plans.ContainsKey(blockingRobotId))
+        {
+            throw new InvalidOperationException(
+                $"交通策略为机器人 {robotId} 返回了不存在的阻塞机器人 " +
+                $"{blockingRobotId}。");
+        }
+
+        if (result.BlockingCell is { } blocked &&
+            result.BlockingRobotId is { } blocker &&
+            !string.Equals(
+                _traffic.Table.GetOwner(blocked),
+                blocker,
+                StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"交通策略返回的阻塞机器人 {blocker} 与阻塞格 " +
+                $"({blocked.Row}, {blocked.Column}) 的主人不一致。");
+        }
+
+        return result;
+    }
+
+    private void ReleaseTraffic(string robotId, string operation)
+    {
+        if (!_traffic.Release(robotId))
+        {
+            throw new InvalidOperationException(
+                $"交通策略在{operation}时未能释放机器人 {robotId} 的预约。");
+        }
+    }
+
+    private static int SaturatingIncrement(int value) =>
+        value == int.MaxValue ? int.MaxValue : value + 1;
+
+    private static bool IsRestorableExecutionState(
+        DispatchState state) =>
+        state is DispatchState.Idle
+            or DispatchState.AwaitingReservation
+            or DispatchState.Executing
+            or DispatchState.Waiting
+            or DispatchState.Recovering
+            or DispatchState.Arrived
+            or DispatchState.ManualDirect
+            or DispatchState.ExecutionFailed
+            or DispatchState.DeadlockRecoveryFailed;
+
+    private static bool IsValidRobotId(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 128
+        && value.All(character => !char.IsControl(character))
+        && string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
+
+    private bool IsHeldOnlyCell(
+        string robotId,
+        GridPosition currentCell)
+    {
+        IReadOnlyList<GridPosition> held =
+            _traffic.GetHeldCellsCopy(robotId)
+            ?? throw new InvalidOperationException(
+                $"交通策略为机器人 {robotId} 返回了 null 持有格副本。");
+        return held.Count == 1
+            && held[0] == currentCell
+            && string.Equals(
+                _traffic.Table.GetOwner(currentCell),
+                robotId,
+                StringComparison.Ordinal);
+    }
+
+    private static int SaturatingAdd(int value, int delta) =>
+        delta > int.MaxValue - value
+            ? int.MaxValue
+            : value + delta;
+
+    private static long SaturatingIncrement(long value) =>
+        value == long.MaxValue ? long.MaxValue : value + 1;
+
+    private static double SaturatingAdd(double current, double delta)
+    {
+        if (!double.IsFinite(current) ||
+            current < 0.0 ||
+            !double.IsFinite(delta) ||
+            delta < 0.0)
+        {
+            throw new InvalidOperationException(
+                "累计运行指标必须由非负有限值累加。");
+        }
+
+        return current > double.MaxValue - delta
+            ? double.MaxValue
+            : current + delta;
+    }
+
+    private static long SaturatingTickAdd(long tick, long duration)
+    {
+        if (tick < 0 || duration < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(duration),
+                "tick 与增量必须非负。");
+        }
+
+        return tick > long.MaxValue - duration
+            ? long.MaxValue
+            : tick + duration;
+    }
+
+    private void RequireCurrentCellReservation(
+        string robotId,
+        GridPosition currentCell,
+        string operation)
+    {
+        IReadOnlyList<GridPosition> held = _traffic.GetHeldCellsCopy(robotId);
+        if (held is null)
+        {
+            throw new InvalidOperationException(
+                $"交通策略为机器人 {robotId} 返回了 null 持有格副本。");
+        }
+
+        if (held.Count == 1 &&
+            held[0] == currentCell &&
+            string.Equals(
+                _traffic.Table.GetOwner(currentCell),
+                robotId,
+                StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ReservationResult result = TryReserveTraffic(
+            robotId,
+            new[] { currentCell },
+            recordWaitRelation: false);
+        if (!result.IsGranted)
+        {
+            string owner =
+                _traffic.Table.GetOwner(currentCell) ?? "无";
+            string heldText = string.Join(
+                ", ",
+                _traffic.GetHeldCells(robotId)
+                    .Select(cell => $"({cell.Row},{cell.Column})"));
+            throw new InvalidOperationException(
+                $"机器人 {robotId} {operation}后无法重占当前格 " +
+                $"({currentCell.Row}, {currentCell.Column})；" +
+                $"当前格所有者 {owner}，持有格 " +
+                $"{(heldText.Length == 0 ? "无" : heldText)}。");
         }
     }
 
@@ -2422,18 +4839,40 @@ public sealed class FleetSimulation
         // 冷却为 0（默认）时保持历史行为，既有的判停断言不受影响。
         if (plan.State == DispatchState.DeadlockRecoveryFailed)
         {
-            if (_tuning.FailedRetryCooldownTicks <= 0 || _tickCount < plan.FailedUntilTick)
+            if (!plan.Deadlock.TryBeginAutomaticRetry(
+                    _tickCount,
+                    _tuning.FailedRetryCooldownTicks))
             {
                 return false;
             }
 
-            // 失效计数与冷却一并清零：这是一次全新的尝试，不是延续上一次失败的记账。
-            plan.RecoveryAttempts = 0;
-            plan.DeadlockSinceTick = -1;
-            plan.BlockedCell = null;
-            plan.BlockedSinceTick = -1;
-            plan.State = plan.Goal is null ? DispatchState.Idle : DispatchState.AwaitingReservation;
-            _deadlockAutoRetryCount++;
+            plan.Execution.ClearBlockedCellObservation();
+            plan.SetDispatchState(
+                plan.Execution.HasGoal
+                    ? DispatchState.AwaitingReservation
+                    : DispatchState.Idle);
+            _deadlockAutoRetryCount =
+                SaturatingIncrement(_deadlockAutoRetryCount);
+        }
+
+        if (plan.State == DispatchState.ExecutionFailed)
+        {
+            if (!plan.Execution.TryBeginAutomaticExecutionRetry(
+                    _tickCount,
+                    _tuning.FailedRetryCooldownTicks,
+                    _tuning.MaxExecutionRetryAttempts))
+            {
+                return false;
+            }
+
+            // 自动目标仍保留时，冷却结束后从当前位置重新规划并重试。
+            // 人工直连在失败收口时已清目标，因此不会自动重放人员动作。
+            _executionRetryCount =
+                SaturatingIncrement(_executionRetryCount);
+            plan.SetDispatchState(
+                plan.Execution.HasGoal
+                    ? DispatchState.AwaitingReservation
+                    : DispatchState.Idle);
         }
 
         // 人工直连中：走独立通道，**完全不进**逐格预约与死锁逻辑。
@@ -2444,19 +4883,37 @@ public sealed class FleetSimulation
             return AdvanceManualDirect(robot, plan);
         }
 
+        if (plan.Execution.TryGetManualForwardRun(
+                out ManualForwardRunState holdRun) &&
+            holdRun.IsHoldCommand)
+        {
+            return AdvanceManualForwardHold(robot, plan, holdRun);
+        }
+
         // 死锁退让中的车走另一条路径，不与正常前进抢预约。
-        if (plan.RetreatTarget is not null)
+        if (plan.Execution.HasDeadlockRetreat)
         {
             return TryAdvanceRetreat(robot, plan);
         }
 
         // 手动前进是独立的手动通道：动作未完成时保持 Executing；
         // 一旦停稳，只占脚下格并交还空闲状态，不能让前视预约永久锁住走廊。
-        if (plan.ManualForwardRun is { } forwardRun)
+        if (plan.Execution.TryGetManualForwardRun(
+                out ManualForwardRunState forwardRun))
         {
+            if (CellOf(TrackedPoseOf(robot)) is null)
+            {
+                FailExecution(
+                    robot,
+                    plan,
+                    PathExecutionController.InvalidPoseFailureCode,
+                    $"机器人 {robot.RobotId} 的手动前进位姿无法映射到有效地图格。");
+                return false;
+            }
+
             if (!robot.IsIdle)
             {
-                plan.State = DispatchState.Executing;
+                plan.SetDispatchState(DispatchState.Executing);
                 return true;
             }
 
@@ -2479,154 +4936,159 @@ public sealed class FleetSimulation
                 // 前方仍被占：**保留窗口**等下一 tick 重试。
                 // 清掉窗口等于偷偷把用户按着的手指松开——障碍让开后车就不会再走了。
                 // EndCell 改到脚下格，续约从当前位置重新扫起。
-                if (CellOf(robot.Pose) is { } stillHere)
+                if (CellOf(TrackedPoseOf(robot)) is { } stillHere)
                 {
-                    plan.ManualForwardRun = forwardRun with { EndCell = stillHere };
+                    plan.Execution.RebaseManualForwardRun(stillHere);
                 }
 
                 return true;
             }
 
             ShrinkReservationToCurrentCell(robot, plan);
-            plan.ManualForwardRun = null;
-            plan.ManualMotion = false;
-            plan.State = DispatchState.Idle;
+            plan.Execution.ClearManualForwardRun();
+            plan.SetDispatchState(DispatchState.Idle);
             return true;
         }
 
-        if (plan.Goal is not { } goal)
+        if (!plan.Execution.TryGetGoal(out GridPosition goal))
         {
-            // 持续转向的车没有目标格，但它并不空闲：正在转就是一个正在执行的动作。
-            // 不区分的话每 tick 都会把它重置成 Idle，界面显示空闲而车头还在转。
-            plan.State = robot.Rotation.IsContinuous ? DispatchState.Executing : DispatchState.Idle;
+            // 无自动目标不等于空闲：一次性手动 Move/Turn 可能尚未开始或仍在执行，
+            // 手动长转角也始终属于执行状态。只有动作槽为空且执行器停稳时才回到 Idle。
+            plan.SetDispatchState(
+                !robot.IsIdle
+                    ? DispatchState.Executing
+                    : DispatchState.Idle);
             return true;
+        }
+
+        if (CellOf(TrackedPoseOf(robot)) is not { } currentCell)
+        {
+            FailExecution(
+                robot,
+                plan,
+                PathExecutionController.InvalidPoseFailureCode,
+                $"机器人 {robot.RobotId} 的位姿无法映射到有效地图格。");
+            return false;
         }
 
         // 已到达目标格且动作完成 → 完成。
-        GridPosition currentCell = CellOf(robot.Pose) ?? default;
-        if (robot.IsIdle && currentCell == goal && !plan.Execution.HasActivePath)
+        if (plan.Execution.TryPublishArrivalAtGoal(
+                currentCell,
+                robot.IsIdle))
         {
-            plan.State = DispatchState.Arrived;
+            plan.SetDispatchState(DispatchState.Arrived);
             return true;
         }
 
         // 尚未规划路径：规划一次。
         if (!plan.Execution.HasActivePath)
         {
-            PathResult path = PlanPath(robot, currentCell, goal);
-            _pathPlanningCount++;
-            if (!path.Success)
+            PreparedPathTakeResult preparedResult =
+                plan.Execution.ConsumeStagedPath(
+                    goal,
+                    currentCell,
+                    _traffic.Revision,
+                    cell =>
+                        _traffic.Table.GetOwner(cell) is not { } owner ||
+                        string.Equals(
+                            owner,
+                            robot.RobotId,
+                            StringComparison.Ordinal));
+            PreparedPathPlan? prepared = preparedResult.Path;
+            if (preparedResult.Status == PreparedPathTakeStatus.Accepted)
             {
-                plan.State = DispatchState.Idle;
-                plan.Goal = null;
-                plan.LastFailure = path.FailureReason;
+                _preparedPathAcceptedCount =
+                    SaturatingIncrement(_preparedPathAcceptedCount);
+            }
+            else if (preparedResult.Status == PreparedPathTakeStatus.Rejected)
+            {
+                _preparedPathRejectedCount =
+                    SaturatingIncrement(_preparedPathRejectedCount);
+            }
+            if (prepared is null)
+            {
+                PathResult path = PlanPath(robot, currentCell, goal);
+                _pathPlanningCount =
+                    SaturatingIncrement(_pathPlanningCount);
+                _frontierPathPlanningCount =
+                    SaturatingIncrement(_frontierPathPlanningCount);
+                if (!plan.Execution.InstallPlannedPath(path))
+                {
+                    plan.SetDispatchState(DispatchState.Idle);
+                    return true;
+                }
+
+                _frontierPathAcceptedCount =
+                    SaturatingIncrement(_frontierPathAcceptedCount);
+            }
+            else
+            {
+                plan.Execution.InstallExecutablePath(prepared.Cells);
+            }
+
+            plan.SetDispatchState(DispatchState.AwaitingReservation);
+        }
+
+        ExecutionPathStepResult executionStep =
+            plan.Execution.AdvanceReservedPath(
+                TrackedPoseOf(robot),
+                robot.IsIdle,
+                robot.RobotId,
+                _traffic,
+                _tuning.SegmentReservationCells,
+                _tickCount);
+        switch (executionStep.Status)
+        {
+            case ExecutionPathStepStatus.Arrived:
+                plan.SetDispatchState(DispatchState.Arrived);
                 return true;
-            }
 
-            plan.Execution.Accept(path.Cells);
-            plan.ReservationShrunk = false;
-            plan.State = DispatchState.AwaitingReservation;
-        }
-
-        IReadOnlyList<GridPosition> route = plan.Execution.ActivePath!;
-
-        // 路径已走完但仍未到目标格（浮点位置偏差）→ 收尾。
-        if (plan.Execution.PathIndex >= route.Count - 1 && robot.IsIdle)
-        {
-            ShrinkReservationToCurrentCell(robot, plan);
-            plan.State = DispatchState.Arrived;
-            return true;
-        }
-
-        // 指令还在执行中：什么都不做，等它完成。这就是真机「单指令、不排队」的体现。
-        if (!robot.IsIdle)
-        {
-            plan.State = DispatchState.Executing;
-            return true;
-        }
-
-        // 整个**直线段**的指令已经下发过，且机器人已空闲 → 这一段走完了。
-        //
-        // 段末结算而不是格末结算，是让机器人能连续跑长距离的关键：
-        // 若每格结算，每格都要重新下发一条 Move，而覆盖语义会在每次下发时
-        // 把速度清零（见 AgvRobot.PutCommand），于是走十格就停十次。
-        if (plan.Execution.SegmentMoving)
-        {
-            SyncPathIndexToPosition(robot, plan, route);
-            plan.Execution.CompleteSegment();
-        }
-
-        // 上一 tick 只下发了转向，此刻转角已完成、角度已对齐。
-        // 直接按同一段下发位移，不重新找段：重新找段会用当前位置重算方向，
-        // 而当前位置已经因转向而略偏离格心，算出的段可能退化成零长度。
-        bool turnJustFinished = plan.Execution.NeedsTurn;
-        if (turnJustFinished)
-        {
-            plan.Execution.CompleteTurn();
-        }
-
-        if (plan.Execution.PathIndex >= route.Count - 1)
-        {
-            ShrinkReservationToCurrentCell(robot, plan);
-            plan.State = DispatchState.Arrived;
-            return true;
-        }
-
-        // 需要新段时（刚完成转向 / 刚走完上一段）才重新找段并预约。
-        // 转向完成的情况下不再重复预约——预约在上一 tick 找段时已经拿到。
-        if (!turnJustFinished)
-        {
-            // 段拆分由 EXEC 规划端口负责；预约粒度仍由交通参数决定。
-            ExecutionSegmentPlan segment =
-                _executionPlanner.PlanSegment(
-                    route,
-                    plan.Execution.PathIndex,
-                    _tuning.SegmentReservationCells);
-            int segmentEnd = segment.EndIndex;
-            IReadOnlyList<GridPosition> segmentCells = segment.Cells;
-
-            ReservationResult reservation = _traffic.TryReserve(robot.RobotId, segmentCells);
-            if (!reservation.IsGranted)
-            {
-                _reservationRejectionCount++;
-
-                // 记下从哪一 tick 开始等，受害者选择要用「等待最久」这个量。
-                if (plan.State != DispatchState.Waiting)
-                {
-                    plan.WaitingSinceTick = _tickCount;
-                }
-
-                plan.State = DispatchState.Waiting;
-                plan.WaitingFor = reservation.BlockingRobotId;
-
-                // 阻塞方格变了就重新计时：说明前面在动，只是这一格刚被别人占住，
-                // 属于正常排队而不是永久阻塞。只有一直是同一格才算卡死。
-                if (plan.BlockedCell != reservation.BlockingCell)
-                {
-                    plan.BlockedCell = reservation.BlockingCell;
-                    plan.BlockedSinceTick = _tickCount;
-                }
-
+            case ExecutionPathStepStatus.Waiting:
+                _reservationRejectionCount =
+                    SaturatingIncrement(_reservationRejectionCount);
+                plan.SetDispatchState(DispatchState.Waiting);
                 return false;
-            }
 
-            plan.WaitingFor = null;
-            plan.WaitingSinceTick = -1;
-            plan.BlockedCell = null;
-            plan.BlockedSinceTick = -1;
-            plan.Execution.BeginSegment(segmentEnd);
+            case ExecutionPathStepStatus.PathInconsistent:
+                FailExecution(
+                    robot,
+                    plan,
+                    executionStep.FailureCode ??
+                        PathExecutionController.PathStateFailureCode,
+                    executionStep.Reason ?? "执行路径游标与实际位置不一致。");
+                return false;
+
+            case ExecutionPathStepStatus.TurnStateInconsistent:
+                FailExecution(
+                    robot,
+                    plan,
+                    executionStep.FailureCode ??
+                        PathExecutionController.TurnStateFailureCode,
+                    executionStep.Reason ?? "转向完成后的实际朝向与路径方向不一致。");
+                return false;
+
+            case ExecutionPathStepStatus.DeviceRejected:
+                DeviceCommandResult deviceResult =
+                    executionStep.DeviceResult ??
+                    throw new InvalidOperationException(
+                        "Device rejection result is missing.");
+                FailExecution(
+                    robot,
+                    plan,
+                    DeviceFailureCodes.From(deviceResult.Acceptance),
+                    deviceResult.Reason);
+                return false;
+
+            case ExecutionPathStepStatus.Executing:
+                plan.SetDispatchState(DispatchState.Executing);
+                plan.Deadlock.ResetAttempts();
+                plan.Execution.MarkExecutionTickStarted();
+                return true;
+
+            default:
+                throw new InvalidOperationException(
+                    $"Unexpected execution step status {executionStep.Status}.");
         }
-
-        plan.State = DispatchState.Executing;
-
-        // 拿到预约才下发指令：这是本类存在的核心理由。
-        IssueCommandForSegment(
-            robot,
-            route,
-            plan.Execution.PathIndex,
-            plan.Execution.SegmentEndIndex,
-            plan);
-        return true;
     }
 
     /// <summary>
@@ -2653,7 +5115,7 @@ public sealed class FleetSimulation
             _map,
             start,
             goal,
-            InitialHeadingRadians: robot.Pose.ThetaRadians,
+            InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
@@ -2661,21 +5123,26 @@ public sealed class FleetSimulation
 
         if (!_tuning.TrafficAwarePlanning)
         {
-            PathResult plain = _pathPlanner.Plan(request);
-            _totalPathPlanningMilliseconds += plain.ElapsedMs;
+            PathResult plain = PlanWithPathPort(request);
+            _totalPathPlanningMilliseconds = SaturatingAdd(
+                _totalPathPlanningMilliseconds,
+                plain.ElapsedMs);
             return plain;
         }
 
         TrafficPlanningContext context = CollectTrafficPlanningContext(robot.RobotId);
         var awareRequest = request with
         {
-            BlockedCells = context.BlockedCells,
-            CellPenalties = context.CellPenalties,
+            BlockedCells = context.BlockedCells.ToFrozenSet(),
+            CellPenalties = context.CellPenalties.ToFrozenDictionary(),
         };
 
-        _trafficAwarePlanningCount++;
-        PathResult aware = _pathPlanner.Plan(awareRequest);
-        _totalPathPlanningMilliseconds += aware.ElapsedMs;
+        _trafficAwarePlanningCount =
+            SaturatingIncrement(_trafficAwarePlanningCount);
+        PathResult aware = PlanWithPathPort(awareRequest);
+        _totalPathPlanningMilliseconds = SaturatingAdd(
+            _totalPathPlanningMilliseconds,
+            aware.ElapsedMs);
 
         if (aware.Success ||
             context.BlockedCells.Count == 0 ||
@@ -2684,10 +5151,72 @@ public sealed class FleetSimulation
             return aware;
         }
 
-        _trafficAwarePlanningFallbackCount++;
-        PathResult fallback = _pathPlanner.Plan(awareRequest with { BlockedCells = null });
-        _totalPathPlanningMilliseconds += fallback.ElapsedMs;
+        _trafficAwarePlanningFallbackCount =
+            SaturatingIncrement(_trafficAwarePlanningFallbackCount);
+        PathResult fallback = PlanWithPathPort(
+            awareRequest with { BlockedCells = null });
+        _totalPathPlanningMilliseconds = SaturatingAdd(
+            _totalPathPlanningMilliseconds,
+            fallback.ElapsedMs);
         return fallback;
+    }
+
+    private PathResult PlanWithPathPort(PathPlanningRequest request)
+    {
+        PathResult result = _pathPlanner.Plan(request)
+            ?? throw new InvalidOperationException(
+                $"路径规划端口 {_pathPlannerAlgorithmId} 返回了 null 结果。");
+        if (result.Success)
+        {
+            ValidatePathPlannerSuccess(request, result);
+        }
+
+        return result;
+    }
+
+    private static void ValidatePathPlannerSuccess(
+        PathPlanningRequest request,
+        PathResult result)
+    {
+        IReadOnlyList<GridPosition> cells = result.Cells;
+        if (cells.Count == 0 ||
+            cells[0] != request.Start ||
+            cells[^1] != request.Goal)
+        {
+            throw new InvalidOperationException(
+                "路径规划端口返回的成功路径必须从请求起点开始，并在请求终点结束。");
+        }
+
+        for (int index = 0; index < cells.Count; index++)
+        {
+            GridPosition cell = cells[index];
+            bool blockedInteriorCell =
+                index > 0
+                && index < cells.Count - 1
+                && request.BlockedCells?.Contains(cell) == true;
+            if (!request.Map.IsWithinBounds(cell) ||
+                !request.Map.IsWalkable(cell) ||
+                blockedInteriorCell)
+            {
+                throw new InvalidOperationException(
+                    $"路径规划端口返回了不可执行格 ({cell.Row}, {cell.Column})。");
+            }
+
+            if (index == 0)
+            {
+                continue;
+            }
+
+            GridPosition previous = cells[index - 1];
+            long distance =
+                Math.Abs((long)previous.Row - cell.Row) +
+                Math.Abs((long)previous.Column - cell.Column);
+            if (distance != 1)
+            {
+                throw new InvalidOperationException(
+                    "路径规划端口返回的成功路径必须由四邻接连续格组成。");
+            }
+        }
     }
 
     /// <summary>
@@ -2701,6 +5230,20 @@ public sealed class FleetSimulation
     {
         var blockedCells = new HashSet<GridPosition>();
         var cellPenalties = new Dictionary<GridPosition, int>();
+        if (_batchPlanningSegmentOwners is { Count: > 0 })
+        {
+            foreach ((GridPosition cell, string ownerId) in
+                     _batchPlanningSegmentOwners)
+            {
+                if (!string.Equals(
+                        ownerId,
+                        selfId,
+                        StringComparison.Ordinal))
+                {
+                    blockedCells.Add(cell);
+                }
+            }
+        }
 
         foreach (AgvRobot other in _robots)
         {
@@ -2711,22 +5254,37 @@ public sealed class FleetSimulation
 
             // 当前持有格是已承诺给他人的资源。即使机器人尚未驶入整段，
             // 后续申请也会被拒绝，因此首次规划阶段将其视为硬障碍更接近真实代价。
-            foreach (GridPosition cell in _traffic.GetHeldCells(other.RobotId))
+            foreach (GridPosition cell in ReadHeldCells(other.RobotId))
             {
                 blockedCells.Add(cell);
                 AddPlanningPenalty(cellPenalties, cell);
             }
 
-            if (!_plans.TryGetValue(other.RobotId, out RobotPlan? otherPlan) ||
-                otherPlan.Execution.ActivePath is not { Count: > 0 } otherRoute)
+            IReadOnlyList<GridPosition>? otherRoute = null;
+            int from = 0;
+            if (_plans.TryGetValue(other.RobotId, out RobotPlan? otherPlan) &&
+                otherPlan.Execution.TryGetActivePath(
+                    out IReadOnlyList<GridPosition> activeRoute,
+                    out int activePathIndex))
             {
-                continue;
+                otherRoute = activeRoute;
+                from = Math.Clamp(activePathIndex, 0, otherRoute.Count - 1);
             }
 
-            int from = Math.Clamp(
-                otherPlan.Execution.PathIndex,
-                0,
-                otherRoute.Count - 1);
+            if (otherRoute is null)
+            {
+                if (_batchPlanningShadow is null ||
+                    !_batchPlanningShadow.TryGetValue(
+                        other.RobotId,
+                        out IReadOnlyList<GridPosition>? shadowRoute) ||
+                    shadowRoute.Count == 0)
+                {
+                    continue;
+                }
+
+                otherRoute = shadowRoute;
+            }
+
             for (int i = from; i < otherRoute.Count; i++)
             {
                 AddPlanningPenalty(cellPenalties, otherRoute[i]);
@@ -2747,88 +5305,6 @@ public sealed class FleetSimulation
         }
 
         penalties.TryAdd(cell, _tuning.PlannedRouteCellPenalty);
-    }
-
-    /// <summary>
-    /// 从 <paramref name="startIndex"/> 起，找出同方向连续延伸到的最远路径索引。
-    /// </summary>
-    /// <remarks>
-    /// 四邻接路径上「同方向」就是行增量列增量都相同。只合并同向段而不是整条路径，
-    /// 因为转向必须停车：真机的转向是原地旋转（<see cref="RobotCommand.Turn"/>），
-    /// 不能边走边转。
-    /// </remarks>
-    /// <summary>把路径索引对齐到机器人实际所在格，避免覆盖或浮点偏差导致索引漂移。</summary>
-    private void SyncPathIndexToPosition(AgvRobot robot, RobotPlan plan, IReadOnlyList<GridPosition> route)
-    {
-        GridPosition? actual = CellOf(robot.Pose);
-        if (actual is not { } cell)
-        {
-            return;
-        }
-
-        for (int i = 0; i < route.Count; i++)
-        {
-            if (route[i] == cell)
-            {
-                plan.Execution.AdvanceTo(Math.Max(i, plan.Execution.PathIndex));
-                return;
-            }
-        }
-    }
-
-    /// <summary>
-    /// 为一段同方向的连续格下发指令：对齐朝向后**一次性走完整段**。
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// 这是「不再一格一停」的关键。原先每格下发一条 <c>Move(单格边长)</c>，
-    /// 而覆盖语义下每次下发都会 <c>LinearMotion.Reset()</c> 把速度清零，
-    /// 于是机器人每格都要重新从 0 加速、到格心再刹到 0，视觉上就是一格一顿。
-    /// </para>
-    /// <para>
-    /// 整段一次下发后，梯形速度曲线在整段内只做一次加速—匀速—减速，
-    /// 与真机「下发一段位移、底盘自己跑完」的行为一致。
-    /// </para>
-    /// <para>
-    /// 转向仍与位移分两个 tick 下发：单槽覆盖语义下一次只能有一条指令，
-    /// 连发两条会把转向无声顶掉。
-    /// </para>
-    /// <para>
-    /// **朝向必须对准「段首向段末」的轴向，不能对准「当前位置到段末格心」的连线。**
-    /// 机器人是连续位姿，可以停在格内任意一点；起点带横向偏移时，后者与前者的夹角
-    /// 不为零，车头就会斜着走完整段，把偏移一路放大成横向漂移，
-    /// 累计过半个格边长后 <c>floor(pose / cellSize)</c> 反算的所在格就与真实位置脱节，
-    /// 贴着墙行驶时表现为「穿墙」。因此这里用**路径上相邻两格的格心差**定方向，
-    /// 那是严格轴向的，与车实际站在格内哪里无关。
-    /// </para>
-    /// </remarks>
-    private void IssueCommandForSegment(
-        AgvRobot robot,
-        IReadOnlyList<GridPosition> route,
-        int startIndex,
-        int endIndex,
-        RobotPlan plan)
-    {
-        ExecutionCommandPlan command = _executionPlanner.PlanNextCommand(
-            _map,
-            robot.Pose,
-            route,
-            startIndex,
-            endIndex);
-        SubmitDeviceCommand(robot, command.Command);
-        if (command.NeedsTurn)
-        {
-            plan.Execution.MarkTurning();
-            return;
-        }
-
-        if (command.SegmentMoving)
-        {
-            plan.Execution.MarkMoving();
-        }
-
-        // 真正重新跑起来 = 上一次退让有效，连续无效计数归零。
-        plan.RecoveryAttempts = 0;
     }
 
     /// <summary>
@@ -2860,9 +5336,27 @@ public sealed class FleetSimulation
         (double X, double Y) direction,
         WorldPosition target)
     {
+        double scale = Math.Max(
+            Math.Abs(direction.X),
+            Math.Abs(direction.Y));
+        if (!double.IsFinite(scale) || !(scale > 0.0))
+        {
+            return 0.0;
+        }
+
+        double scaledX = direction.X / scale;
+        double scaledY = direction.Y / scale;
+        double length = Math.Sqrt(
+            (scaledX * scaledX) + (scaledY * scaledY));
+        if (!double.IsFinite(length) || !(length > 0.0))
+        {
+            return 0.0;
+        }
+
         double offsetX = target.XMeters - origin.XMeters;
         double offsetY = target.YMeters - origin.YMeters;
-        return (offsetX * direction.X) + (offsetY * direction.Y);
+        return (offsetX * (scaledX / length)) +
+               (offsetY * (scaledY / length));
     }
 
     /// <summary>当前位姿到某格中心的直线距离，单位米。</summary>
@@ -2886,23 +5380,121 @@ public sealed class FleetSimulation
         {
             RobotPlan plan = _plans[robot.RobotId];
             Pose2D trackedPose = _tracks[robot.RobotId].TrackedPose;
+            GridPosition? trackedCell = CellOf(trackedPose);
+            bool hasWaiting = plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting);
+            bool hasBlockedCell = plan.Execution.TryGetBlockedCell(
+                out BlockedCellObservation blockedCell);
+            ExecutionRetryObservation retry =
+                plan.Execution.RetryObservation;
+            bool hasRetreat =
+                plan.Execution.TryGetDeadlockRetreat(
+                    out DeadlockRetreatState retreat);
+            bool retryExhausted =
+                plan.State == DispatchState.ExecutionFailed &&
+                (_tuning.FailedRetryCooldownTicks <= 0 ||
+                 retry.Count >= _tuning.MaxExecutionRetryAttempts);
 
             snapshots.Add(new AgvSnapshot(
                 robot.RobotId,
                 trackedPose,
                 plan.State,
-                CellOf(trackedPose) ?? default,
+                trackedCell ?? default,
                 robot.SpeedMps,
-                plan.Goal,
-                plan.WaitingFor,
+                plan.Execution.TryGetGoal(out GridPosition goal) ? goal : null,
+                hasWaiting
+                    ? waiting.BlockingRobotId
+                    : null,
                 BuildRemainingPath(plan),
-                plan.RecoveryAttempts,
-                _traffic.GetHeldCellsCopy(robot.RobotId),
-                plan.ManualDirectTarget,
-                plan.ManualForwardRun is { LookaheadMeters: > 0.0 }));
+                plan.Deadlock.RecoveryAttempts,
+                ReadHeldCells(robot.RobotId, copy: true),
+                plan.Execution.TryGetManualDirectTarget(out WorldPosition directTarget)
+                    ? directTarget
+                    : null,
+                plan.Execution.HasManualForwardLookahead,
+                plan.Execution.TryGetExecutionOutcome(out PathExecutionOutcome? outcome)
+                    ? outcome
+                    : null,
+                retry.Count,
+                trackedCell is not null,
+                hasWaiting ? waiting.SinceTick : -1,
+                hasBlockedCell ? blockedCell.Cell : null,
+                hasBlockedCell ? blockedCell.SinceTick : -1,
+                retryExhausted,
+                hasRetreat ? retreat.Target : null,
+                hasRetreat ? retreat.Step : null,
+                hasRetreat && retreat.RequiresReplan,
+                hasRetreat ? retreat.SelectionReason : null));
         }
 
-        return new FleetSnapshot(snapshots, _tickCount, _simulatedSeconds, _traffic.FindDeadlockCycle());
+        return new FleetSnapshot(
+            snapshots,
+            _tickCount,
+            _simulatedSeconds,
+            ReadDeadlockCycle());
+    }
+
+    private IReadOnlyList<string> ReadDeadlockCycle()
+    {
+        IReadOnlyList<string> cycle = _traffic.FindDeadlockCycle()
+            ?? throw new InvalidOperationException(
+                "交通策略返回了 null 死锁环。");
+        if (cycle.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        string[] snapshot = cycle.ToArray();
+        var robotIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string robotId in snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(robotId) ||
+                !robotIds.Add(robotId) ||
+                !_plans.ContainsKey(robotId))
+            {
+                throw new InvalidOperationException(
+                    "交通策略返回了空白、重复或未知机器人的死锁环。");
+            }
+        }
+
+        return Array.AsReadOnly(snapshot);
+    }
+
+    private IReadOnlyList<GridPosition> ReadHeldCells(
+        string robotId,
+        bool copy = false)
+    {
+        IReadOnlyList<GridPosition> cells = copy
+            ? _traffic.GetHeldCellsCopy(robotId)
+            : _traffic.GetHeldCells(robotId);
+        if (cells is null)
+        {
+            throw new InvalidOperationException(
+                $"交通策略为机器人 {robotId} 返回了 null 持有格视图。");
+        }
+
+        var seen = new HashSet<GridPosition>();
+        foreach (GridPosition cell in cells)
+        {
+            if (!_map.IsWithinBounds(cell) ||
+                !_map.IsWalkable(cell))
+            {
+                throw new InvalidOperationException(
+                    $"交通策略为机器人 {robotId} 返回了越界或不可通行格 " +
+                    $"({cell.Row}, {cell.Column})。");
+            }
+
+            if (!seen.Add(cell))
+            {
+                throw new InvalidOperationException(
+                    $"交通策略为机器人 {robotId} 返回了重复持有格 " +
+                    $"({cell.Row}, {cell.Column})。");
+            }
+        }
+
+        return copy
+            ? Array.AsReadOnly(cells.ToArray())
+            : cells;
     }
 
     /// <summary>
@@ -2916,24 +5508,7 @@ public sealed class FleetSimulation
     /// </remarks>
     private static IReadOnlyList<GridPosition> BuildRemainingPath(RobotPlan plan)
     {
-        if (plan.Execution.ActivePath is not { Count: > 0 } route)
-        {
-            return Array.Empty<GridPosition>();
-        }
-
-        int start = Math.Clamp(plan.Execution.PathIndex, 0, route.Count - 1);
-        if (start == route.Count - 1)
-        {
-            return Array.Empty<GridPosition>();
-        }
-
-        var remaining = new List<GridPosition>(route.Count - start);
-        for (int i = start; i < route.Count; i++)
-        {
-            remaining.Add(route[i]);
-        }
-
-        return remaining;
+        return plan.Execution.GetRemainingPathCopy();
     }
 
     /// <summary>把世界坐标换算成网格坐标，越界返回 null。</summary>
@@ -2941,6 +5516,16 @@ public sealed class FleetSimulation
         _map.TryGetCell(new WorldPosition(pose.XMeters, pose.YMeters), out GridPosition cell)
             ? cell
             : null;
+
+    private static bool PosesEqual(Pose2D left, Pose2D right)
+    {
+        double dx = left.XMeters - right.XMeters;
+        double dy = left.YMeters - right.YMeters;
+        return (dx * dx) + (dy * dy) <= 1e-18
+            && Math.Abs(Pose2D.ShortestDeltaRadians(
+                left.ThetaRadians,
+                right.ThetaRadians)) <= 1e-12;
+    }
 
     private RobotPlan GetPlanOrThrow(string robotId)
     {
@@ -2960,38 +5545,18 @@ public sealed class FleetSimulation
         HashSet<GridPosition> BlockedCells,
         Dictionary<GridPosition, int> CellPenalties);
 
-    /// <summary>
-    /// 一次退让意图：退到哪里、下一小步落在哪、是否需要重规划。
-    /// </summary>
-    private readonly record struct RetreatIntent(
-        GridPosition Target,
-        GridPosition Step,
-        bool RequiresReplan);
+    /// <summary>退让位置与环内同伴未来路径的重叠风险。</summary>
+    private readonly record struct RetreatRiskMetrics(
+        int EndpointOverlapCells,
+        int PathOverlapCells,
+        int ReentryPressure);
 
-    /// <summary>
-    /// 当前手动前进的直线描述：真实朝向、已预约远端格与前视窗口。
-    /// </summary>
-    /// <param name="StepRow">行方向符号（−1/0/+1）。仅用于诊断与旧日志。</param>
-    /// <param name="StepColumn">列方向符号（−1/0/+1）。仅用于诊断与旧日志。</param>
-    /// <param name="Direction">
-    /// 单位朝向向量。**续约必须沿它扫格**，不能沿「行/列符号」重推：
-    /// 37° 这类角度下符号组合无法还原方向，按符号续约会拐到另一条斜线上。
-    /// </param>
-    /// <param name="EndCell">已预约行程的远端格。</param>
-    /// <param name="LookaheadMeters">
-    /// 前方希望保持的已预约行程，单位米。<c>0</c> 表示不自动续约（点按、或已松键）。
-    /// </param>
-    /// <remarks>
-    /// 前视窗口存在这里而不是只由界面持有，是因为续约必须由仿真 tick 驱动：
-    /// 界面一帧可能推进多个 tick，也可能掉帧，靠界面按帧调用会在低帧率、高倍速、
-    /// 窗口失去焦点等情况下漏掉续约，车照样走完视窗停在格心。
-    /// </remarks>
-    private readonly record struct ManualForwardRun(
-        int StepRow,
-        int StepColumn,
-        (double X, double Y) Direction,
-        GridPosition EndCell,
-        double LookaheadMeters);
+    /// <summary>从退让位置重新规划回原目标的估算风险。</summary>
+    private readonly record struct PostRetreatPathMetrics(
+        int Cost,
+        int OverlapCells,
+        int ReentryPressure,
+        bool PlanningFailed);
 
     /// <summary>
     /// 一次直线扫格的结果。
@@ -3005,88 +5570,44 @@ public sealed class FleetSimulation
     /// 手动前进与人工直连共用这一个结果类型：两条通道对「扫过哪些格、能走多远」的口径
     /// 必须完全一致，否则同一段直线会在两条通道上得到不同的落点。
     /// </remarks>
-    private readonly record struct SweptRun(
-        List<GridPosition> Cells,
-        GridPosition EndCell,
-        double ReachableMeters,
-        string? BlockingReason,
-        string? BlockingRobotId);
-
     /// <summary>单台机器人的调度计划。</summary>
     private sealed class RobotPlan
     {
-        public DispatchState State { get; set; } = DispatchState.Idle;
+        public RobotPlan(
+            GridMap map,
+            IPathExecutionPlanner planner,
+            IRobotDevicePort devicePort)
+        {
+            Execution = new PathExecutionController(
+                map,
+                planner,
+                devicePort);
+        }
 
-        public GridPosition? Goal { get; set; }
+        public DispatchState State { get; private set; } = DispatchState.Idle;
+
+        /// <summary>
+        /// 由 Fleet 运行编排提交已定义的调度状态，避免任意属性写入把未定义
+        /// 枚举带进快照、监督器或 UI。
+        /// </summary>
+        public void SetDispatchState(DispatchState state)
+        {
+            if (!Enum.IsDefined(state))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(state),
+                    state,
+                    "调度状态必须是已定义值。");
+            }
+
+            State = state;
+        }
 
         /// <summary>EXEC 持有的不可变活动路径与路径游标。</summary>
-        public PathExecutionState Execution { get; } = new();
+        public PathExecutionController Execution { get; }
 
-        public string? WaitingFor { get; set; }
+        /// <summary>Fleet/TRAF 持有的死锁恢复策略状态。</summary>
+        public DeadlockRecoveryState Deadlock { get; } = new();
 
-        /// <summary>进入 <see cref="DispatchState.Waiting"/> 的 tick。−1 表示当前不在等待。</summary>
-        public long WaitingSinceTick { get; set; } = -1;
-
-        /// <summary>连续死锁退让次数。重新下发前进位移或重新下达目标时归零。</summary>
-        public int RecoveryAttempts { get; set; }
-
-        /// <summary>正在退让时最终要退到的安全格；非退让状态为 null。</summary>
-        public GridPosition? RetreatTarget { get; set; }
-
-        /// <summary>退让路径上的下一小步（逐格后退，不跳格）。</summary>
-        public GridPosition? RetreatStep { get; set; }
-
-        /// <summary>退到的位置不在既定路径上，退完后必须重新规划。</summary>
-        public bool RetreatRequiresReplan { get; set; }
-
-        /// <summary>退让冷却截止 tick。在此之前不再选它当受害者。</summary>
-        public long RetreatCooldownUntilTick { get; set; }
-
-        // 首次进入死锁环的 tick。−1 表示当前不在环里。
-        public long DeadlockSinceTick { get; set; } = -1;
-
-        /// <summary>进入等待时记下的阻塞方格。等的是同一格就不重置计时。</summary>
-        public GridPosition? BlockedCell { get; set; }
-
-        /// <summary>从哪一 tick 开始持续等同一个阻塞方格。−1 表示当前不计时。</summary>
-        public long BlockedSinceTick { get; set; } = -1;
-
-        /// <summary>
-        /// 失败态最早可以自动解除的 tick。
-        /// </summary>
-        /// <remarks>
-        /// 早前 <see cref="DispatchState.DeadlockRecoveryFailed"/> 是永久的，
-        /// 车停在哪里就永久占住那格。改成立即永远不动之后，一台车卡在走廊里
-        /// 就等于整条走廊作废。现在到点自动重试，代价是多一次规划，收益是通路还在。
-        /// </remarks>
-        public long FailedUntilTick { get; set; }
-
-        /// <summary>到达后已把预约收缩到脚下单格，不再重复收缩。</summary>
-        public bool ReservationShrunk { get; set; }
-
-        /// <summary>
-        /// 人工直连导航的目标点（世界坐标，米）。非 <see cref="DispatchState.ManualDirect"/> 时为 null。
-        /// </summary>
-        /// <remarks>
-        /// 存世界坐标而不是格：人工指定的是「开到这里」，不该被格心量化。
-        /// 配合这个通道的语义（快速复位）保留连续坐标才是合理的。
-        /// </remarks>
-        public WorldPosition? ManualDirectTarget { get; set; }
-
-        /// <summary>非 null 表示当前正在执行可续约的手动前进。</summary>
-        public ManualForwardRun? ManualForwardRun { get; set; }
-
-        /// <summary>
-        /// 上一段动作来自手动通道（键盘/直连）。
-        /// </summary>
-        /// <remarks>
-        /// 只用来回答一个问题：重新下达自动目标时是否需要先把手动动作硬停。
-        /// 自动段中途换目标不能停（会把连续位移打断成急刹），手动段必须停
-        ///（否则滚动前视会继续把车往前推，与自动段的预约对不上）。
-        /// 没有这个标记时只能靠「机器人此刻在不在动」猜，而自动段同样在动。
-        /// </remarks>
-        public bool ManualMotion { get; set; }
-
-        public PathFailureReason LastFailure { get; set; }
     }
 }

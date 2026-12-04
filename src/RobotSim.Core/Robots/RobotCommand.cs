@@ -1,19 +1,21 @@
-using RobotSim.Core.Robots;
-
-namespace RobotSim.Core.Simulation;
+namespace RobotSim.Core.Robots;
 
 /// <summary>
-/// 机器人指令。**只有三条**，与真机协议一一对应。
+/// 机器人执行指令（VEH 值对象）。**只有两条**，与真机控制协议一一对应。
 /// </summary>
 /// <remarks>
 /// <para>
 /// v2 的 7 条命令（含 <c>FollowRoute</c>／<c>NavigateTo</c>／<c>ConfigureMotion</c>）
-/// 把业务概念混进了硬件协议。真机不认识「导航到某格」，它只认位移、角度、读状态。
+/// 把业务概念混进了硬件协议。真机不认识「导航到某格」，只接受前进和转向。
 /// </para>
 /// <para>
 /// **下发语义与 v2 相反**：不排队，新指令直接覆盖旧指令。这条规则来自真机——
 /// 底盘是单指令执行器，覆盖是它唯一的并发语义。调度层因此必须做状态机：
 /// 下发 → 等完成 → 再下发下一条。
+/// </para>
+/// <para>
+/// 命令值为 0 表示停止当前动作。手动按键使用一条很大的非零值实现按住，
+/// 抬起时用同类型的 0 值覆盖它。
 /// </para>
 /// </remarks>
 public abstract record RobotCommand
@@ -33,8 +35,8 @@ public abstract record RobotCommand
     /// 要回到身后的格，正确做法是原地掉头（<see cref="Turn"/>）后前进。
     /// </para>
     /// <para>
-    /// 零距离不在这里拒绝：调用方按「本段长度为 0，无需下发」自行裁剪是更贴切的处理，
-    /// 而构造期抛异常会把「算出来正好是 0」这种正常边界变成崩溃。
+    /// 零距离是停止命令：正在前进时按可实现的减速度停车；空闲时是无操作。
+    /// 构造期仍保留该值，避免把正常边界变成崩溃。
     /// </para>
     /// </remarks>
     public sealed record Move : RobotCommand
@@ -61,7 +63,7 @@ public abstract record RobotCommand
         }
 
         /// <summary>要前进的距离，单位米，非负。</summary>
-        public double DistanceMeters { get; init; }
+        public double DistanceMeters { get; }
 
         /// <summary>
         /// 位移是否为负。
@@ -77,40 +79,118 @@ public abstract record RobotCommand
     /// 原地转向。正值为顺时针，负值为逆时针，单位度。
     /// </summary>
     /// <remarks>
-    /// 走最短方向：转 350° 等价于转 −10°。见 <see cref="RotationMotion"/>。
+    /// 符号决定方向，绝对值决定转角。自动路径应自行传入最短有符号角；
+    /// 手动按住可以传入很大的角度表示持续转向。零角度是停止命令。
+    /// 见 <see cref="RotationMotion"/>。
     /// </remarks>
-    public sealed record Turn(double AngleDegrees) : RobotCommand;
+    public sealed record Turn : RobotCommand
+    {
+        /// <summary>构造转向指令。非有限角度直接拒绝。</summary>
+        /// <exception cref="ArgumentOutOfRangeException">角度为 NaN 或无穷。</exception>
+        public Turn(double angleDegrees)
+        {
+            if (!double.IsFinite(angleDegrees))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(angleDegrees),
+                    angleDegrees,
+                    "转向角度必须是有限数值。");
+            }
 
-    /// <summary>
-    /// 读取当前位姿与执行进度。不改变任何状态。
-    /// </summary>
-    public sealed record ReadStatus : RobotCommand;
+            AngleDegrees = angleDegrees;
+        }
+
+        /// <summary>要转动的角度，单位度；正值顺时针，负值逆时针，0 表示停止。</summary>
+        public double AngleDegrees { get; }
+    }
+
 }
 
 /// <summary>指令执行进度。由机器人自身状态推导，供调度层判断能否下发下一条。</summary>
 /// <param name="Pose">当前位姿。</param>
 /// <param name="IsBusy">是否仍在执行当前指令。</param>
 /// <param name="ProgressRatio">当前指令完成比例，0~1。空闲时为 1；进度未知时为 0。</param>
-/// <param name="IsProgressKnown">
-/// 当前进度是否有确定终点。持续旋转没有目标角度，因此该值为 false；
-/// 调用方不得把此时的 <paramref name="ProgressRatio"/> 当成完成度。
-/// </param>
-public readonly record struct CommandProgress(
-    Pose2D Pose,
-    bool IsBusy,
-    double ProgressRatio,
-    bool IsProgressKnown = true)
+/// <param name="IsProgressKnown">当前进度是否有确定终点。当前两类执行命令均有确定终点。</param>
+public readonly record struct CommandProgress
 {
+    public CommandProgress(
+        Pose2D pose,
+        bool isBusy,
+        double progressRatio,
+        bool isProgressKnown = true)
+    {
+        if (!double.IsFinite(pose.XMeters)
+            || !double.IsFinite(pose.YMeters)
+            || !double.IsFinite(pose.ThetaRadians)
+            || !double.IsFinite(progressRatio)
+            || progressRatio is < 0.0 or > 1.0
+            || !isProgressKnown && progressRatio != 0.0
+            || !isBusy && isProgressKnown && progressRatio != 1.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(progressRatio),
+                "命令进度必须包含有限位姿、0..1 比例，并与 busy/known 标志一致。");
+        }
+
+        Pose = pose;
+        IsBusy = isBusy;
+        ProgressRatio = progressRatio;
+        IsProgressKnown = isProgressKnown;
+    }
+
+    public Pose2D Pose { get; }
+
+    public bool IsBusy { get; }
+
+    public double ProgressRatio { get; }
+
+    public bool IsProgressKnown { get; }
+
     /// <summary>空闲且已完成，可以接受新指令。</summary>
     public bool IsReady => !IsBusy;
 }
 
 /// <summary>一个 tick 产生的相对运动增量，由操作/控制层累加到推算位姿。</summary>
-public readonly record struct RobotMotionDelta(
-    double ForwardMeters,
-    double TurnRadians,
-    double SpeedMps,
-    ActiveMotion Phase);
+public readonly record struct RobotMotionDelta
+{
+    public RobotMotionDelta(
+        double forwardMeters,
+        double turnRadians,
+        double speedMps,
+        ActiveMotion phase)
+    {
+        if (!double.IsFinite(forwardMeters) ||
+            forwardMeters < 0.0 ||
+            !double.IsFinite(turnRadians) ||
+            !double.IsFinite(speedMps) ||
+            speedMps < 0.0 ||
+            !Enum.IsDefined(phase) ||
+            phase == ActiveMotion.Moving && turnRadians != 0.0 ||
+            phase == ActiveMotion.Turning && forwardMeters != 0.0 ||
+            phase == ActiveMotion.None &&
+                (forwardMeters != 0.0 ||
+                 turnRadians != 0.0 ||
+                 speedMps != 0.0))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(phase),
+                "机器人运动增量必须有限、速度与前进距离非负；空闲阶段不得携带运动增量或速度，且运动阶段与位移轴一致。");
+        }
+
+        ForwardMeters = forwardMeters;
+        TurnRadians = turnRadians;
+        SpeedMps = speedMps;
+        Phase = phase;
+    }
+
+    public double ForwardMeters { get; }
+
+    public double TurnRadians { get; }
+
+    public double SpeedMps { get; }
+
+    public ActiveMotion Phase { get; }
+}
 
 /// <summary>
 /// 指令槽：只装一条指令，新指令覆盖旧指令，**不排队**。
@@ -147,9 +227,17 @@ public sealed class CommandSlot
     {
         ArgumentNullException.ThrowIfNull(command);
 
+        if (_nextSequence == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "机器人指令序号已达到可表示上限。");
+        }
+
         if (Current is not null)
         {
-            OverwrittenCount++;
+            OverwrittenCount = OverwrittenCount == int.MaxValue
+                ? int.MaxValue
+                : OverwrittenCount + 1;
         }
 
         _nextSequence++;
@@ -168,4 +256,20 @@ public sealed class CommandSlot
 
     /// <summary>清空槽，不改变已覆盖计数。</summary>
     public void Clear() => Current = null;
+
+    internal CommandSlotCheckpoint CaptureCheckpoint() =>
+        new(
+            Current,
+            CurrentSequence,
+            _nextSequence,
+            OverwrittenCount);
+
+    internal void RestoreCheckpoint(CommandSlotCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        Current = checkpoint.Current;
+        CurrentSequence = checkpoint.CurrentSequence;
+        _nextSequence = checkpoint.NextSequence;
+        OverwrittenCount = checkpoint.OverwrittenCount;
+    }
 }

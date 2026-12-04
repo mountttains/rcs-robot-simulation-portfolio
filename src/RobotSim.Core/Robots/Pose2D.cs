@@ -1,5 +1,3 @@
-using RobotSim.Core.Simulation;
-
 namespace RobotSim.Core.Robots;
 
 /// <summary>
@@ -96,26 +94,58 @@ public readonly record struct Pose2D(double XMeters, double YMeters, double Thet
     /// <summary>两个位姿位置部分之间的欧氏距离，单位米。</summary>
     public double DistanceTo(Pose2D other)
     {
+        if (!IsFinite(this) || !IsFinite(other))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(other),
+                "计算距离的两个位姿必须由有限坐标和朝向组成。");
+        }
+
         double dx = other.XMeters - XMeters;
         double dy = other.YMeters - YMeters;
-        return Math.Sqrt((dx * dx) + (dy * dy));
+        double distance = Math.Sqrt((dx * dx) + (dy * dy));
+        if (!double.IsFinite(distance))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(other),
+                "两位姿的距离超出可表示有限范围。");
+        }
+
+        return distance;
     }
 
     /// <summary>沿当前朝向前进 <paramref name="distance"/> 米后的新位姿。朝向不变。</summary>
     public Pose2D Advance(double distance)
     {
-        if (!double.IsFinite(distance))
+        if (!double.IsFinite(distance) || !IsFinite(this))
         {
             throw new ArgumentOutOfRangeException(nameof(distance), distance, "位移必须是有限数值。");
         }
 
         (double dx, double dy) = Direction;
-        return this with { XMeters = XMeters + (dx * distance), YMeters = YMeters + (dy * distance) };
+        double nextX = XMeters + (dx * distance);
+        double nextY = YMeters + (dy * distance);
+        if (!double.IsFinite(nextX) || !double.IsFinite(nextY))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(distance),
+                distance,
+                "位移结果必须是有限坐标。");
+        }
+
+        return this with { XMeters = nextX, YMeters = nextY };
     }
 
     /// <summary>把执行器返回的相对运动增量应用到操作层推算位姿。</summary>
     public Pose2D ApplyMotion(RobotMotionDelta delta)
     {
+        if (!IsFinite(this))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(delta),
+                "当前位姿必须由有限坐标和朝向组成。");
+        }
+
         Pose2D result = this;
 
         if (delta.TurnRadians != 0.0)
@@ -133,6 +163,11 @@ public readonly record struct Pose2D(double XMeters, double YMeters, double Thet
 
         return result;
     }
+
+    private static bool IsFinite(Pose2D pose) =>
+        double.IsFinite(pose.XMeters) &&
+        double.IsFinite(pose.YMeters) &&
+        double.IsFinite(pose.ThetaRadians);
 
     public override string ToString() =>
         $"({XMeters:0.00}, {YMeters:0.00}) θ={ToNormalizedDegrees(ThetaRadians):0.0}°";

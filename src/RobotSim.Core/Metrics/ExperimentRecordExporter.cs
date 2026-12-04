@@ -9,16 +9,23 @@ using RobotSim.Core.Simulation;
 namespace RobotSim.Core.Metrics;
 
 /// <summary>
-/// 实验记录格式版本。v2 增加实验编号、关联 ADR、实际运行配置和采样点。
+/// 实验记录格式版本。v3 允许机器人快照的无效 cell 以 null 表示。
 /// </summary>
 /// <remarks>
 /// v1 是 2026-12-02 的内部候选格式，只有场景、机器人数量与算法名称，无法证明记录来自哪次实验。
-/// v2 保持 JSON 根对象与快照兼容，但新增字段语义；当前仍属<strong>暂定格式</strong>，
+/// v2 增加实验编号、关联 ADR、实际运行配置和采样点，并以 `(0,0)` 表示无效机器人格。
+/// v3 保持根对象兼容，但无效机器人格写为 null；读取端兼容 v2。
+/// 当前仍属<strong>暂定格式</strong>，
 /// 在实验结论真正用于 ADR 前仍需人工评审字段集合与留存策略。
 /// </remarks>
 public static class ExperimentRecordFormat
 {
-    public const string CurrentVersion = "rcs-experiment-v2";
+    public const string CurrentVersion = "rcs-experiment-v3";
+    public const string LegacyV2Version = "rcs-experiment-v2";
+
+    public static bool IsSupported(string? version) =>
+        string.Equals(version, CurrentVersion, StringComparison.Ordinal)
+        || string.Equals(version, LegacyV2Version, StringComparison.Ordinal);
 }
 
 /// <summary>
@@ -117,19 +124,172 @@ public sealed record ExperimentTaskProfile(
 /// <summary>
 /// 一次运行实际生效的配置。由场景所有者在拍末或命令完成后采集，不在 UI 侧拼接。
 /// </summary>
-public sealed record ExperimentExecutionProfile(
-    string ScenarioId,
-    string ScenarioName,
-    int? GenerationSeed,
-    ExperimentMapSummary Map,
-    int RobotCount,
-    string PathPlanner,
-    string TrafficPolicy,
-    FleetTuningOptions FleetTuning,
-    ExperimentTaskProfile Task,
-    double MaxSpeedMps,
-    double AccelerationMps2,
-    double AngularSpeedDegPerSec);
+public sealed record ExperimentExecutionProfile
+{
+    [JsonConstructor]
+    public ExperimentExecutionProfile(
+        string ScenarioId,
+        string ScenarioName,
+        int? GenerationSeed,
+        ExperimentMapSummary Map,
+        string MapFingerprintAlgorithm,
+        string MapFingerprint,
+        int RobotCount,
+        string PathPlanner,
+        string TrafficPolicy,
+        FleetTuningOptions FleetTuning,
+        ExperimentTaskProfile Task,
+        TaskPolicyProfile TaskPolicies,
+        double MaxSpeedMps,
+        double AccelerationMps2,
+        double AngularSpeedDegPerSec,
+        string? ExecutionPlanner = null,
+        string? DeadlockVictimPolicy = null,
+        string? ExecutionPreparationFrontierPolicy = null)
+    {
+        ArgumentNullException.ThrowIfNull(Map);
+        ArgumentNullException.ThrowIfNull(FleetTuning);
+        ArgumentNullException.ThrowIfNull(Task);
+        ArgumentNullException.ThrowIfNull(TaskPolicies);
+        if (!IsIdentifier(ScenarioId)
+            || !IsMessage(ScenarioName)
+            || !string.Equals(
+                MapFingerprintAlgorithm,
+                "SHA-256",
+                StringComparison.Ordinal)
+            || MapFingerprint is not { Length: 64 }
+            || !MapFingerprint.All(char.IsAsciiHexDigit))
+        {
+            throw new ArgumentException(
+                "实验执行配置包含无效场景标识、名称或地图指纹。");
+        }
+
+        long totalCells = (long)Map.Rows * Map.Columns;
+        if (Map.Rows <= 0
+            || Map.Columns <= 0
+            || !IsPositiveFinite(Map.CellSizeMeters)
+            || Map.ObstacleCount < 0
+            || Map.ObstacleCount > totalCells
+            || Map.WalkableCellCount != totalCells - Map.ObstacleCount
+            || Map.StationCount < 0
+            || Map.ZoneCount < 0
+            || RobotCount <= 0
+            || Task.MaxTasksPerRobot < 1
+            || (Task.NoProgressTimeoutSeconds is { } timeout
+                && !IsPositiveFinite(timeout))
+            || Task.StandbyCellCount < 0
+            || !IsPositiveFinite(MaxSpeedMps)
+            || !IsPositiveFinite(AccelerationMps2)
+            || !IsPositiveFinite(AngularSpeedDegPerSec))
+        {
+            throw new ArgumentException(
+                "实验执行配置包含无效地图规模、车辆数、任务参数或运动参数。");
+        }
+
+        this.ScenarioId = ScenarioId;
+        this.ScenarioName = ScenarioName;
+        this.GenerationSeed = GenerationSeed;
+        this.Map = Map;
+        this.MapFingerprintAlgorithm = MapFingerprintAlgorithm;
+        this.MapFingerprint = MapFingerprint;
+        this.RobotCount = RobotCount;
+        this.PathPlanner = PathPlanner;
+        this.TrafficPolicy = TrafficPolicy;
+        this.FleetTuning = FleetTuning;
+        this.Task = Task;
+        this.TaskPolicies = TaskPolicies;
+        this.MaxSpeedMps = MaxSpeedMps;
+        this.AccelerationMps2 = AccelerationMps2;
+        this.AngularSpeedDegPerSec = AngularSpeedDegPerSec;
+        this.ExecutionPlanner = ExecutionPlanner;
+        this.DeadlockVictimPolicy = DeadlockVictimPolicy;
+        this.ExecutionPreparationFrontierPolicy =
+            ExecutionPreparationFrontierPolicy;
+
+        ValidatePolicyIdentities();
+        FleetTuning.Validate();
+    }
+
+    public string ScenarioId { get; }
+
+    public string ScenarioName { get; }
+
+    public int? GenerationSeed { get; }
+
+    public ExperimentMapSummary Map { get; }
+
+    public string MapFingerprintAlgorithm { get; }
+
+    public string MapFingerprint { get; }
+
+    public int RobotCount { get; }
+
+    public string PathPlanner { get; }
+
+    public string TrafficPolicy { get; }
+
+    public FleetTuningOptions FleetTuning { get; }
+
+    public ExperimentTaskProfile Task { get; }
+
+    public TaskPolicyProfile TaskPolicies { get; }
+
+    public double MaxSpeedMps { get; }
+
+    public double AccelerationMps2 { get; }
+
+    public double AngularSpeedDegPerSec { get; }
+
+    public string? ExecutionPlanner { get; }
+
+    public string? DeadlockVictimPolicy { get; }
+
+    public string? ExecutionPreparationFrontierPolicy { get; }
+
+    internal void ValidatePolicyIdentities()
+    {
+        PolicyIdentityText.Normalize(PathPlanner, nameof(PathPlanner));
+        PolicyIdentityText.Normalize(TrafficPolicy, nameof(TrafficPolicy));
+        if (ExecutionPlanner is { } executionPlanner)
+        {
+            PolicyIdentityText.Normalize(
+                executionPlanner,
+                nameof(ExecutionPlanner));
+        }
+
+        if (DeadlockVictimPolicy is { } deadlockVictimPolicy)
+        {
+            PolicyIdentityText.Normalize(
+                deadlockVictimPolicy,
+                nameof(DeadlockVictimPolicy));
+        }
+
+        if (ExecutionPreparationFrontierPolicy
+            is { } preparationFrontierPolicy)
+        {
+            PolicyIdentityText.Normalize(
+                preparationFrontierPolicy,
+                nameof(ExecutionPreparationFrontierPolicy));
+        }
+    }
+
+    private static bool IsIdentifier(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 128
+        && value.All(character => !char.IsControl(character))
+        && string.Equals(
+            value,
+            value.Trim(),
+            StringComparison.Ordinal);
+
+    private static bool IsMessage(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && value.Length <= 4_096
+        && value.All(character => !char.IsControl(character));
+
+    private static bool IsPositiveFinite(double value) =>
+        double.IsFinite(value) && value > 0.0;
+}
 
 /// <summary>导出环境的可追溯元数据。</summary>
 public sealed record ExperimentEnvironment(
@@ -137,6 +297,164 @@ public sealed record ExperimentEnvironment(
     string RuntimeVersion,
     string OperatingSystem,
     string ProcessArchitecture);
+
+/// <summary>实验记录在一次比较中的角色。</summary>
+public enum ExperimentRunRole
+{
+    Baseline = 0,
+    Variant = 1,
+}
+
+/// <summary>
+/// 可选的比较身份。同一 group + repetition 应包含一个基线及一个或多个候选。
+/// </summary>
+public sealed record ExperimentComparisonMetadata
+{
+    public ExperimentComparisonMetadata(
+        string comparisonGroupId,
+        string candidateId,
+        ExperimentRunRole role,
+        int repetitionIndex = 0)
+    {
+        ComparisonGroupId = NormalizeIdentifier(
+            comparisonGroupId,
+            nameof(comparisonGroupId));
+        CandidateId = NormalizeIdentifier(candidateId, nameof(candidateId));
+        if (!Enum.IsDefined(role))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(role),
+                role,
+                "未定义的比较角色。");
+        }
+
+        Role = role;
+        RepetitionIndex = repetitionIndex >= 0
+            ? repetitionIndex
+            : throw new ArgumentOutOfRangeException(
+                nameof(repetitionIndex),
+                repetitionIndex,
+                "重复序号不能为负。");
+    }
+
+    public string ComparisonGroupId { get; }
+
+    public string CandidateId { get; }
+
+    public ExperimentRunRole Role { get; }
+
+    public int RepetitionIndex { get; }
+
+    private static string NormalizeIdentifier(
+        string value,
+        string parameterName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value, parameterName);
+        string normalized = value.Trim();
+        if (normalized.Length > 128 ||
+            normalized.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "比较身份字段不能超过 128 个字符或包含控制字符。",
+                parameterName);
+        }
+
+        return normalized;
+    }
+}
+
+/// <summary>操作者对实验证据是否足以支持 ADR 的人工判断。</summary>
+public enum ExperimentEvidenceStatus
+{
+    Undetermined = 0,
+    Insufficient = 1,
+    Conditional = 2,
+    SupportsAdr = 3,
+}
+
+/// <summary>实验适用范围、局限和人工证据判断。</summary>
+public sealed record ExperimentAssessment
+{
+    public ExperimentAssessment(
+        string scope,
+        IEnumerable<string> limitations,
+        ExperimentEvidenceStatus evidenceStatus,
+        string? decisionNote = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        ArgumentNullException.ThrowIfNull(limitations);
+
+        string normalizedScope = scope.Trim();
+        if (normalizedScope.Length > 2048 ||
+            normalizedScope.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "实验适用范围不能超过 2048 个字符或包含控制字符。",
+                nameof(scope));
+        }
+
+        string[] normalizedLimitations = limitations
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (normalizedLimitations.Length == 0)
+        {
+            throw new ArgumentException(
+                "实验结论至少需要一条局限性。",
+                nameof(limitations));
+        }
+
+        if (normalizedLimitations.Length > 100)
+        {
+            throw new ArgumentException(
+                "实验局限性不能超过 100 条。",
+                nameof(limitations));
+        }
+
+        if (normalizedLimitations.Any(value =>
+                value.Length > 2048 ||
+                value.Any(char.IsControl)))
+        {
+            throw new ArgumentException(
+                "单条实验局限性不能超过 2048 个字符或包含控制字符。",
+                nameof(limitations));
+        }
+
+        if (!Enum.IsDefined(evidenceStatus))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(evidenceStatus),
+                evidenceStatus,
+                "未定义的实验证据状态。");
+        }
+
+        Scope = normalizedScope;
+        Limitations = Array.AsReadOnly(normalizedLimitations);
+        EvidenceStatus = evidenceStatus;
+        string? normalizedNote = string.IsNullOrWhiteSpace(decisionNote)
+            ? null
+            : decisionNote.Trim();
+        if (normalizedNote is { } note &&
+            (note.Length > 4096 ||
+             note.Any(char.IsControl)))
+        {
+            throw new ArgumentException(
+                "ADR 判断说明不能超过 4096 个字符或包含控制字符。",
+                nameof(decisionNote));
+        }
+
+        DecisionNote = normalizedNote;
+    }
+
+    public string Scope { get; }
+
+    public IReadOnlyList<string> Limitations { get; }
+
+    public ExperimentEvidenceStatus EvidenceStatus { get; }
+
+    public string? DecisionNote { get; }
+}
 
 /// <summary>
 /// 实验记录的元数据清单。记录内容来自 <see cref="ExperimentExecutionProfile"/> 与拍末快照。
@@ -150,11 +468,26 @@ public sealed record ExperimentManifest
         IReadOnlyList<string> linkedAdrIds,
         ExperimentExecutionProfile execution,
         ExperimentEnvironment environment,
-        string? notes)
+        string? notes,
+        ExperimentComparisonMetadata? comparison = null,
+        ExperimentAssessment? assessment = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(formatVersion);
+        if (string.IsNullOrWhiteSpace(formatVersion) ||
+            formatVersion.Length > 128 ||
+            formatVersion.Any(char.IsControl))
+        {
+            throw new ArgumentException(
+                "实验格式版本不能为空、超过 128 字符或包含控制字符。",
+                nameof(formatVersion));
+        }
         ArgumentNullException.ThrowIfNull(execution);
         ArgumentNullException.ThrowIfNull(environment);
+        if (recordedAtUtc == default)
+        {
+            throw new ArgumentException(
+                "实验记录时间不能是默认值。",
+                nameof(recordedAtUtc));
+        }
 
         FormatVersion = formatVersion;
         ExperimentId = ExperimentIdentifier.NormalizeExperimentId(experimentId);
@@ -162,7 +495,21 @@ public sealed record ExperimentManifest
         LinkedAdrIds = ExperimentIdentifier.NormalizeAdrIds(linkedAdrIds);
         Execution = execution;
         Environment = environment;
-        Notes = string.IsNullOrWhiteSpace(notes) ? null : notes.Trim();
+        string? normalizedNotes = string.IsNullOrWhiteSpace(notes)
+            ? null
+            : notes.Trim();
+        if (normalizedNotes is { } note &&
+            (note.Length > 4096 ||
+             note.Any(char.IsControl)))
+        {
+            throw new ArgumentException(
+                "实验备注不能超过 4096 个字符或包含控制字符。",
+                nameof(notes));
+        }
+
+        Notes = normalizedNotes;
+        Comparison = comparison;
+        Assessment = assessment;
     }
 
     public string FormatVersion { get; }
@@ -178,6 +525,10 @@ public sealed record ExperimentManifest
     public ExperimentEnvironment Environment { get; }
 
     public string? Notes { get; }
+
+    public ExperimentComparisonMetadata? Comparison { get; }
+
+    public ExperimentAssessment? Assessment { get; }
 }
 
 /// <summary>实验记录根对象。</summary>
@@ -210,9 +561,12 @@ public static class ExperimentRecordExporter
         string experimentId,
         IEnumerable<string> linkedAdrIds,
         string? notes = null,
-        DateTimeOffset? recordedAtUtc = null)
+        DateTimeOffset? recordedAtUtc = null,
+        ExperimentComparisonMetadata? comparison = null,
+        ExperimentAssessment? assessment = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        snapshot.ExecutionProfile.ValidatePolicyIdentities();
 
         return new ExperimentManifest(
             ExperimentRecordFormat.CurrentVersion,
@@ -221,7 +575,9 @@ public static class ExperimentRecordExporter
             ExperimentIdentifier.NormalizeAdrIds(linkedAdrIds),
             snapshot.ExecutionProfile,
             CurrentEnvironment,
-            notes);
+            notes,
+            comparison,
+            assessment);
     }
 
     public static string Serialize(
@@ -230,8 +586,18 @@ public static class ExperimentRecordExporter
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(manifest.Execution);
+        ArgumentNullException.ThrowIfNull(snapshot.ExecutionProfile);
+        manifest.Execution.ValidatePolicyIdentities();
+        snapshot.ExecutionProfile.ValidatePolicyIdentities();
 
-        return JsonSerializer.Serialize(new ExperimentRecord(manifest, snapshot), Options);
+        var record = new ExperimentRecord(manifest, snapshot);
+        ExperimentRecordReader.ValidateCollectionBudgets(record);
+        string json = JsonSerializer.Serialize(
+            record,
+            Options);
+        _ = ExperimentRecordReader.Read(json);
+        return json;
     }
 
     /// <summary>原子写入：先写临时文件，再替换目标文件；失败时尽力清理临时文件。</summary>

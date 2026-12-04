@@ -1,5 +1,6 @@
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
+using RobotSim.Core.Viewport;
 
 namespace RobotSim.Core.Sites;
 
@@ -30,14 +31,16 @@ public sealed class ShowcaseVenue
         IReadOnlyList<GridPosition> standbyCells,
         int? generationSeed)
     {
+        ArgumentNullException.ThrowIfNull(lanes);
+        ArgumentNullException.ThrowIfNull(standbyCells);
         Id = id;
         Name = name;
         Description = description;
         Map = map;
         Stations = stations;
         Zones = zones;
-        Lanes = lanes;
-        StandbyCells = standbyCells;
+        Lanes = Array.AsReadOnly(lanes.ToArray());
+        StandbyCells = Array.AsReadOnly(standbyCells.ToArray());
         GenerationSeed = generationSeed;
     }
 
@@ -57,8 +60,49 @@ public sealed class ShowcaseVenue
     /// <summary>区域表。只用于展示。</summary>
     public ZoneMap Zones { get; }
 
-    /// <summary>主通道范围。只用于场地展示，不参与寻路代价或交通规则。</summary>
+    /// <summary>
+    /// 工作区域范围。内建场地用它约束可通行格，同时作为浅青区域绘制；
+    /// 不参与交通优先级或寻路代价。
+    /// </summary>
     public IReadOnlyList<ZoneRect> Lanes { get; }
+
+    /// <summary>默认适配范围：工作区域外接矩形与全部站点所在格。</summary>
+    public WorldBounds FocusBounds
+    {
+        get
+        {
+            if (Lanes.Count == 0)
+            {
+                return new WorldBounds(
+                    0.0,
+                    0.0,
+                    Map.WidthMeters,
+                    Map.HeightMeters);
+            }
+
+            int minRow = Map.Rows;
+            int minColumn = Map.Columns;
+            int maxRow = -1;
+            int maxColumn = -1;
+
+            foreach (GridPosition cell in Lanes
+                .SelectMany(lane => lane.Expand())
+                .Concat(Stations.Stations.Select(station => station.Cell)))
+            {
+                minRow = Math.Min(minRow, cell.Row);
+                minColumn = Math.Min(minColumn, cell.Column);
+                maxRow = Math.Max(maxRow, cell.Row);
+                maxColumn = Math.Max(maxColumn, cell.Column);
+            }
+
+            double cellSize = Map.CellSizeMeters;
+            return new WorldBounds(
+                minColumn * cellSize,
+                minRow * cellSize,
+                (maxColumn + 1) * cellSize,
+                (maxRow + 1) * cellSize);
+        }
+    }
 
     /// <summary>待命格（充电位所在格）。回流目标从这里挑。</summary>
     public IReadOnlyList<GridPosition> StandbyCells { get; }
@@ -74,15 +118,23 @@ public sealed class ShowcaseVenue
     /// <remarks>
     /// 顺序有意义：设置页用它决定下拉顺序，也让「换个场地试试」有一条默认的渐进路径。
     /// </remarks>
-    public static IReadOnlyList<ShowcaseVenue> All { get; } = new[]
-    {
-        CreateSortingCenter(),
-        CreateGateway(),
-        CreateRackAisle(),
-        CreateLoop(),
-        CreateGeneratedWarehouse(20261201, "随机仓库 A"),
-        CreateGeneratedWarehouse(20261202, "随机仓库 B"),
-    };
+    public static IReadOnlyList<ShowcaseVenue> All { get; } =
+        Array.AsReadOnly(new[]
+        {
+            CreateSortingCenter(),
+            CreateGateway(),
+            CreateRackAisle(),
+            CreateLoop(),
+            CreateGeneratedWarehouse(20261201, "随机仓库 A"),
+            CreateGeneratedWarehouse(20261202, "随机仓库 B"),
+        });
+
+    /// <summary>应用未指定场地时使用的默认演示场地。</summary>
+    public static ShowcaseVenue Default { get; } =
+        All.First(venue => string.Equals(
+            venue.Id,
+            "rack-aisle",
+            StringComparison.Ordinal));
 
     /// <summary>按标识取场地。<paramref name="id"/> 为 null 或不存在时返回首个场地。</summary>
     public static ShowcaseVenue FindByIdOrFirst(string? id)
@@ -138,12 +190,12 @@ public sealed class ShowcaseVenue
     // ------------------------------------------------------------------ 场地 A：分拣中心
 
     /// <summary>
-    /// 分拣中心：物料从左侧人工上料口进厂，成品从底部格口出。
+    /// 分拣中心：固定 30×30 底图上的双 T 形工作带。
     /// </summary>
     /// <remarks>
-    /// 中部一道竖墙把场地分成「收料侧」与「发货侧」，只留上下两个门洞。
-    /// 车流方向因此天然是「左边进 → 穿门洞 → 下行到格口」，两台以上就会在门洞前排队，
-    /// 这是最能暴露交通预约行为的构型。
+    /// 左侧纵向主干连接上下两条横向工作臂，格口贴在横臂外侧，上料口贴在主干外侧。
+    /// 深灰 30×30 网格始终保留为底图，只有浅青 T 形带表示机器人工作区域。
+    /// 两台以上车辆会在主干与横臂交汇处相遇，便于观察交通预约行为。
     /// </remarks>
     private static ShowcaseVenue CreateSortingCenter()
     {
@@ -151,75 +203,72 @@ public sealed class ShowcaseVenue
         const int columns = 30;
         const double cell = 0.55;
 
-        // 中部设备隔断占 3 列宽，两个门洞各 3 格高，形成可见的双向缓冲区。
-        var obstacles = new List<GridPosition>();
-        for (int row = 2; row <= 27; row++)
-        {
-            if (row is >= 5 and <= 7 || row is >= 19 and <= 21)
-            {
-                continue;
-            }
+        // 30×30 是固定底图；真正可通行的是上下两条 T 形工作带。
+        // 沿左侧的一段纵向主干共用，再分别向右伸出上下两条横臂。
+        ZoneRect[] workAreas =
+        [
+            new(2, 2, 27, 3),   // 左纵向主干
+            new(5, 2, 4, 26),   // 上横臂
+            new(20, 2, 4, 26),  // 下横臂
+        ];
+        var workCells = workAreas
+            .SelectMany(area => area.Expand())
+            .ToHashSet();
 
-            for (int column = 14; column <= 16; column++)
+        var stations = new List<Station>
+        {
+            // 上料口贴着左侧主干，但不占用亮青色工作带。
+            Station.Create("P1", StationKind.Pickup, new GridPosition(3, 1)),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(25, 1)),
+
+            // 待命点位于工作带内，避免开局车辆落到深灰底图上。
+            Station.Create("C1", StationKind.Charging, new GridPosition(2, 3)),
+            Station.Create("C2", StationKind.Charging, new GridPosition(6, 26)),
+            Station.Create("C3", StationKind.Charging, new GridPosition(16, 3)),
+            Station.Create("C4", StationKind.Charging, new GridPosition(21, 26)),
+        };
+
+        int[] dropColumns = [8, 12, 16, 20, 24];
+        for (int i = 0; i < dropColumns.Length; i++)
+        {
+            int column = dropColumns[i];
+            stations.Add(Station.Create(
+                $"D{(i * 2) + 1:00}",
+                StationKind.Drop,
+                new GridPosition(4, column)));
+            stations.Add(Station.Create(
+                $"D{(i * 2) + 2:00}",
+                StationKind.Drop,
+                new GridPosition(24, column)));
+        }
+
+        var stationCells = stations
+            .Select(station => station.Cell)
+            .ToHashSet();
+        var obstacles = new List<GridPosition>();
+        for (int row = 0; row < rows; row++)
+        {
+            for (int column = 0; column < columns; column++)
             {
-                obstacles.Add(new GridPosition(row, column));
+                var cellPosition = new GridPosition(row, column);
+                if (!workCells.Contains(cellPosition) &&
+                    !stationCells.Contains(cellPosition))
+                {
+                    obstacles.Add(cellPosition);
+                }
             }
         }
 
         var map = new GridMap(rows, columns, cell, obstacles);
 
-        var stations = new List<Station>
-        {
-            // 上料：占满最左一列（列 0）。
-            // **必须是最外圈**：上料是人工操作，人站在地图外往格子里放料，
-            // 占在内侧格（原列 1）时站点与外墙之间还隔一格，人伸手进不去。
-            Station.Create("P1", StationKind.Pickup, new GridPosition(4, 0)),
-            Station.Create("P2", StationKind.Pickup, new GridPosition(11, 0)),
-            Station.Create("P3", StationKind.Pickup, new GridPosition(19, 0)),
-            Station.Create("P4", StationKind.Pickup, new GridPosition(25, 0)),
-
-            // 格口：最下一行（行 28 已是末行，索引 0..29），贴着发货线。
-            Station.Create("D1", StationKind.Drop, new GridPosition(29, 4)),
-            Station.Create("D2", StationKind.Drop, new GridPosition(29, 11)),
-            Station.Create("D3", StationKind.Drop, new GridPosition(29, 20)),
-            Station.Create("D4", StationKind.Drop, new GridPosition(29, 26)),
-
-            // 待命：沿顶边分散。四台车若停在相邻格，开局会叠成一团看不清；
-            // 行 1 在竖墙（行 2..27）之外，全线可通行。
-            //
-            // **为什么留在顶边而不是挪到格口附近**：回流只发生在「队列里没活可接」时，
-            // 那一刻机器人本来就闲着，回程远近不影响产能；而待命格一旦靠近格口行，
-            // 开局 20 台车会按「离待命格最近」铺满那一行，等于在格口正上方码一道人墙。
-            // 顶边是车流最稀的一带（上料在左列、格口在最下行），停在那里才不挡路。
-            // 真正该减的回流空驶由调度器的「卸货后直接接力」消除，不靠挪站点。
-            Station.Create("C1", StationKind.Charging, new GridPosition(1, 4)),
-            Station.Create("C2", StationKind.Charging, new GridPosition(1, 9)),
-            Station.Create("C3", StationKind.Charging, new GridPosition(1, 19)),
-            Station.Create("C4", StationKind.Charging, new GridPosition(1, 24)),
-        };
-
-        var zones = new ZoneMap(new[]
-        {
-            Zone.Create("Z-IN", new ZoneRect(2, 0, 26, 4).Expand(), "上料区", "Induction"),
-            Zone.Create("Z-IDLE", new ZoneRect(1, 24, 1, 5).Expand(), "待命区", "Standby"),
-        });
-
         return Build(
             "sorting-center",
             "分拣中心",
-            "左侧人工上料 → 穿中部双门洞 → 底部格口。两台以上必在门洞前排队。",
+            "固定 30×30 底图上的双 T 形工作带；上料口在左侧，格口贴横臂外侧。",
             map,
             stations,
-            zones,
-            new[]
-            {
-                new ZoneRect(1, 4, 2, 26),
-                new ZoneRect(5, 2, 3, 27),
-                new ZoneRect(19, 2, 3, 27),
-                new ZoneRect(26, 2, 3, 27),
-                new ZoneRect(3, 1, 23, 3),
-                new ZoneRect(3, 16, 23, 3),
-            });
+            ZoneMap.Empty,
+            workAreas);
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形
@@ -270,9 +319,9 @@ public sealed class ShowcaseVenue
             Station.Create("P2", StationKind.Pickup, new GridPosition(12, 0)),
             Station.Create("P3", StationKind.Pickup, new GridPosition(26, 0)),
 
-            Station.Create("D1", StationKind.Drop, new GridPosition(29, 3)),
-            Station.Create("D2", StationKind.Drop, new GridPosition(29, 15)),
-            Station.Create("D3", StationKind.Drop, new GridPosition(29, 28)),
+            Station.Create("D1", StationKind.Drop, new GridPosition(28, 3)),
+            Station.Create("D2", StationKind.Drop, new GridPosition(28, 15)),
+            Station.Create("D3", StationKind.Drop, new GridPosition(28, 28)),
 
             Station.Create("C1", StationKind.Charging, new GridPosition(1, 3)),
             Station.Create("C2", StationKind.Charging, new GridPosition(1, 12)),
@@ -305,7 +354,7 @@ public sealed class ShowcaseVenue
     // ------------------------------------------------------------------ 场地 C：货架形
 
     /// <summary>
-    /// 货架形：四排平行货架，通道只在两端。
+    /// 货架形：横向矩形工作区内的三排平行货架。
     /// </summary>
     /// <remarks>
     /// 这是最接近真实仓储的构型：车只能在货架端部的纵向通道里交换位置，
@@ -317,11 +366,10 @@ public sealed class ShowcaseVenue
         const int columns = 30;
         const double cell = 0.55;
 
-        // 四排三深货架：每排三格深，形成有实体体量的货架组。
-        // 行 4..6、11..13、18..20、25..27，列 6..25；排间保留四格主通道。
-        // 左侧留出 6 列，让上料区、人工操作面与货架端部之间有清楚的作业间距。
+        // 在 30×30 底图中央取 28×18 的横向工作区。
+        // 三排货架占据中段，上下边缘和左右端部保留连续通道。
         var obstacles = new List<GridPosition>();
-        foreach (int rackRow in new[] { 4, 5, 6, 11, 12, 13, 18, 19, 20, 25, 26, 27 })
+        foreach (int rackRow in new[] { 7, 8, 9, 12, 13, 14, 17, 18, 19 })
         {
             for (int column = 6; column <= 25; column++)
             {
@@ -333,46 +381,43 @@ public sealed class ShowcaseVenue
 
         var stations = new List<Station>
         {
-            // 上料口放在最左列，正对着两条货架之间的横向通道（行 9/15/21 都是通道行）。
-            Station.Create("P1", StationKind.Pickup, new GridPosition(9, 0)),
-            Station.Create("P2", StationKind.Pickup, new GridPosition(15, 0)),
-            Station.Create("P3", StationKind.Pickup, new GridPosition(21, 0)),
+            // 上料口贴工作区左边界外侧。
+            Station.Create("P1", StationKind.Pickup, new GridPosition(8, 1)),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(16, 1)),
 
-            Station.Create("D1", StationKind.Drop, new GridPosition(29, 8)),
-            Station.Create("D2", StationKind.Drop, new GridPosition(29, 15)),
-            Station.Create("D3", StationKind.Drop, new GridPosition(29, 22)),
+            // 上下各 5 个格口，均贴工作区外侧。
+            Station.Create("D1", StationKind.Drop, new GridPosition(3, 8)),
+            Station.Create("D2", StationKind.Drop, new GridPosition(3, 12)),
+            Station.Create("D3", StationKind.Drop, new GridPosition(3, 16)),
+            Station.Create("D4", StationKind.Drop, new GridPosition(3, 20)),
+            Station.Create("D5", StationKind.Drop, new GridPosition(3, 24)),
+            Station.Create("D6", StationKind.Drop, new GridPosition(22, 8)),
+            Station.Create("D7", StationKind.Drop, new GridPosition(22, 12)),
+            Station.Create("D8", StationKind.Drop, new GridPosition(22, 16)),
+            Station.Create("D9", StationKind.Drop, new GridPosition(22, 20)),
+            Station.Create("D10", StationKind.Drop, new GridPosition(22, 24)),
 
-            // 待命沿顶边分散，行 1 与各货架（行 6/12/18/24）不冲突。
-            Station.Create("C1", StationKind.Charging, new GridPosition(1, 4)),
-            Station.Create("C2", StationKind.Charging, new GridPosition(1, 11)),
-            Station.Create("C3", StationKind.Charging, new GridPosition(1, 18)),
-            Station.Create("C4", StationKind.Charging, new GridPosition(1, 25)),
+            Station.Create("C1", StationKind.Charging, new GridPosition(5, 4)),
+            Station.Create("C2", StationKind.Charging, new GridPosition(5, 26)),
+            Station.Create("C3", StationKind.Charging, new GridPosition(18, 4)),
+            Station.Create("C4", StationKind.Charging, new GridPosition(18, 26)),
         };
-
-        var zones = new ZoneMap(new[]
-        {
-            // 上料区只占第 0、1 两列：货架从列 6 开始，坑得再宽也与货架不冲突，
-            // 但坑过宽会让“贴边人工上料”的语义看不清，只框最边一窄条。
-            Zone.Create("Z-IN", new ZoneRect(2, 0, 26, 2).Expand(), "上料区", "Induction"),
-            Zone.Create("Z-IDLE", new ZoneRect(1, 5, 1, 24).Expand(), "待命区", "Standby"),
-        });
 
         return Build(
             "rack-aisle",
             "货架形",
-            "四排平行货架，只能在两端纵向通道错车，最容易出现互让与死锁。",
+            "28×18 横向工作区、三排平行货架；2 个上料口与 10 个外侧格口。",
             map,
             stations,
-            zones,
+            ZoneMap.Empty,
             new[]
             {
-                new ZoneRect(0, 2, 4, 27),
-                new ZoneRect(7, 2, 4, 27),
-                new ZoneRect(14, 2, 4, 27),
-                new ZoneRect(21, 2, 4, 27),
-                new ZoneRect(28, 2, 2, 27),
-                new ZoneRect(2, 2, 27, 3),
-                new ZoneRect(2, 26, 27, 3),
+                new ZoneRect(4, 2, 3, 28),
+                new ZoneRect(10, 2, 2, 28),
+                new ZoneRect(15, 2, 2, 28),
+                new ZoneRect(20, 2, 2, 28),
+                new ZoneRect(4, 2, 18, 4),
+                new ZoneRect(4, 26, 18, 4),
             });
     }
 
@@ -435,14 +480,14 @@ public sealed class ShowcaseVenue
         var stations = new List<Station>
         {
             // 上料靠最左列、格口靠最下行，与其它场地一致。
-            Station.Create("P1", StationKind.Pickup, new GridPosition(4, 0)),
-            Station.Create("P2", StationKind.Pickup, new GridPosition(15, 0)),
-            Station.Create("P3", StationKind.Pickup, new GridPosition(26, 0)),
+            Station.Create("P1", StationKind.Pickup, new GridPosition(4, 1)),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(15, 1)),
+            Station.Create("P3", StationKind.Pickup, new GridPosition(26, 1)),
 
             // 格口一个在框内、两个在框外：跨框与不跨框两条路线同时存在。
-            Station.Create("D1", StationKind.Drop, new GridPosition(29, 4)),
-            Station.Create("D2", StationKind.Drop, new GridPosition(29, 15)),
-            Station.Create("D3", StationKind.Drop, new GridPosition(29, 26)),
+            Station.Create("D1", StationKind.Drop, new GridPosition(28, 4)),
+            Station.Create("D2", StationKind.Drop, new GridPosition(28, 15)),
+            Station.Create("D3", StationKind.Drop, new GridPosition(28, 26)),
 
             // 待命沿顶边分散。行 1 在方框（行 8..22）之外，全线可通行。
             Station.Create("C1", StationKind.Charging, new GridPosition(1, 4)),
@@ -652,6 +697,11 @@ public sealed class ShowcaseVenue
                 $"场地 {name} 定义不合法：{string.Join("；", problems)}");
         }
 
+        if (generationSeed is null)
+        {
+            map = RestrictMovementToWorkAreas(map, lanes);
+        }
+
         GridPosition[] standby = stationMap.GetByKind(StationKind.Charging)
             .Select(s => s.Cell)
             .ToArray();
@@ -682,6 +732,17 @@ public sealed class ShowcaseVenue
             throw new InvalidOperationException($"场地 {name} 没有可通行格，无法安置机器人。");
         }
 
+        standby = standby
+            .Select(cell =>
+            {
+                Station? station = stationMap.FindByCell(cell);
+                return station is null
+                    ? cell
+                    : StationServiceCell.Resolve(map, station);
+            })
+            .Distinct()
+            .ToArray();
+
         // 从第一个待命位出发，必须能到达每一个上料站与格口。
         GridPosition origin = standby[0];
         foreach (Station station in stationMap.Stations)
@@ -691,11 +752,12 @@ public sealed class ShowcaseVenue
                 continue;
             }
 
-            PathResult path = Pathfinder.FindPath(map, origin, station.Cell);
+            GridPosition serviceCell = StationServiceCell.Resolve(map, station);
+            PathResult path = Pathfinder.FindPath(map, origin, serviceCell);
             if (!path.Success)
             {
                 throw new InvalidOperationException(
-                    $"场地 {name} 的站点 {station.Id}（{station.Cell}）从待命位 {origin} 不可达：{path.FailureReason}");
+                    $"场地 {name} 的站点 {station.Id}（{station.Cell}，服务格 {serviceCell}）从待命位 {origin} 不可达：{path.FailureReason}");
             }
         }
 
@@ -726,5 +788,40 @@ public sealed class ShowcaseVenue
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 内建场地只允许在浅青工作区和站点服务格内运动，其余深灰格作为不可通行背景。
+    /// </summary>
+    private static GridMap RestrictMovementToWorkAreas(
+        GridMap map,
+        IReadOnlyList<ZoneRect> lanes)
+    {
+        if (lanes.Count == 0)
+        {
+            return map;
+        }
+
+        var allowed = lanes
+            .SelectMany(lane => lane.Expand())
+            .ToHashSet();
+        var obstacles = new List<GridPosition>();
+        for (int row = 0; row < map.Rows; row++)
+        {
+            for (int column = 0; column < map.Columns; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (map.IsObstacle(cell) || !allowed.Contains(cell))
+                {
+                    obstacles.Add(cell);
+                }
+            }
+        }
+
+        return new GridMap(
+            map.Rows,
+            map.Columns,
+            map.CellSizeMeters,
+            obstacles);
     }
 }

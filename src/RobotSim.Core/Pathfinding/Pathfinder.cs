@@ -8,7 +8,7 @@ public enum PathfindingAlgorithm
     /// <summary>按 g 排序，作为基准与裁判。</summary>
     Dijkstra = 0,
 
-    /// <summary>按 g+h 排序，本项目的主算法。</summary>
+    /// <summary>按 g+h 排序，作为与 Dijkstra 同契约比较的候选实现，不是永久选型。</summary>
     AStar = 1,
 }
 

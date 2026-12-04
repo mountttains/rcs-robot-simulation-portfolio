@@ -95,6 +95,60 @@ public static class PathCostModel
     /// <summary>走一步的编码代价。</summary>
     public static int StepCost => StepWeight;
 
+    /// <summary>计算进入下一格后的目标代价，所有非负项以 int 上限饱和。</summary>
+    public static int AdvanceCost(
+        int currentPathCost,
+        int incoming,
+        int outgoing,
+        GridMap map,
+        GridPosition nextCell,
+        int cellPenalty)
+    {
+        if (currentPathCost < 0 ||
+            cellPenalty < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(currentPathCost),
+                "路径目标代价与格惩罚不能为负。");
+        }
+
+        long total = (long)currentPathCost
+            + StepCost
+            + TurnCost(incoming, outgoing)
+            + EdgeCost(map, nextCell)
+            + Math.Max(0, cellPenalty);
+        return total >= int.MaxValue
+            ? int.MaxValue
+            : (int)total;
+    }
+
+    public static int AddSaturating(int left, int right)
+    {
+        if (left < 0 || right < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(left),
+                "路径代价增量不能为负。");
+        }
+
+        long total = (long)left + right;
+        return total >= int.MaxValue
+            ? int.MaxValue
+            : (int)total;
+    }
+
+    internal static void ValidateCellPenalties(
+        IReadOnlyDictionary<GridPosition, int>? penalties)
+    {
+        if (penalties is not null &&
+            penalties.Any(pair => pair.Value < 0))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(penalties),
+                "动态格惩罚不能为负。");
+        }
+    }
+
     /// <summary>在 <paramref name="incoming"/> 入向下走到相邻格，是否算一次转向。</summary>
     /// <remarks>
     /// <see cref="GridNeighbors.NoDirection"/> 表示不提供起点朝向，因此首段不收费；
@@ -139,5 +193,10 @@ public static class PathCostModel
     /// 这个 h 可采纳（不高估）且一致（满足三角不等式）。
     /// </remarks>
     public static int Heuristic(GridPosition from, GridPosition to) =>
-        GridNeighbors.ManhattanDistance(from, to) * StepWeight;
+        AddSaturating(
+            0,
+            (int)Math.Min(
+                (long)GridNeighbors.ManhattanDistance(from, to) *
+                StepWeight,
+                int.MaxValue));
 }

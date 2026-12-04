@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+using System.Globalization;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
 using RobotSim.Core.Simulation;
@@ -80,9 +82,21 @@ public sealed class SortingDispatcher
     private readonly StationMap _stations;
     private readonly DispatchOptions _options;
     private readonly ITaskAssignmentPolicy _assignmentPolicy;
+    private readonly ITaskReturnPolicy _returnPolicy;
+    private readonly ITaskPriorityPolicy _priorityPolicy;
+    private readonly ITaskExecutionFailurePolicy _executionFailurePolicy;
+    private readonly ITaskPreemptionPolicy _preemptionPolicy;
     private readonly ITaskExecutionCommandPort _executionPort;
+    private readonly ITaskExecutionGoalReleasePort? _executionGoalReleasePort;
     private readonly List<SortingTask> _tasks = new();
+    private readonly IReadOnlyList<SortingTask> _tasksView;
+    private readonly TaskEventTrace _taskEvents = new();
     private readonly Dictionary<string, string> _robotToTask = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, GridPosition> _stationServiceCells =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _robotPreemptionCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, double> _robotLastPreemptionSeconds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _emergencyHeldRobotIds = new(StringComparer.Ordinal);
 
     // 待命格拷贝一份：调用方传入的列表可能被原地修改，
     // 而「跑了一半待命区悄悄变了」这类问题在现场极难定位。
@@ -96,18 +110,45 @@ public sealed class SortingDispatcher
         StationMap stations,
         DispatchOptions? options = null,
         ITaskAssignmentPolicy? assignmentPolicy = null,
-        ITaskExecutionCommandPort? executionPort = null)
+        ITaskExecutionCommandPort? executionPort = null,
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskPriorityPolicy? priorityPolicy = null,
+        ITaskExecutionFailurePolicy? executionFailurePolicy = null,
+        ITaskPreemptionPolicy? preemptionPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
+        _tasksView = _tasks.AsReadOnly();
         _fleet = fleet;
         _map = map;
         _stations = stations;
+        foreach (Station station in stations.Stations)
+        {
+            _stationServiceCells[station.Id] =
+                StationServiceCell.Resolve(map, station);
+        }
         _options = options ?? DispatchOptions.Default;
         _assignmentPolicy = assignmentPolicy ?? new NearestIdleRobotAssignmentPolicy();
-        _executionPort = executionPort ?? new FleetTaskExecutionPort(fleet);
+        _returnPolicy = returnPolicy ?? new DefaultTaskReturnPolicy();
+        _priorityPolicy = priorityPolicy ?? new FifoTaskPriorityPolicy();
+        _executionFailurePolicy =
+            executionFailurePolicy ?? new PreserveTaskExecutionFailurePolicy();
+        _preemptionPolicy =
+            preemptionPolicy ?? new NeverPreemptTaskPreemptionPolicy();
+        // 默认只为当前第一个调度位准备完整候选路径；其余机器人持有目标，
+        // 在各自执行拍到来时由 EXEC 即时规划，避免同批候选被前序预约集体失效。
+        // 确认路径通过 staging 提交，不在 TASK 阶段安装活动路径，保持原执行时序。
+        _executionPort = executionPort ?? new ConfirmedPathTaskExecutionPort(
+            new FleetTaskExecutionPort(
+                fleet,
+                TaskPathPreparationMode.None),
+            new FleetTaskExecutionPathPreparationPort(
+                fleet,
+                TaskPathPreparationMode.LeadingRobotOnly));
+        _executionGoalReleasePort =
+            _executionPort as ITaskExecutionGoalReleasePort;
 
         if (_options.MaxTasksPerRobot < 1)
         {
@@ -164,38 +205,644 @@ public sealed class SortingDispatcher
     }
 
     /// <summary>产能统计器。由本类在任务进入终态时写入，保证「只计一次」。</summary>
-    public ThroughputMetrics Metrics { get; } = new();
+    internal ThroughputMetrics Metrics { get; } = new();
+
+    /// <summary>采集当前吞吐与周期摘要的只读快照。</summary>
+    public ThroughputSnapshot CaptureThroughputSnapshot(
+        double simulatedSeconds) =>
+        Metrics.GetSnapshot(simulatedSeconds);
+
+    /// <summary>采集可序列化的完整 TASK 所有者状态。</summary>
+    public TaskRepositoryState CaptureTaskRepositoryState()
+    {
+        TaskRepositoryTaskState[] tasks = _tasks
+            .Select(task =>
+            {
+                TaskMutableStateSnapshot state =
+                    CaptureTaskMutableState(task);
+                return new TaskRepositoryTaskState(
+                    new SortingTaskSnapshot(
+                        task.TaskId,
+                        task.PickupStationId,
+                        task.DropStationId,
+                        task.State,
+                        task.AssignedRobotId,
+                        task.CreatedSeconds,
+                        task.FinishedSeconds,
+                        task.CycleSeconds,
+                        task.Priority,
+                        task.LastFailureCode,
+                        task.LastFailureDetail,
+                        task.LastExecutionFailureCode,
+                        task.LastExecutionFailureDetail,
+                        task.ExecutionReassignmentCount,
+                        task.DropCompletedSeconds),
+                    state.StartedSeconds,
+                    state.RemainingDwellSeconds,
+                    state.ReturnStationId,
+                    state.ReturnCell,
+                    state.ProgressSeconds,
+                    state.LastSeenCell,
+                    state.LastConsumedExecutionOutcomeSequence,
+                    state.LastConsumedExecutionOutcomeRobotId,
+                    state.LastHandledExecutionFailureRobotId,
+                    state.LastHandledExecutionFailureSequence);
+            })
+            .ToArray();
+        TaskEventTraceState taskEvents = _taskEvents.CaptureState();
+        ThroughputMetricsState throughput = Metrics.CaptureState();
+        return new TaskRepositoryState(
+            Array.AsReadOnly(tasks),
+            new TaskRepositoryEventWindow(
+                taskEvents.Events,
+                taskEvents.Sequence,
+                taskEvents.DroppedEventCount),
+            new TaskRepositoryThroughputState(
+                throughput.CountedTaskIds,
+                throughput.CycleSampleCount,
+                throughput.CycleMeanSeconds,
+                throughput.CompletedTasks,
+                throughput.FailedTasks,
+                throughput.CancelledTasks),
+            Array.AsReadOnly(_robotToTask
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new TaskRepositoryRobotTaskBinding(
+                    pair.Key,
+                    pair.Value))
+                .ToArray()),
+            Array.AsReadOnly(_robotPreemptionCounts
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new TaskRepositoryRobotPreemptionCount(
+                    pair.Key,
+                    pair.Value))
+                .ToArray()),
+            Array.AsReadOnly(_robotLastPreemptionSeconds
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new TaskRepositoryRobotPreemptionTime(
+                    pair.Key,
+                    pair.Value))
+                .ToArray()),
+            PreemptionCount,
+            _nextTaskSequence,
+            Array.AsReadOnly(_emergencyHeldRobotIds
+                .Order(StringComparer.Ordinal)
+                .ToArray()));
+    }
+
+    /// <summary>向空 dispatcher 原子恢复持久任务仓库状态。</summary>
+    public void RestoreTaskRepositoryState(
+        TaskRepositoryState state,
+        long tickCount,
+        double simulatedSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (_tasks.Count != 0)
+        {
+            throw new InvalidOperationException(
+                "任务仓库只能恢复到空 dispatcher。");
+        }
+
+        if (tickCount < 0
+            || !double.IsFinite(simulatedSeconds)
+            || simulatedSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(tickCount),
+                "任务仓库恢复 tick/仿真时间无效。");
+        }
+
+        HashSet<string> fleetRobots = _fleet
+            .CaptureRobotIds()
+            .ToHashSet(StringComparer.Ordinal);
+        Dictionary<string, AgvSnapshot> fleetSnapshotByRobot =
+            _fleet.GetSnapshot().Robots.ToDictionary(
+                robot => robot.RobotId,
+                StringComparer.Ordinal);
+        var tasks = new List<SortingTask>(state.Tasks.Count);
+        var taskById = new Dictionary<string, SortingTask>(
+            StringComparer.Ordinal);
+        var restoreGoals =
+            new List<(SortingTask Task, string RobotId, GridPosition Goal)>();
+        long maxTaskSequence = 0;
+        foreach (TaskRepositoryTaskState taskState in state.Tasks)
+        {
+            ArgumentNullException.ThrowIfNull(taskState);
+            SortingTaskSnapshot projection = taskState.Task;
+            projection.Validate(
+                simulatedSeconds,
+                requireDropCompletionForReturning: true);
+            RequireStation(
+                projection.PickupStationId,
+                StationKind.Pickup);
+            RequireStation(
+                projection.DropStationId,
+                StationKind.Drop);
+            if (projection.AssignedRobotId is { } robotId
+                && !fleetRobots.Contains(robotId))
+            {
+                throw new ArgumentException(
+                    $"任务 {projection.TaskId} 绑定了不存在的机器人 {robotId}。",
+                    nameof(state));
+            }
+
+            (string? requiredRobotId, GridPosition? restoreGoal) =
+                projection.State switch
+                {
+                    TaskState.Created
+                        or TaskState.AwaitingReassignment
+                        or TaskState.Completed
+                        or TaskState.Failed
+                        or TaskState.Cancelled =>
+                            (null, null),
+                    TaskState.ToPickup =>
+                        (projection.AssignedRobotId,
+                         _stationServiceCells[
+                             projection.PickupStationId]),
+                    TaskState.ToDrop =>
+                        (projection.AssignedRobotId,
+                         _stationServiceCells[
+                             projection.DropStationId]),
+                    TaskState.Returning =>
+                        (projection.AssignedRobotId,
+                         taskState.ReturnCell),
+                    TaskState.Picking =>
+                        ValidateRestoredDwell(
+                            projection,
+                            fleetSnapshotByRobot,
+                            _stationServiceCells[projection.PickupStationId]),
+                    TaskState.Dropping =>
+                        ValidateRestoredDwell(
+                            projection,
+                            fleetSnapshotByRobot,
+                            _stationServiceCells[projection.DropStationId]),
+                    TaskState.Assigned =>
+                            throw new ArgumentException(
+                                $"任务 {projection.TaskId} 状态 {projection.State} " +
+                                "是未完成阶段迁移的瞬态，不能仅从任务仓库恢复。",
+                                nameof(state)),
+                    _ => throw new ArgumentException(
+                        $"任务 {projection.TaskId} 状态未知。",
+                        nameof(state)),
+                };
+            if ((projection.State is
+                    TaskState.ToPickup
+                    or TaskState.ToDrop
+                    or TaskState.Returning)
+                && (requiredRobotId is null
+                    || restoreGoal is null))
+            {
+                throw new ArgumentException(
+                    $"任务 {projection.TaskId} 缺少可恢复目标或机器人绑定。",
+                    nameof(state));
+            }
+
+            ValidateRestoredTaskMetadata(
+                taskState,
+                projection,
+                tickCount,
+                simulatedSeconds);
+            if (!TaskRepositoryIdentity.TryParseTaskSequence(
+                    projection.TaskId,
+                    out long taskSequence))
+            {
+                throw new ArgumentException(
+                    $"任务编号 {projection.TaskId} 不符合 Tnnnn 格式。",
+                    nameof(state));
+            }
+
+            maxTaskSequence = Math.Max(
+                maxTaskSequence,
+                taskSequence);
+            var task = new SortingTask(
+                projection.TaskId,
+                projection.PickupStationId,
+                projection.DropStationId,
+                projection.CreatedSeconds,
+                projection.Priority)
+            {
+                State = projection.State,
+                AssignedRobotId = projection.AssignedRobotId,
+                StartedSeconds = taskState.StartedSeconds,
+                FinishedSeconds = projection.FinishedSeconds,
+                RemainingDwellSeconds =
+                    taskState.RemainingDwellSeconds,
+                ReturnStationId = taskState.ReturnStationId,
+                ReturnCell = taskState.ReturnCell,
+                ProgressSeconds = taskState.ProgressSeconds,
+                LastSeenCell = taskState.LastSeenCell,
+                LastConsumedExecutionOutcomeSequence =
+                    taskState.LastConsumedExecutionOutcomeSequence,
+                LastConsumedExecutionOutcomeRobotId =
+                    taskState.LastConsumedExecutionOutcomeRobotId,
+                LastFailureCode = projection.FailureCode,
+                LastFailureDetail = projection.FailureDetail,
+                LastExecutionFailureCode =
+                    projection.ExecutionFailureCode,
+                LastExecutionFailureDetail =
+                    projection.ExecutionFailureDetail,
+                LastHandledExecutionFailureRobotId =
+                    taskState.LastHandledExecutionFailureRobotId,
+                LastHandledExecutionFailureSequence =
+                    taskState.LastHandledExecutionFailureSequence,
+                DropCompletedSeconds = projection.DropCompletedSeconds,
+                ExecutionReassignmentCount =
+                    projection.ExecutionReassignmentCount,
+            };
+            if (!taskById.TryAdd(task.TaskId, task))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含重复任务编号。",
+                    nameof(state));
+            }
+
+            tasks.Add(task);
+            if (requiredRobotId is { } resumeRobotId
+                && restoreGoal is { } resumeGoal)
+            {
+                restoreGoals.Add((
+                    task,
+                    resumeRobotId,
+                    resumeGoal));
+            }
+        }
+
+        if (state.NextTaskSequence < maxTaskSequence)
+        {
+            throw new ArgumentException(
+                "任务仓库下一任务序号小于现有任务序号。",
+                nameof(state));
+        }
+
+        var robotToTask = new Dictionary<string, string>(
+            StringComparer.Ordinal);
+        foreach (TaskRepositoryRobotTaskBinding binding in
+                 state.RobotToTask)
+        {
+            if (!fleetRobots.Contains(binding.RobotId)
+                || !taskById.ContainsKey(binding.TaskId)
+                || !robotToTask.TryAdd(
+                    binding.RobotId,
+                    binding.TaskId))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知、重复或缺失任务的机器人绑定。",
+                    nameof(state));
+            }
+        }
+
+        foreach (SortingTask task in tasks)
+        {
+            bool hasBinding = task.AssignedRobotId is not null
+                && robotToTask.TryGetValue(
+                    task.AssignedRobotId,
+                    out string? boundTaskId)
+                && string.Equals(
+                    boundTaskId,
+                    task.TaskId,
+                    StringComparison.Ordinal);
+            bool shouldHaveBinding = task.AssignedRobotId is not null;
+            if (hasBinding != shouldHaveBinding
+                || !shouldHaveBinding
+                    && robotToTask.Values.Contains(
+                        task.TaskId,
+                        StringComparer.Ordinal))
+            {
+                throw new ArgumentException(
+                    "任务仓库机器人映射与任务绑定不一致。",
+                    nameof(state));
+            }
+        }
+
+        var preemptionCounts = new Dictionary<string, int>(
+            StringComparer.Ordinal);
+        foreach (TaskRepositoryRobotPreemptionCount count in
+                 state.RobotPreemptionCounts)
+        {
+            if (!fleetRobots.Contains(count.RobotId)
+                || count.Count < 0
+                || !preemptionCounts.TryAdd(
+                    count.RobotId,
+                    count.Count))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知、重复或非法机器人抢占计数。",
+                    nameof(state));
+            }
+        }
+
+        var preemptionTimes = new Dictionary<string, double>(
+            StringComparer.Ordinal);
+        foreach (TaskRepositoryRobotPreemptionTime time in
+                 state.RobotLastPreemptionTimes)
+        {
+            if (!fleetRobots.Contains(time.RobotId)
+                || !double.IsFinite(time.SimulatedSeconds)
+                || time.SimulatedSeconds < 0.0
+                || time.SimulatedSeconds > simulatedSeconds + 1e-9
+                || !preemptionTimes.TryAdd(
+                    time.RobotId,
+                    time.SimulatedSeconds))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知、重复或非法机器人抢占时刻。",
+                    nameof(state));
+            }
+        }
+
+        long totalPerRobotPreemptions =
+            preemptionCounts.Values.Sum(value => (long)value);
+        if (!preemptionCounts.Keys.ToHashSet(StringComparer.Ordinal)
+                .SetEquals(preemptionTimes.Keys)
+            || state.PreemptionCount < 0
+            || state.PreemptionCount != int.MaxValue
+                && totalPerRobotPreemptions > state.PreemptionCount)
+        {
+            throw new ArgumentException(
+                "任务仓库机器人抢占计数与全局计数不一致。",
+                nameof(state));
+        }
+
+        var emergencyHeldRobotIds = new HashSet<string>(
+            StringComparer.Ordinal);
+        foreach (string robotId in state.EmergencyHeldRobotIds)
+        {
+            if (!fleetRobots.Contains(robotId)
+                || !emergencyHeldRobotIds.Add(robotId))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知或重复的急停保持机器人。",
+                    nameof(state));
+            }
+        }
+
+        TaskRepositoryEventWindow eventWindow = state.TaskEvents;
+        var traceState = new TaskEventTraceState(
+            eventWindow.Events
+                ?? throw new ArgumentException(
+                    "任务仓库事件数组缺失。",
+                    nameof(state)),
+            eventWindow.Sequence,
+            eventWindow.DroppedEventCount);
+        _taskEvents.ValidateState(traceState);
+        foreach (TaskEvent taskEvent in traceState.Events)
+        {
+            if (!taskById.ContainsKey(taskEvent.TaskId)
+                || taskEvent.TickCount > tickCount
+                || taskEvent.SimulatedSeconds >
+                    simulatedSeconds + 1e-9)
+            {
+                throw new ArgumentException(
+                    "任务仓库事件引用了未知任务或未来时刻。",
+                    nameof(state));
+            }
+        }
+
+        TaskRepositoryThroughputState throughput = state.Throughput;
+        var throughputState = new ThroughputMetricsState(
+            throughput.CountedTaskIds
+                ?? throw new ArgumentException(
+                    "任务仓库产能样本缺失。",
+                    nameof(state)),
+            throughput.CycleSampleCount,
+            throughput.CycleMeanSeconds,
+            throughput.CompletedTasks,
+            throughput.FailedTasks,
+            throughput.CancelledTasks);
+        ThroughputMetrics.ValidateState(throughputState);
+        string[] expectedCountedTaskIds = tasks
+            .Where(task => task.IsTerminal)
+            .Select(task => task.TaskId)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        if (!expectedCountedTaskIds.SequenceEqual(
+                throughputState.CountedTaskIds.Order(
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal)
+            || throughputState.CompletedTasks != tasks.Count(task =>
+                task.State == TaskState.Completed)
+            || throughputState.FailedTasks != tasks.Count(task =>
+                task.State == TaskState.Failed)
+            || throughputState.CancelledTasks != tasks.Count(task =>
+                task.State == TaskState.Cancelled)
+            || state.PreemptionCount < 0
+            || state.NextTaskSequence < 0)
+        {
+            throw new ArgumentException(
+                "任务仓库产能、抢占计数或任务序号与任务状态不一致。",
+                nameof(state));
+        }
+
+        _fleet.RestoreTaskRepositoryClockAndGoals(
+            tickCount,
+            simulatedSeconds,
+            restoreGoals
+                .Where(goal => !emergencyHeldRobotIds.Contains(
+                    goal.RobotId))
+                .Select(goal => (goal.RobotId, goal.Goal))
+                .ToArray());
+
+        _tasks.AddRange(tasks);
+        ReplaceDictionary(_robotToTask, robotToTask);
+        ReplaceDictionary(
+            _robotPreemptionCounts,
+            preemptionCounts);
+        ReplaceDictionary(
+            _robotLastPreemptionSeconds,
+            preemptionTimes);
+        _emergencyHeldRobotIds.Clear();
+        _emergencyHeldRobotIds.UnionWith(emergencyHeldRobotIds);
+        PreemptionCount = state.PreemptionCount;
+        _nextTaskSequence = state.NextTaskSequence;
+        _taskEvents.RestoreState(traceState);
+        Metrics.RestoreState(throughputState);
+    }
+
+    private void ValidateRestoredTaskMetadata(
+        TaskRepositoryTaskState taskState,
+        SortingTaskSnapshot projection,
+        long tickCount,
+        double simulatedSeconds)
+    {
+        if (taskState.StartedSeconds is { } started
+            && (!double.IsFinite(started)
+                || started < projection.CreatedSeconds
+                || started > simulatedSeconds + 1e-9)
+            || !double.IsFinite(taskState.RemainingDwellSeconds)
+            || taskState.RemainingDwellSeconds < 0.0
+            || taskState.ReturnStationId is { } returnStationId
+                && !IsValidDispatchIdentifier(returnStationId)
+            || taskState.ReturnCell is { } returnCell
+                && !_map.IsWalkable(returnCell)
+            || !double.IsFinite(taskState.ProgressSeconds)
+            || taskState.ProgressSeconds < projection.CreatedSeconds
+            || taskState.ProgressSeconds > simulatedSeconds + 1e-9
+            || taskState.LastSeenCell is { } lastSeen
+                && !_map.IsWalkable(lastSeen)
+            || taskState.LastConsumedExecutionOutcomeSequence < 0
+            || (taskState.LastConsumedExecutionOutcomeRobotId is null)
+                != (taskState.LastConsumedExecutionOutcomeSequence == 0)
+            || taskState.LastConsumedExecutionOutcomeRobotId is { } consumedRobot
+                && !IsValidDispatchIdentifier(consumedRobot)
+            || taskState.LastHandledExecutionFailureSequence < 0
+            || (taskState.LastHandledExecutionFailureRobotId is null)
+                != (taskState.LastHandledExecutionFailureSequence == 0)
+            || taskState.LastHandledExecutionFailureRobotId is { } handledRobot
+                && !IsValidDispatchIdentifier(handledRobot)
+            || projection.State == TaskState.Created
+                && taskState.StartedSeconds is not null
+            || RequiresStartedBeforeTerminal(projection.State)
+                && taskState.StartedSeconds is null)
+        {
+            throw new ArgumentException(
+                "任务仓库补充执行字段无效。",
+                nameof(taskState));
+        }
+    }
+
+    private static (
+        string? RequiredRobotId,
+        GridPosition? RestoreGoal) ValidateRestoredDwell(
+            SortingTaskSnapshot projection,
+            IReadOnlyDictionary<string, AgvSnapshot> robotSnapshots,
+            GridPosition serviceCell)
+    {
+        if (projection.AssignedRobotId is not { } robotId
+            || !robotSnapshots.TryGetValue(
+                robotId,
+                out AgvSnapshot snapshot)
+            || snapshot.ValidCell is not { } currentCell
+            || currentCell != serviceCell)
+        {
+            throw new ArgumentException(
+                $"停留任务 {projection.TaskId} 的机器人不在站点服务格。",
+                nameof(projection));
+        }
+
+        return (robotId, null);
+    }
+
+    private static bool RequiresStartedBeforeTerminal(
+        TaskState state) =>
+        state is TaskState.Assigned
+            or TaskState.ToPickup
+            or TaskState.Picking
+            or TaskState.ToDrop
+            or TaskState.Dropping
+            or TaskState.Returning
+            or TaskState.AwaitingReassignment
+            or TaskState.Completed;
+
+    /// <summary>有界任务事件轨迹。</summary>
+    public IReadOnlyList<TaskEvent> GetTaskEvents() =>
+        _taskEvents.Snapshot();
+
+    /// <summary>有界事件轨迹因容量淘汰的事件数。</summary>
+    public long DroppedTaskEventCount => _taskEvents.DroppedEventCount;
 
     /// <summary>当前任务分配策略。替换它可在不改状态机的情况下比较候选策略。</summary>
-    public ITaskAssignmentPolicy AssignmentPolicy => _assignmentPolicy;
+    internal ITaskAssignmentPolicy AssignmentPolicy => _assignmentPolicy;
+
+    internal ITaskReturnPolicy ReturnPolicy => _returnPolicy;
+
+    internal ITaskPriorityPolicy PriorityPolicy => _priorityPolicy;
+
+    internal ITaskExecutionFailurePolicy ExecutionFailurePolicy =>
+        _executionFailurePolicy;
+
+    internal ITaskPreemptionPolicy PreemptionPolicy => _preemptionPolicy;
+
+    /// <summary>当前五类 TASK 策略的稳定只读身份。</summary>
+    public TaskPolicyProfile TaskPolicies =>
+        new(
+            TaskPolicyIdentity.Describe(_assignmentPolicy),
+            TaskPolicyIdentity.Describe(_returnPolicy),
+            TaskPolicyIdentity.Describe(_priorityPolicy),
+            TaskPolicyIdentity.Describe(_preemptionPolicy),
+            TaskPolicyIdentity.Describe(_executionFailurePolicy));
 
     /// <summary>全部任务，按创建顺序。</summary>
-    public IReadOnlyList<SortingTask> Tasks => _tasks;
+    public IReadOnlyList<SortingTask> Tasks => _tasksView;
+
+    /// <summary>累计执行的任务抢占次数。</summary>
+    public int PreemptionCount { get; private set; }
+
+    /// <summary>读取机器人当前分配任务的业务优先级；无任务时返回 0。</summary>
+    public int GetAssignedTaskPriority(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!_robotToTask.TryGetValue(robotId, out string? taskId))
+        {
+            return 0;
+        }
+
+        return _tasks.FirstOrDefault(task =>
+            string.Equals(task.TaskId, taskId, StringComparison.Ordinal))?.Priority ?? 0;
+    }
+
+    /// <summary>指定机器人当前是否绑定一个任务。</summary>
+    public bool HasAssignedTask(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        return _robotToTask.ContainsKey(robotId);
+    }
 
     /// <summary>
     /// 创建一个分拣任务：从 <paramref name="pickupStationId"/> 取货送到 <paramref name="dropStationId"/>。
     /// </summary>
     /// <exception cref="ArgumentException">站点不存在，或两个站点类型不匹配。</exception>
-    public SortingTask CreateTask(string pickupStationId, string dropStationId, double nowSeconds)
+    public SortingTask CreateTask(
+        string pickupStationId,
+        string dropStationId,
+        double nowSeconds,
+        int priority = 0)
     {
+        if (!double.IsFinite(nowSeconds) || nowSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(nowSeconds),
+                nowSeconds,
+                "创建时刻必须是非负有限数。");
+        }
+
         Station pickup = RequireStation(pickupStationId, StationKind.Pickup);
         Station drop = RequireStation(dropStationId, StationKind.Drop);
 
         // 站点可达性在创建期就检查：让不可能完成的任务在**创建时**被拒绝，
         // 而不是等到机器人跑过去才发现。前者能给操作者明确反馈，后者只能看车白跑。
-        if (!_map.IsWalkable(pickup.Cell))
+        if (!_stationServiceCells.TryGetValue(
+                pickup.Id,
+                out GridPosition pickupServiceCell))
         {
-            throw new ArgumentException($"上货站点 {pickup.Id} 所在格 {pickup.Cell} 不可通行。", nameof(pickupStationId));
+            throw new ArgumentException(
+                $"上货站点 {pickup.Id} 没有可通行服务格。",
+                nameof(pickupStationId));
         }
 
-        if (!_map.IsWalkable(drop.Cell))
+        if (!_stationServiceCells.TryGetValue(
+                drop.Id,
+                out GridPosition dropServiceCell))
         {
-            throw new ArgumentException($"卸货站点 {drop.Id} 所在格 {drop.Cell} 不可通行。", nameof(dropStationId));
+            throw new ArgumentException(
+                $"卸货站点 {drop.Id} 没有可通行服务格。",
+                nameof(dropStationId));
         }
 
+        if (_nextTaskSequence == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "任务编号序列已达到可表示上限。");
+        }
+
+        _taskEvents.EnsureCanAppend();
         _nextTaskSequence++;
-        var task = new SortingTask($"T{_nextTaskSequence:0000}", pickup.Id, drop.Id, nowSeconds);
+        var task = new SortingTask(
+            TaskRepositoryIdentity.FormatTaskId(_nextTaskSequence),
+            pickup.Id,
+            drop.Id,
+            nowSeconds,
+            priority);
         _tasks.Add(task);
+        _taskEvents.RecordCreated(task, _fleet.TickCount, nowSeconds);
         return task;
     }
 
@@ -208,7 +855,425 @@ public sealed class SortingDispatcher
     public void Step(IReadOnlyList<AgvSnapshot> snapshots, double deltaSeconds, double nowSeconds)
     {
         ArgumentNullException.ThrowIfNull(snapshots);
+        if (!double.IsFinite(deltaSeconds) || deltaSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(deltaSeconds),
+                deltaSeconds,
+                "推进步长必须是非负有限数。");
+        }
 
+        if (!double.IsFinite(nowSeconds) || nowSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(nowSeconds),
+                nowSeconds,
+                "当前时刻必须是非负有限数。");
+        }
+
+        if (_executionPort is ITaskExecutionBatchCommandPort batchPort)
+        {
+            DispatchStepStateSnapshot stateSnapshot =
+                CaptureDispatchStepState();
+            try
+            {
+                batchPort.BeginBatch();
+                StepCore(snapshots, deltaSeconds, nowSeconds);
+                ValidatePendingBatchTaskBindings(batchPort);
+                batchPort.CommitBatch();
+            }
+            catch (Exception failure)
+            {
+                Exception? abortFailure = null;
+                try
+                {
+                    batchPort.AbortBatch();
+                }
+                catch (Exception ex)
+                {
+                    abortFailure = ex;
+                }
+
+                try
+                {
+                    RestoreDispatchStepState(stateSnapshot);
+                }
+                catch (Exception rollbackFailure)
+                {
+                    var failures = new List<Exception>
+                    {
+                        failure,
+                        rollbackFailure,
+                    };
+                    if (abortFailure is not null)
+                    {
+                        failures.Add(abortFailure);
+                    }
+
+                    throw new AggregateException(
+                        "TASK 批次提交失败且状态回滚失败。",
+                        failures);
+                }
+
+                if (abortFailure is not null)
+                {
+                    throw new AggregateException(
+                        "TASK 批次提交失败且批次清理失败。",
+                        failure,
+                        abortFailure);
+                }
+
+                throw;
+            }
+
+            return;
+        }
+
+        StepCore(snapshots, deltaSeconds, nowSeconds);
+    }
+
+    private void ValidatePendingBatchTaskBindings(
+        ITaskExecutionBatchCommandPort batchPort)
+    {
+        IReadOnlyList<TaskExecutionHandoff>? pending =
+            batchPort.GetPendingHandoffs();
+        if (pending is null)
+        {
+            throw new InvalidOperationException(
+                "批量执行端口返回了 null pending handoff。");
+        }
+
+        foreach (TaskExecutionHandoff handoff in pending)
+        {
+            ArgumentNullException.ThrowIfNull(handoff);
+            SortingTask? task = _tasks.FirstOrDefault(candidate =>
+                string.Equals(
+                    candidate.TaskId,
+                    handoff.TaskId,
+                    StringComparison.Ordinal));
+            bool valid = false;
+            if (task is not null)
+            {
+                valid = handoff.Phase switch
+                {
+                    TaskExecutionPhase.Park =>
+                        task.AssignedRobotId is null &&
+                        (task.State is
+                            TaskState.AwaitingReassignment or
+                            TaskState.Completed or
+                            TaskState.Failed or
+                            TaskState.Cancelled),
+                    TaskExecutionPhase.ToPickup =>
+                        string.Equals(
+                            task.AssignedRobotId,
+                            handoff.RobotId,
+                            StringComparison.Ordinal) &&
+                        task.State is TaskState.ToPickup or TaskState.Picking,
+                    TaskExecutionPhase.ToDrop =>
+                        string.Equals(
+                            task.AssignedRobotId,
+                            handoff.RobotId,
+                            StringComparison.Ordinal) &&
+                        task.State is TaskState.ToDrop or TaskState.Dropping,
+                    TaskExecutionPhase.Return =>
+                        string.Equals(
+                            task.AssignedRobotId,
+                            handoff.RobotId,
+                            StringComparison.Ordinal) &&
+                            task.State == TaskState.Returning ||
+                        task.State == TaskState.Completed &&
+                            task.AssignedRobotId is null,
+                    _ => false,
+                };
+            }
+
+            if (!valid)
+            {
+                throw new InvalidOperationException(
+                    "BATCH_TASK_BINDING_CHANGED: " +
+                    $"任务 {handoff.TaskId} 在批量 handoff 提交前与机器人 " +
+                    $"{handoff.RobotId} 的绑定或阶段不一致。");
+            }
+        }
+    }
+
+    private DispatchStepStateSnapshot CaptureDispatchStepState() =>
+        new(
+            _tasks
+                .Select(CaptureTaskMutableState)
+                .ToArray(),
+            new Dictionary<string, string>(
+                _robotToTask,
+                StringComparer.Ordinal),
+            new Dictionary<string, int>(
+                _robotPreemptionCounts,
+                StringComparer.Ordinal),
+            new Dictionary<string, double>(
+                _robotLastPreemptionSeconds,
+                StringComparer.Ordinal),
+            PreemptionCount,
+            _nextTaskSequence,
+            _taskEvents.CaptureState(),
+            Metrics.CaptureState());
+
+    private void RestoreDispatchStepState(
+        DispatchStepStateSnapshot snapshot)
+    {
+        ValidateDispatchStepState(snapshot);
+        if (_tasks.Count != snapshot.Tasks.Length)
+        {
+            throw new InvalidOperationException(
+                "TASK 批次回滚时任务数量已变化。");
+        }
+
+        for (int index = 0; index < snapshot.Tasks.Length; index++)
+        {
+            TaskMutableStateSnapshot taskState = snapshot.Tasks[index];
+            SortingTask task = _tasks[index];
+            if (!ReferenceEquals(task, taskState.Task))
+            {
+                throw new InvalidOperationException(
+                    "TASK 批次回滚时任务对象顺序已变化。");
+            }
+
+            RestoreTaskMutableState(task, taskState);
+        }
+
+        ReplaceDictionary(_robotToTask, snapshot.RobotToTask);
+        ReplaceDictionary(
+            _robotPreemptionCounts,
+            snapshot.RobotPreemptionCounts);
+        ReplaceDictionary(
+            _robotLastPreemptionSeconds,
+            snapshot.RobotLastPreemptionSeconds);
+        PreemptionCount = snapshot.PreemptionCount;
+        _nextTaskSequence = snapshot.NextTaskSequence;
+        _taskEvents.RestoreState(snapshot.TaskEvents);
+        Metrics.RestoreState(snapshot.Metrics);
+    }
+
+    private static TaskMutableStateSnapshot CaptureTaskMutableState(
+        SortingTask task) =>
+        new(
+            task,
+            task.State,
+            task.AssignedRobotId,
+            task.StartedSeconds,
+            task.FinishedSeconds,
+            task.RemainingDwellSeconds,
+            task.ReturnStationId,
+            task.ReturnCell,
+            task.ProgressSeconds,
+            task.LastSeenCell,
+            task.LastConsumedExecutionOutcomeSequence,
+            task.LastConsumedExecutionOutcomeRobotId,
+            task.LastFailureCode,
+            task.LastFailureDetail,
+            task.LastExecutionFailureCode,
+            task.LastExecutionFailureDetail,
+            task.LastHandledExecutionFailureRobotId,
+            task.LastHandledExecutionFailureSequence,
+            task.DropCompletedSeconds,
+            task.ExecutionReassignmentCount);
+
+    private static void RestoreTaskMutableState(
+        SortingTask task,
+        TaskMutableStateSnapshot taskState)
+    {
+        task.State = taskState.State;
+        task.AssignedRobotId = taskState.AssignedRobotId;
+        task.StartedSeconds = taskState.StartedSeconds;
+        task.FinishedSeconds = taskState.FinishedSeconds;
+        task.RemainingDwellSeconds = taskState.RemainingDwellSeconds;
+        task.ReturnStationId = taskState.ReturnStationId;
+        task.ReturnCell = taskState.ReturnCell;
+        task.ProgressSeconds = taskState.ProgressSeconds;
+        task.LastSeenCell = taskState.LastSeenCell;
+        task.LastConsumedExecutionOutcomeSequence =
+            taskState.LastConsumedExecutionOutcomeSequence;
+        task.LastConsumedExecutionOutcomeRobotId =
+            taskState.LastConsumedExecutionOutcomeRobotId;
+        task.LastFailureCode = taskState.LastFailureCode;
+        task.LastFailureDetail = taskState.LastFailureDetail;
+        task.LastExecutionFailureCode =
+            taskState.LastExecutionFailureCode;
+        task.LastExecutionFailureDetail =
+            taskState.LastExecutionFailureDetail;
+        task.LastHandledExecutionFailureRobotId =
+            taskState.LastHandledExecutionFailureRobotId;
+        task.LastHandledExecutionFailureSequence =
+            taskState.LastHandledExecutionFailureSequence;
+        task.DropCompletedSeconds = taskState.DropCompletedSeconds;
+        task.ExecutionReassignmentCount =
+            taskState.ExecutionReassignmentCount;
+    }
+
+    private static T InvokeGuardedTaskPolicy<T>(
+        IReadOnlyList<SortingTask> guardedTasks,
+        Func<T> invoke)
+    {
+        ArgumentNullException.ThrowIfNull(guardedTasks);
+        ArgumentNullException.ThrowIfNull(invoke);
+        TaskMutableStateSnapshot[] snapshots =
+            guardedTasks.Select(CaptureTaskMutableState).ToArray();
+
+        T result;
+        try
+        {
+            result = invoke();
+        }
+        catch
+        {
+            RestoreTaskPolicySnapshot(guardedTasks, snapshots);
+            throw;
+        }
+
+        for (int index = 0; index < guardedTasks.Count; index++)
+        {
+            if (!snapshots[index].Equals(
+                    CaptureTaskMutableState(guardedTasks[index])))
+            {
+                RestoreTaskPolicySnapshot(guardedTasks, snapshots);
+                throw new InvalidOperationException(
+                    $"TASK 策略修改了只读任务 {guardedTasks[index].TaskId}。");
+            }
+        }
+
+        return result;
+    }
+
+    private static void RestoreTaskPolicySnapshot(
+        IReadOnlyList<SortingTask> tasks,
+        IReadOnlyList<TaskMutableStateSnapshot> snapshots)
+    {
+        for (int index = 0; index < tasks.Count; index++)
+        {
+            RestoreTaskMutableState(tasks[index], snapshots[index]);
+        }
+    }
+
+    private void ValidateDispatchStepState(
+        DispatchStepStateSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Tasks is null ||
+            _tasks.Count != snapshot.Tasks.Length)
+        {
+            throw new InvalidOperationException(
+                "TASK 批次回滚时任务数量已变化。");
+        }
+
+        for (int index = 0; index < snapshot.Tasks.Length; index++)
+        {
+            TaskMutableStateSnapshot taskState = snapshot.Tasks[index];
+            if (!ReferenceEquals(_tasks[index], taskState.Task))
+            {
+                throw new InvalidOperationException(
+                    "TASK 批次回滚时任务对象顺序已变化。");
+            }
+
+            if (!Enum.IsDefined(taskState.State)
+                || taskState.AssignedRobotId is { } assignedRobotId &&
+                    (string.IsNullOrWhiteSpace(assignedRobotId) ||
+                     assignedRobotId.Length > 128 ||
+                     assignedRobotId.Any(char.IsControl))
+                || taskState.StartedSeconds is { } started &&
+                    (!double.IsFinite(started) || started < 0.0)
+                || taskState.FinishedSeconds is { } finished &&
+                    (!double.IsFinite(finished) || finished < 0.0)
+                || !double.IsFinite(taskState.RemainingDwellSeconds)
+                || taskState.RemainingDwellSeconds < 0.0
+                || taskState.ReturnStationId is { } returnStationId &&
+                    (string.IsNullOrWhiteSpace(returnStationId) ||
+                     returnStationId.Length > 128 ||
+                     returnStationId.Any(char.IsControl))
+                || taskState.ReturnCell is { } returnCell &&
+                    (returnCell.Row < 0 || returnCell.Column < 0)
+                || !double.IsFinite(taskState.ProgressSeconds)
+                || taskState.ProgressSeconds < 0.0
+                || taskState.LastSeenCell is { } seenCell &&
+                    (seenCell.Row < 0 || seenCell.Column < 0)
+                || taskState.LastConsumedExecutionOutcomeSequence < 0
+                || taskState.LastConsumedExecutionOutcomeRobotId
+                    is { } consumedRobotId &&
+                    (string.IsNullOrWhiteSpace(consumedRobotId) ||
+                     consumedRobotId.Length > 128 ||
+                     consumedRobotId.Any(char.IsControl))
+                || (taskState.LastConsumedExecutionOutcomeRobotId is null) !=
+                    (taskState.LastConsumedExecutionOutcomeSequence == 0)
+                || !TaskEventTrace.IsValidCode(taskState.LastFailureCode)
+                || !TaskEventTrace.IsValidDetail(taskState.LastFailureDetail)
+                || !TaskEventTrace.IsValidCode(
+                    taskState.LastExecutionFailureCode)
+                || !TaskEventTrace.IsValidDetail(
+                    taskState.LastExecutionFailureDetail)
+                || taskState.LastHandledExecutionFailureRobotId
+                    is { } handledRobotId &&
+                    (string.IsNullOrWhiteSpace(handledRobotId) ||
+                     handledRobotId.Length > 128 ||
+                     handledRobotId.Any(char.IsControl))
+                || taskState.LastHandledExecutionFailureSequence < 0
+                || (taskState.LastHandledExecutionFailureRobotId is null) !=
+                    (taskState.LastHandledExecutionFailureSequence == 0)
+                || taskState.DropCompletedSeconds is { } dropCompleted &&
+                    (!double.IsFinite(dropCompleted) ||
+                     dropCompleted < 0.0)
+                || taskState.ExecutionReassignmentCount < 0)
+            {
+                throw new ArgumentException(
+                    "TASK 批次回滚快照包含无效任务字段。",
+                    nameof(snapshot));
+            }
+        }
+
+        if (snapshot.RobotToTask is null
+            || snapshot.RobotPreemptionCounts is null
+            || snapshot.RobotLastPreemptionSeconds is null
+            || snapshot.PreemptionCount < 0
+            || snapshot.NextTaskSequence < 0
+            || snapshot.RobotToTask.Any(pair =>
+                !IsValidDispatchIdentifier(pair.Key) ||
+                !IsValidDispatchIdentifier(pair.Value))
+            || snapshot.RobotPreemptionCounts.Any(pair =>
+                !IsValidDispatchIdentifier(pair.Key) ||
+                pair.Value < 0)
+            || snapshot.RobotLastPreemptionSeconds.Any(pair =>
+                !IsValidDispatchIdentifier(pair.Key) ||
+                !double.IsFinite(pair.Value) ||
+                pair.Value < 0.0))
+        {
+            throw new ArgumentException(
+                "TASK 批次回滚快照包含无效映射或计数。",
+                nameof(snapshot));
+        }
+
+        _taskEvents.ValidateState(snapshot.TaskEvents);
+        ThroughputMetrics.ValidateState(snapshot.Metrics);
+    }
+
+    private static bool IsValidDispatchIdentifier(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        value.Length <= TaskEventTrace.MaxIdentifierCharacters &&
+        value.All(character => !char.IsControl(character));
+
+    private static void ReplaceDictionary<TValue>(
+        Dictionary<string, TValue> target,
+        IReadOnlyDictionary<string, TValue> source)
+    {
+        target.Clear();
+        foreach ((string key, TValue value) in source)
+        {
+            target.Add(key, value);
+        }
+    }
+
+    private void StepCore(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double deltaSeconds,
+        double nowSeconds)
+    {
+        HandleExecutionFailures(snapshots, nowSeconds);
+        TryApplyPreemption(snapshots, nowSeconds);
         AssignIdleRobots(snapshots, nowSeconds);
 
         foreach (SortingTask task in _tasks)
@@ -218,8 +1283,205 @@ public sealed class SortingDispatcher
                 continue;
             }
 
+            if (task.AssignedRobotId is { } robotId &&
+                _emergencyHeldRobotIds.Contains(robotId))
+            {
+                continue;
+            }
+
             AdvanceTask(task, snapshots, deltaSeconds, nowSeconds);
         }
+    }
+
+    /// <summary>单车急停锁定。锁定期间不重新分配、不推进该车任务。</summary>
+    public void HoldRobotForEmergency(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        _emergencyHeldRobotIds.Add(robotId);
+    }
+
+    /// <summary>
+    /// 解除单车急停锁定；若该车仍有未完成任务，重新下发当前阶段目标。
+    /// </summary>
+    public bool TryReleaseRobotEmergencyHold(
+        string robotId,
+        out string? failureReason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        failureReason = null;
+        if (!_emergencyHeldRobotIds.Remove(robotId) ||
+            !_robotToTask.TryGetValue(robotId, out string? taskId))
+        {
+            return true;
+        }
+
+        SortingTask? task = _tasks.FirstOrDefault(
+            candidate => string.Equals(
+                candidate.TaskId,
+                taskId,
+                StringComparison.Ordinal));
+        if (task is null || task.IsTerminal)
+        {
+            return true;
+        }
+
+        GridPosition target;
+        TaskExecutionPhase phase;
+        switch (task.State)
+        {
+            case TaskState.ToPickup:
+                target = GetStationServiceCell(
+                    task.PickupStationId,
+                    StationKind.Pickup);
+                phase = TaskExecutionPhase.ToPickup;
+                break;
+
+            case TaskState.ToDrop:
+                target = GetStationServiceCell(
+                    task.DropStationId,
+                    StationKind.Drop);
+                phase = TaskExecutionPhase.ToDrop;
+                break;
+
+            case TaskState.Returning when task.ReturnCell is { } returnCell:
+                target = returnCell;
+                phase = TaskExecutionPhase.Return;
+                break;
+
+            default:
+                return true;
+        }
+
+        TaskExecutionHandoffResult handoff =
+            Handoff(task, robotId, target, phase);
+        if (handoff.IsAccepted)
+        {
+            return true;
+        }
+
+        _emergencyHeldRobotIds.Add(robotId);
+        failureReason =
+            $"恢复机器人 {robotId} 失败：{handoff.Code} · {handoff.Detail}";
+        return false;
+    }
+
+    public void ClearRobotEmergencyHold(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        _emergencyHeldRobotIds.Remove(robotId);
+    }
+
+    private bool TryApplyPreemption(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double nowSeconds)
+    {
+        SortingTask[] activeTasks = _tasks
+            .Where(task =>
+                task.State == TaskState.ToPickup &&
+                task.AssignedRobotId is not null)
+            .OrderBy(task => task.Priority)
+            .ThenBy(task => task.TaskId, StringComparer.Ordinal)
+            .ToArray();
+        SortingTask[] pendingTasks = _tasks
+            .Where(task => task.State is
+                TaskState.Created or
+                TaskState.AwaitingReassignment)
+            .OrderByDescending(task => task.Priority)
+            .ThenBy(task => task.CreatedSeconds)
+            .ThenBy(task => task.TaskId, StringComparer.Ordinal)
+            .ToArray();
+        if (activeTasks.Length == 0 || pendingTasks.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (SortingTask active in activeTasks)
+        {
+            if (active.AssignedRobotId is { } assignedRobotId &&
+                _emergencyHeldRobotIds.Contains(assignedRobotId))
+            {
+                continue;
+            }
+
+            AgvSnapshot? robot = snapshots
+                .Where(snapshot => string.Equals(
+                    snapshot.RobotId,
+                    active.AssignedRobotId,
+                    StringComparison.Ordinal) &&
+                    snapshot.HasValidCell)
+                .Select(snapshot => (AgvSnapshot?)snapshot)
+                .FirstOrDefault();
+            if (robot is null ||
+                !TaskStateMachine.IsAllowed(
+                    active.State,
+                    TaskState.AwaitingReassignment))
+            {
+                continue;
+            }
+
+            AgvSnapshot robotSnapshot = robot.Value;
+            foreach (SortingTask pending in pendingTasks)
+            {
+                TaskPreemptionDecision decision =
+                    InvokeGuardedTaskPolicy(
+                        new[] { active, pending },
+                        () => _preemptionPolicy.Evaluate(
+                            new TaskPreemptionRequest(
+                                active,
+                                pending,
+                                nowSeconds,
+                                _robotPreemptionCounts.GetValueOrDefault(
+                                    robotSnapshot.RobotId),
+                                _robotLastPreemptionSeconds.TryGetValue(
+                                    robotSnapshot.RobotId,
+                                    out double lastPreemption)
+                                    ? lastPreemption
+                                    : null)));
+                if (!decision.IsInitialized)
+                {
+                    throw new InvalidOperationException(
+                        "任务抢占策略返回了未显式构造的默认决策。");
+                }
+
+                TaskPreemptionDecisionValidation.ValidateCode(decision.Code);
+
+                if (!decision.Allowed)
+                {
+                    continue;
+                }
+
+                _taskEvents.EnsureCanAppend();
+                TaskExecutionHandoffResult handoff =
+                    ParkForTaskRelease(robotSnapshot, active);
+                if (!handoff.IsAccepted)
+                {
+                    continue;
+                }
+
+                TaskTransition transition = Transition(
+                    active,
+                    TaskState.AwaitingReassignment,
+                    nowSeconds,
+                    "TASK_PREEMPTED",
+                    "任务被更高优先级待分配任务抢占。");
+                if (!transition.Accepted)
+                {
+                    continue;
+                }
+
+                active.AssignedRobotId = null;
+                _robotToTask.Remove(robotSnapshot.RobotId);
+                _robotPreemptionCounts[robotSnapshot.RobotId] =
+                    SaturatingIncrement(
+                        _robotPreemptionCounts.GetValueOrDefault(
+                            robotSnapshot.RobotId));
+                _robotLastPreemptionSeconds[robotSnapshot.RobotId] = nowSeconds;
+                PreemptionCount = SaturatingIncrement(PreemptionCount);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -250,10 +1512,19 @@ public sealed class SortingDispatcher
     /// <param name="snapshots">
     /// 本 tick 的舰队快照，用于把机器人就地驻车。
     /// **传 null 表示只取消任务、不动机器人**（既有测试与不关心车去向的调用方用）。
-    /// 生产路径（<c>SortingSession</c>）必须传，否则会出现「任务取消了车还在跑」。
+    /// 生产取消命令路径（`SortingScenario` → `SortingCommandService`）必须传，
+    /// 否则会出现「任务取消了车还在跑」。
     /// </param>
     public bool CancelTask(string taskId, double nowSeconds, IReadOnlyList<AgvSnapshot>? snapshots = null)
     {
+        if (!double.IsFinite(nowSeconds) || nowSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(nowSeconds),
+                nowSeconds,
+                "取消时刻必须是非负有限数。");
+        }
+
         SortingTask? task = _tasks.FirstOrDefault(t => t.TaskId == taskId);
         if (task is null || task.IsTerminal)
         {
@@ -263,43 +1534,257 @@ public sealed class SortingDispatcher
         // 货已交付、只剩回程：取消只放弃回程，车本来就在往待命点走，不动它。
         bool alreadyDelivered = task.State == TaskState.Returning;
 
-        TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Cancelled, nowSeconds);
-        if (!transition.Accepted)
+        if (!TaskStateMachine.IsAllowed(task.State, TaskState.Cancelled))
         {
             return false;
         }
 
+        _taskEvents.EnsureCanAppend();
+
+        // 先让执行层接受“就地驻车”，再把任务写入终态。
+        // 若先行终态，TASK 会暂时声称已结束而机器人仍沿原目标继续跑。
+        TaskExecutionHandoffResult handoff = TaskExecutionHandoffResult.Accepted;
         if (!alreadyDelivered && snapshots is not null && task.AssignedRobotId is { } robotId)
         {
-            foreach (AgvSnapshot robot in snapshots)
+            AgvSnapshot? assignedRobot = snapshots
+                .Where(robot => string.Equals(
+                    robot.RobotId,
+                    robotId,
+                    StringComparison.Ordinal))
+                .Select(robot => (AgvSnapshot?)robot)
+                .FirstOrDefault();
+            if (assignedRobot is null)
             {
-                if (string.Equals(robot.RobotId, robotId, StringComparison.Ordinal))
-                {
-                    // 就地驻车：目标设成当前所在格，下一 tick 即进入 Arrived，
-                    // 既不再移动，也能按空闲车被重新分配。
-                    Handoff(task, robotId, robot.Cell, TaskExecutionPhase.Park);
-                    break;
-                }
+                return false;
             }
+
+            if (assignedRobot.Value.ValidCell is not { } assignedCell)
+            {
+                return false;
+            }
+
+            // 就地驻车：目标设成当前所在格，下一 tick 即进入 Arrived，
+            // 既不再移动，也能按空闲车被重新分配。
+            handoff = Handoff(
+                task,
+                robotId,
+                assignedCell,
+                TaskExecutionPhase.Park);
         }
 
+        if (!handoff.IsAccepted)
+        {
+            return false;
+        }
+
+        string cancellationCode = TaskEventTrace.NormalizeCode(
+            "TASK_CANCELLED",
+            nameof(task));
+        string cancellationDetail = alreadyDelivered
+            ? "取消回流，货物已交付。"
+            : "任务取消，机器人就地驻车。";
+        RequireTransition(
+            task,
+            TaskState.Cancelled,
+            nowSeconds,
+            cancellationCode,
+            cancellationDetail);
+
+        // Cancelled is a terminal failure fact used by runtime and WES views.
+        // Persist the stable reason before releasing the robot or recording metrics,
+        // so a later observation failure cannot leave a terminal task with no reason.
+        task.LastFailureCode = cancellationCode;
+        task.LastFailureDetail = cancellationDetail;
         ReleaseRobot(task);
         Metrics.RecordCancelled(task);
         return true;
     }
 
+    /// <summary>处理已分配机器人的执行失败，并按注入策略决定任务处置。</summary>
+    private void HandleExecutionFailures(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double nowSeconds)
+    {
+        foreach (SortingTask task in _tasks)
+        {
+            if (task.IsTerminal ||
+                task.AssignedRobotId is not { } robotId)
+            {
+                continue;
+            }
+
+            if (_emergencyHeldRobotIds.Contains(robotId))
+            {
+                continue;
+            }
+
+            AgvSnapshot? candidate = snapshots
+                .FirstOrDefault(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+            if (candidate is not { } robot ||
+                robot.ExecutionOutcome is not
+                {
+                    Kind: PathExecutionOutcomeKind.Failed,
+                } failure ||
+                (string.Equals(
+                     task.LastHandledExecutionFailureRobotId,
+                     robotId,
+                     StringComparison.Ordinal) &&
+                 failure.Sequence <= task.LastHandledExecutionFailureSequence))
+            {
+                continue;
+            }
+
+            TaskExecutionFailureDisposition disposition =
+                InvokeGuardedTaskPolicy(
+                    new[] { task },
+                    () => _executionFailurePolicy.Decide(
+                        new TaskExecutionFailureContext(
+                            task,
+                            robot,
+                            failure)));
+            if (!Enum.IsDefined(disposition))
+            {
+                throw new InvalidOperationException(
+                    $"执行失败策略返回未定义处置：{(int)disposition}。");
+            }
+
+            if (disposition == TaskExecutionFailureDisposition.ReassignBeforePickup &&
+                (task.State != TaskState.ToPickup ||
+                 !TaskStateMachine.IsAllowed(
+                     task.State,
+                     TaskState.AwaitingReassignment)))
+            {
+                throw new InvalidOperationException(
+                    $"执行失败策略对任务 {task.TaskId} 的 {task.State} 状态返回了仅适用于 " +
+                    $"{TaskState.ToPickup} 的改派处置。");
+            }
+
+            if (disposition == TaskExecutionFailureDisposition.FailTask &&
+                !TaskStateMachine.IsAllowed(task.State, TaskState.Failed))
+            {
+                throw new InvalidOperationException(
+                    $"执行失败策略对任务 {task.TaskId} 的 {task.State} " +
+                    $"状态返回了不可执行的 {TaskState.Failed} 处置。");
+            }
+
+            if (!TaskPolicyRequestValidation.IsIdentifier(robotId))
+            {
+                throw new InvalidOperationException(
+                    $"任务 {task.TaskId} 的执行失败机器人编号无效，不能写入事件。");
+            }
+
+            string executionFailureCode = TaskEventTrace.NormalizeCode(
+                failure.Code ?? "EXEC_FAILED",
+                nameof(failure));
+            string? executionFailureDetail =
+                TaskEventTrace.NormalizeDetail(failure.Reason) ??
+                executionFailureCode;
+            TaskEventTrace.ValidateEventContext(
+                task,
+                _fleet.TickCount,
+                nowSeconds);
+            _taskEvents.EnsureCanAppend(2);
+            TaskExecutionHandoffResult? releaseResult = null;
+            if (disposition ==
+                TaskExecutionFailureDisposition.ReassignBeforePickup)
+            {
+                releaseResult =
+                    _executionGoalReleasePort?.ReleaseGoal(
+                        task.TaskId,
+                        robotId) ??
+                    TaskExecutionHandoffResult.Rejected(
+                        "TASK_REASSIGN_RELEASE_UNSUPPORTED",
+                        "当前执行端口不支持释放旧机器人目标。");
+                ValidateExecutionResult(releaseResult.Value);
+                if (!releaseResult.Value.IsAccepted)
+                {
+                    TaskExecutionHandoffResult parked =
+                        ParkForTaskRelease(robot, task);
+                    if (!parked.IsAccepted)
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            task.LastHandledExecutionFailureRobotId = robotId;
+            task.LastHandledExecutionFailureSequence = failure.Sequence;
+            task.LastExecutionFailureCode = executionFailureCode;
+            task.LastExecutionFailureDetail = executionFailureDetail;
+            _taskEvents.RecordExecutionFailure(
+                task,
+                robotId,
+                _fleet.TickCount,
+                nowSeconds,
+                executionFailureCode,
+                executionFailureDetail);
+            switch (disposition)
+            {
+                case TaskExecutionFailureDisposition.WaitForTimeout:
+                    break;
+
+                case TaskExecutionFailureDisposition.FailTask:
+                    RequireFail(
+                        task,
+                        nowSeconds,
+                        executionFailureCode,
+                        executionFailureDetail);
+                    break;
+
+                case TaskExecutionFailureDisposition.ReassignBeforePickup:
+                    TaskExecutionHandoffResult released =
+                        releaseResult!.Value;
+                    if (!released.IsAccepted)
+                    {
+                        RequireFail(
+                            task,
+                            nowSeconds,
+                            released.Code,
+                            released.Detail);
+                        break;
+                    }
+
+                    RequireTransition(
+                        task,
+                        TaskState.AwaitingReassignment,
+                        nowSeconds,
+                        executionFailureCode,
+                        executionFailureDetail);
+                    _robotToTask.Remove(robotId);
+                    task.AssignedRobotId = null;
+                    task.LastSeenCell = null;
+                    task.ExecutionReassignmentCount =
+                        SaturatingIncrement(
+                            task.ExecutionReassignmentCount);
+
+                    break;
+
+                default:
+                    throw new ArgumentOutOfRangeException(
+                        nameof(disposition),
+                        disposition,
+                        "未知的执行失败处置。");
+            }
+        }
+    }
+
     /// <summary>把空闲机器人与待分配任务配对。</summary>
     /// <remarks>
-    /// 按任务创建顺序（FIFO）取任务，为每个任务挑**直线距离最近**的空闲机器人。
+    /// 由注入的优先级策略逐项选出任务，再为每个任务挑**直线距离最近**的空闲机器人。
+    /// 默认优先级策略保持创建顺序（FIFO）的历史行为。
     /// 不按曼哈顿距离或路径代价挑，是为了保持这一层不依赖路径层——
     /// 精确最近在交通层介入后本来就不等于最快到达，为它引入寻路依赖不值得。
     /// </remarks>
     private void AssignIdleRobots(IReadOnlyList<AgvSnapshot> snapshots, double nowSeconds)
     {
         List<SortingTask> pending = _tasks
-            .Where(t => t.State == TaskState.Created)
-            .OrderBy(t => t.CreatedSeconds)
-            .ThenBy(t => t.TaskId, StringComparer.Ordinal)
+            .Where(t => t.State is
+                TaskState.Created or
+                TaskState.AwaitingReassignment)
             .ToList();
 
         if (pending.Count == 0)
@@ -315,6 +1800,8 @@ public sealed class SortingDispatcher
         // 判据里排除了仍持有任务的车，所以 Arrived 一定是「已交付、无任务」的真实空闲。
         List<AgvSnapshot> idle = snapshots
             .Where(s => (s.State == DispatchState.Idle || s.State == DispatchState.Arrived)
+                        && s.HasValidCell
+                        && !_emergencyHeldRobotIds.Contains(s.RobotId)
                         && !_robotToTask.ContainsKey(s.RobotId))
             .OrderBy(s => s.RobotId, StringComparer.Ordinal)
             .ToList();
@@ -324,21 +1811,51 @@ public sealed class SortingDispatcher
             return;
         }
 
-        foreach (SortingTask task in pending)
+        while (pending.Count > 0)
         {
             if (idle.Count == 0)
             {
                 break;
             }
 
-            Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
-            WorldPosition target = _map.GetCellCenter(pickup.Cell);
+            var request = new TaskPriorityRequest(
+                Array.AsReadOnly(pending.ToArray()),
+                nowSeconds);
+            SortingTask? task = InvokeGuardedTaskPolicy(
+                pending.ToArray(),
+                () => _priorityPolicy.SelectNextTask(request));
+            if (task is null)
+            {
+                throw new InvalidOperationException(
+                    "任务优先级策略在存在候选任务时返回了 null。");
+            }
 
-            string? selectedId = _assignmentPolicy.SelectRobot(
-                new TaskAssignmentRequest(task, target, idle));
+            int priorityIndex = pending.IndexOf(task);
+            if (priorityIndex < 0)
+            {
+                throw new InvalidOperationException(
+                    $"任务优先级策略返回了不在候选集内的任务 {task.TaskId}。");
+            }
+
+            pending.RemoveAt(priorityIndex);
+
+            Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
+            GridPosition pickupServiceCell = GetStationServiceCell(
+                pickup.Id,
+                StationKind.Pickup);
+            WorldPosition target = _map.GetCellCenter(pickupServiceCell);
+
+            string? selectedId = InvokeGuardedTaskPolicy(
+                new[] { task },
+                () => _assignmentPolicy.SelectRobot(
+                    new TaskAssignmentRequest(
+                        task,
+                        target,
+                        Array.AsReadOnly(idle.ToArray()))));
             if (selectedId is null)
             {
-                break;
+                throw new InvalidOperationException(
+                    "任务分配策略在存在空闲机器人时返回了 null。");
             }
 
             int selectedIndex = idle.FindIndex(
@@ -350,17 +1867,32 @@ public sealed class SortingDispatcher
             }
 
             AgvSnapshot best = idle[selectedIndex];
+            _taskEvents.EnsureCanAppend(3);
             idle.RemoveAll(s => s.RobotId == best.RobotId);
 
+            TaskExecutionHandoffResult handoff =
+                Handoff(
+                    task,
+                    best.RobotId,
+                    pickupServiceCell,
+                    TaskExecutionPhase.ToPickup);
+            if (!handoff.IsAccepted)
+            {
+                RequireFail(task, nowSeconds, handoff.Code, handoff.Detail);
+                continue;
+            }
+
+            ResetExecutionOutcomeHandling(task);
             task.AssignedRobotId = best.RobotId;
             _robotToTask[best.RobotId] = task.TaskId;
 
-            TaskStateMachine.TryTransition(task, TaskState.Assigned, nowSeconds);
-            TaskStateMachine.TryTransition(task, TaskState.ToPickup, nowSeconds);
-
-            // 分配完成才下发目标。下发与状态迁移必须成对，否则会出现
-            // 「任务说在去上货，但车没动」或反过来的不一致。
-            Handoff(task, best.RobotId, pickup.Cell, TaskExecutionPhase.ToPickup);
+            _taskEvents.RecordAssigned(
+                task,
+                best.RobotId,
+                _fleet.TickCount,
+                nowSeconds);
+            RequireTransition(task, TaskState.Assigned, nowSeconds);
+            RequireTransition(task, TaskState.ToPickup, nowSeconds);
         }
     }
 
@@ -372,6 +1904,16 @@ public sealed class SortingDispatcher
     {
         if (task.AssignedRobotId is not { } robotId)
         {
+            if (task.State == TaskState.AwaitingReassignment &&
+                HasTimedOut(task, nowSeconds))
+            {
+                RequireFail(
+                    task,
+                    nowSeconds,
+                    "TASK_REASSIGNMENT_TIMEOUT",
+                    "任务等待改派超过仿真时间窗口。");
+            }
+
             return;
         }
 
@@ -379,7 +1921,11 @@ public sealed class SortingDispatcher
         if (snapshot is not { } robot)
         {
             // 机器人消失（被移除）：任务必须失败而不是永远挂着。
-            Fail(task, nowSeconds);
+            RequireFail(
+                task,
+                nowSeconds,
+                "TASK_ROBOT_MISSING",
+                $"已分配机器人 {robotId} 不在当前快照中。");
             return;
         }
 
@@ -403,8 +1949,28 @@ public sealed class SortingDispatcher
                 {
                     // 装货完成 → 去卸货格口。
                     Station drop = RequireStation(task.DropStationId, StationKind.Drop);
-                    TaskStateMachine.TryTransition(task, TaskState.ToDrop, nowSeconds);
-                    Handoff(task, robotId, drop.Cell, TaskExecutionPhase.ToDrop);
+                    GridPosition dropServiceCell = GetStationServiceCell(
+                        drop.Id,
+                        StationKind.Drop);
+                    _taskEvents.EnsureCanAppend();
+                    TaskExecutionHandoffResult handoff =
+                        Handoff(
+                            task,
+                            robotId,
+                            dropServiceCell,
+                            TaskExecutionPhase.ToDrop);
+                    if (!handoff.IsAccepted)
+                    {
+                        RequireFail(
+                            task,
+                            nowSeconds,
+                            handoff.Code,
+                            handoff.Detail);
+                    }
+                    else
+                    {
+                        RequireTransition(task, TaskState.ToDrop, nowSeconds);
+                    }
                 }
 
                 break;
@@ -448,22 +2014,34 @@ public sealed class SortingDispatcher
     {
         if (ResolveReturnTarget(task, snapshots) is { } target)
         {
-            TaskTransition started = TaskStateMachine.TryTransition(task, TaskState.Returning, nowSeconds);
-            if (!started.Accepted)
+            _taskEvents.EnsureCanAppend();
+            TaskExecutionHandoffResult handoff =
+                Handoff(task, robot.RobotId, target.Cell, TaskExecutionPhase.Return);
+            if (!handoff.IsAccepted)
             {
+                RequireFail(
+                    task,
+                    nowSeconds,
+                    handoff.Code,
+                    handoff.Detail);
                 return;
             }
 
+            RequireTransition(task, TaskState.Returning, nowSeconds);
             task.ReturnStationId = target.StationId;
             task.ReturnCell = target.Cell;
-            Handoff(task, robot.RobotId, target.Cell, TaskExecutionPhase.Return);
 
             // 注意此处**不**释放任务占用：机器人还在忙，此时放它去接新任务会让
             // 它带着没走完的回流目标去取货，两个目标互相覆盖。
             return;
         }
 
-        CompleteTask(task, nowSeconds);
+        if (!CompleteTask(task, nowSeconds))
+        {
+            throw new InvalidOperationException(
+                $"任务 {task.TaskId} 在无回流目标时未能从 " +
+                $"{task.State} 完成收尾。");
+        }
     }
 
     private void TryFinishReturn(SortingTask task, AgvSnapshot robot, double nowSeconds)
@@ -471,7 +2049,13 @@ public sealed class SortingDispatcher
         if (task.ReturnCell is not { } cell)
         {
             // 状态与数据不一致（不应发生）：按已交付收尾，避免任务永远挂着。
-            CompleteTask(task, nowSeconds);
+            if (!CompleteTask(task, nowSeconds))
+            {
+                throw new InvalidOperationException(
+                    $"任务 {task.TaskId} 在回流目标缺失时未能从 " +
+                    $"{task.State} 完成收尾。");
+            }
+
             return;
         }
 
@@ -479,24 +2063,37 @@ public sealed class SortingDispatcher
         // 但两者统一到 ReturnCell 后判断方式一致：目标格没了就就地收尾。
         if (task.ReturnStationId is { } stationId && _stations.FindById(stationId) is null)
         {
-            CompleteTask(task, nowSeconds);
+            if (!CompleteTask(task, nowSeconds))
+            {
+                throw new InvalidOperationException(
+                    $"任务 {task.TaskId} 在回流站点被移除时未能从 " +
+                    $"{task.State} 完成收尾。");
+            }
+
             return;
         }
 
-        // 与去上货/卸货同一判据：Arrived 且实际在目标格，不看命令是否下发。
-        if (robot.State != DispatchState.Arrived || robot.Cell != cell)
+        // 与去上货/卸货同一判据：EXEC 已发布 Arrived 且实际在目标格，不看命令是否下发。
+        if (!HasArrivedAt(robot, cell) ||
+            IsExecutionOutcomeConsumed(task, robot))
         {
             return;
         }
 
-        CompleteTask(task, nowSeconds);
+        if (CompleteTask(task, nowSeconds))
+        {
+            MarkExecutionOutcomeConsumed(task, robot);
+        }
     }
 
     /// <summary>按已完成收尾：计产能并释放机器人。</summary>
     /// <returns>迁移未被接受（例如已是终态）时返回 false，此时未计产能、未释放机器人。</returns>
     private bool CompleteTask(SortingTask task, double nowSeconds)
     {
-        TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Completed, nowSeconds);
+        TaskTransition transition = Transition(
+            task,
+            TaskState.Completed,
+            nowSeconds);
         if (!transition.Accepted)
         {
             return false;
@@ -515,8 +2112,9 @@ public sealed class SortingDispatcher
     /// <returns>已接下下一单返回 true（当前单已按完成收尾）；队列里没有可接的单返回 false。</returns>
     /// <remarks>
     /// <para>
-    /// **为什么先收尾再分配**：只有 <see cref="CompleteTask"/> 里的 <c>ReleaseRobot</c>
-    /// 能清掉当前单对机器人的占用，之后同一台车才是「无任务」的空闲车。
+    /// **先确认下一单 handoff，再收尾当前单**：可失败的执行端口在状态写入前完成；
+    /// 只有 <see cref="CompleteTask"/> 里的 <c>ReleaseRobot</c> 能清掉当前单对机器人的占用，
+    /// 之后同一台车才是「无任务」的空闲车。
     /// 反过来先写 <c>_robotToTask</c> 会覆盖当前单的键，让它的释放逻辑再也找不到自己，
     /// 表现为任务永不终结、车永远被一张已经交付的单占着。
     /// </para>
@@ -539,22 +2137,51 @@ public sealed class SortingDispatcher
             return false;
         }
 
+        if (!TaskStateMachine.IsAllowed(
+                current.State,
+                TaskState.Completed))
+        {
+            return false;
+        }
+
+        _taskEvents.EnsureCanAppend(4);
+        Station pickup = RequireStation(next.PickupStationId, StationKind.Pickup);
+        GridPosition pickupServiceCell = GetStationServiceCell(
+            pickup.Id,
+            StationKind.Pickup);
+        TaskExecutionHandoffResult handoff =
+            Handoff(
+                next,
+                robot.RobotId,
+                pickupServiceCell,
+                TaskExecutionPhase.ToPickup);
+        if (!handoff.IsAccepted)
+        {
+            RequireFail(
+                next,
+                nowSeconds,
+                handoff.Code,
+                handoff.Detail);
+            return CompleteTask(current, nowSeconds);
+        }
+
         if (!CompleteTask(current, nowSeconds))
         {
             return false;
         }
 
-        Station pickup = RequireStation(next.PickupStationId, StationKind.Pickup);
-
+        ResetExecutionOutcomeHandling(next);
         next.AssignedRobotId = robot.RobotId;
         _robotToTask[robot.RobotId] = next.TaskId;
 
-        TaskStateMachine.TryTransition(next, TaskState.Assigned, nowSeconds);
-        TaskStateMachine.TryTransition(next, TaskState.ToPickup, nowSeconds);
+        _taskEvents.RecordAssigned(
+            next,
+            robot.RobotId,
+            _fleet.TickCount,
+            nowSeconds);
+        RequireTransition(next, TaskState.Assigned, nowSeconds);
+        RequireTransition(next, TaskState.ToPickup, nowSeconds);
 
-        // 分配与下发成对，与 AssignIdleRobots 保持一致：否则会出现
-        // 「任务说在去上货，但车没动」或反过来的不一致。
-        Handoff(next, robot.RobotId, pickup.Cell, TaskExecutionPhase.ToPickup);
         return true;
     }
 
@@ -608,8 +2235,9 @@ public sealed class SortingDispatcher
 
             Station pickup = RequireStation(candidate.PickupStationId, StationKind.Pickup);
 
-            int distance = Math.Abs(pickup.Cell.Row - drop.Cell.Row)
-                           + Math.Abs(pickup.Cell.Column - drop.Cell.Column);
+            int distance =
+                Math.Abs(pickup.Cell.Row - drop.Cell.Row) +
+                Math.Abs(pickup.Cell.Column - drop.Cell.Column);
 
             // 上料站已被别人占着：记入备选但不首选。
             // **不直接排除**：任务池可能全部指向同一个上料站，
@@ -656,122 +2284,91 @@ public sealed class SortingDispatcher
         return byCreated != 0 ? byCreated : string.CompareOrdinal(left.TaskId, right.TaskId);
     }
 
-    /// <summary>回流目标：一个格，外加「它来自哪个站点」（待命格没有站点编号）。</summary>
-    private readonly record struct ReturnTarget(GridPosition Cell, string? StationId);
+    private static int SaturatingIncrement(int value) =>
+        value == int.MaxValue ? int.MaxValue : value + 1;
 
     /// <summary>
     /// 解析回流目标：配了固定待命格就用待命格，否则退回「最近充电位 → 最近等待区」。
     /// </summary>
     /// <returns>null 表示既无待命格也无可用站点，调用方应就地收尾。</returns>
-    private ReturnTarget? ResolveReturnTarget(SortingTask task, IReadOnlyList<AgvSnapshot> snapshots)
-    {
-        Station drop = RequireStation(task.DropStationId, StationKind.Drop);
-
-        if (_standbyCells.Length > 0)
-        {
-            return new ReturnTarget(NearestStandbyCell(drop.Cell, task, snapshots), StationId: null);
-        }
-
-        // 待命格为空时完全退回原有逻辑，行为与改造前一致。
-        if (NearestStation(drop.Cell, StationKind.Charging) is { } charging)
-        {
-            return new ReturnTarget(charging.Cell, charging.Id);
-        }
-
-        if (NearestStation(drop.Cell, StationKind.Parking) is { } parking)
-        {
-            return new ReturnTarget(parking.Cell, parking.Id);
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// 从固定待命格里挑离 <paramref name="from"/> 最近的、尚未被占用的格。
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// **必须排除已被占用的格**：待命格改成固定格就是为了让多车各停各位，
-    /// 若两台车算出同一个最近格，回流又退化成在一个格口排队，改造没有意义。
-    /// </para>
-    /// <para>
-    /// 占用有两个来源，缺一不可：
-    /// <list type="number">
-    ///   <item>正在回流的任务已认领的格（否则同 tick 多车会选中同一格）；</item>
-    ///   <item>任意机器人当前所在格（否则后完成的车会把车开到前车身上）。</item>
-    /// </list>
-    /// 只看前者在单车测试里也能过，但多车接连完工时就会撞格。
-    /// </para>
-    /// <para>
-    /// **全部被占用时退回最近格而不是就地收尾**：占满只是拥挤，不是故障，
-    /// 排队比「放弃回流把车丢在卸货口」更接近现场做法。这不算新增兜底分支——
-    /// 判据仍然是「有一个格要去」，只是格被先到的车占了。
-    /// </para>
-    /// <para>
-    /// **同距离时按 (Row, Column) 序数排序**：待命格没有站点编号，
-    /// 只能靠坐标定序；用遍历顺序会随配置列表的书写顺序变化，不可复现。
-    /// </para>
-    /// </remarks>
-    private GridPosition NearestStandbyCell(
-        GridPosition from,
+    private TaskReturnTarget? ResolveReturnTarget(
         SortingTask task,
         IReadOnlyList<AgvSnapshot> snapshots)
     {
-        var claimed = new HashSet<GridPosition>();
+        Station drop = RequireStation(task.DropStationId, StationKind.Drop);
 
+        var occupied = new HashSet<GridPosition>();
         foreach (SortingTask other in _tasks)
         {
-            if (ReferenceEquals(other, task) || other.State != TaskState.Returning)
+            if (!ReferenceEquals(other, task) &&
+                other.State == TaskState.Returning &&
+                other.ReturnCell is { } claimed)
             {
-                continue;
-            }
-
-            if (other.ReturnCell is { } cell)
-            {
-                claimed.Add(cell);
+                occupied.Add(claimed);
             }
         }
 
         foreach (AgvSnapshot robot in snapshots)
         {
-            claimed.Add(robot.Cell);
-        }
-
-        var free = new List<GridPosition>(_standbyCells.Length);
-        foreach (GridPosition cell in _standbyCells)
-        {
-            if (!claimed.Contains(cell))
+            if (robot.ValidCell is { } cell)
             {
-                free.Add(cell);
+                occupied.Add(cell);
             }
         }
 
-        IReadOnlyList<GridPosition> candidates = free.Count > 0 ? free : _standbyCells;
+        var request = new TaskReturnRequest(
+            DropCell: drop.Cell,
+            StandbyCells: Array.AsReadOnly(_standbyCells.ToArray()),
+            OccupiedCells: occupied.ToFrozenSet(),
+            ChargingStations: Array.AsReadOnly(
+                GetStationTargets(StationKind.Charging).ToArray()),
+            ParkingStations: Array.AsReadOnly(
+                GetStationTargets(StationKind.Parking).ToArray()));
+        TaskReturnTarget? selected =
+            _returnPolicy.SelectReturnTarget(request);
+        if (selected is { } target)
+        {
+            bool isStandby =
+                target.StationId is null &&
+                request.StandbyCells.Contains(target.Cell);
+            bool isStation =
+                target.StationId is not null &&
+                (request.ChargingStations.Contains(target) ||
+                 request.ParkingStations.Contains(target));
+            bool isExecutableCell =
+                _map.IsWithinBounds(target.Cell) &&
+                _map.IsWalkable(target.Cell);
+            if ((!isStandby && !isStation) || !isExecutableCell)
+            {
+                throw new InvalidOperationException(
+                    $"回流选址策略返回了请求候选之外或不可通行的目标 " +
+                    $"({target.Cell.Row}, {target.Cell.Column})。");
+            }
+        }
 
-        return candidates
-            .OrderBy(c => Math.Abs(c.Row - from.Row) + Math.Abs(c.Column - from.Column))
-            .ThenBy(c => c.Row)
-            .ThenBy(c => c.Column)
-            .First();
+        return selected;
     }
 
-    /// <summary>按站点类型选最近的站点格。仅用于未配置待命格的退化路径。</summary>
-    private Station? NearestStation(GridPosition from, StationKind kind) =>
+    private IReadOnlyList<TaskReturnTarget> GetStationTargets(StationKind kind) =>
         _stations.GetByKind(kind)
             .Where(s => _map.IsWalkable(s.Cell))
-            .OrderBy(s => Math.Abs(s.Cell.Row - from.Row) + Math.Abs(s.Cell.Column - from.Column))
-            .ThenBy(s => s.Id, StringComparer.Ordinal)
-            .FirstOrDefault();
+            .Select(s => new TaskReturnTarget(s.Cell, s.Id))
+            .ToArray();
 
     /// <summary>记录机器人是否发生了可观察的位移进展。</summary>
     private static void TrackProgress(SortingTask task, AgvSnapshot robot, double nowSeconds)
     {
-        if (task.LastSeenCell == robot.Cell)
+        if (robot.ValidCell is not { } currentCell)
         {
             return;
         }
 
-        task.LastSeenCell = robot.Cell;
+        if (task.LastSeenCell == currentCell)
+        {
+            return;
+        }
+
+        task.LastSeenCell = currentCell;
         task.ProgressSeconds = nowSeconds;
     }
 
@@ -791,7 +2388,11 @@ public sealed class SortingDispatcher
             return false;
         }
 
-        if (task.State is not (TaskState.ToPickup or TaskState.ToDrop or TaskState.Returning))
+        if (task.State is not (
+                TaskState.ToPickup or
+                TaskState.ToDrop or
+                TaskState.Returning or
+                TaskState.AwaitingReassignment))
         {
             return false;
         }
@@ -799,26 +2400,69 @@ public sealed class SortingDispatcher
         return nowSeconds - task.ProgressSeconds >= limit;
     }
 
-    private void OnTimeout(SortingTask task, AgvSnapshot robot, double nowSeconds)
+    private void OnTimeout(
+        SortingTask task,
+        AgvSnapshot robot,
+        double nowSeconds)
     {
+        TaskState timeoutOutcome = task.State == TaskState.Returning
+            ? TaskState.Completed
+            : TaskState.Failed;
+        if (!TaskStateMachine.IsAllowed(task.State, timeoutOutcome))
+        {
+            throw new InvalidOperationException(
+                $"任务 {task.TaskId} 的超时收尾 {timeoutOutcome} " +
+                $"与当前状态 {task.State} 不兼容。");
+        }
+
         // 回流中超时说明货已交付、只是回程走不通。判 Failed 会把一次成功的分拣
         // 记成失败，产能虚低；这里按已完成收尾，只放弃回流。
         if (task.State == TaskState.Returning)
         {
-            CompleteTask(task, nowSeconds);
-            ParkInPlace(robot, task);
+            _taskEvents.EnsureCanAppend();
+            TaskExecutionHandoffResult parked =
+                ParkForTaskRelease(robot, task);
+            if (!parked.IsAccepted)
+            {
+                task.LastFailureCode = TaskEventTrace.NormalizeCode(
+                    parked.Code,
+                    nameof(parked));
+                task.LastFailureDetail =
+                    TaskEventTrace.NormalizeDetail(parked.Detail);
+                return;
+            }
+
+            if (!CompleteTask(task, nowSeconds))
+            {
+                throw new InvalidOperationException(
+                    $"任务 {task.TaskId} 在回流超时驻车后未能从 " +
+                    $"{task.State} 完成收尾。");
+            }
+
             return;
         }
 
-        Fail(task, nowSeconds);
+        _taskEvents.EnsureCanAppend();
+        TaskExecutionHandoffResult timeoutPark =
+            ParkForTaskRelease(robot, task);
+        if (!timeoutPark.IsAccepted)
+        {
+            task.LastFailureCode = TaskEventTrace.NormalizeCode(
+                timeoutPark.Code,
+                nameof(timeoutPark));
+            task.LastFailureDetail =
+                TaskEventTrace.NormalizeDetail(timeoutPark.Detail);
+            return;
+        }
 
-        // 超时往往正是因为目标不可达或被长期占用。只释放任务占用不够：
-        // 机器人会继续朝那个走不通的目标挤，占用顺着任务转移到下一单。
-        // 让它就地驻车，路径与预约一并作废。
-        ParkInPlace(robot, task);
+        RequireFail(
+            task,
+            nowSeconds,
+            "TASK_NO_PROGRESS_TIMEOUT",
+            "任务在仿真时间窗口内没有产生可观察进展。");
     }
 
-    /// <summary>把机器人目标改成它当前所在格，等价于「就地停住」。</summary>
+    /// <summary>为任务释放设置安全停驻目标，并避免长期占用站点格。</summary>
     /// <remarks>
     /// <para>
     /// FleetSimulation 没有「清空目标」的单车接口（<see cref="FleetSimulation.StopAll"/>
@@ -838,53 +2482,402 @@ public sealed class SortingDispatcher
     /// 那条退化路径必须保留，否则无处可去的车会永远挂着。
     /// </para>
     /// </remarks>
-    private void ParkInPlace(AgvSnapshot robot, SortingTask task)
+    private TaskExecutionHandoffResult ParkForTaskRelease(
+        AgvSnapshot robot,
+        SortingTask task)
     {
-        GridPosition target = robot.Cell;
-
-        if (_standbyCells.Length > 0 && _stations.FindByCell(robot.Cell) is not null)
+        if (robot.ValidCell is not { } robotCell)
         {
-            target = _standbyCells
-                .OrderBy(c => Math.Abs(c.Row - robot.Cell.Row) + Math.Abs(c.Column - robot.Cell.Column))
-                .ThenBy(c => c.Row)
-                .ThenBy(c => c.Column)
-                .First();
+            return TaskExecutionHandoffResult.Rejected(
+                "TASK_PARK_REJECTED",
+                $"机器人 {robot.RobotId} 的位姿无法映射到有效地图格。");
         }
 
-        Handoff(task, robot.RobotId, target, TaskExecutionPhase.Park);
+        GridPosition target = robotCell;
+
+        if (_standbyCells.Length > 0 && _stations.FindByCell(robotCell) is not null)
+        {
+            var occupied = new HashSet<GridPosition>();
+            foreach (AgvSnapshot snapshot in _fleet.GetSnapshot().Robots)
+            {
+                if (string.Equals(
+                        snapshot.RobotId,
+                        robot.RobotId,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (snapshot.ValidCell is { } occupiedCell)
+                {
+                    occupied.Add(occupiedCell);
+                }
+
+                if (snapshot.GoalCell is { } claimedGoal)
+                {
+                    occupied.Add(claimedGoal);
+                }
+            }
+            foreach (SortingTask other in _tasks)
+            {
+                if (!ReferenceEquals(other, task) &&
+                    !other.IsTerminal &&
+                    other.State == TaskState.Returning &&
+                    other.ReturnCell is { } claimed)
+                {
+                    occupied.Add(claimed);
+                }
+            }
+
+            GridPosition? availableStandby = _standbyCells
+                .Where(cell => !occupied.Contains(cell))
+                .OrderBy(c =>
+                    Math.Abs((long)c.Row - robotCell.Row) +
+                    Math.Abs((long)c.Column - robotCell.Column))
+                .ThenBy(c => c.Row)
+                .ThenBy(c => c.Column)
+                .Cast<GridPosition?>()
+                .FirstOrDefault();
+            if (availableStandby is not { } standby)
+            {
+                return TaskExecutionHandoffResult.Rejected(
+                    "TASK_PARK_REJECTED",
+                    "当前没有未被其他机器人或回流任务占用的待命格。");
+            }
+
+            target = standby;
+        }
+
+        return Handoff(
+            task,
+            robot.RobotId,
+            target,
+            TaskExecutionPhase.Park);
     }
 
-    private void Handoff(
+    private TaskExecutionHandoffResult Handoff(
         SortingTask task,
         string robotId,
         GridPosition goal,
-        TaskExecutionPhase phase) =>
-        _executionPort.Handoff(new TaskExecutionHandoff(
-            task.TaskId,
-            robotId,
-            goal,
-            phase));
+        TaskExecutionPhase phase)
+    {
+        if (!IsTaskHandoffContextValid(task, robotId, phase))
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "TASK_HANDOFF_BINDING_MISMATCH",
+                $"任务 {task.TaskId} 不能在阶段 {phase} 向机器人 " +
+                $"{robotId} 移交目标。");
+        }
+
+        TaskEventTrace.ValidateEventContext(
+            task,
+            _fleet.TickCount,
+            _fleet.SimulatedSeconds);
+        TaskExecutionHandoffResult result = _executionPort.Handoff(
+            new TaskExecutionHandoff(
+                task.TaskId,
+                robotId,
+                goal,
+                phase));
+        ValidateExecutionResult(result);
+        return result;
+    }
+
+    private bool IsTaskHandoffContextValid(
+        SortingTask task,
+        string robotId,
+        TaskExecutionPhase phase)
+    {
+        if (!TaskPolicyRequestValidation.IsIdentifier(robotId) ||
+            !ReferenceEquals(
+                _tasks.FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.TaskId,
+                        task.TaskId,
+                        StringComparison.Ordinal)),
+                task))
+        {
+            return false;
+        }
+
+        bool hasMatchingBinding =
+            string.Equals(
+                task.AssignedRobotId,
+                robotId,
+                StringComparison.Ordinal);
+        bool hasMatchingRobotMapping =
+            _robotToTask.TryGetValue(robotId, out string? assignedTaskId) &&
+            string.Equals(
+                assignedTaskId,
+                task.TaskId,
+                StringComparison.Ordinal);
+        return phase switch
+        {
+            TaskExecutionPhase.ToPickup =>
+                (task.AssignedRobotId is null &&
+                 (task.State is
+                     TaskState.Created or
+                     TaskState.AwaitingReassignment) &&
+                 TaskStateMachine.IsAllowed(task.State, TaskState.Assigned) &&
+                 TaskStateMachine.IsAllowed(
+                     TaskState.Assigned,
+                     TaskState.ToPickup)) ||
+                hasMatchingBinding &&
+                hasMatchingRobotMapping &&
+                task.State == TaskState.ToPickup,
+            TaskExecutionPhase.ToDrop =>
+                hasMatchingBinding &&
+                hasMatchingRobotMapping &&
+                (task.State == TaskState.ToDrop ||
+                 task.State == TaskState.Picking &&
+                 TaskStateMachine.IsAllowed(
+                     TaskState.Picking,
+                     TaskState.ToDrop)),
+            TaskExecutionPhase.Return =>
+                hasMatchingBinding &&
+                hasMatchingRobotMapping &&
+                (task.State == TaskState.Returning ||
+                 task.State == TaskState.Dropping &&
+                 TaskStateMachine.IsAllowed(
+                     TaskState.Dropping,
+                     TaskState.Returning)),
+            TaskExecutionPhase.Park =>
+                !task.IsTerminal &&
+                hasMatchingBinding &&
+                hasMatchingRobotMapping,
+            _ => false,
+        };
+    }
+
+    private static void ValidateExecutionResult(
+        TaskExecutionHandoffResult result)
+    {
+        if (string.IsNullOrWhiteSpace(result.Code)
+            || !TaskEventTrace.IsValidCode(result.Code)
+            || !TaskEventTrace.IsValidDetail(result.Detail)
+            || !string.Equals(
+                result.Code,
+                result.Code.Trim(),
+                StringComparison.Ordinal)
+            || result.PlanningRevision < 0
+            || result.IsAccepted
+                != string.Equals(
+                    result.Code,
+                    "ACCEPTED",
+                    StringComparison.Ordinal)
+            || (!result.IsAccepted || !result.PathPrepared) &&
+                result.PlanningRevision != 0
+            || result.IsAccepted && result.Detail is not null
+            || !result.IsAccepted &&
+                (result.PathPrepared ||
+                 string.IsNullOrWhiteSpace(result.Detail)))
+        {
+            throw new InvalidOperationException(
+                "TASK 执行端口返回了不一致的 handoff 结果。");
+        }
+    }
+
+    private TaskTransition Transition(
+        SortingTask task,
+        TaskState target,
+        double nowSeconds,
+        string? code = null,
+        string? detail = null)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        string? normalizedCode = code is null
+            ? null
+            : TaskEventTrace.NormalizeCode(code, nameof(code));
+        string? normalizedDetail =
+            TaskEventTrace.NormalizeDetail(detail);
+        TaskEventTrace.ValidateEventContext(
+            task,
+            _fleet.TickCount,
+            nowSeconds);
+        if (TaskStateMachine.IsAllowed(task.State, target))
+        {
+            _taskEvents.EnsureCanAppend();
+        }
+
+        TaskState from = task.State;
+        TaskTransition transition = TaskStateMachine.TryTransition(
+            task,
+            target,
+            nowSeconds);
+        if (transition.Accepted)
+        {
+            _taskEvents.RecordTransition(
+                task,
+                from,
+                target,
+                _fleet.TickCount,
+                nowSeconds,
+                normalizedCode,
+                normalizedDetail);
+        }
+
+        return transition;
+    }
+
+    private TaskTransition RequireTransition(
+        SortingTask task,
+        TaskState target,
+        double nowSeconds,
+        string? code = null,
+        string? detail = null)
+    {
+        TaskTransition transition = Transition(
+            task,
+            target,
+            nowSeconds,
+            code,
+            detail);
+        if (!transition.Accepted)
+        {
+            throw new InvalidOperationException(
+                $"TASK 正常流程要求任务 {task.TaskId} 迁移到 {target}，" +
+                $"但状态机返回：{transition.Message}");
+        }
+
+        return transition;
+    }
+
+    private TaskTransition BeginDwell(
+        SortingTask task,
+        Station station,
+        double nowSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        ArgumentNullException.ThrowIfNull(station);
+        TaskState dwellTarget = station.Kind switch
+        {
+            StationKind.Pickup => TaskState.Picking,
+            StationKind.Drop => TaskState.Dropping,
+            _ => throw new ArgumentException(
+                $"站点 {station.Id} 的类型 {station.Kind} 不支持停留。",
+                nameof(station)),
+        };
+        if (TaskStateMachine.IsAllowed(task.State, dwellTarget))
+        {
+            _taskEvents.EnsureCanAppend();
+        }
+
+        TaskState from = task.State;
+        TaskTransition transition = TaskStateMachine.TryBeginDwell(
+            task,
+            station,
+            nowSeconds);
+        if (transition.Accepted)
+        {
+            _taskEvents.RecordTransition(
+                task,
+                from,
+                task.State,
+                _fleet.TickCount,
+                nowSeconds);
+        }
+
+        return transition;
+    }
 
     /// <summary>机器人到达指定站点格时开始的停留。</summary>
     private void TryArriveAtStation(SortingTask task, AgvSnapshot robot, string stationId, double nowSeconds)
     {
         Station station = RequireStation(stationId, _stations.FindById(stationId)!.Kind);
+        GridPosition serviceCell = GetStationServiceCell(
+            station.Id,
+            station.Kind);
 
-        if (robot.State != DispatchState.Arrived || robot.Cell != station.Cell)
+        if (!HasArrivedAt(robot, serviceCell) ||
+            IsExecutionOutcomeConsumed(task, robot))
         {
             return;
         }
 
-        TaskStateMachine.TryBeginDwell(task, station, nowSeconds);
-    }
-
-    private void Fail(SortingTask task, double nowSeconds)
-    {
-        TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Failed, nowSeconds);
+        TaskTransition transition = BeginDwell(task, station, nowSeconds);
         if (transition.Accepted)
         {
+            MarkExecutionOutcomeConsumed(task, robot);
+        }
+    }
+
+    private static bool IsExecutionOutcomeConsumed(
+        SortingTask task,
+        AgvSnapshot robot)
+    {
+        PathExecutionOutcome? outcome = robot.ExecutionOutcome;
+        return outcome is not null &&
+               string.Equals(
+                   task.LastConsumedExecutionOutcomeRobotId,
+                   robot.RobotId,
+                   StringComparison.Ordinal) &&
+               outcome.Sequence <= task.LastConsumedExecutionOutcomeSequence;
+    }
+
+    private static void MarkExecutionOutcomeConsumed(
+        SortingTask task,
+        AgvSnapshot robot)
+    {
+        PathExecutionOutcome outcome = robot.ExecutionOutcome
+            ?? throw new InvalidOperationException(
+                "消费到达结果时机器人执行结果已消失。");
+        if (outcome.Sequence <= 0)
+        {
+            throw new InvalidOperationException(
+                "消费到达结果时执行结果序号必须为正。");
+        }
+
+        task.LastConsumedExecutionOutcomeSequence = outcome.Sequence;
+        task.LastConsumedExecutionOutcomeRobotId = robot.RobotId;
+    }
+
+    private static bool HasArrivedAt(AgvSnapshot robot, GridPosition cell) =>
+        robot.ValidCell == cell &&
+        robot.State == DispatchState.Arrived &&
+        robot.ExecutionOutcome is
+        {
+            Kind: PathExecutionOutcomeKind.Arrived,
+            Cell: { } outcomeCell,
+            Sequence: > 0,
+        } &&
+        outcomeCell == cell;
+
+    private bool Fail(
+        SortingTask task,
+        double nowSeconds,
+        string code,
+        string? detail)
+    {
+        code = TaskEventTrace.NormalizeCode(code, nameof(code));
+        detail = TaskEventTrace.NormalizeDetail(detail);
+        TaskTransition transition = Transition(
+            task,
+            TaskState.Failed,
+            nowSeconds,
+            code,
+            detail);
+        if (transition.Accepted)
+        {
+            task.LastFailureCode = code;
+            task.LastFailureDetail = detail;
             Metrics.RecordFailed(task);
             ReleaseRobot(task);
+        }
+
+        return transition.Accepted;
+    }
+
+    private void RequireFail(
+        SortingTask task,
+        double nowSeconds,
+        string code,
+        string? detail)
+    {
+        if (!Fail(task, nowSeconds, code, detail))
+        {
+            throw new InvalidOperationException(
+                $"任务 {task.TaskId} 在已知失败路径上未能迁移到 " +
+                $"{TaskState.Failed}。");
         }
     }
 
@@ -893,6 +2886,7 @@ public sealed class SortingDispatcher
         if (task.AssignedRobotId is { } robotId)
         {
             _robotToTask.Remove(robotId);
+            task.AssignedRobotId = null;
         }
     }
 
@@ -914,27 +2908,109 @@ public sealed class SortingDispatcher
     public bool ReleaseRobotByForce(string robotId, double nowSeconds)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!double.IsFinite(nowSeconds) || nowSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(nowSeconds),
+                nowSeconds,
+                "时刻必须是非负有限数值。");
+        }
 
+        ClearRobotEmergencyHold(robotId);
         if (!_robotToTask.TryGetValue(robotId, out string? taskId))
         {
             return false;
         }
 
-        _robotToTask.Remove(robotId);
-
         SortingTask? task = _tasks.FirstOrDefault(t => t.TaskId == taskId);
         if (task is null || task.IsTerminal)
         {
+            _robotToTask.Remove(robotId);
+            if (task is not null &&
+                string.Equals(
+                    task.AssignedRobotId,
+                    robotId,
+                    StringComparison.Ordinal))
+            {
+                task.AssignedRobotId = null;
+            }
+
             return true;
         }
 
-        TaskTransition transition = TaskStateMachine.TryTransition(task, TaskState.Failed, nowSeconds);
-        if (transition.Accepted)
+        TaskTransition transition = Transition(
+            task,
+            TaskState.Failed,
+            nowSeconds,
+            "TASK_ROBOT_REMOVED",
+            $"机器人 {robotId} 被强制移除。");
+        if (!transition.Accepted)
         {
-            Metrics.RecordFailed(task);
+            return false;
         }
 
+        task.LastFailureCode = TaskEventTrace.NormalizeCode(
+            "TASK_ROBOT_REMOVED",
+            nameof(task));
+        task.LastFailureDetail = TaskEventTrace.NormalizeDetail(
+            $"机器人 {robotId} 被强制移除。");
+        _robotToTask.Remove(robotId);
+        if (string.Equals(
+                task.AssignedRobotId,
+                robotId,
+                StringComparison.Ordinal))
+        {
+            task.AssignedRobotId = null;
+        }
+
+        Metrics.RecordFailed(task);
         return true;
+    }
+
+    private static void ResetExecutionOutcomeHandling(SortingTask task)
+    {
+        task.LastConsumedExecutionOutcomeRobotId = null;
+        task.LastConsumedExecutionOutcomeSequence = 0;
+        task.LastHandledExecutionFailureRobotId = null;
+        task.LastHandledExecutionFailureSequence = 0;
+    }
+
+    /// <summary>
+    /// 在机器人已无活动任务时清理所有按机器人编号缓存的调度状态。
+    /// </summary>
+    /// <remarks>
+    /// 用于撤车后编号复用。仍存在活动绑定时必须拒绝，调用方应先完成任务释放。
+    /// </remarks>
+    public bool TryForgetUnassignedRobot(
+        string robotId,
+        out string? failureReason)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        failureReason = null;
+        if (_robotToTask.ContainsKey(robotId))
+        {
+            failureReason =
+                $"机器人 {robotId} 仍绑定活动任务，不能清理调度状态。";
+            return false;
+        }
+
+        _robotPreemptionCounts.Remove(robotId);
+        _robotLastPreemptionSeconds.Remove(robotId);
+        _emergencyHeldRobotIds.Remove(robotId);
+        return true;
+    }
+
+    private GridPosition GetStationServiceCell(
+        string stationId,
+        StationKind expectedKind)
+    {
+        Station station = RequireStation(stationId, expectedKind);
+        return _stationServiceCells.TryGetValue(
+            station.Id,
+            out GridPosition serviceCell)
+            ? serviceCell
+            : throw new InvalidOperationException(
+                $"站点 {station.Id} 没有可通行服务格。");
     }
 
     private Station RequireStation(string stationId, StationKind expectedKind)
@@ -952,4 +3028,36 @@ public sealed class SortingDispatcher
 
         return station;
     }
+
+    private sealed record DispatchStepStateSnapshot(
+        TaskMutableStateSnapshot[] Tasks,
+        IReadOnlyDictionary<string, string> RobotToTask,
+        IReadOnlyDictionary<string, int> RobotPreemptionCounts,
+        IReadOnlyDictionary<string, double> RobotLastPreemptionSeconds,
+        int PreemptionCount,
+        long NextTaskSequence,
+        TaskEventTraceState TaskEvents,
+        ThroughputMetricsState Metrics);
+
+    private sealed record TaskMutableStateSnapshot(
+        SortingTask Task,
+        TaskState State,
+        string? AssignedRobotId,
+        double? StartedSeconds,
+        double? FinishedSeconds,
+        double RemainingDwellSeconds,
+        string? ReturnStationId,
+        GridPosition? ReturnCell,
+        double ProgressSeconds,
+        GridPosition? LastSeenCell,
+        long LastConsumedExecutionOutcomeSequence,
+        string? LastConsumedExecutionOutcomeRobotId,
+        string? LastFailureCode,
+        string? LastFailureDetail,
+        string? LastExecutionFailureCode,
+        string? LastExecutionFailureDetail,
+        string? LastHandledExecutionFailureRobotId,
+        long LastHandledExecutionFailureSequence,
+        double? DropCompletedSeconds,
+        int ExecutionReassignmentCount);
 }

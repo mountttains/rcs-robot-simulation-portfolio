@@ -40,6 +40,7 @@ public sealed class GridReservationTable
     public bool TryReserve(GridPosition cell, string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ValidateCell(cell, nameof(cell));
 
         if (_owners.TryGetValue(cell, out string? existing))
         {
@@ -61,6 +62,7 @@ public sealed class GridReservationTable
     public bool Release(GridPosition cell, string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ValidateCell(cell, nameof(cell));
 
         if (_owners.TryGetValue(cell, out string? existing) && existing == robotId)
         {
@@ -74,4 +76,16 @@ public sealed class GridReservationTable
     /// <summary>强制清空，用于场景重置。</summary>
     public void Clear() => _owners.Clear();
 
+    private static void ValidateCell(
+        GridPosition cell,
+        string parameterName)
+    {
+        if (cell.Row < 0 || cell.Column < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                parameterName,
+                cell,
+                "占用表格坐标不能为负。");
+        }
+    }
 }

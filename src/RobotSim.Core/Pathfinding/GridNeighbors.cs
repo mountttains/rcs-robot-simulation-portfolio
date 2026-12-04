@@ -65,8 +65,15 @@ internal static class GridNeighbors
     }
 
     /// <summary>曼哈顿距离。四邻接、单位边权下它可采纳且一致，用作 A* 的启发函数。</summary>
-    public static int ManhattanDistance(GridPosition from, GridPosition to) =>
-        Math.Abs(from.Row - to.Row) + Math.Abs(from.Column - to.Column);
+    public static int ManhattanDistance(GridPosition from, GridPosition to)
+    {
+        long distance =
+            Math.Abs((long)from.Row - to.Row) +
+            Math.Abs((long)from.Column - to.Column);
+        return distance >= int.MaxValue
+            ? int.MaxValue
+            : (int)distance;
+    }
 
     /// <summary>统计一条合法四邻接路径的转向次数与进入贴边格次数。</summary>
     /// <remarks>起点没有方向，因此首段不计转向；贴边统计与搜索代价一致，只统计进入的格。</remarks>

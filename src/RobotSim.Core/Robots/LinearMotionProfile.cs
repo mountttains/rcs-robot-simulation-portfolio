@@ -186,7 +186,15 @@ public sealed class LinearMotionProfile
     /// </remarks>
     public double AdvanceAtConstantSpeed(double totalDistanceMeters, double deltaSeconds)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(totalDistanceMeters);
+        if (!double.IsFinite(totalDistanceMeters) ||
+            totalDistanceMeters < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(totalDistanceMeters),
+                totalDistanceMeters,
+                "目标位移必须是非负有限数值。");
+        }
+
         if (!(deltaSeconds > 0.0) || !double.IsFinite(deltaSeconds))
         {
             throw new ArgumentOutOfRangeException(
@@ -238,6 +246,24 @@ public sealed class LinearMotionProfile
         SpeedMps = initialSpeedMps;
         TraveledMeters = 0.0;
         IsComplete = false;
+    }
+
+    internal LinearMotionCheckpoint CaptureCheckpoint() =>
+        new(
+            MaxSpeedMps,
+            AccelerationMps2,
+            SpeedMps,
+            TraveledMeters,
+            IsComplete);
+
+    internal void RestoreCheckpoint(LinearMotionCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        MaxSpeedMps = checkpoint.MaxSpeedMps;
+        AccelerationMps2 = checkpoint.AccelerationMps2;
+        SpeedMps = checkpoint.SpeedMps;
+        TraveledMeters = checkpoint.TraveledMeters;
+        IsComplete = checkpoint.IsComplete;
     }
 
     private static void ValidateSpeed(double maxSpeedMps)

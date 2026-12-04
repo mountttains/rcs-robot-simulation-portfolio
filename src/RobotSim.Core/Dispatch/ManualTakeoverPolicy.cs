@@ -9,12 +9,61 @@ namespace RobotSim.Core.Dispatch;
 /// <param name="BlockingRobotId">阻止接管的任务所绑定的机器人编号。</param>
 /// <param name="BlockingTaskId">阻止接管的任务编号。</param>
 /// <param name="BlockingTaskState">阻止接管的任务状态。</param>
-public readonly record struct ManualTakeoverDecision(
-    bool IsAllowed,
-    string? BlockingRobotId,
-    string? BlockingTaskId,
-    TaskState? BlockingTaskState)
+public readonly record struct ManualTakeoverDecision
 {
+    public ManualTakeoverDecision(
+        bool isAllowed,
+        string? blockingRobotId,
+        string? blockingTaskId,
+        TaskState? blockingTaskState)
+    {
+        if (isAllowed)
+        {
+            if (blockingRobotId is not null
+                || blockingTaskId is not null
+                || blockingTaskState is not null)
+            {
+                throw new ArgumentException(
+                    "允许接管的决策不得携带阻塞任务。");
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(blockingRobotId)
+                 || string.IsNullOrWhiteSpace(blockingTaskId)
+                 || blockingTaskState is not { } state
+                 || !Enum.IsDefined(state)
+                 || state is
+                    TaskState.Completed
+                    or TaskState.Failed
+                    or TaskState.Cancelled)
+        {
+            throw new ArgumentException(
+                "拒绝接管的决策必须携带有效非终态阻塞任务。");
+        }
+
+        if (!isAllowed)
+        {
+            blockingRobotId = ManualResultMetadata.OptionalIdentifier(
+                blockingRobotId,
+                nameof(blockingRobotId));
+            blockingTaskId = ManualResultMetadata.OptionalIdentifier(
+                blockingTaskId,
+                nameof(blockingTaskId));
+        }
+
+        IsAllowed = isAllowed;
+        BlockingRobotId = blockingRobotId;
+        BlockingTaskId = blockingTaskId;
+        BlockingTaskState = blockingTaskState;
+    }
+
+    public bool IsAllowed { get; }
+
+    public string? BlockingRobotId { get; }
+
+    public string? BlockingTaskId { get; }
+
+    public TaskState? BlockingTaskState { get; }
+
     public static ManualTakeoverDecision Allowed { get; } = new(true, null, null, null);
 }
 
@@ -37,6 +86,13 @@ public static class ManualTakeoverPolicy
 
         foreach (SortingTask task in tasks)
         {
+            if (task is null)
+            {
+                throw new ArgumentException(
+                    "任务集合不得包含 null 元素。",
+                    nameof(tasks));
+            }
+
             if (task.IsTerminal ||
                 !string.Equals(task.AssignedRobotId, robotId, StringComparison.Ordinal))
             {
@@ -82,6 +138,13 @@ public static class ManualTakeoverPolicy
 
         foreach (SortingTask task in tasks)
         {
+            if (task is null)
+            {
+                throw new ArgumentException(
+                    "任务集合不得包含 null 元素。",
+                    nameof(tasks));
+            }
+
             if (!task.IsTerminal && task.AssignedRobotId is not null)
             {
                 return Reject(task);

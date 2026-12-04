@@ -50,7 +50,16 @@ public sealed class SimulationClock
     public long TotalSteps { get; private set; }
 
     /// <summary>累计仿真时间，单位秒。等于 <see cref="TotalSteps"/> × <see cref="StepSeconds"/>。</summary>
-    public double SimulatedSeconds => TotalSteps * StepSeconds;
+    public double SimulatedSeconds
+    {
+        get
+        {
+            double seconds = TotalSteps * StepSeconds;
+            return double.IsFinite(seconds)
+                ? seconds
+                : double.MaxValue;
+        }
+    }
 
     /// <summary>累计因超出单轮上限而丢弃的步数。持续增长说明机器跟不上仿真频率。</summary>
     public long DroppedSteps { get; private set; }
@@ -71,21 +80,40 @@ public sealed class SimulationClock
             throw new ArgumentOutOfRangeException(nameof(elapsedSeconds), elapsedSeconds, "经过时间必须是有限非负数。");
         }
 
-        _pendingSeconds += elapsedSeconds;
-
-        int dueSteps = (int)Math.Floor((_pendingSeconds + Epsilon) / StepSeconds);
-        if (dueSteps <= 0)
+        _pendingSeconds = double.IsFinite(_pendingSeconds + elapsedSeconds)
+            ? _pendingSeconds + elapsedSeconds
+            : double.MaxValue;
+        double dueStepValue = Math.Floor(
+            (_pendingSeconds + Epsilon) / StepSeconds);
+        if (dueStepValue < 1.0)
         {
             return 0;
         }
 
-        int executedSteps = Math.Min(dueSteps, MaxStepsPerAdvance);
+        long dueSteps = dueStepValue >= long.MaxValue
+            ? long.MaxValue
+            : (long)dueStepValue;
+        int executedSteps = (int)Math.Min(dueSteps, MaxStepsPerAdvance);
         long droppedSteps = dueSteps - executedSteps;
 
-        _pendingSeconds = Math.Max(0.0, _pendingSeconds - (executedSteps + droppedSteps) * StepSeconds);
+        if (dueSteps == long.MaxValue)
+        {
+            _pendingSeconds = 0.0;
+        }
+        else
+        {
+            _pendingSeconds = Math.Max(
+                0.0,
+                _pendingSeconds - dueSteps * StepSeconds);
+        }
 
-        TotalSteps += executedSteps;
-        DroppedSteps += droppedSteps;
+        TotalSteps = SaturatingAdd(TotalSteps, executedSteps);
+        DroppedSteps = SaturatingAdd(DroppedSteps, droppedSteps);
         return executedSteps;
     }
+
+    private static long SaturatingAdd(long left, long right) =>
+        left > long.MaxValue - right
+            ? long.MaxValue
+            : left + right;
 }

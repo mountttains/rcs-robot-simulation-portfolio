@@ -103,11 +103,91 @@ public static class RouteCommandBuilder
     }
 
     /// <summary>
+    /// 为同向路径段规划下一步动作。生产执行与逐格诊断共用同一几何计算。
+    /// </summary>
+    internal static PlannedCommand PlanSegmentAction(
+        GridMap map,
+        Pose2D pose,
+        IReadOnlyList<GridPosition> route,
+        int startIndex,
+        int endIndex,
+        double turnToleranceDegrees)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(route);
+        if (!double.IsFinite(turnToleranceDegrees)
+            || turnToleranceDegrees < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(turnToleranceDegrees));
+        }
+
+        if (startIndex < 0 || startIndex >= route.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(startIndex));
+        }
+
+        if (endIndex < startIndex || endIndex >= route.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(endIndex));
+        }
+
+        GridPosition targetCell = route[endIndex];
+        WorldPosition target = map.GetCellCenter(targetCell);
+
+        // 方向取路径相邻格心差，而非当前位置到段末连线，避免格内偏移放大成横向漂移。
+        double desired = endIndex > startIndex
+            && startIndex + 1 < route.Count
+            ? DesiredDirection(map, route[startIndex], route[startIndex + 1])
+            : Math.Atan2(
+                target.YMeters - pose.YMeters,
+                target.XMeters - pose.XMeters);
+        double turnDegrees = ToShortestDegrees(
+            pose.ThetaRadians,
+            desired);
+        if (Math.Abs(turnDegrees) > turnToleranceDegrees)
+        {
+            Pose2D turned = pose with
+            {
+                ThetaRadians = Pose2D.NormalizeRadians(desired),
+            };
+            return new PlannedCommand(
+                new RobotCommand.Turn(turnDegrees),
+                turned,
+                $"转向 {turnDegrees:0.#}°");
+        }
+
+        (double dirX, double dirY) = pose.Direction;
+        double offsetX = target.XMeters - pose.XMeters;
+        double offsetY = target.YMeters - pose.YMeters;
+        double distance = Math.Max(
+            0.0,
+            (offsetX * dirX) + (offsetY * dirY));
+        return new PlannedCommand(
+            new RobotCommand.Move(distance),
+            pose.Advance(distance),
+            $"前进 {distance:0.###} m → ({targetCell.Row},{targetCell.Column})");
+    }
+
+    /// <summary>
     /// 从当前朝向转到目标朝向所需的最短转角（度），正值为顺时针。
     /// </summary>
     public static double ToShortestDegrees(double fromRadians, double toRadians) =>
         Pose2D.ShortestDeltaRadians(fromRadians, toRadians) * 180.0 / Math.PI;
 
     private static bool IsFourNeighbor(GridPosition a, GridPosition b) =>
-        Math.Abs(a.Row - b.Row) + Math.Abs(a.Column - b.Column) == 1;
+        Math.Abs((long)a.Row - b.Row) +
+        Math.Abs((long)a.Column - b.Column) == 1;
+
+    private static double DesiredDirection(
+        GridMap map,
+        GridPosition fromCell,
+        GridPosition toCell)
+    {
+        WorldPosition from = map.GetCellCenter(fromCell);
+        WorldPosition to = map.GetCellCenter(toCell);
+        return Math.Atan2(
+            to.YMeters - from.YMeters,
+            to.XMeters - from.XMeters);
+    }
 }

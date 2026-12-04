@@ -26,14 +26,34 @@ public readonly record struct PathMotionParameters(
 
 /// <summary>
 /// 路径规划决策端口。仿真引擎只依赖该契约，不再把具体算法写死在推进逻辑中。
+/// 外部实现通过 <see cref="PathResult.CreateSuccess"/> 和
+/// <see cref="PathResult.CreateFailure"/> 构造返回值。
 /// </summary>
 public interface IPathPlanner
 {
-    /// <summary>当前实现的算法种类，供日志、实验记录与界面选择使用。</summary>
-    PathfindingAlgorithm Algorithm { get; }
+    /// <summary>当前实现的稳定算法标识，供日志与实验追溯使用。</summary>
+    string AlgorithmId { get; }
 
     /// <summary>按完整决策上下文规划一条四邻接格路径。</summary>
     PathResult Plan(PathPlanningRequest request);
+}
+
+/// <summary>直接实现路径规划端口的 A* 适配器，不经过算法枚举分派。</summary>
+public sealed class AStarPathPlanner : IPathPlanner
+{
+    public string AlgorithmId => "AStar";
+
+    public PathResult Plan(PathPlanningRequest request) =>
+        AStarPathfinder.FindPath(request);
+}
+
+/// <summary>直接实现路径规划端口的 Dijkstra 适配器，不经过算法枚举分派。</summary>
+public sealed class DijkstraPathPlanner : IPathPlanner
+{
+    public string AlgorithmId => "Dijkstra";
+
+    public PathResult Plan(PathPlanningRequest request) =>
+        DijkstraPathfinder.FindPath(request);
 }
 
 /// <summary>把现有静态 <see cref="Pathfinder"/> 适配为可注入规划端口。</summary>
@@ -50,6 +70,8 @@ public sealed class PathfinderPlanner : IPathPlanner
     }
 
     public PathfindingAlgorithm Algorithm { get; }
+
+    public string AlgorithmId => Algorithm.ToString();
 
     public PathResult Plan(PathPlanningRequest request) =>
         Pathfinder.FindPath(request, Algorithm);

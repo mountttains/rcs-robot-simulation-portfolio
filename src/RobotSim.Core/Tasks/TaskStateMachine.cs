@@ -22,6 +22,8 @@ public readonly record struct TaskTransition(bool Accepted, string Message);
 /// Created   → Assigned | Cancelled | Failed
 /// Assigned  → ToPickup | Cancelled | Failed
 /// ToPickup  → Picking  | Failed
+/// ToPickup  → AwaitingReassignment | Failed
+/// AwaitingReassignment → Assigned | Failed
 /// Picking   → ToDrop   | Failed
 /// ToDrop    → Dropping | Failed
 /// Dropping  → Returning| Completed | Failed
@@ -35,6 +37,8 @@ public readonly record struct TaskTransition(bool Accepted, string Message);
 /// </remarks>
 public static class TaskStateMachine
 {
+    private const double TimeToleranceSeconds = 1e-9;
+
     /// <summary>
     /// 尝试把任务推进到 <paramref name="target"/>。
     /// </summary>
@@ -49,6 +53,21 @@ public static class TaskStateMachine
         if (!double.IsFinite(nowSeconds) || nowSeconds < 0.0)
         {
             throw new ArgumentOutOfRangeException(nameof(nowSeconds), nowSeconds, "时刻必须是非负有限数值。");
+        }
+
+        if (!double.IsFinite(task.ProgressSeconds) ||
+            task.ProgressSeconds < task.CreatedSeconds)
+        {
+            throw new InvalidOperationException(
+                $"任务 {task.TaskId} 的最近进展时刻无效。");
+        }
+
+        if (nowSeconds + TimeToleranceSeconds < task.ProgressSeconds)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(nowSeconds),
+                nowSeconds,
+                $"迁移时刻不得早于任务最近进展时刻 {task.ProgressSeconds}。");
         }
 
         if (task.IsTerminal)
@@ -67,6 +86,12 @@ public static class TaskStateMachine
         if (from == TaskState.Created && target == TaskState.Assigned)
         {
             task.StartedSeconds = nowSeconds;
+        }
+
+        if (from == TaskState.Dropping &&
+            target is TaskState.Returning or TaskState.Completed)
+        {
+            task.DropCompletedSeconds = nowSeconds;
         }
 
         if (target is TaskState.Completed or TaskState.Failed or TaskState.Cancelled)
@@ -146,6 +171,8 @@ public static class TaskStateMachine
         (TaskState.Created, TaskState.Assigned) => true,
         (TaskState.Assigned, TaskState.ToPickup) => true,
         (TaskState.ToPickup, TaskState.Picking) => true,
+        (TaskState.ToPickup, TaskState.AwaitingReassignment) => true,
+        (TaskState.AwaitingReassignment, TaskState.Assigned) => true,
         (TaskState.Picking, TaskState.ToDrop) => true,
         (TaskState.ToDrop, TaskState.Dropping) => true,
         (TaskState.Dropping, TaskState.Returning) => true,

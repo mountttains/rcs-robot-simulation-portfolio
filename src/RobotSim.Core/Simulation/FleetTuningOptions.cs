@@ -39,7 +39,8 @@ namespace RobotSim.Core.Simulation;
 /// 退让落点是否允许落在「环内其它车剩余路径上、但它还没走到」的格。**默认 true**。
 /// </param>
 /// <param name="FailedRetryCooldownTicks">
-/// 失败态停放多久后自动重新投入调度，单位 tick。**默认 100（5 秒 @20Hz）**。
+/// 失败态停放多久后自动重新投入调度，单位 tick。适用于死锁恢复失败与带自动目标的执行失败。
+/// **默认 0 tick（不自动重试，保持历史行为）**。
 /// 取值 0 或负数表示失败态永久生效（历史行为）。
 /// </param>
 /// <param name="TrafficAwarePlanning">
@@ -49,6 +50,10 @@ namespace RobotSim.Core.Simulation;
 /// <param name="PlannedRouteCellPenalty">
 /// 规划路径每经过一个“其他车辆当前持有或计划经过”的格时增加的软代价。
 /// 只在 <paramref name="TrafficAwarePlanning"/> 为 true 时生效。该值是暂定调参值，尚无实验标定。
+/// </param>
+/// <param name="MaxExecutionRetryAttempts">
+/// 自动目标出现连续执行失败时，冷却恢复最多允许重试的次数。成功受理动作后计数归零。
+/// 默认 3；仅在 <paramref name="FailedRetryCooldownTicks"/> 为正时生效。
 /// </param>
 /// <remarks>
 /// <para>
@@ -73,7 +78,8 @@ public sealed record FleetTuningOptions(
     bool RetreatIntoPeersPath = FleetTuningOptions.DefaultRetreatIntoPeersPath,
     int FailedRetryCooldownTicks = FleetTuningOptions.DefaultFailedRetryCooldownTicks,
     bool TrafficAwarePlanning = FleetTuningOptions.DefaultTrafficAwarePlanning,
-    int PlannedRouteCellPenalty = FleetTuningOptions.DefaultPlannedRouteCellPenalty)
+    int PlannedRouteCellPenalty = FleetTuningOptions.DefaultPlannedRouteCellPenalty,
+    int MaxExecutionRetryAttempts = FleetTuningOptions.DefaultMaxExecutionRetryAttempts)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -118,6 +124,9 @@ public sealed record FleetTuningOptions(
     /// 又不会因为一次弱拥堵产生明显绕远。该关系是设计意图，不是实验结果。
     /// </remarks>
     public const int DefaultPlannedRouteCellPenalty = PathCostModel.StepWeight / 10;
+
+    /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
+    public const int DefaultMaxExecutionRetryAttempts = 3;
 
     /// <summary>默认配置：与历史常量完全一致，整段预约。</summary>
     public static FleetTuningOptions Default { get; } = new();
@@ -169,7 +178,8 @@ public sealed record FleetTuningOptions(
         RetreatIntoPeersPath: true,
         FailedRetryCooldownTicks: 60,
         TrafficAwarePlanning: true,
-        PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty);
+        PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty,
+        MaxExecutionRetryAttempts: DefaultMaxExecutionRetryAttempts);
 
     /// <summary>
     /// 滑动视窗配置：每次只预约前方 <paramref name="cells"/> 格。
@@ -211,6 +221,14 @@ public sealed record FleetTuningOptions(
         {
             throw new ArgumentOutOfRangeException(
                 nameof(PlannedRouteCellPenalty), PlannedRouteCellPenalty, "规划拥堵代价不能为负。");
+        }
+
+        if (MaxExecutionRetryAttempts < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxExecutionRetryAttempts),
+                MaxExecutionRetryAttempts,
+                "执行失败重试上限不能为负。");
         }
     }
 }

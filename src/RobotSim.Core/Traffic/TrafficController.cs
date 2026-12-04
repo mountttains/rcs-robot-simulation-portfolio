@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using RobotSim.Core.Map;
 
 namespace RobotSim.Core.Traffic;
@@ -5,14 +6,16 @@ namespace RobotSim.Core.Traffic;
 /// <summary>一次通行申请的结果。</summary>
 public enum ReservationOutcome
 {
+    // Keep zero outside the enum: ReservationResult is a value type and
+    // default(ReservationResult) must never imply a granted reservation.
     /// <summary>申请通过，格已全部锁定。</summary>
-    Granted = 0,
+    Granted = 1,
 
     /// <summary>目标格被他人占用，需要等待。</summary>
-    BlockedByOccupancy = 1,
+    BlockedByOccupancy = 2,
 
     /// <summary>换约与当前持有格完全不重叠，无法证明机器人仍在连续位置上。</summary>
-    DiscontinuousChange = 2,
+    DiscontinuousChange = 3,
 }
 
 /// <summary>一次通行申请的结果详情。</summary>
@@ -26,6 +29,47 @@ public readonly record struct ReservationResult(
 {
     /// <summary>是否通过。</summary>
     public bool IsGranted => Outcome == ReservationOutcome.Granted;
+
+    internal void ValidateFor(
+        string requestingRobotId,
+        string parameterName)
+    {
+        if (!Enum.IsDefined(Outcome))
+        {
+            throw new ArgumentException(
+                $"未定义的通行申请结果 {(int)Outcome}。",
+                parameterName);
+        }
+
+        bool hasBlocker =
+            !string.IsNullOrWhiteSpace(BlockingRobotId);
+        bool hasBlockingCell = BlockingCell is not null;
+        if (Outcome == ReservationOutcome.BlockedByOccupancy)
+        {
+            if (!hasBlocker
+                || !hasBlockingCell
+                || string.Equals(
+                    BlockingRobotId,
+                    requestingRobotId,
+                    StringComparison.Ordinal)
+                || BlockingCell is { } blocked
+                    && (blocked.Row < 0 || blocked.Column < 0))
+            {
+                throw new ArgumentException(
+                    "占位拒绝必须包含非自身、非负格的有效阻塞归因。",
+                    parameterName);
+            }
+
+            return;
+        }
+
+        if (BlockingRobotId is not null || BlockingCell is not null)
+        {
+            throw new ArgumentException(
+                "非占位拒绝结果不得携带阻塞归因。",
+                parameterName);
+        }
+    }
 }
 
 /// <summary>
@@ -36,7 +80,8 @@ public readonly record struct ReservationResult(
 /// **核心规则：整段独占，不做逐格锁。** 逐格锁会让两台车在路口中间相遇，
 /// 那时双方都已进入、都无法后退，形成不可解的死锁。整段独占把一次穿越
 /// 涉及的**全部格**当成一个原子资源：要么全拿到，要么一个都不拿。
-/// 代价是路口利用率下降，换来的是「无死锁」这个可证明的性质。
+/// 代价是路口利用率下降。整段独占只能降低部分持有并等待的风险，
+/// 不能据此宣称系统已无死锁；跨段互相等待仍由环检测与恢复机制处理。
 /// </para>
 /// <para>
 /// **为什么决策层不能直接写位置**（设计方案 v2 的原始约束，此处落实）：
@@ -52,8 +97,14 @@ public readonly record struct ReservationResult(
 /// 不会单独改变放行结果；不得把「能识别路口」表述成「路口交通规则已生效」。
 /// </para>
 /// </remarks>
-public sealed class TrafficController : ITrafficPolicy
+public sealed class TrafficController
+    : ITrafficPolicy,
+      ITrafficPolicyIdentity,
+      ITrafficPolicyBatchReservation,
+      ITrafficPolicyCheckpoint
 {
+    public string PolicyId => nameof(TrafficController);
+
     private readonly GridReservationTable _table = new();
     private readonly IntersectionMap _intersections;
 
@@ -62,6 +113,7 @@ public sealed class TrafficController : ITrafficPolicy
 
     /// <summary>各机器人当前持有的整段预约。</summary>
     private readonly Dictionary<string, List<GridPosition>> _holds = new();
+    private long _revision;
 
     public TrafficController(IntersectionMap intersections)
     {
@@ -74,6 +126,104 @@ public sealed class TrafficController : ITrafficPolicy
 
     /// <summary>当前持有预约的机器人数。</summary>
     public int HoldingCount => _holds.Count;
+
+    public long Revision => _revision;
+
+    /// <summary>采集持有格、等待边与版本，不改变当前交通状态。</summary>
+    public TrafficCheckpoint CaptureCheckpoint()
+    {
+        var checkpoint = new TrafficCheckpoint(
+            _revision,
+            Array.AsReadOnly(_holds
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new TrafficReservationHold(
+                    pair.Key,
+                    Array.AsReadOnly(pair.Value.ToArray())))
+                .ToArray()),
+            Array.AsReadOnly(_waitFor
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => new TrafficWaitDependency(
+                    pair.Key,
+                    Array.AsReadOnly(pair.Value
+                        .Order(StringComparer.Ordinal)
+                        .ToArray())))
+                .ToArray()));
+        int heldCellCount = checkpoint.Holds.Sum(
+            hold => hold.Cells.Count);
+        if (_table.OccupiedCount != heldCellCount
+            || checkpoint.Holds.Any(hold =>
+                hold.Cells.Any(cell =>
+                    !string.Equals(
+                        _table.GetOwner(cell),
+                        hold.RobotId,
+                        StringComparison.Ordinal))))
+        {
+            throw new InvalidOperationException(
+                "交通控制器的持有格、等待边与占用表不一致。");
+        }
+
+        return checkpoint;
+    }
+
+    /// <summary>
+    /// 在仅含各机器人当前格的初始交通表上原子恢复检查点。
+    /// </summary>
+    public void RestoreCheckpoint(TrafficCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        if (checkpoint.Revision < _revision
+            || checkpoint.Holds.Count != _holds.Count
+            || _waitFor.Count != 0
+            || _holds.Any(pair =>
+            {
+                GridPosition[] current = pair.Value.ToArray();
+                return current.Length != 1
+                    || checkpoint.Holds.All(hold =>
+                        !string.Equals(
+                            hold.RobotId,
+                            pair.Key,
+                            StringComparison.Ordinal)
+                        || hold.Cells.Count != 1
+                        || hold.Cells[0] != current[0])
+                    || !string.Equals(
+                        _table.GetOwner(current[0]),
+                        pair.Key,
+                        StringComparison.Ordinal);
+            }))
+        {
+            throw new InvalidOperationException(
+                "交通检查点只能恢复到仅含各机器人当前格的初始预约表。");
+        }
+
+        _table.Clear();
+        foreach (TrafficReservationHold hold in checkpoint.Holds)
+        {
+            foreach (GridPosition cell in hold.Cells)
+            {
+                if (!_table.TryReserve(cell, hold.RobotId))
+                {
+                    throw new InvalidOperationException(
+                        "交通检查点预检后仍发生持有格冲突。");
+                }
+            }
+        }
+
+        _holds.Clear();
+        foreach (TrafficReservationHold hold in checkpoint.Holds)
+        {
+            _holds[hold.RobotId] = hold.Cells.ToList();
+        }
+
+        _waitFor.Clear();
+        foreach (TrafficWaitDependency dependency in checkpoint.WaitFor)
+        {
+            _waitFor[dependency.WaitingRobotId] =
+                dependency.BlockingRobotIds.ToHashSet(
+                    StringComparer.Ordinal);
+        }
+
+        _revision = checkpoint.Revision;
+    }
 
     /// <summary>
     /// 为一次穿越申请整段独占。
@@ -137,6 +287,7 @@ public sealed class TrafficController : ITrafficPolicy
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(segment);
+        ValidateSegmentCells(segment);
 
         if (segment.Count == 0)
         {
@@ -180,6 +331,10 @@ public sealed class TrafficController : ITrafficPolicy
             {
                 _waitFor[robotId] = blockers;
             }
+            else
+            {
+                _waitFor.Remove(robotId);
+            }
 
             return new ReservationResult(
                 ReservationOutcome.BlockedByOccupancy,
@@ -187,9 +342,16 @@ public sealed class TrafficController : ITrafficPolicy
                 firstBlockingCell);
         }
 
+        EnsureRevisionCanAdvance();
         var granted = new List<GridPosition>(segment.Count);
+        var grantedCells = new HashSet<GridPosition>();
         foreach (GridPosition cell in segment)
         {
+            if (!grantedCells.Add(cell))
+            {
+                continue;
+            }
+
             _table.TryReserve(cell, robotId);
             granted.Add(cell);
         }
@@ -207,7 +369,157 @@ public sealed class TrafficController : ITrafficPolicy
 
         // 拿到资源后不再是等待者。
         _waitFor.Remove(robotId);
+        _revision++;
         return new ReservationResult(ReservationOutcome.Granted);
+    }
+
+    /// <summary>
+    /// 原子提交一组交通换约；任一请求预检失败时不改变持有格、等待边或版本。
+    /// </summary>
+    /// <remarks>
+    /// 该操作只接受保持至少一个既有持有格的换约，或对完全空闲格的首次预约。
+    /// 它不允许把一台机器人刚释放的格在同一批次中直接转给另一台机器人；
+    /// 这种位置交换必须由上层显式建模后重新申请。
+    /// </remarks>
+    public TrafficBatchReservationResult TryReserveBatch(
+        IReadOnlyList<TrafficReservationRequest> requests)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        var robotIds = new HashSet<string>(StringComparer.Ordinal);
+        var plannedOwners =
+            new Dictionary<GridPosition, string>(requests.Count);
+        var operations =
+            new List<BatchReservationOperation>(requests.Count);
+
+        for (int index = 0; index < requests.Count; index++)
+        {
+            TrafficReservationRequest request = requests[index];
+            ArgumentNullException.ThrowIfNull(request);
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.RobotId);
+            if (!robotIds.Add(request.RobotId))
+            {
+                throw new ArgumentException(
+                    $"批量预约包含重复机器人 {request.RobotId}。",
+                    nameof(requests));
+            }
+
+            ArgumentNullException.ThrowIfNull(
+                request.Cells,
+                nameof(requests));
+            GridPosition[] segment = request.Cells.ToArray();
+            ValidateSegmentCells(segment);
+            if (segment.Length == 0)
+            {
+                continue;
+            }
+
+            _holds.TryGetValue(
+                request.RobotId,
+                out List<GridPosition>? previousHold);
+            var previous = previousHold is null
+                ? new HashSet<GridPosition>()
+                : new HashSet<GridPosition>(previousHold);
+            var requested = new HashSet<GridPosition>(segment);
+            if (previous.Count > 0 &&
+                !requested.Overlaps(previous))
+            {
+                return TrafficBatchReservationResult.Rejected(
+                    index,
+                    new ReservationResult(
+                        ReservationOutcome.DiscontinuousChange));
+            }
+
+            foreach (GridPosition cell in segment)
+            {
+                if (plannedOwners.TryGetValue(
+                        cell,
+                        out string? plannedOwner) &&
+                    !string.Equals(
+                        plannedOwner,
+                        request.RobotId,
+                        StringComparison.Ordinal))
+                {
+                    return TrafficBatchReservationResult.Rejected(
+                        index,
+                        new ReservationResult(
+                            ReservationOutcome.BlockedByOccupancy,
+                            plannedOwner,
+                            cell));
+                }
+
+                string? owner = _table.GetOwner(cell);
+                if (owner is null ||
+                    string.Equals(
+                        owner,
+                        request.RobotId,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                return TrafficBatchReservationResult.Rejected(
+                    index,
+                    new ReservationResult(
+                        ReservationOutcome.BlockedByOccupancy,
+                        owner,
+                        cell));
+            }
+
+            foreach (GridPosition cell in segment)
+            {
+                plannedOwners[cell] = request.RobotId;
+            }
+
+            operations.Add(new BatchReservationOperation(
+                request.RobotId,
+                segment,
+                previous,
+                requested));
+        }
+
+        if (operations.Count == 0)
+        {
+            return TrafficBatchReservationResult.Granted;
+        }
+
+        // 版本耗尽必须在任何持有格变更前暴露。
+        EnsureRevisionCanAdvance();
+        foreach (BatchReservationOperation operation in operations)
+        {
+            var granted = new List<GridPosition>(
+                operation.Segment.Length);
+            var grantedCells = new HashSet<GridPosition>();
+            foreach (GridPosition cell in operation.Segment)
+            {
+                if (!grantedCells.Add(cell))
+                {
+                    continue;
+                }
+
+                if (!_table.TryReserve(cell, operation.RobotId))
+                {
+                    throw new InvalidOperationException(
+                        $"批量预约预检后，机器人 {operation.RobotId} " +
+                        $"仍无法取得格 ({cell.Row}, {cell.Column})。");
+                }
+
+                granted.Add(cell);
+            }
+
+            foreach (GridPosition cell in operation.Previous)
+            {
+                if (!operation.Requested.Contains(cell))
+                {
+                    _table.Release(cell, operation.RobotId);
+                }
+            }
+
+            _holds[operation.RobotId] = granted;
+            _waitFor.Remove(operation.RobotId);
+        }
+
+        _revision++;
+        return TrafficBatchReservationResult.Granted;
     }
 
     /// <summary>释放某机器人的整段预约。</summary>
@@ -216,19 +528,21 @@ public sealed class TrafficController : ITrafficPolicy
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
-        _waitFor.Remove(robotId);
-
         if (!_holds.TryGetValue(robotId, out List<GridPosition>? cells))
         {
+            _waitFor.Remove(robotId);
             return true;
         }
 
+        EnsureRevisionCanAdvance();
+        _waitFor.Remove(robotId);
         foreach (GridPosition cell in cells)
         {
             _table.Release(cell, robotId);
         }
 
         _holds.Remove(robotId);
+        _revision++;
         return true;
     }
 
@@ -296,6 +610,22 @@ public sealed class TrafficController : ITrafficPolicy
         }
 
         return Array.Empty<string>();
+    }
+
+    /// <summary>返回等待图的确定性只读副本。</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>>
+        GetWaitForEdgesCopy()
+    {
+        var copy =
+            new SortedDictionary<string, IReadOnlyList<string>>(
+                StringComparer.Ordinal);
+        foreach ((string waiter, HashSet<string> blockers) in _waitFor)
+        {
+            copy[waiter] = Array.AsReadOnly(
+                blockers.OrderBy(id => id, StringComparer.Ordinal).ToArray());
+        }
+
+        return new ReadOnlyDictionary<string, IReadOnlyList<string>>(copy);
     }
 
     private List<string>? WalkForCycle(
@@ -366,8 +696,41 @@ public sealed class TrafficController : ITrafficPolicy
     /// <summary>清空全部占用与等待关系，用于场景重置。</summary>
     public void Reset()
     {
+        EnsureRevisionCanAdvance();
         _table.Clear();
         _holds.Clear();
         _waitFor.Clear();
+        _revision++;
     }
+
+    private void EnsureRevisionCanAdvance()
+    {
+        if (_revision == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "交通预约版本已达到可表示上限。");
+        }
+    }
+
+    private static void ValidateSegmentCells(
+        IReadOnlyList<GridPosition> segment)
+    {
+        for (int index = 0; index < segment.Count; index++)
+        {
+            GridPosition cell = segment[index];
+            if (cell.Row < 0 || cell.Column < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(segment),
+                    cell,
+                    $"通行申请格[{index}]的行列索引不得为负数。");
+            }
+        }
+    }
+
+    private sealed record BatchReservationOperation(
+        string RobotId,
+        GridPosition[] Segment,
+        HashSet<GridPosition> Previous,
+        HashSet<GridPosition> Requested);
 }

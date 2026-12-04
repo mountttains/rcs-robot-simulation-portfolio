@@ -1,4 +1,5 @@
 using RobotSim.Core.Map;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 
 namespace RobotSim.Core.Simulation;
@@ -41,12 +42,21 @@ public interface IPathExecutionPlanner
         int endIndex);
 }
 
+/// <summary>路径执行规划实现的可选稳定身份。</summary>
+public interface IPathExecutionPlannerIdentity : IPolicyIdentity
+{
+}
+
 /// <summary>
 /// 当前默认执行规划：同向连续格合段，先转向、后整段位移。
 /// </summary>
-public sealed class DefaultPathExecutionPlanner : IPathExecutionPlanner
+public sealed class DefaultPathExecutionPlanner
+    : IPathExecutionPlanner,
+      IPathExecutionPlannerIdentity
 {
     private const double TurnToleranceDegrees = 1.0;
+
+    public string PolicyId => nameof(DefaultPathExecutionPlanner);
 
     public ExecutionSegmentPlan PlanSegment(
         IReadOnlyList<GridPosition> route,
@@ -54,6 +64,12 @@ public sealed class DefaultPathExecutionPlanner : IPathExecutionPlanner
         int reservationWindowCells = 0)
     {
         ArgumentNullException.ThrowIfNull(route);
+        if (reservationWindowCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(reservationWindowCells));
+        }
+
         if (route.Count == 0)
         {
             throw new ArgumentException("路径不能为空。", nameof(route));
@@ -108,43 +124,23 @@ public sealed class DefaultPathExecutionPlanner : IPathExecutionPlanner
             throw new ArgumentOutOfRangeException(nameof(endIndex));
         }
 
-        GridPosition targetCell = route[endIndex];
-        WorldPosition target = map.GetCellCenter(targetCell);
-
-        // 方向取路径相邻格心差，而非当前位置到段末连线，避免格内偏移放大成横向漂移。
-        double desired;
-        if (endIndex > startIndex && startIndex + 1 < route.Count)
-        {
-            WorldPosition from = map.GetCellCenter(route[startIndex]);
-            WorldPosition to = map.GetCellCenter(route[startIndex + 1]);
-            desired = Math.Atan2(
-                to.YMeters - from.YMeters,
-                to.XMeters - from.XMeters);
-        }
-        else
-        {
-            desired = Math.Atan2(
-                target.YMeters - pose.YMeters,
-                target.XMeters - pose.XMeters);
-        }
-
-        double turnDegrees =
-            Pose2D.ShortestDeltaRadians(pose.ThetaRadians, desired) * 180.0 / Math.PI;
-        if (Math.Abs(turnDegrees) > TurnToleranceDegrees)
+        PlannedCommand command = RouteCommandBuilder.PlanSegmentAction(
+            map,
+            pose,
+            route,
+            startIndex,
+            endIndex,
+            TurnToleranceDegrees);
+        if (command.Command is RobotCommand.Turn)
         {
             return new ExecutionCommandPlan(
-                new RobotCommand.Turn(turnDegrees),
+                command.Command,
                 NeedsTurn: true,
                 SegmentMoving: false);
         }
 
-        (double dirX, double dirY) = pose.Direction;
-        double offsetX = target.XMeters - pose.XMeters;
-        double offsetY = target.YMeters - pose.YMeters;
-        double distance = Math.Max(0.0, (offsetX * dirX) + (offsetY * dirY));
-
         return new ExecutionCommandPlan(
-            new RobotCommand.Move(distance),
+            command.Command,
             NeedsTurn: false,
             SegmentMoving: true);
     }

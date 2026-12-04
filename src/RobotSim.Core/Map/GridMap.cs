@@ -30,6 +30,15 @@ public sealed class GridMap
             throw new ArgumentOutOfRangeException(nameof(cellSizeMeters), cellSizeMeters, "单格物理尺寸必须是有限正数。");
         }
 
+        if (!double.IsFinite(columns * cellSizeMeters) ||
+            !double.IsFinite(rows * cellSizeMeters))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(cellSizeMeters),
+                cellSizeMeters,
+                "地图物理宽高必须是有限正数。");
+        }
+
         ArgumentNullException.ThrowIfNull(obstacles);
 
         Rows = rows;
@@ -51,6 +60,8 @@ public sealed class GridMap
 
             _obstacles.Add(obstacle);
         }
+
+        _obstaclesView = Array.AsReadOnly(_obstacles.ToArray());
     }
 
     public int Rows { get; }
@@ -66,12 +77,13 @@ public sealed class GridMap
     /// 也让 <c>Blocked[,]</c> 那种「行列转置写反了也照样跑」的错误无法发生。
     /// </remarks>
     private readonly HashSet<GridPosition> _obstacles;
+    private readonly IReadOnlyCollection<GridPosition> _obstaclesView;
 
     /// <summary>障碍格数量。</summary>
     public int ObstacleCount => _obstacles.Count;
 
     /// <summary>全部障碍格。返回只读视图，避免调用方改到内部集合。</summary>
-    public IReadOnlyCollection<GridPosition> Obstacles => _obstacles;
+    public IReadOnlyCollection<GridPosition> Obstacles => _obstaclesView;
 
     /// <summary>
     /// 综合判断某格能否通行：在界内且不是障碍。
@@ -118,6 +130,17 @@ public sealed class GridMap
     /// </summary>
     public bool TryGetCell(WorldPosition world, out GridPosition cell)
     {
+        if (!double.IsFinite(world.XMeters) ||
+            !double.IsFinite(world.YMeters) ||
+            world.XMeters < 0.0 ||
+            world.YMeters < 0.0 ||
+            world.XMeters >= WidthMeters ||
+            world.YMeters >= HeightMeters)
+        {
+            cell = default;
+            return false;
+        }
+
         int column = (int)Math.Floor(world.XMeters / CellSizeMeters);
         int row = (int)Math.Floor(world.YMeters / CellSizeMeters);
 

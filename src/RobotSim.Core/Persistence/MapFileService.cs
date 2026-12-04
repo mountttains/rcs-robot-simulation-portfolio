@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using RobotSim.Core.Map;
@@ -177,8 +178,56 @@ public sealed record MapLoadResult(
         int schemaVersion) =>
         new(true, map, stations, zones, name, schemaVersion, Array.Empty<string>());
 
-    public static MapLoadResult Fail(IReadOnlyList<string> problems) =>
-        new(false, null, null, null, null, 0, problems);
+    public static MapLoadResult Fail(IReadOnlyList<string> problems)
+    {
+        ArgumentNullException.ThrowIfNull(problems);
+        if (problems.Count == 0)
+        {
+            return new MapLoadResult(
+                false,
+                null,
+                null,
+                null,
+                null,
+                0,
+                Array.AsReadOnly(new[] { "地图加载失败。" }));
+        }
+
+        var normalized = new string[problems.Count];
+        for (int index = 0; index < problems.Count; index++)
+        {
+            string source = string.IsNullOrWhiteSpace(problems[index])
+                ? "地图加载失败。"
+                : problems[index];
+            const int maxLength = 512;
+            var builder = new StringBuilder(
+                Math.Min(source.Length, maxLength));
+            foreach (char character in source)
+            {
+                if (builder.Length == maxLength - 1)
+                {
+                    builder.Append('…');
+                    break;
+                }
+
+                builder.Append(char.IsControl(character) ? ' ' : character);
+            }
+
+            string message = builder.ToString().Trim();
+            normalized[index] = message.Length == 0
+                ? "地图加载失败。"
+                : message;
+        }
+
+        return new MapLoadResult(
+            false,
+            null,
+            null,
+            null,
+            null,
+            0,
+            Array.AsReadOnly(normalized));
+    }
 }
 
 /// <summary>
@@ -202,6 +251,20 @@ public static class MapFileService
     /// <summary>仍可加载的最低版本。低于此版本的格式视为不可解析。</summary>
     public const int MinSupportedSchemaVersion = 1;
 
+    /// <summary>地图文件最大允许字节数。</summary>
+    public const int MaxFileBytes = 8 * 1024 * 1024;
+
+    /// <summary>
+    /// 文件可声明的最大总格数。文件体积不能限制矩形区域展开后的规模，
+    /// 该暂定上限用于阻止极小文件声明超大地图后耗尽内存。
+    /// </summary>
+    public const long MaxCells = 1_000_000;
+
+    public const int MaxStations = 10_000;
+    public const int MaxZones = 10_000;
+
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -209,6 +272,7 @@ public static class MapFileService
         // 拒绝它们只会让使用者困惑，而不会提高正确性。
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
+        AllowDuplicateProperties = false,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
@@ -320,6 +384,14 @@ public static class MapFileService
             return MapLoadResult.Fail(new[] { "文件内容为空。" });
         }
 
+        if (Encoding.UTF8.GetByteCount(json) > MaxFileBytes)
+        {
+            return MapLoadResult.Fail(new[]
+            {
+                $"地图文件超过 {MaxFileBytes} 字节上限。",
+            });
+        }
+
         MapFileDto? dto;
         try
         {
@@ -371,6 +443,13 @@ public static class MapFileService
             problems.Add("columns 缺失或不是正整数。");
         }
 
+        long totalCells = (long)rows * columns;
+        if (rows > 0 && columns > 0 && totalCells > MaxCells)
+        {
+            problems.Add(
+                $"地图总格数 {totalCells} 超过 {MaxCells} 上限。");
+        }
+
         double cellSize = dto.CellSizeMeters ?? 0.0;
         if (cellSize <= 0.0 || !double.IsFinite(cellSize))
         {
@@ -382,6 +461,36 @@ public static class MapFileService
         if (version == 1 && dto.Zones is { Count: > 0 })
         {
             problems.Add("schemaVersion=1 的文件不得包含 zones 字段：该版本没有区域概念，请把 schemaVersion 改成 2。");
+        }
+
+        if ((dto.Obstacles?.Count ?? 0) > totalCells)
+        {
+            problems.Add("障碍格数量超过地图总格数。");
+        }
+
+        if (dto.Obstacles?.Any(cell => cell is null) == true)
+        {
+            problems.Add("障碍格列表包含 null 元素。");
+        }
+
+        if ((dto.Stations?.Count ?? 0) > MaxStations)
+        {
+            problems.Add($"站点数量超过 {MaxStations} 上限。");
+        }
+
+        if (dto.Stations?.Any(station => station is null) == true)
+        {
+            problems.Add("站点列表包含 null 元素。");
+        }
+
+        if ((dto.Zones?.Count ?? 0) > MaxZones)
+        {
+            problems.Add($"区域数量超过 {MaxZones} 上限。");
+        }
+
+        if (dto.Zones?.Any(zone => zone is null) == true)
+        {
+            problems.Add("区域列表包含 null 元素。");
         }
 
         // 结构性字段有问题时不再往下走：继续解析只会在错误前提上产生更多噪声错误。
@@ -407,15 +516,29 @@ public static class MapFileService
         var stationList = new List<Station>();
         foreach (StationDto stationDto in dto.Stations ?? new List<StationDto>())
         {
-            if (string.IsNullOrWhiteSpace(stationDto.Id))
+            if (string.IsNullOrWhiteSpace(stationDto.Id) ||
+                !string.Equals(
+                    stationDto.Id,
+                    stationDto.Id.Trim(),
+                    StringComparison.Ordinal))
             {
-                problems.Add("存在缺少 id 的站点。");
+                problems.Add("站点 id 不得为空或有首尾空白。");
                 continue;
             }
 
-            if (!Enum.TryParse(stationDto.Kind, ignoreCase: true, out StationKind kind))
+            if (!Enum.TryParse(
+                    stationDto.Kind,
+                    ignoreCase: true,
+                    out StationKind kind) ||
+                !Enum.IsDefined(kind) ||
+                !string.Equals(
+                    stationDto.Kind,
+                    kind.ToString(),
+                    StringComparison.OrdinalIgnoreCase))
             {
-                problems.Add($"站点 {stationDto.Id} 的类型 {stationDto.Kind} 无法识别。");
+                problems.Add(
+                    $"无法识别站点 {stationDto.Id} 的类型 " +
+                    $"{stationDto.Kind}；必须使用已知枚举名称。");
                 continue;
             }
 
@@ -425,17 +548,30 @@ public static class MapFileService
                 continue;
             }
 
+            if (row < 0 || column < 0)
+            {
+                problems.Add($"站点 {stationDto.Id} 的 row/column 不能为负。");
+                continue;
+            }
+
             if (stationDto.DwellSeconds is { } dwell && (!double.IsFinite(dwell) || dwell < 0.0))
             {
                 problems.Add($"站点 {stationDto.Id} 的 dwellSeconds 必须是非负有限数值。");
                 continue;
             }
 
-            stationList.Add(Station.Create(
-                stationDto.Id,
-                kind,
-                new GridPosition(row, column),
-                stationDto.DwellSeconds));
+            try
+            {
+                stationList.Add(Station.Create(
+                    stationDto.Id,
+                    kind,
+                    new GridPosition(row, column),
+                    stationDto.DwellSeconds));
+            }
+            catch (ArgumentException ex)
+            {
+                problems.Add(ex.Message);
+            }
         }
 
         if (problems.Count > 0)
@@ -456,15 +592,25 @@ public static class MapFileService
         var zoneList = new List<Zone>();
         foreach (ZoneDto zoneDto in dto.Zones ?? new List<ZoneDto>())
         {
-            if (string.IsNullOrWhiteSpace(zoneDto.Id))
+            if (string.IsNullOrWhiteSpace(zoneDto.Id) ||
+                !string.Equals(
+                    zoneDto.Id,
+                    zoneDto.Id.Trim(),
+                    StringComparison.Ordinal))
             {
-                problems.Add("存在缺少 id 的区域。");
+                problems.Add("缺少 id 的区域无效：id 不得为空或有首尾空白。");
                 continue;
             }
 
             if (zoneDto.Cells is { Count: > 0 } && zoneDto.Range is not null)
             {
                 problems.Add($"区域 {zoneDto.Id} 同时给了 cells 与 range，无法确定以哪个为准。");
+                continue;
+            }
+
+            if (zoneDto.Cells?.Any(cell => cell is null) == true)
+            {
+                problems.Add($"区域 {zoneDto.Id} 的 cells 包含 null 元素。");
                 continue;
             }
 
@@ -475,7 +621,7 @@ public static class MapFileService
             }
             else if (zoneDto.Range is { } range)
             {
-                cells = ExpandRange(zoneDto.Id, range, problems);
+                cells = ExpandRange(zoneDto.Id, range, map, problems);
             }
 
             if (cells is null)
@@ -537,6 +683,7 @@ public static class MapFileService
     private static IReadOnlyList<GridPosition>? ExpandRange(
         string zoneId,
         ZoneRangeDto range,
+        GridMap map,
         List<string> problems)
     {
         if (range.Row is not { } startRow || range.Column is not { } startColumn)
@@ -557,7 +704,20 @@ public static class MapFileService
             return null;
         }
 
-        var cells = new List<GridPosition>(rowCount * columnCount);
+        long endRow = (long)startRow + rowCount;
+        long endColumn = (long)startColumn + columnCount;
+        long cellCount = (long)rowCount * columnCount;
+        if (startRow < 0
+            || startColumn < 0
+            || endRow > map.Rows
+            || endColumn > map.Columns
+            || cellCount > (long)map.Rows * map.Columns)
+        {
+            problems.Add($"区域 {zoneId} 的 range 超出地图边界或格子总数。");
+            return null;
+        }
+
+        var cells = new List<GridPosition>((int)cellCount);
         for (int row = startRow; row < startRow + rowCount; row++)
         {
             for (int column = startColumn; column < startColumn + columnCount; column++)
@@ -574,22 +734,62 @@ public static class MapFileService
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
-        if (!File.Exists(path))
-        {
-            return MapLoadResult.Fail(new[] { $"文件不存在：{path}" });
-        }
-
         string json;
         try
         {
-            json = File.ReadAllText(path);
+            json = BoundedTextFileReader.ReadAllText(
+                path,
+                MaxFileBytes,
+                "地图文件");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (FileNotFoundException)
+        {
+            return MapLoadResult.Fail(new[] { $"文件不存在：{path}" });
+        }
+        catch (Exception ex) when (
+            ex is IOException
+            or UnauthorizedAccessException
+            or InvalidDataException)
         {
             return MapLoadResult.Fail(new[] { $"读取文件失败：{ex.Message}" });
         }
 
         return Parse(json);
+    }
+
+    /// <summary>从文件异步读取；文件解析在异步读取完成后执行。</summary>
+    public static async Task<MapLoadResult> LoadAsync(
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string json;
+        try
+        {
+            json = await BoundedTextFileReader.ReadAllTextAsync(
+                path,
+                MaxFileBytes,
+                "地图文件",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (FileNotFoundException)
+        {
+            return MapLoadResult.Fail(new[] { $"文件不存在：{path}" });
+        }
+        catch (Exception ex) when (
+            ex is IOException
+            or UnauthorizedAccessException
+            or InvalidDataException)
+        {
+            return MapLoadResult.Fail(new[] { $"读取文件失败：{ex.Message}" });
+        }
+
+        MapLoadResult result = await Task.Run(
+            () => Parse(json),
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return result;
     }
 
     /// <summary>
@@ -608,18 +808,139 @@ public static class MapFileService
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
-        string json = Serialize(map, stations, name, zones);
-        string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        string json = SerializeForSave(map, stations, name, zones);
+
+        string fullPath = Path.GetFullPath(path);
+        string? directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
-        string tempPath = $"{path}.tmp";
-        File.WriteAllText(tempPath, json);
+        string tempDirectory = directory ?? Environment.CurrentDirectory;
+        string tempPath = Path.Combine(
+            tempDirectory,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            AtomicTextFileWriter.WriteAndFlushTemporaryFile(
+                tempPath,
+                json,
+                MaxFileBytes,
+                "地图文件");
+            MapLoadResult verification = Load(tempPath);
+            if (!verification.Success)
+            {
+                throw new InvalidOperationException(
+                    "地图临时文件回读校验失败：" +
+                    string.Join("；", verification.Problems));
+            }
 
-        // File.Move 的 overwrite 版本在同卷上是原子替换。
-        // 不用「先删再写」：那会在两步之间留下无文件窗口，崩溃时数据直接丢失。
-        File.Move(tempPath, path, overwrite: true);
+            AtomicFilePublisher.Publish(tempPath, fullPath);
+        }
+        finally
+        {
+            TryDeleteTemporaryFile(tempPath);
+        }
+    }
+
+    /// <summary>异步保存到文件；序列化、写入、回读校验和原子发布不占用调用线程同步等待。</summary>
+    public static async Task SaveAsync(
+        string path,
+        GridMap map,
+        StationMap stations,
+        string? name = null,
+        ZoneMap? zones = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(stations);
+
+        string json = await Task.Run(
+            () => SerializeForSave(map, stations, name, zones),
+            cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string fullPath = Path.GetFullPath(path);
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string tempDirectory = directory ?? Environment.CurrentDirectory;
+        string tempPath = Path.Combine(
+            tempDirectory,
+            $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await AtomicTextFileWriter.WriteAndFlushTemporaryFileAsync(
+                tempPath,
+                json,
+                MaxFileBytes,
+                "地图文件",
+                cancellationToken).ConfigureAwait(false);
+            MapLoadResult verification = await LoadAsync(
+                tempPath,
+                cancellationToken).ConfigureAwait(false);
+            if (!verification.Success)
+            {
+                throw new InvalidOperationException(
+                    "地图临时文件回读校验失败：" +
+                    string.Join("；", verification.Problems));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            AtomicFilePublisher.Publish(tempPath, fullPath);
+        }
+        finally
+        {
+            TryDeleteTemporaryFile(tempPath);
+        }
+    }
+
+    private static string SerializeForSave(
+        GridMap map,
+        StationMap stations,
+        string? name,
+        ZoneMap? zones)
+    {
+        long totalCells = (long)map.Rows * map.Columns;
+        if (totalCells > MaxCells)
+        {
+            throw new InvalidOperationException(
+                $"地图总格数 {totalCells} 超过 {MaxCells} 上限，拒绝保存不可加载文件。");
+        }
+
+        string json = Serialize(map, stations, name, zones);
+        if (Utf8NoBom.GetByteCount(json) > MaxFileBytes)
+        {
+            throw new InvalidOperationException(
+                $"地图序列化后超过 {MaxFileBytes} 字节上限，拒绝保存不可回读文件。");
+        }
+
+        return json;
+    }
+
+    private static void TryDeleteTemporaryFile(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+            // 保留原始写入、回读或发布异常。
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 保留原始写入、回读或发布异常。
+        }
     }
 }

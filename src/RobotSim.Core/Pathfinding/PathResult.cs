@@ -90,19 +90,51 @@ public sealed record PathResult
     /// <summary>路径包含的格数。失败时为 0。</summary>
     public int StepCount => Cells.Count;
 
-    internal static PathResult Succeeded(
+    /// <summary>创建成功规划结果；路径会被复制为只读快照。</summary>
+    public static PathResult CreateSuccess(
         IReadOnlyList<GridPosition> cells,
         int expandedNodes,
         double elapsedMs,
         int objectiveCost = 0,
         int turnCount = 0,
         int edgeCellCount = 0,
-        double? estimatedTravelSeconds = null) =>
-        new(
+        double? estimatedTravelSeconds = null)
+    {
+        ArgumentNullException.ThrowIfNull(cells);
+        if (cells.Count == 0)
+        {
+            throw new ArgumentException(
+                "成功路径不能为空。",
+                nameof(cells));
+        }
+
+        ValidateMetrics(
+            expandedNodes,
+            elapsedMs,
+            objectiveCost,
+            turnCount,
+            edgeCellCount,
+            estimatedTravelSeconds);
+        GridPosition[] snapshot = cells.ToArray();
+        for (int index = 1; index < snapshot.Length; index++)
+        {
+            GridPosition previous = snapshot[index - 1];
+            GridPosition current = snapshot[index];
+            long distance =
+                Math.Abs((long)previous.Row - current.Row) +
+                Math.Abs((long)previous.Column - current.Column);
+            if (distance != 1)
+            {
+                throw new ArgumentException(
+                    "成功路径必须由四邻接连续格组成。",
+                    nameof(cells));
+            }
+        }
+
+        return new(
             success: true,
-            cells,
-            // 代价按路径段数算：n 个格之间有 n-1 段，每段代价 1。
-            cost: Math.Max(cells.Count - 1, 0),
+            cells: Array.AsReadOnly(snapshot),
+            cost: Math.Max(snapshot.Length - 1, 0),
             objectiveCost,
             turnCount,
             edgeCellCount,
@@ -110,9 +142,30 @@ public sealed record PathResult
             expandedNodes,
             elapsedMs,
             PathFailureReason.None);
+    }
 
-    internal static PathResult Failed(PathFailureReason reason, int expandedNodes, double elapsedMs) =>
-        new(
+    /// <summary>创建失败规划结果。</summary>
+    public static PathResult CreateFailure(
+        PathFailureReason reason,
+        int expandedNodes,
+        double elapsedMs)
+    {
+        if (!Enum.IsDefined(reason) || reason == PathFailureReason.None)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(reason),
+                reason,
+                "失败结果必须包含已定义的失败原因。");
+        }
+
+        ValidateMetrics(
+            expandedNodes,
+            elapsedMs,
+            objectiveCost: 0,
+            turnCount: 0,
+            edgeCellCount: 0,
+            estimatedTravelSeconds: null);
+        return new(
             success: false,
             Array.Empty<GridPosition>(),
             cost: 0.0,
@@ -123,6 +176,53 @@ public sealed record PathResult
             expandedNodes,
             elapsedMs,
             reason);
+    }
+
+    internal static PathResult Succeeded(
+        IReadOnlyList<GridPosition> cells,
+        int expandedNodes,
+        double elapsedMs,
+        int objectiveCost = 0,
+        int turnCount = 0,
+        int edgeCellCount = 0,
+        double? estimatedTravelSeconds = null) =>
+        CreateSuccess(
+            cells,
+            expandedNodes,
+            elapsedMs,
+            objectiveCost,
+            turnCount,
+            edgeCellCount,
+            estimatedTravelSeconds);
+
+    internal static PathResult Failed(PathFailureReason reason, int expandedNodes, double elapsedMs) =>
+        CreateFailure(
+            reason,
+            expandedNodes,
+            elapsedMs);
+
+    private static void ValidateMetrics(
+        int expandedNodes,
+        double elapsedMs,
+        int objectiveCost,
+        int turnCount,
+        int edgeCellCount,
+        double? estimatedTravelSeconds)
+    {
+        if (expandedNodes < 0
+            || !double.IsFinite(elapsedMs)
+            || elapsedMs < 0.0
+            || objectiveCost < 0
+            || turnCount < 0
+            || edgeCellCount < 0
+            || estimatedTravelSeconds is { } estimate
+                && (!double.IsFinite(estimate) || estimate < 0.0))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(expandedNodes),
+                "路径结果包含负值或非有限统计量。");
+        }
+    }
 
     /// <summary>供断言与日志使用的单行描述。</summary>
     public override string ToString()
