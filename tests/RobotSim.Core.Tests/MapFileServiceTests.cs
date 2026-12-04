@@ -43,6 +43,42 @@ public class MapFileServiceTests
     }
 
     [Fact]
+    public void SerializeThenParse_PreservesStationServiceCapacity()
+    {
+        GridMap map = CreateMap();
+        var stations = new StationMap(new[]
+        {
+            Station.Create(
+                "P1",
+                StationKind.Pickup,
+                new GridPosition(3, 3),
+                2.0,
+                serviceCapacity: 3),
+        }, new Dictionary<string, IReadOnlyList<GridPosition>>
+        {
+            ["P1"] =
+            [
+                new GridPosition(3, 4),
+                new GridPosition(3, 5),
+            ],
+        });
+
+        string json = MapFileService.Serialize(map, stations);
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.True(result.Success);
+        Station station = Assert.Single(result.Stations!.Stations);
+        Assert.Equal(3, station.ServiceCapacity);
+        Assert.Equal(
+            new[]
+            {
+                new GridPosition(3, 4),
+                new GridPosition(3, 5),
+            },
+            result.Stations.GetQueueCells(station.Id));
+    }
+
+    [Fact]
     public void Serialize_ContainsSchemaVersion()
     {
         string json = MapFileService.Serialize(CreateMap(), StationMap.Empty);
@@ -155,6 +191,92 @@ public class MapFileServiceTests
 
         Assert.False(result.Success);
         Assert.Contains(result.Problems, p => p.Contains("无法识别"));
+    }
+
+    [Fact]
+    public void Parse_ReadsOptionalStationServiceCapacity()
+    {
+        const string json = """
+            {
+              "schemaVersion": 1, "rows": 10, "columns": 10, "cellSizeMeters": 0.5,
+              "stations": [
+                {
+                  "id": "P1", "kind": "Pickup", "row": 1, "column": 1,
+                  "serviceCapacity": 2,
+                  "queueCells": [ { "row": 1, "column": 2 } ]
+                }
+              ]
+            }
+            """;
+
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.True(result.Success);
+        Station station = Assert.Single(result.Stations!.Stations);
+        Assert.Equal(2, station.ServiceCapacity);
+        Assert.Equal(
+            new[] { new GridPosition(1, 2) },
+            result.Stations.GetQueueCells(station.Id));
+    }
+
+    [Fact]
+    public void Parse_RejectsInvalidStationServiceCapacity()
+    {
+        const string json = """
+            {
+              "schemaVersion": 1, "rows": 10, "columns": 10, "cellSizeMeters": 0.5,
+              "stations": [
+                { "id": "P1", "kind": "Pickup", "row": 1, "column": 1, "serviceCapacity": 0 }
+              ]
+            }
+            """;
+
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.False(result.Success);
+        Assert.Contains(result.Problems, p => p.Contains("serviceCapacity"));
+    }
+
+    [Fact]
+    public void Parse_RejectsServiceCapacityWithoutEnoughQueueCells()
+    {
+        const string json = """
+            {
+              "schemaVersion": 1, "rows": 10, "columns": 10, "cellSizeMeters": 0.5,
+              "stations": [
+                { "id": "P1", "kind": "Pickup", "row": 1, "column": 1, "serviceCapacity": 2 }
+              ]
+            }
+            """;
+
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.False(result.Success);
+        Assert.Contains(result.Problems, p => p.Contains("队列格"));
+    }
+
+    [Fact]
+    public void Parse_RejectsQueueCellOnObstacle()
+    {
+        const string json = """
+            {
+              "schemaVersion": 1, "rows": 10, "columns": 10, "cellSizeMeters": 0.5,
+              "obstacles": [ { "row": 1, "column": 2 } ],
+              "stations": [
+                {
+                  "id": "P1", "kind": "Pickup", "row": 1, "column": 1,
+                  "serviceCapacity": 2,
+                  "queueCells": [ { "row": 1, "column": 2 } ]
+                }
+              ]
+            }
+            """;
+
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.False(result.Success);
+        Assert.Contains(result.Problems, p => p.Contains("队列格"));
+        Assert.Contains(result.Problems, p => p.Contains("障碍格"));
     }
 
     [Fact]

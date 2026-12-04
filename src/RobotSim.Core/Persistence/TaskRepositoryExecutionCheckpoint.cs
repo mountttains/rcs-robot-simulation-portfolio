@@ -19,7 +19,10 @@ public sealed record TaskRepositoryDeadlockRecoveryCheckpoint(
     [property: JsonRequired] int RecoveryAttempts,
     [property: JsonRequired] long RetreatCooldownUntilTick,
     [property: JsonRequired] long DeadlockSinceTick,
-    [property: JsonRequired] long RetryNotBeforeTick);
+    [property: JsonRequired] long RetryNotBeforeTick,
+    TaskRepositoryCell? PostRetreatBarrierCell = null,
+    string? PostRetreatBarrierRobotId = null,
+    long PostRetreatBarrierUntilTick = 0);
 
 public sealed record TaskRepositoryRobotCommandCheckpoint(
     [property: JsonRequired] string Kind,
@@ -211,7 +214,9 @@ public sealed record TaskRepositoryRobotExecutionCheckpoint(
     TaskRepositoryManualDirectCheckpoint? ManualDirect = null,
     TaskRepositoryManualForwardCheckpoint? ManualForward = null,
     TaskRepositoryDeadlockRetreatCheckpoint? DeadlockRetreat = null,
-    double? ManualTurnStartRadians = null);
+    double? ManualTurnStartRadians = null,
+    long LastEventReplanTick = -1,
+    int EventReplanCount = 0);
 
 public sealed record TaskRepositoryExecutionCheckpoint(
     [property: JsonRequired] long TickCount,
@@ -249,11 +254,8 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                     robot.Execution.LastFailure.ToString(),
                     robot.Execution.ExecutionRetryNotBeforeTick,
                     robot.Execution.ReservationShrunk,
-                    new TaskRepositoryDeadlockRecoveryCheckpoint(
-                        robot.DeadlockRecovery.RecoveryAttempts,
-                        robot.DeadlockRecovery.RetreatCooldownUntilTick,
-                        robot.DeadlockRecovery.DeadlockSinceTick,
-                        robot.DeadlockRecovery.RetryNotBeforeTick),
+                    CaptureDeadlockRecovery(
+                        robot.DeadlockRecovery),
                     robot.Physical is null
                         ? null
                         : CapturePhysical(
@@ -269,7 +271,9 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                         robot.Execution.ManualForwardRun),
                     CaptureDeadlockRetreat(
                         robot.Execution.DeadlockRetreat),
-                    robot.Execution.ManualTurnStartRadians))
+                    robot.Execution.ManualTurnStartRadians,
+                    robot.Execution.LastEventReplanTick,
+                    robot.Execution.EventReplanCount))
                 .ToArray();
         return new TaskRepositoryExecutionCheckpoint(
             checkpoint.TickCount,
@@ -335,7 +339,9 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                     failure,
                     robot.ExecutionRetryNotBeforeTick,
                     robot.ReservationShrunk,
-                    robot.ManualTurnStartRadians);
+                    robot.ManualTurnStartRadians,
+                    robot.LastEventReplanTick,
+                    robot.EventReplanCount);
                 TaskRepositoryDeadlockRecoveryCheckpoint deadlock =
                     robot.DeadlockRecovery ??
                     throw new InvalidDataException(
@@ -345,7 +351,12 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                         deadlock.RecoveryAttempts,
                         deadlock.RetreatCooldownUntilTick,
                         deadlock.DeadlockSinceTick,
-                        deadlock.RetryNotBeforeTick);
+                        deadlock.RetryNotBeforeTick,
+                        deadlock.PostRetreatBarrierCell is { } barrierCell
+                            ? RequireCell(barrierCell)
+                            : null,
+                        deadlock.PostRetreatBarrierRobotId,
+                        deadlock.PostRetreatBarrierUntilTick);
                 DeadlockRecoveryState.ValidateCheckpoint(
                     deadlockCheckpoint);
                 RobotPhysicalCheckpoint? physical =
@@ -383,6 +394,21 @@ public sealed record TaskRepositoryExecutionCheckpoint(
 
     private static TaskRepositoryCell CaptureCell(GridPosition cell) =>
         new(cell.Row, cell.Column);
+
+    private static TaskRepositoryDeadlockRecoveryCheckpoint
+        CaptureDeadlockRecovery(
+            DeadlockRecoveryCheckpoint checkpoint) =>
+        new(
+            checkpoint.RecoveryAttempts,
+            checkpoint.RetreatCooldownUntilTick,
+            checkpoint.DeadlockSinceTick,
+            checkpoint.RetryNotBeforeTick,
+            CaptureOptionalCell(
+                checkpoint.PostRetreatBarrierCell),
+            checkpoint.PostRetreatBarrierRobotId,
+            checkpoint.PostRetreatBarrierCell is null
+                ? 0
+                : checkpoint.PostRetreatBarrierUntilTick);
 
     private static TaskRepositoryCell? CaptureOptionalCell(
         GridPosition? cell) =>

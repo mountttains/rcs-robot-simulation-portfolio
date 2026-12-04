@@ -119,7 +119,15 @@ public sealed record ExperimentTaskProfile(
     double? NoProgressTimeoutSeconds,
     int StandbyCellCount,
     bool RelayAfterDrop,
-    bool AutoIssueEnabled);
+    bool AutoIssueEnabled,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MinimumPickupServiceCapacity = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaximumPickupServiceCapacity = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MinimumPickupQueueCellCount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaximumPickupQueueCellCount = null);
 
 /// <summary>
 /// 一次运行实际生效的配置。由场景所有者在拍末或命令完成后采集，不在 UI 侧拼接。
@@ -178,6 +186,20 @@ public sealed record ExperimentExecutionProfile
             || (Task.NoProgressTimeoutSeconds is { } timeout
                 && !IsPositiveFinite(timeout))
             || Task.StandbyCellCount < 0
+            || (Task.MinimumPickupServiceCapacity is not null) !=
+                (Task.MaximumPickupServiceCapacity is not null)
+            || Task.MinimumPickupServiceCapacity is { } minimumCapacity &&
+                (minimumCapacity < 1 ||
+                 Task.MaximumPickupServiceCapacity is not { } maximumCapacity ||
+                 maximumCapacity < minimumCapacity ||
+                 maximumCapacity > 10_000)
+            || (Task.MinimumPickupQueueCellCount is not null) !=
+                (Task.MaximumPickupQueueCellCount is not null)
+            || Task.MinimumPickupQueueCellCount is { } minimumQueueCount &&
+                (minimumQueueCount < 0 ||
+                 Task.MaximumPickupQueueCellCount is not { } maximumQueueCount ||
+                 maximumQueueCount < minimumQueueCount ||
+                 maximumQueueCount > 10_000)
             || !IsPositiveFinite(MaxSpeedMps)
             || !IsPositiveFinite(AccelerationMps2)
             || !IsPositiveFinite(AngularSpeedDegPerSec))

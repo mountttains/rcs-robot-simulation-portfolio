@@ -92,6 +92,37 @@ public static class PathCostModel
     /// </remarks>
     public const int EdgeWeight = 200;
 
+    /// <summary>一次路径请求可覆盖的转向与贴边权重；步数权重保持公共口径不变。</summary>
+    public readonly record struct PathCostWeights(
+        int TurnWeight = PathCostModel.TurnWeight,
+        int EdgeWeight = PathCostModel.EdgeWeight)
+    {
+        public static PathCostWeights Default { get; } =
+            new(
+                PathCostModel.TurnWeight,
+                PathCostModel.EdgeWeight);
+
+        internal void Validate()
+        {
+            if (TurnWeight < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(TurnWeight),
+                    TurnWeight,
+                    "转向代价权重不能为负。");
+            }
+
+            if (EdgeWeight < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(EdgeWeight),
+                    EdgeWeight,
+                    "贴边代价权重不能为负。");
+            }
+
+        }
+    }
+
     /// <summary>走一步的编码代价。</summary>
     public static int StepCost => StepWeight;
 
@@ -104,6 +135,25 @@ public static class PathCostModel
         GridPosition nextCell,
         int cellPenalty)
     {
+        return AdvanceCost(
+            currentPathCost,
+            incoming,
+            outgoing,
+            map,
+            nextCell,
+            cellPenalty,
+            PathCostWeights.Default);
+    }
+
+    public static int AdvanceCost(
+        int currentPathCost,
+        int incoming,
+        int outgoing,
+        GridMap map,
+        GridPosition nextCell,
+        int cellPenalty,
+        PathCostWeights weights)
+    {
         if (currentPathCost < 0 ||
             cellPenalty < 0)
         {
@@ -114,8 +164,8 @@ public static class PathCostModel
 
         long total = (long)currentPathCost
             + StepCost
-            + TurnCost(incoming, outgoing)
-            + EdgeCost(map, nextCell)
+            + TurnCost(incoming, outgoing, weights.TurnWeight)
+            + EdgeCost(map, nextCell, weights.EdgeWeight)
             + Math.Max(0, cellPenalty);
         return total >= int.MaxValue
             ? int.MaxValue
@@ -155,10 +205,16 @@ public static class PathCostModel
     /// <see cref="GridNeighbors.ObliqueHeading"/> 表示已知机器人停在非网格方向，首段必然至少转一次。
     /// </remarks>
     public static int TurnCost(int incoming, int outgoing) =>
+        TurnCost(incoming, outgoing, TurnWeight);
+
+    public static int TurnCost(
+        int incoming,
+        int outgoing,
+        int turnWeight) =>
         incoming == GridNeighbors.NoDirection
             ? 0
             : incoming == GridNeighbors.ObliqueHeading || incoming != outgoing
-                ? TurnWeight
+                ? turnWeight
                 : 0;
 
     /// <summary>
@@ -172,6 +228,14 @@ public static class PathCostModel
     /// </remarks>
     public static int EdgeCost(GridMap map, GridPosition cell)
     {
+        return EdgeCost(map, cell, EdgeWeight);
+    }
+
+    public static int EdgeCost(
+        GridMap map,
+        GridPosition cell,
+        int edgeWeight)
+    {
         ArgumentNullException.ThrowIfNull(map);
 
         bool touches =
@@ -180,7 +244,7 @@ public static class PathCostModel
             !map.IsWalkable(new GridPosition(cell.Row, cell.Column - 1)) ||
             !map.IsWalkable(new GridPosition(cell.Row, cell.Column + 1));
 
-        return touches ? EdgeWeight : 0;
+        return touches ? edgeWeight : 0;
     }
 
     /// <summary>

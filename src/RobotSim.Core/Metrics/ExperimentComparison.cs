@@ -46,7 +46,8 @@ public sealed record ExperimentComparisonOutcomeMetrics(
     int ExecutionFailures,
     int TaskPreemptions,
     long TickCount,
-    double SimulatedSeconds);
+    double SimulatedSeconds,
+    double? TotalPathPlanningMilliseconds = null);
 
 /// <summary>批次内同一候选的指标总量；仅用于描述，不用于替代逐对反例。</summary>
 public sealed record ExperimentComparisonAggregateMetrics(
@@ -450,8 +451,8 @@ public static class ExperimentComparisonEvaluator
         AddIfDifferent(
             blocking,
             "taskProfile",
-            baselineExecution.Task.ToString(),
-            variantExecution.Task.ToString());
+            DescribeFixedTaskProfile(baselineExecution.Task),
+            DescribeFixedTaskProfile(variantExecution.Task));
         AddTaskInputsIfDifferent(
             blocking,
             baseline.Snapshot.Tasks,
@@ -560,6 +561,20 @@ public static class ExperimentComparisonEvaluator
             "fleetTuning",
             baselineExecution.FleetTuning.ToString(),
             variantExecution.FleetTuning.ToString());
+        AddIfDifferent(
+            configuration,
+            "pickupServiceCapacity",
+            DescribePickupCapacity(
+                baselineExecution.Task),
+            DescribePickupCapacity(
+                variantExecution.Task));
+        AddIfDifferent(
+            configuration,
+            "pickupQueueCellCount",
+            DescribePickupQueueCells(
+                baselineExecution.Task),
+            DescribePickupQueueCells(
+                variantExecution.Task));
         if (baselineExecution.TaskPolicies != variantExecution.TaskPolicies)
         {
             configuration.Add(new ExperimentComparisonDifference(
@@ -772,7 +787,8 @@ public static class ExperimentComparisonEvaluator
             snapshot.RuntimeMetrics.ExecutionFailureCount,
             snapshot.TaskPreemptionCount,
             snapshot.Fleet.TickCount,
-            snapshot.Fleet.SimulatedSeconds);
+            snapshot.Fleet.SimulatedSeconds,
+            snapshot.RuntimeMetrics.TotalPathPlanningMilliseconds);
         return true;
     }
 
@@ -865,6 +881,30 @@ public static class ExperimentComparisonEvaluator
             profile.PriorityPolicy,
             profile.PreemptionPolicy,
             profile.ExecutionFailurePolicy);
+
+    private static string DescribeFixedTaskProfile(
+        ExperimentTaskProfile profile) =>
+        string.Join(
+            "|",
+            profile.MaxTasksPerRobot,
+            profile.NoProgressTimeoutSeconds?.ToString("R") ?? "none",
+            profile.StandbyCellCount,
+            profile.RelayAfterDrop,
+            profile.AutoIssueEnabled);
+
+    private static string DescribePickupCapacity(
+        ExperimentTaskProfile profile) =>
+        profile.MinimumPickupServiceCapacity is { } minimum &&
+        profile.MaximumPickupServiceCapacity is { } maximum
+            ? $"{minimum}..{maximum}"
+            : "unspecified";
+
+    private static string DescribePickupQueueCells(
+        ExperimentTaskProfile profile) =>
+        profile.MinimumPickupQueueCellCount is { } minimum &&
+        profile.MaximumPickupQueueCellCount is { } maximum
+            ? $"{minimum}..{maximum}"
+            : "unspecified";
 
     private static string DescribeTaskInputs(IEnumerable<SortingTaskSnapshot> tasks) =>
         string.Join(

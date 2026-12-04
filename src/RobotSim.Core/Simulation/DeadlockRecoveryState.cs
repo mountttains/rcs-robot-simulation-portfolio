@@ -1,11 +1,22 @@
+using RobotSim.Core.Map;
+
 namespace RobotSim.Core.Simulation;
+
+/// <summary>退让完成后等待原阻塞关系解除的有界屏障。</summary>
+public readonly record struct PostRetreatBarrier(
+    GridPosition BlockingCell,
+    string BlockingRobotId,
+    long UntilTick);
 
 /// <summary>单车死锁恢复记账的只读检查点。</summary>
 public readonly record struct DeadlockRecoveryCheckpoint(
     int RecoveryAttempts,
     long RetreatCooldownUntilTick,
     long DeadlockSinceTick,
-    long RetryNotBeforeTick);
+    long RetryNotBeforeTick,
+    GridPosition? PostRetreatBarrierCell = null,
+    string? PostRetreatBarrierRobotId = null,
+    long PostRetreatBarrierUntilTick = 0);
 
 /// <summary>
 /// 单车死锁恢复策略状态。
@@ -28,6 +39,10 @@ public sealed class DeadlockRecoveryState
     /// <summary>死锁恢复失败后最早允许重试的 tick。</summary>
     public long RetryNotBeforeTick { get; private set; }
 
+    private GridPosition? _postRetreatBarrierCell;
+    private string? _postRetreatBarrierRobotId;
+    private long _postRetreatBarrierUntilTick;
+
     public void ResetAttemptsAndCooldown()
     {
         RecoveryAttempts = 0;
@@ -39,6 +54,7 @@ public sealed class DeadlockRecoveryState
     {
         ResetAttemptsAndCooldown();
         ClearCycle();
+        ClearPostRetreatBarrier();
         RetryNotBeforeTick = 0;
     }
 
@@ -112,12 +128,89 @@ public sealed class DeadlockRecoveryState
         RetryNotBeforeTick = tick;
     }
 
+    /// <summary>记录退让完成后必须等待解除的原始阻塞关系。</summary>
+    public void BeginPostRetreatBarrier(
+        GridPosition blockingCell,
+        string blockingRobotId,
+        long nowTick,
+        int durationTicks)
+    {
+        ValidateTick(nowTick, nameof(nowTick));
+        if (durationTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(durationTicks),
+                durationTicks,
+                "退让后屏障时长不能为负。");
+        }
+
+        if (blockingCell.Row < 0 || blockingCell.Column < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockingCell),
+                blockingCell,
+                "退让后屏障格不能为负。");
+        }
+
+        if (string.IsNullOrWhiteSpace(blockingRobotId) ||
+            blockingRobotId.Length > 128 ||
+            blockingRobotId.Any(char.IsControl) ||
+            !string.Equals(
+                blockingRobotId,
+                blockingRobotId.Trim(),
+                StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "退让后屏障阻塞方编号无效。",
+                nameof(blockingRobotId));
+        }
+
+        if (durationTicks == 0)
+        {
+            ClearPostRetreatBarrier();
+            return;
+        }
+
+        _postRetreatBarrierCell = blockingCell;
+        _postRetreatBarrierRobotId = blockingRobotId;
+        _postRetreatBarrierUntilTick =
+            durationTicks > long.MaxValue - nowTick
+                ? long.MaxValue
+                : nowTick + durationTicks;
+    }
+
+    public bool TryGetPostRetreatBarrier(out PostRetreatBarrier barrier)
+    {
+        if (_postRetreatBarrierCell is { } cell &&
+            _postRetreatBarrierRobotId is { } robotId)
+        {
+            barrier = new PostRetreatBarrier(
+                cell,
+                robotId,
+                _postRetreatBarrierUntilTick);
+            return true;
+        }
+
+        barrier = default;
+        return false;
+    }
+
+    public void ClearPostRetreatBarrier()
+    {
+        _postRetreatBarrierCell = null;
+        _postRetreatBarrierRobotId = null;
+        _postRetreatBarrierUntilTick = 0;
+    }
+
     internal DeadlockRecoveryCheckpoint CaptureCheckpoint() =>
         new(
             RecoveryAttempts,
             RetreatCooldownUntilTick,
             DeadlockSinceTick,
-            RetryNotBeforeTick);
+            RetryNotBeforeTick,
+            _postRetreatBarrierCell,
+            _postRetreatBarrierRobotId,
+            _postRetreatBarrierUntilTick);
 
     internal void RestoreCheckpoint(
         DeadlockRecoveryCheckpoint checkpoint)
@@ -129,6 +222,12 @@ public sealed class DeadlockRecoveryState
             checkpoint.RetreatCooldownUntilTick;
         DeadlockSinceTick = checkpoint.DeadlockSinceTick;
         RetryNotBeforeTick = checkpoint.RetryNotBeforeTick;
+        _postRetreatBarrierCell =
+            checkpoint.PostRetreatBarrierCell;
+        _postRetreatBarrierRobotId =
+            checkpoint.PostRetreatBarrierRobotId;
+        _postRetreatBarrierUntilTick =
+            checkpoint.PostRetreatBarrierUntilTick;
     }
 
     internal static void ValidateCheckpoint(
@@ -137,7 +236,23 @@ public sealed class DeadlockRecoveryState
         if (checkpoint.RecoveryAttempts < 0
             || checkpoint.RetreatCooldownUntilTick < 0
             || checkpoint.DeadlockSinceTick < -1
-            || checkpoint.RetryNotBeforeTick < 0)
+            || checkpoint.RetryNotBeforeTick < 0
+            || checkpoint.PostRetreatBarrierUntilTick < 0
+            || checkpoint.PostRetreatBarrierCell is { } barrierCell &&
+                (barrierCell.Row < 0 ||
+                 barrierCell.Column < 0)
+            || (checkpoint.PostRetreatBarrierCell is null) !=
+                (checkpoint.PostRetreatBarrierRobotId is null)
+            || checkpoint.PostRetreatBarrierRobotId is { } barrierRobot &&
+                (string.IsNullOrWhiteSpace(barrierRobot) ||
+                 barrierRobot.Length > 128 ||
+                 barrierRobot.Any(char.IsControl) ||
+                 !string.Equals(
+                     barrierRobot,
+                     barrierRobot.Trim(),
+                     StringComparison.Ordinal))
+            || checkpoint.PostRetreatBarrierCell is null &&
+                checkpoint.PostRetreatBarrierUntilTick != 0)
         {
             throw new ArgumentException(
                 "死锁恢复检查点包含负计数或非法 tick。",

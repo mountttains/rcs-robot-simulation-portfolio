@@ -156,6 +156,24 @@ public sealed class ReservationWindowExperimentTests
         Assert.Equal(FleetSimulation.RetreatCooldownTicks, options.RetreatCooldownTicks);
         Assert.Equal(FleetSimulation.DeadlockStallTicks, options.DeadlockStallTicks);
         Assert.Equal(FleetSimulation.BlockedStallTicks, options.BlockedStallTicks);
+        Assert.Equal(
+            FleetTuningOptions.DefaultPostRetreatBarrierTicks,
+            options.PostRetreatBarrierTicks);
+        Assert.Equal(
+            FleetTuningOptions.DefaultUseHardTrafficBlockers,
+            options.UseHardTrafficBlockers);
+        Assert.Equal(
+            FleetTuningOptions.DefaultMaxHardTrafficBlockerCells,
+            options.MaxHardTrafficBlockerCells);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventDrivenReplanning,
+            options.EventDrivenReplanning);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventReplanCooldownTicks,
+            options.EventReplanCooldownTicks);
+        Assert.Equal(
+            FleetTuningOptions.DefaultMaxEventReplansPerGoal,
+            options.MaxEventReplansPerGoal);
 
         // 默认必须是整段预约（0 = 不限制）。
         Assert.Equal(0, options.SegmentReservationCells);
@@ -175,6 +193,30 @@ public sealed class ReservationWindowExperimentTests
 
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new FleetSimulation(map, intersections, StepSeconds, new FleetTuningOptions(MaxRecoveryAttempts: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(PostRetreatBarrierTicks: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(MaxHardTrafficBlockerCells: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(EventReplanCooldownTicks: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(MaxEventReplansPerGoal: -1)));
     }
 
     [Fact]

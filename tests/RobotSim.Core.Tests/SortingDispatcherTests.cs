@@ -74,6 +74,35 @@ public class SortingDispatcherTests
         }
     }
 
+    private static void AddRobot(
+        FleetSimulation fleet,
+        GridMap map,
+        string robotId,
+        GridPosition cell)
+    {
+        WorldPosition center = map.GetCellCenter(cell);
+        fleet.AddRobot(new AgvRobot(
+            robotId,
+            new Pose2D(center.XMeters, center.YMeters, 0.0),
+            3.0,
+            6.0,
+            360.0));
+    }
+
+    private static GridPosition GoalOf(
+        FleetSimulation fleet,
+        SortingTask task)
+    {
+        AgvSnapshot robot = fleet.GetSnapshot().Robots.Single(candidate =>
+            string.Equals(
+                candidate.RobotId,
+                task.AssignedRobotId,
+                StringComparison.Ordinal));
+        return robot.GoalCell ??
+            throw new InvalidOperationException(
+                $"任务 {task.TaskId} 的机器人没有目标格。");
+    }
+
     [Fact]
     public void CreateTask_RejectsUnknownStation()
     {
@@ -122,8 +151,12 @@ public class SortingDispatcherTests
         var map = new GridMap(30, 30, 0.55);
         var stations = new StationMap(new[]
         {
-            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0),
+            // 本判据验证路径准备前沿，不验证站点容量，因此显式给两台车容量。
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 2),
             Station.Create("D1", StationKind.Drop, new GridPosition(5, 15), 2.0),
+        }, new Dictionary<string, IReadOnlyList<GridPosition>>
+        {
+            ["P1"] = new[] { new GridPosition(5, 6) },
         });
         var fleet = new FleetSimulation(
             map,
@@ -556,6 +589,161 @@ public class SortingDispatcherTests
 
         // 两台车不能拿到同一个任务，否则同一任务会被两处状态推进，产能必然重复。
         Assert.NotEqual(t1.AssignedRobotId, t2.AssignedRobotId);
+    }
+
+    [Fact]
+    public void PickupCapacityOne_AssignsOnlyOneRobotUntilPickupSlotFrees()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 1),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(20, 15), 2.0),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 8));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 12));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask waiting = dispatcher.CreateTask("P1", "D2", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.NotNull(first.AssignedRobotId);
+        Assert.Equal(TaskState.ToPickup, first.State);
+        Assert.Null(waiting.AssignedRobotId);
+        Assert.Equal(TaskState.Created, waiting.State);
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 1000,
+            stopWhen: _ => first.State is TaskState.ToDrop or TaskState.Dropping);
+        Assert.True(
+            first.State is TaskState.ToDrop or TaskState.Dropping,
+            $"首车未完成取货，实际状态 {first.State}。");
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 5,
+            stopWhen: _ => waiting.AssignedRobotId is not null);
+        Assert.NotNull(waiting.AssignedRobotId);
+        Assert.NotEqual(first.AssignedRobotId, waiting.AssignedRobotId);
+    }
+
+    [Fact]
+    public void PickupCapacityTwo_AllowsTwoRobotsOnTheSamePickup()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 2),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(20, 15), 2.0),
+        }, new Dictionary<string, IReadOnlyList<GridPosition>>
+        {
+            ["P1"] = new[] { new GridPosition(5, 6) },
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 8));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 12));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask second = dispatcher.CreateTask("P1", "D2", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.NotNull(first.AssignedRobotId);
+        Assert.NotNull(second.AssignedRobotId);
+        Assert.NotEqual(first.AssignedRobotId, second.AssignedRobotId);
+        Assert.Equal(
+            new[] { new GridPosition(5, 5), new GridPosition(5, 6) },
+            fleet.GetSnapshot().Robots
+                .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
+                .Select(robot => robot.GoalCell!.Value)
+                .ToArray());
+    }
+
+    [Fact]
+    public void PickupQueue_AdvancesHeadToServiceAndShiftsFollowingRobots()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 3),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(20, 10), 2.0),
+            Station.Create("D3", StationKind.Drop, new GridPosition(20, 15), 2.0),
+        }, new Dictionary<string, IReadOnlyList<GridPosition>>
+        {
+            ["P1"] = new[]
+            {
+                new GridPosition(5, 6),
+                new GridPosition(5, 7),
+            },
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 5));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 6));
+        AddRobot(fleet, map, "R03", new GridPosition(10, 7));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask second = dispatcher.CreateTask("P1", "D2", 0.0);
+        SortingTask third = dispatcher.CreateTask("P1", "D3", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.Equal(new GridPosition(5, 5), GoalOf(fleet, first));
+        Assert.Equal(new GridPosition(5, 6), GoalOf(fleet, second));
+        Assert.Equal(new GridPosition(5, 7), GoalOf(fleet, third));
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 1200,
+            stopWhen: _ => first.State is TaskState.ToDrop or TaskState.Dropping);
+        Assert.True(
+            first.State is TaskState.ToDrop or TaskState.Dropping,
+            $"首车未完成取货，实际状态 {first.State}。");
+
+        Run(
+            dispatcher,
+            fleet,
+            maxTicks: 300,
+            stopWhen: _ => GoalOf(fleet, second) == new GridPosition(5, 5));
+        Assert.Equal(new GridPosition(5, 5), GoalOf(fleet, second));
+        Assert.Equal(new GridPosition(5, 6), GoalOf(fleet, third));
+    }
+
+    [Fact]
+    public void FullPickup_SkipsFifoHeadForAnotherStationWithCapacity()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 1),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(5, 20), 2.0, 1),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(20, 15), 2.0),
+            Station.Create("D3", StationKind.Drop, new GridPosition(20, 25), 2.0),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 8));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 12));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask pickupHead = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask blockedFifo = dispatcher.CreateTask("P1", "D2", 0.0);
+        SortingTask otherStation = dispatcher.CreateTask("P2", "D3", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.NotNull(pickupHead.AssignedRobotId);
+        Assert.Equal(TaskState.Created, blockedFifo.State);
+        Assert.Null(blockedFifo.AssignedRobotId);
+        Assert.NotNull(otherStation.AssignedRobotId);
+        Assert.NotEqual(pickupHead.AssignedRobotId, otherStation.AssignedRobotId);
     }
 
     [Fact]

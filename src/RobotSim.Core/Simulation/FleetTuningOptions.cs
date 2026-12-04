@@ -51,9 +51,26 @@ namespace RobotSim.Core.Simulation;
 /// 规划路径每经过一个“其他车辆当前持有或计划经过”的格时增加的软代价。
 /// 只在 <paramref name="TrafficAwarePlanning"/> 为 true 时生效。该值是暂定调参值，尚无实验标定。
 /// </param>
+/// <param name="UseHardTrafficBlockers">
+/// 交通感知首次规划是否把其他车辆当前持有格作为硬障碍。false 表示只使用路线软代价。
+/// </param>
+/// <param name="MaxHardTrafficBlockerCells">
+/// 使用硬障碍时的最大阻塞格数量。超过该值时本次规划退化为纯软代价。
+/// </param>
+/// <param name="EventDrivenReplanning">
+/// 上一次等待关系解除时，是否允许从当前格重新规划剩余路线。默认关闭。
+/// </param>
+/// <param name="EventReplanCooldownTicks">两次事件驱动重规划之间的最小 tick 间隔。</param>
+/// <param name="MaxEventReplansPerGoal">
+/// 每个自动目标最多允许的事件重规划次数；int.MaxValue 表示不限制。
+/// 新目标会重新获得完整预算，路径替换本身不重置次数。
+/// </param>
 /// <param name="MaxExecutionRetryAttempts">
 /// 自动目标出现连续执行失败时，冷却恢复最多允许重试的次数。成功受理动作后计数归零。
 /// 默认 3；仅在 <paramref name="FailedRetryCooldownTicks"/> 为正时生效。
+/// </param>
+/// <param name="PostRetreatBarrierTicks">
+/// 退让完成后等待原阻塞方离开原阻塞格的最长 tick 数。0 表示关闭；超时后恢复普通调度。
 /// </param>
 /// <remarks>
 /// <para>
@@ -79,7 +96,14 @@ public sealed record FleetTuningOptions(
     int FailedRetryCooldownTicks = FleetTuningOptions.DefaultFailedRetryCooldownTicks,
     bool TrafficAwarePlanning = FleetTuningOptions.DefaultTrafficAwarePlanning,
     int PlannedRouteCellPenalty = FleetTuningOptions.DefaultPlannedRouteCellPenalty,
-    int MaxExecutionRetryAttempts = FleetTuningOptions.DefaultMaxExecutionRetryAttempts)
+    int MaxExecutionRetryAttempts = FleetTuningOptions.DefaultMaxExecutionRetryAttempts,
+    int PostRetreatBarrierTicks = FleetTuningOptions.DefaultPostRetreatBarrierTicks,
+    bool UseHardTrafficBlockers = FleetTuningOptions.DefaultUseHardTrafficBlockers,
+    int MaxHardTrafficBlockerCells = FleetTuningOptions.DefaultMaxHardTrafficBlockerCells,
+    bool EventDrivenReplanning = FleetTuningOptions.DefaultEventDrivenReplanning,
+    int EventReplanCooldownTicks = FleetTuningOptions.DefaultEventReplanCooldownTicks,
+    int MaxEventReplansPerGoal =
+        FleetTuningOptions.DefaultMaxEventReplansPerGoal)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -125,8 +149,26 @@ public sealed record FleetTuningOptions(
     /// </remarks>
     public const int DefaultPlannedRouteCellPenalty = PathCostModel.StepWeight / 10;
 
+    /// <summary>交通感知规划默认保留硬占用格屏障。</summary>
+    public const bool DefaultUseHardTrafficBlockers = true;
+
+    /// <summary>默认不限制硬障碍格数量，保持完整硬+软行为。</summary>
+    public const int DefaultMaxHardTrafficBlockerCells = int.MaxValue;
+
+    /// <summary>默认不启用事件驱动重规划，保持首次规划后路径稳定。</summary>
+    public const bool DefaultEventDrivenReplanning = false;
+
+    /// <summary>事件驱动重规划默认最小间隔 20 tick（1 秒 @20Hz）。</summary>
+    public const int DefaultEventReplanCooldownTicks = 20;
+
+    /// <summary>默认不限制每个自动目标的事件重规划次数，保持显式开启前的候选行为。</summary>
+    public const int DefaultMaxEventReplansPerGoal = int.MaxValue;
+
     /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
     public const int DefaultMaxExecutionRetryAttempts = 3;
+
+    /// <summary>默认关闭退让后活锁屏障，保持历史行为。</summary>
+    public const int DefaultPostRetreatBarrierTicks = 0;
 
     /// <summary>默认配置：与历史常量完全一致，整段预约。</summary>
     public static FleetTuningOptions Default { get; } = new();
@@ -179,7 +221,13 @@ public sealed record FleetTuningOptions(
         FailedRetryCooldownTicks: 60,
         TrafficAwarePlanning: true,
         PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty,
-        MaxExecutionRetryAttempts: DefaultMaxExecutionRetryAttempts);
+        MaxExecutionRetryAttempts: DefaultMaxExecutionRetryAttempts,
+        PostRetreatBarrierTicks: DefaultPostRetreatBarrierTicks,
+        UseHardTrafficBlockers: DefaultUseHardTrafficBlockers,
+        MaxHardTrafficBlockerCells: DefaultMaxHardTrafficBlockerCells,
+        EventDrivenReplanning: DefaultEventDrivenReplanning,
+        EventReplanCooldownTicks: DefaultEventReplanCooldownTicks,
+        MaxEventReplansPerGoal: DefaultMaxEventReplansPerGoal);
 
     /// <summary>
     /// 滑动视窗配置：每次只预约前方 <paramref name="cells"/> 格。
@@ -229,6 +277,38 @@ public sealed record FleetTuningOptions(
                 nameof(MaxExecutionRetryAttempts),
                 MaxExecutionRetryAttempts,
                 "执行失败重试上限不能为负。");
+        }
+
+        if (PostRetreatBarrierTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PostRetreatBarrierTicks),
+                PostRetreatBarrierTicks,
+                "退让后屏障时长不能为负。");
+        }
+
+        if (MaxHardTrafficBlockerCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxHardTrafficBlockerCells),
+                MaxHardTrafficBlockerCells,
+                "硬障碍格数量上限不能为负。");
+        }
+
+        if (EventReplanCooldownTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(EventReplanCooldownTicks),
+                EventReplanCooldownTicks,
+                "事件驱动重规划冷却不能为负。");
+        }
+
+        if (MaxEventReplansPerGoal < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxEventReplansPerGoal),
+                MaxEventReplansPerGoal,
+                "每个自动目标的事件重规划次数不能为负。");
         }
     }
 }

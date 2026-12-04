@@ -62,6 +62,9 @@ public static class AStarPathfinder
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Map);
         PathCostModel.ValidateCellPenalties(request.CellPenalties);
+        PathCostModel.PathCostWeights costWeights =
+            request.CostWeights ?? PathCostModel.PathCostWeights.Default;
+        costWeights.Validate();
 
         GridMap map = request.Map;
         GridPosition start = request.Start;
@@ -167,7 +170,8 @@ public static class AStarPathfinder
                     outgoing,
                     map,
                     neighbor,
-                    request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0);
+                    request.CellPenalties?.GetValueOrDefault(neighbor) ?? 0,
+                    costWeights);
 
                 if (gScore.TryGetValue(next, out int knownG) && tentativeG >= knownG)
                 {

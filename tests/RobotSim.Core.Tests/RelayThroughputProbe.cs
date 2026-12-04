@@ -40,9 +40,16 @@ public sealed class RelayThroughputProbe
     {
         ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst("sorting-center");
         GridMap map = venue.Map;
+        StationMap stations = CreateRelayStations(venue);
 
         var fleet = new FleetSimulation(
-            map, new IntersectionMap(map), StepSeconds, FleetTuningOptions.EfficiencyFirst);
+            map,
+            new IntersectionMap(map),
+            StepSeconds,
+            FleetTuningOptions.EfficiencyFirst with
+            {
+                PostRetreatBarrierTicks = 0,
+            });
 
         GridPosition[] standby = venue.StandbyCells.ToArray();
 
@@ -79,10 +86,10 @@ public sealed class RelayThroughputProbe
             StandbyCells: standby,
             RelayAfterDrop: relayEnabled);
 
-        var dispatcher = new SortingDispatcher(fleet, map, venue.Stations, options);
+        var dispatcher = new SortingDispatcher(fleet, map, stations, options);
 
-        var pickups = venue.Stations.GetByKind(StationKind.Pickup);
-        var drops = venue.Stations.GetByKind(StationKind.Drop);
+        var pickups = stations.GetByKind(StationKind.Pickup);
+        var drops = stations.GetByKind(StationKind.Drop);
 
         // 任务一次性铺满：量测的是「有活可接时会不会白跑」，不是补单节奏。
         for (int i = 0; i < taskCount; i++)
@@ -125,6 +132,57 @@ public sealed class RelayThroughputProbe
             metrics.CancelledTasks,
             distance,
             metrics.AverageCycleSeconds ?? 0.0);
+    }
+
+    private static StationMap CreateRelayStations(
+        ShowcaseVenue venue)
+    {
+        var stationCells = venue.Stations.Stations
+            .Select(station => station.Cell)
+            .ToHashSet();
+        var usedQueueCells = new HashSet<GridPosition>();
+        var queueCells =
+            new Dictionary<string, IReadOnlyList<GridPosition>>(
+                StringComparer.Ordinal);
+        var stations = new List<Station>();
+        foreach (Station station in venue.Stations.Stations)
+        {
+            bool isPickup = station.Kind == StationKind.Pickup;
+            stations.Add(Station.Create(
+                station.Id,
+                station.Kind,
+                station.Cell,
+                station.DwellSeconds,
+                isPickup ? 3 : station.ServiceCapacity));
+            if (!isPickup)
+            {
+                continue;
+            }
+
+            GridPosition[] queue = Enumerable.Range(1, 6)
+                .SelectMany(distance => new[]
+                {
+                    new GridPosition(station.Cell.Row, station.Cell.Column - distance),
+                    new GridPosition(station.Cell.Row, station.Cell.Column + distance),
+                    new GridPosition(station.Cell.Row - distance, station.Cell.Column),
+                    new GridPosition(station.Cell.Row + distance, station.Cell.Column),
+                })
+                .Where(cell =>
+                    venue.Map.IsWalkable(cell) &&
+                    !stationCells.Contains(cell) &&
+                    usedQueueCells.Add(cell))
+                .Take(2)
+                .ToArray();
+            if (queue.Length != 2)
+            {
+                throw new InvalidOperationException(
+                    $"站点 {station.Id} 无法找到接力实验所需队列格。");
+            }
+
+            queueCells[station.Id] = queue;
+        }
+
+        return new StationMap(stations, queueCells);
     }
 
     [Fact]

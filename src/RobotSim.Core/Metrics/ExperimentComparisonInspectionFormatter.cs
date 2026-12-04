@@ -195,6 +195,8 @@ public static class ExperimentComparisonInspectionFormatter
         text.AppendLine(
             $"{side}：死锁恢复 {metrics.DeadlockRecoveries} · " +
             $"规划 {metrics.PathPlanningCount} · " +
+            $"规划耗时 " +
+            $"{FormatMilliseconds(metrics.TotalPathPlanningMilliseconds)} · " +
             $"执行失败 {metrics.ExecutionFailures} · " +
             $"tick {metrics.TickCount} · " +
             $"仿真 {metrics.SimulatedSeconds:0.###} s");
@@ -318,6 +320,11 @@ public static class ExperimentComparisonInspectionFormatter
     private static string FormatSeconds(double? value) =>
         value is { } seconds
             ? $"{seconds.ToString("0.###", CultureInfo.InvariantCulture)} s"
+            : "—";
+
+    private static string FormatMilliseconds(double? value) =>
+        value is { } milliseconds
+            ? $"{milliseconds.ToString("0.###", CultureInfo.InvariantCulture)} ms"
             : "—";
 
     private static string FormatFlag(bool value) => value ? "存在" : "无";

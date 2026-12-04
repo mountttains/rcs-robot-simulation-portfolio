@@ -104,6 +104,36 @@ public class ExperimentComparisonTests
     }
 
     [Fact]
+    public void Compare_DifferentPickupCapacityReportsTaskProfileDifference()
+    {
+        ExperimentRecord baseline = CreateRecord(pickupCapacity: 1);
+        ExperimentRecord variant = CreateRecord(pickupCapacity: 2);
+
+        ExperimentComparisonReport report =
+            ExperimentComparisonEvaluator.Compare(baseline, variant);
+
+        Assert.Equal(ExperimentComparisonStatus.Comparable, report.Status);
+        Assert.Contains(
+            report.ConfigurationDifferences,
+            difference => difference.Field == "pickupServiceCapacity");
+    }
+
+    [Fact]
+    public void Compare_DifferentPickupQueueLayoutReportsQueueDifference()
+    {
+        ExperimentRecord baseline = CreateRecord(pickupQueueCellCount: 0);
+        ExperimentRecord variant = CreateRecord(pickupQueueCellCount: 1);
+
+        ExperimentComparisonReport report =
+            ExperimentComparisonEvaluator.Compare(baseline, variant);
+
+        Assert.Equal(ExperimentComparisonStatus.Comparable, report.Status);
+        Assert.Contains(
+            report.ConfigurationDifferences,
+            difference => difference.Field == "pickupQueueCellCount");
+    }
+
+    [Fact]
     public void Compare_DifferentMapFingerprintBlocksCompletionComparison()
     {
         ExperimentRecord baseline = CreateRecord(
@@ -326,7 +356,28 @@ public class ExperimentComparisonTests
         Assert.Contains("FifoTaskPriorityPolicy", text);
         Assert.Contains("HighestPriorityThenFifoTaskPriorityPolicy", text);
         Assert.Contains("改善 1 · 回退 0 · 持平 0", text);
+        Assert.Contains("规划耗时 0 ms", text);
         Assert.Contains("不可据此自动支持 ADR 选型", text);
+    }
+
+    [Fact]
+    public void ComparisonDocument_RejectsNegativePlanningMilliseconds()
+    {
+        ExperimentComparisonReport report = ExperimentComparisonEvaluator.Compare(
+            CreateRecord(totalPathPlanningMilliseconds: 5),
+            CreateRecord(totalPathPlanningMilliseconds: 7));
+        ExperimentComparisonSummary summary =
+            ExperimentComparisonBatchEvaluator.Summarize(new[] { report });
+        string json = ExperimentComparisonExporter.Serialize(
+            new[] { report },
+            summary);
+        JsonObject root = JsonNode.Parse(json)?.AsObject()
+            ?? throw new InvalidDataException("比较结果 JSON 根对象缺失。");
+        root["reports"]![0]!["variantMetrics"]![
+            "totalPathPlanningMilliseconds"] = -1;
+
+        Assert.Throws<InvalidDataException>(() =>
+            ExperimentComparisonDocumentReader.Read(root.ToJsonString()));
     }
 
     [Fact]
@@ -344,13 +395,103 @@ public class ExperimentComparisonTests
         Assert.Contains("generationSeed：1 → 2", text);
     }
 
+    [Fact]
+    public void OverviewFormatter_GroupsCandidatesAndShowsComparableDeltas()
+    {
+        const string comparisonGroup = "task-priority";
+        ExperimentRecord baselineRecord = CreateRecord(
+            completedTasks: 8,
+            comparison: new ExperimentComparisonMetadata(
+                comparisonGroup,
+                "fifo",
+                ExperimentRunRole.Baseline),
+            waitingRobotTicks: 1200,
+            distanceMeters: 100,
+            pathPlanningCount: 20,
+            totalPathPlanningMilliseconds: 10);
+        ExperimentComparisonReport priority = ExperimentComparisonEvaluator.Compare(
+            baselineRecord,
+            CreateRecord(
+                completedTasks: 10,
+                priorityPolicy: "HighestPriorityThenFifoTaskPriorityPolicy",
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "priority",
+                    ExperimentRunRole.Variant),
+                waitingRobotTicks: 900,
+                distanceMeters: 110,
+                pathPlanningCount: 24,
+                totalPathPlanningMilliseconds: 30));
+        ExperimentComparisonReport aging = ExperimentComparisonEvaluator.Compare(
+            baselineRecord,
+            CreateRecord(
+                completedTasks: 7,
+                priorityPolicy: "AgingPriorityTaskPriorityPolicy(priorityPointsPerSecond=2.5)",
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "aging",
+                    ExperimentRunRole.Variant),
+                waitingRobotTicks: 1500,
+                distanceMeters: 105,
+                pathPlanningCount: 22,
+                totalPathPlanningMilliseconds: 20));
+
+        string text = ExperimentComparisonOverviewFormatter.Format(
+            new[] { priority, aging });
+
+        Assert.Contains("算法/策略候选对比总览", text);
+        Assert.Contains("fifo → priority", text);
+        Assert.Contains("fifo → aging", text);
+        Assert.Contains("1/0/0", text);
+        Assert.Contains("+2.000", text);
+        Assert.Contains("-300.000", text);
+        Assert.Contains("+10.000", text);
+        Assert.Contains("+4.000", text);
+        Assert.Contains("Δ规划耗时(ms)", text);
+        Assert.Contains("+20.000", text);
+        Assert.Contains("不自动判定算法优越", text);
+    }
+
+    [Fact]
+    public void OverviewFormatter_WithholdsAggregateForIncomparableCandidateGroup()
+    {
+        const string comparisonGroup = "seed-blocked";
+        ExperimentComparisonReport report = ExperimentComparisonEvaluator.Compare(
+            CreateRecord(
+                seed: 1,
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "base",
+                    ExperimentRunRole.Baseline)),
+            CreateRecord(
+                seed: 2,
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "candidate",
+                    ExperimentRunRole.Variant)));
+
+        string text = ExperimentComparisonOverviewFormatter.Format(
+            new[] { report });
+
+        Assert.Contains("base → candidate", text);
+        Assert.Contains("不可比 1/1", text);
+        Assert.Contains("| — | — | — | — |", text);
+    }
+
     private static ExperimentRecord CreateRecord(
         int completedTasks = 4,
         string scenarioId = "sorting-center",
         int seed = 20261201,
         string priorityPolicy = "FifoTaskPriorityPolicy",
         int? taskCount = null,
-        string? mapFingerprint = null)
+        string? mapFingerprint = null,
+        int pickupCapacity = 1,
+        int pickupQueueCellCount = 0,
+        ExperimentComparisonMetadata? comparison = null,
+        long waitingRobotTicks = 0,
+        double distanceMeters = 0.0,
+        int pathPlanningCount = 0,
+        double totalPathPlanningMilliseconds = 0.0)
     {
         const double simulatedSeconds = 120.0;
         int actualTaskCount = taskCount ?? Math.Max(10, completedTasks);
@@ -378,12 +519,12 @@ public class ExperimentComparisonTests
         var runtime = new FleetRuntimeMetrics(
             TickCount: 2400,
             SimulatedSeconds: simulatedSeconds,
-            TotalDrivingDistanceMeters: 0.0,
+            TotalDrivingDistanceMeters: distanceMeters,
             TotalTurnDegrees: 0.0,
-            WaitingRobotTicks: 0,
+            WaitingRobotTicks: waitingRobotTicks,
             ReservationRejectionCount: 0,
-            PathPlanningCount: 0,
-            TotalPathPlanningMilliseconds: 0.0,
+            PathPlanningCount: pathPlanningCount,
+            TotalPathPlanningMilliseconds: totalPathPlanningMilliseconds,
             DeadlockRecoveryCount: 0,
             DeadlockAutoRetryCount: 0);
         AgvSnapshot[] robots = Enumerable.Range(1, 4)
@@ -415,7 +556,9 @@ public class ExperimentComparisonTests
             scenarioId,
             seed,
             priorityPolicy,
-            mapFingerprint ?? new string('a', 64));
+            mapFingerprint ?? new string('a', 64),
+            pickupCapacity,
+            pickupQueueCellCount);
         CompletedTaskMetricFact[] completedTaskFacts = tasks
             .Where(task => task.State == TaskState.Completed)
             .Select(task => new CompletedTaskMetricFact(
@@ -450,7 +593,8 @@ public class ExperimentComparisonTests
                 ".NET 11",
                 "Windows",
                 "X64"),
-            "comparison-test");
+            "comparison-test",
+            comparison);
         return new ExperimentRecord(manifest, snapshot);
     }
 
@@ -458,7 +602,9 @@ public class ExperimentComparisonTests
         string scenarioId,
         int? seed,
         string priorityPolicy,
-        string mapFingerprint) =>
+        string mapFingerprint,
+        int pickupCapacity,
+        int pickupQueueCellCount) =>
         new(
             ScenarioId: scenarioId,
             ScenarioName: scenarioId,
@@ -482,7 +628,11 @@ public class ExperimentComparisonTests
                 NoProgressTimeoutSeconds: 120.0,
                 StandbyCellCount: 4,
                 RelayAfterDrop: false,
-                AutoIssueEnabled: false),
+                AutoIssueEnabled: false,
+                MinimumPickupServiceCapacity: pickupCapacity,
+                MaximumPickupServiceCapacity: pickupCapacity,
+                MinimumPickupQueueCellCount: pickupQueueCellCount,
+                MaximumPickupQueueCellCount: pickupQueueCellCount),
             TaskPolicies: new TaskPolicyProfile(
                 assignmentPolicy: "NearestIdleRobotAssignmentPolicy",
                 returnPolicy: "DefaultTaskReturnPolicy",

@@ -862,6 +862,14 @@ public static class SimulationFaultEvidenceReader
             "plannedRouteCellPenalty",
             "maxExecutionRetryAttempts",
         };
+        string[] optionalProperties =
+        {
+            "postRetreatBarrierTicks",
+            "useHardTrafficBlockers",
+            "maxHardTrafficBlockerCells",
+            "eventDrivenReplanning",
+            "eventReplanCooldownTicks",
+        };
 
         var errors = new List<string>();
         foreach (JsonElement replayContext in EnumeratePropertyValues(
@@ -909,6 +917,9 @@ public static class SimulationFaultEvidenceReader
                 }
 
                 if (!requiredProperties.Contains(
+                        property.Name,
+                        StringComparer.OrdinalIgnoreCase) &&
+                    !optionalProperties.Contains(
                         property.Name,
                         StringComparer.OrdinalIgnoreCase))
                 {

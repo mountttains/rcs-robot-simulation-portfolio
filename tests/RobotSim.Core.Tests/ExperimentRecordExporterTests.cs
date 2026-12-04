@@ -48,6 +48,10 @@ public class ExperimentRecordExporterTests
         Assert.Contains("\"taskPolicies\"", json);
         Assert.Contains("\"priorityPolicy\": \"FifoTaskPriorityPolicy\"", json);
         Assert.Contains("\"preemptionPolicy\": \"NeverPreemptTaskPreemptionPolicy\"", json);
+        Assert.Contains("\"minimumPickupServiceCapacity\": 1", json);
+        Assert.Contains("\"maximumPickupServiceCapacity\": 1", json);
+        Assert.Contains("\"minimumPickupQueueCellCount\": 0", json);
+        Assert.Contains("\"maximumPickupQueueCellCount\": 0", json);
         Assert.Contains("\"trafficAwarePlanning\": true", json);
         Assert.Contains("\"tickCount\": 42", json);
         Assert.Contains("\"simulatedSeconds\": 2.1", json);
@@ -109,6 +113,40 @@ public class ExperimentRecordExporterTests
             () => ExperimentIdentifier.NormalizeAdrIds(Array.Empty<string>()));
     }
 
+    [Fact]
+    public void ExecutionProfile_RejectsIncompleteOrInvertedPickupCapacityRange()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            CreateProfile(new ExperimentTaskProfile(
+                MaxTasksPerRobot: 1,
+                NoProgressTimeoutSeconds: 120.0,
+                StandbyCellCount: 4,
+                RelayAfterDrop: false,
+                AutoIssueEnabled: false,
+                MinimumPickupServiceCapacity: 1,
+                MaximumPickupServiceCapacity: null)));
+        Assert.Throws<ArgumentException>(() =>
+            CreateProfile(new ExperimentTaskProfile(
+                MaxTasksPerRobot: 1,
+                NoProgressTimeoutSeconds: 120.0,
+                StandbyCellCount: 4,
+                RelayAfterDrop: false,
+                AutoIssueEnabled: false,
+                MinimumPickupServiceCapacity: 3,
+                MaximumPickupServiceCapacity: 2)));
+        Assert.Throws<ArgumentException>(() =>
+            CreateProfile(new ExperimentTaskProfile(
+                MaxTasksPerRobot: 1,
+                NoProgressTimeoutSeconds: 120.0,
+                StandbyCellCount: 4,
+                RelayAfterDrop: false,
+                AutoIssueEnabled: false,
+                MinimumPickupServiceCapacity: 1,
+                MaximumPickupServiceCapacity: 1,
+                MinimumPickupQueueCellCount: 0,
+                MaximumPickupQueueCellCount: null)));
+    }
+
     private static ExperimentManifest CreateManifest()
     {
         return ExperimentRecordExporter.CreateManifest(
@@ -162,7 +200,8 @@ public class ExperimentRecordExporterTests
             Metrics: MetricRegistry.CreateSnapshot(9, throughput, runtimeMetrics));
     }
 
-    internal static ExperimentExecutionProfile CreateProfile() =>
+    internal static ExperimentExecutionProfile CreateProfile(
+        ExperimentTaskProfile? task = null) =>
         new(
             "sorting-center",
             "分拣中心",
@@ -181,12 +220,16 @@ public class ExperimentRecordExporterTests
             PathPlanner: "Dijkstra",
             TrafficPolicy: "TrafficController",
             FleetTuning: FleetTuningOptions.EfficiencyFirst,
-            Task: new ExperimentTaskProfile(
+            Task: task ?? new ExperimentTaskProfile(
                 MaxTasksPerRobot: 1,
                 NoProgressTimeoutSeconds: 120.0,
                 StandbyCellCount: 4,
                 RelayAfterDrop: false,
-                AutoIssueEnabled: false),
+                AutoIssueEnabled: false,
+                MinimumPickupServiceCapacity: 1,
+                MaximumPickupServiceCapacity: 1,
+                MinimumPickupQueueCellCount: 0,
+                MaximumPickupQueueCellCount: 0),
             TaskPolicies: new TaskPolicyProfile(
                 assignmentPolicy: "NearestIdleRobotAssignmentPolicy",
                 returnPolicy: "DefaultTaskReturnPolicy",

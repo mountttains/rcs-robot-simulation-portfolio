@@ -438,6 +438,8 @@ public sealed class FleetSimulation : IDisposable
     /// <summary>当前生效的调度阈值。参数化后便于做阈值扫描与 A/B 对比。</summary>
     public FleetTuningOptions Tuning => _tuning;
 
+    internal int PostRetreatBarrierStartCount { get; private set; }
+
     /// <summary>当前路径规划端口。替换它即可切换候选算法，无需修改仿真推进主循环。</summary>
     internal IPathPlanner PathPlanner => _pathPlanner;
 
@@ -3885,6 +3887,7 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
+        BeginPostRetreatBarrier(victim.RobotId, victimPlan);
         victimPlan.SetDispatchState(DispatchState.Recovering);
         victimPlan.Deadlock.RecordAttempt();
 
@@ -3893,6 +3896,94 @@ public sealed class FleetSimulation : IDisposable
         {
             FailRobot(victim.RobotId, victimPlan);
         }
+    }
+
+    private void BeginPostRetreatBarrier(
+        string victimRobotId,
+        RobotPlan plan)
+    {
+        if (_tuning.PostRetreatBarrierTicks == 0)
+        {
+            plan.Deadlock.ClearPostRetreatBarrier();
+            return;
+        }
+
+        GridPosition? blockingCell = null;
+        string? blockingRobotId = null;
+        if (plan.Execution.TryGetBlockedCell(
+                out BlockedCellObservation blockedCell))
+        {
+            blockingCell = blockedCell.Cell;
+            blockingRobotId =
+                _traffic.Table.GetOwner(blockedCell.Cell);
+        }
+
+        if (plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting) &&
+            waiting.BlockingRobotId is { } waitingFor)
+        {
+            blockingRobotId ??= waitingFor;
+            if (blockingCell is null)
+            {
+                foreach (GridPosition cell in
+                         plan.Execution.GetRemainingPathCopy())
+                {
+                    if (string.Equals(
+                            _traffic.Table.GetOwner(cell),
+                            waitingFor,
+                            StringComparison.Ordinal))
+                    {
+                        blockingCell = cell;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (blockingCell is null)
+        {
+            KeyValuePair<string, IReadOnlyList<string>> dependency = _traffic
+                .GetWaitForEdgesCopy()
+                .FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.Key,
+                        victimRobotId,
+                        StringComparison.Ordinal));
+            string? trafficBlockingRobot = dependency.Value
+                .Order(StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (trafficBlockingRobot is not null)
+            {
+                blockingRobotId ??= trafficBlockingRobot;
+                foreach (GridPosition cell in
+                         plan.Execution.GetRemainingPathCopy())
+                {
+                    if (string.Equals(
+                            _traffic.Table.GetOwner(cell),
+                            trafficBlockingRobot,
+                            StringComparison.Ordinal))
+                    {
+                        blockingCell = cell;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (blockingCell is not { } barrierCell ||
+            blockingRobotId is null)
+        {
+            plan.Deadlock.ClearPostRetreatBarrier();
+            return;
+        }
+
+        plan.Deadlock.BeginPostRetreatBarrier(
+            barrierCell,
+            blockingRobotId,
+            _tickCount,
+            _tuning.PostRetreatBarrierTicks);
+        PostRetreatBarrierStartCount = SaturatingIncrement(
+            PostRetreatBarrierStartCount);
     }
 
     private string DescribeDeadlockVictimSelection(
@@ -4414,6 +4505,7 @@ public sealed class FleetSimulation : IDisposable
         GridPosition currentCell)
     {
         plan.Execution.AbortDeadlockRetreat(currentCell);
+        plan.Deadlock.ClearPostRetreatBarrier();
         plan.SetDispatchState(
             plan.Execution.HasGoal
                 ? DispatchState.AwaitingReservation
@@ -4827,6 +4919,62 @@ public sealed class FleetSimulation : IDisposable
     private AgvRobot? FindRobot(string robotId) =>
         _robots.FirstOrDefault(r => string.Equals(r.RobotId, robotId, StringComparison.Ordinal));
 
+    internal bool TryGetPostRetreatBarrier(
+        string robotId,
+        out PostRetreatBarrier barrier)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (_plans.TryGetValue(robotId, out RobotPlan? plan) &&
+            plan.Deadlock.TryGetPostRetreatBarrier(out barrier))
+        {
+            return true;
+        }
+
+        barrier = default;
+        return false;
+    }
+
+    /// <summary>退让后等待原阻塞方离开原阻塞格；等待有界，超时后恢复普通调度。</summary>
+    private bool TryHoldForPostRetreatBarrier(RobotPlan plan)
+    {
+        if (!plan.Deadlock.TryGetPostRetreatBarrier(out PostRetreatBarrier barrier))
+        {
+            return false;
+        }
+
+        AgvRobot? blockingRobot = FindRobot(barrier.BlockingRobotId);
+        string? owner = _traffic.Table.GetOwner(barrier.BlockingCell);
+        bool blockerUnavailable =
+            blockingRobot is null ||
+            _plans.TryGetValue(
+                barrier.BlockingRobotId,
+                out RobotPlan? blockingPlan) &&
+            blockingPlan.State is
+                DispatchState.DeadlockRecoveryFailed or
+                DispatchState.ExecutionFailed;
+        bool released =
+            _tickCount >= barrier.UntilTick ||
+            blockerUnavailable ||
+            !string.Equals(
+                owner,
+                barrier.BlockingRobotId,
+                StringComparison.Ordinal);
+        if (!released && blockingRobot is { } availableBlocker)
+        {
+            released =
+                CellOf(TrackedPoseOf(availableBlocker)) !=
+                barrier.BlockingCell;
+        }
+        if (released)
+        {
+            plan.Deadlock.ClearPostRetreatBarrier();
+            return false;
+        }
+
+        plan.SetDispatchState(DispatchState.Recovering);
+        return true;
+    }
+
     /// <summary>
     /// 推进某台车的调度决策。返回 true 表示本 tick 允许它运动。
     /// </summary>
@@ -4950,6 +5098,11 @@ public sealed class FleetSimulation : IDisposable
             return true;
         }
 
+        if (TryHoldForPostRetreatBarrier(plan))
+        {
+            return false;
+        }
+
         if (!plan.Execution.TryGetGoal(out GridPosition goal))
         {
             // 无自动目标不等于空闲：一次性手动 Move/Turn 可能尚未开始或仍在执行，
@@ -4979,6 +5132,12 @@ public sealed class FleetSimulation : IDisposable
             plan.SetDispatchState(DispatchState.Arrived);
             return true;
         }
+
+        TryReplanAfterWaitCleared(
+            robot,
+            plan,
+            currentCell,
+            goal);
 
         // 尚未规划路径：规划一次。
         if (!plan.Execution.HasActivePath)
@@ -5131,9 +5290,15 @@ public sealed class FleetSimulation : IDisposable
         }
 
         TrafficPlanningContext context = CollectTrafficPlanningContext(robot.RobotId);
+        bool useHardBlockers =
+            _tuning.UseHardTrafficBlockers &&
+            context.BlockedCells.Count <=
+            _tuning.MaxHardTrafficBlockerCells;
         var awareRequest = request with
         {
-            BlockedCells = context.BlockedCells.ToFrozenSet(),
+            BlockedCells = useHardBlockers
+                ? context.BlockedCells.ToFrozenSet()
+                : null,
             CellPenalties = context.CellPenalties.ToFrozenDictionary(),
         };
 
@@ -5144,7 +5309,8 @@ public sealed class FleetSimulation : IDisposable
             _totalPathPlanningMilliseconds,
             aware.ElapsedMs);
 
-        if (aware.Success ||
+        if (!useHardBlockers ||
+            aware.Success ||
             context.BlockedCells.Count == 0 ||
             aware.FailureReason != PathFailureReason.Unreachable)
         {
@@ -5159,6 +5325,64 @@ public sealed class FleetSimulation : IDisposable
             _totalPathPlanningMilliseconds,
             fallback.ElapsedMs);
         return fallback;
+    }
+
+    /// <summary>
+    /// 上一次等待的阻塞关系解除后，事件驱动地重算一次剩余路径。
+    /// </summary>
+    private void TryReplanAfterWaitCleared(
+        AgvRobot robot,
+        RobotPlan plan,
+        GridPosition currentCell,
+        GridPosition goal)
+    {
+        if (!_tuning.EventDrivenReplanning ||
+            plan.State != DispatchState.Waiting ||
+            !plan.Execution.CanEventReplan(
+                _tickCount,
+                _tuning.EventReplanCooldownTicks,
+                _tuning.MaxEventReplansPerGoal))
+        {
+            return;
+        }
+
+        if (!plan.Execution.TryGetBlockedCell(
+                out BlockedCellObservation blockedCell) ||
+            !plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting))
+        {
+            return;
+        }
+
+        string? currentOwner =
+            _traffic.Table.GetOwner(blockedCell.Cell);
+        AgvRobot? originalBlocker = waiting.BlockingRobotId is { } blockerId
+            ? FindRobot(blockerId)
+            : null;
+        bool originalRelationStillExists =
+            waiting.BlockingRobotId is { } blocker &&
+            string.Equals(
+                currentOwner,
+                blocker,
+                StringComparison.Ordinal) &&
+            originalBlocker is not null &&
+            CellOf(TrackedPoseOf(originalBlocker)) == blockedCell.Cell;
+        if (originalRelationStillExists)
+        {
+            return;
+        }
+
+        PathResult replanned = PlanPath(robot, currentCell, goal);
+        _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+        if (!replanned.Success)
+        {
+            plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
+
+        plan.Execution.InstallExecutablePath(replanned.Cells);
+        plan.Execution.MarkEventReplan(_tickCount);
+        plan.SetDispatchState(DispatchState.AwaitingReservation);
     }
 
     private PathResult PlanWithPathPort(PathPlanningRequest request)

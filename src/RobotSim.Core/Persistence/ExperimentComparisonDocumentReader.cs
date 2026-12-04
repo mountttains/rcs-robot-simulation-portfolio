@@ -776,6 +776,8 @@ public static class ExperimentComparisonDocumentReader
             || !IsNonNegativeFinite(metrics.DistanceMeters)
             || !IsNonNegativeFinite(metrics.TurnDegrees)
             || !IsNonNegativeFinite(metrics.SimulatedSeconds)
+            || !IsOptionalNonNegativeFinite(
+                metrics.TotalPathPlanningMilliseconds)
             || !IsOptionalNonNegativeFinite(metrics.AverageCycleSeconds)
             || !IsOptionalNonNegativeFinite(metrics.CycleP50Seconds)
             || !IsOptionalNonNegativeFinite(metrics.CycleP95Seconds))

@@ -124,7 +124,9 @@ public sealed record PathExecutionCheckpoint
         PathFailureReason LastFailure,
         long ExecutionRetryNotBeforeTick,
         bool ReservationShrunk,
-        double? ManualTurnStartRadians)
+        double? ManualTurnStartRadians,
+        long LastEventReplanTick = -1,
+        int EventReplanCount = 0)
     {
         ArgumentNullException.ThrowIfNull(ActivePath);
         GridPosition[] path = ActivePath.ToArray();
@@ -149,6 +151,8 @@ public sealed record PathExecutionCheckpoint
             || !validWaitingRobot
             || ExecutionRetryCount < 0
             || ExecutionRetryNotBeforeTick < 0
+            || LastEventReplanTick < -1
+            || EventReplanCount < 0
             || ManualTurnStartRadians is { } turnStart
                 && !double.IsFinite(turnStart)
             || ManualDirectTarget is { } directTarget
@@ -223,6 +227,8 @@ public sealed record PathExecutionCheckpoint
             ExecutionRetryNotBeforeTick;
         this.ReservationShrunk = ReservationShrunk;
         this.ManualTurnStartRadians = ManualTurnStartRadians;
+        this.LastEventReplanTick = LastEventReplanTick;
+        this.EventReplanCount = EventReplanCount;
     }
 
     public GridPosition? GoalCell { get; }
@@ -264,6 +270,12 @@ public sealed record PathExecutionCheckpoint
     public bool ReservationShrunk { get; }
 
     public double? ManualTurnStartRadians { get; }
+
+    /// <summary>最近一次事件驱动重规划的 tick；-1 表示尚未发生。</summary>
+    public long LastEventReplanTick { get; }
+
+    /// <summary>当前自动目标已消费的事件重规划次数。</summary>
+    public int EventReplanCount { get; }
 
     private static bool IsValidManualForwardRun(
         ManualForwardRunState run) =>
@@ -401,10 +413,21 @@ public sealed class PathExecutionState
     /// <summary>手动长按转向按下时的真实朝向；null 表示当前未跟踪手动转向。</summary>
     public double? ManualTurnStartRadians { get; private set; }
 
+    public long LastEventReplanTick { get; private set; } = -1;
+
+    /// <summary>当前自动目标已消费的事件重规划次数。</summary>
+    public int EventReplanCount { get; private set; }
+
     /// <summary>接收或替换单台机器人的自动执行目标。</summary>
     public void AssignGoal(GridPosition goal)
     {
         ValidateCell(goal, nameof(goal));
+        if (GoalCell != goal)
+        {
+            EventReplanCount = 0;
+            LastEventReplanTick = -1;
+        }
+
         GoalCell = goal;
     }
 
@@ -412,6 +435,8 @@ public sealed class PathExecutionState
     public void ClearGoal()
     {
         GoalCell = null;
+        EventReplanCount = 0;
+        LastEventReplanTick = -1;
     }
 
     public void SetManualDirectTarget(WorldPosition target)
@@ -528,6 +553,7 @@ public sealed class PathExecutionState
         PathIndex = 0;
         ResetSegment();
         LastOutcome = null;
+        LastEventReplanTick = -1;
     }
 
     /// <summary>取消、到达或重新规划前整体作废旧路径。</summary>
@@ -536,6 +562,67 @@ public sealed class PathExecutionState
         _activePath = null;
         PathIndex = 0;
         ResetSegment();
+        LastEventReplanTick = -1;
+    }
+
+    /// <summary>事件驱动重规划是否已过冷却且允许从当前路径切换。</summary>
+    public bool CanEventReplan(long tick, int cooldownTicks)
+        => CanEventReplan(tick, cooldownTicks, int.MaxValue);
+
+    /// <summary>
+    /// 事件驱动重规划是否已过冷却、且当前自动目标仍有预算。
+    /// </summary>
+    public bool CanEventReplan(
+        long tick,
+        int cooldownTicks,
+        int maxEventReplansPerGoal)
+    {
+        ValidateTick(tick, nameof(tick));
+        if (cooldownTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(cooldownTicks),
+                cooldownTicks,
+                "重规划冷却不能为负。");
+        }
+
+        if (maxEventReplansPerGoal < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxEventReplansPerGoal),
+                maxEventReplansPerGoal,
+                "每个自动目标的重规划预算不能为负。");
+        }
+
+        if (EventReplanCount >= maxEventReplansPerGoal)
+        {
+            return false;
+        }
+
+        if (LastEventReplanTick < 0)
+        {
+            return true;
+        }
+
+        if (tick < LastEventReplanTick)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(tick),
+                tick,
+                "当前 tick 不得早于最近事件重规划 tick。");
+        }
+
+        return tick - LastEventReplanTick >= cooldownTicks;
+    }
+
+    public void MarkEventReplan(long tick)
+    {
+        ValidateTick(tick, nameof(tick));
+        LastEventReplanTick = tick;
+        if (EventReplanCount < int.MaxValue)
+        {
+            EventReplanCount++;
+        }
     }
 
     /// <summary>正常执行中只允许向前推进路径游标。</summary>
@@ -840,7 +927,9 @@ public sealed class PathExecutionState
             LastFailure,
             ExecutionRetryNotBeforeTick,
             ReservationShrunk,
-            ManualTurnStartRadians);
+            ManualTurnStartRadians,
+            LastEventReplanTick,
+            EventReplanCount);
 
     internal void RestoreCheckpoint(
         PathExecutionCheckpoint checkpoint)
@@ -868,6 +957,10 @@ public sealed class PathExecutionState
             checkpoint.ExecutionRetryNotBeforeTick;
         ReservationShrunk = checkpoint.ReservationShrunk;
         ManualTurnStartRadians = checkpoint.ManualTurnStartRadians;
+        LastEventReplanTick = checkpoint.LastEventReplanTick;
+        EventReplanCount = Math.Max(
+            checkpoint.EventReplanCount,
+            checkpoint.LastEventReplanTick >= 0 ? 1 : 0);
     }
 
     /// <summary>段位移完成后结算游标并清除本段生命周期。</summary>

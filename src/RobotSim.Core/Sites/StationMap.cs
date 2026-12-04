@@ -25,9 +25,23 @@ public enum StationKind
 /// <param name="Kind">站点类型。</param>
 /// <param name="Cell">所在格。</param>
 /// <param name="DwellSeconds">在该站的停留时长，单位秒。卸货格口按评审口径取 2 秒。</param>
-public sealed record Station(string Id, StationKind Kind, GridPosition Cell, double DwellSeconds)
+/// <param name="ServiceCapacity">
+/// 同时在站服务或前往该站的机器人上限。默认 1，避免多个机器人提前涌向同一个单格站点。
+/// </param>
+public sealed record Station(
+    string Id,
+    StationKind Kind,
+    GridPosition Cell,
+    double DwellSeconds,
+    int ServiceCapacity = Station.DefaultServiceCapacity)
 {
     private const int MaxIdentifierCharacters = 128;
+
+    /// <summary>默认站点服务容量。当前地图未建模显式站外队列，因此默认只接纳一台车。</summary>
+    public const int DefaultServiceCapacity = 1;
+
+    /// <summary>服务容量上限，用于拒绝异常的超大配置。</summary>
+    public const int MaxServiceCapacity = 10_000;
 
     /// <summary>上货格默认停留时长。评审只给了卸货的 2 秒，装货按同口径处理并标注为可配置。</summary>
     public const double DefaultPickupDwellSeconds = 2.0;
@@ -36,7 +50,12 @@ public sealed record Station(string Id, StationKind Kind, GridPosition Cell, dou
     public const double DefaultDropDwellSeconds = 2.0;
 
     /// <summary>创建站点并校验参数。</summary>
-    public static Station Create(string id, StationKind kind, GridPosition cell, double? dwellSeconds = null)
+    public static Station Create(
+        string id,
+        StationKind kind,
+        GridPosition cell,
+        double? dwellSeconds = null,
+        int serviceCapacity = DefaultServiceCapacity)
     {
         double dwell = dwellSeconds ?? kind switch
         {
@@ -45,7 +64,7 @@ public sealed record Station(string Id, StationKind Kind, GridPosition Cell, dou
             _ => 0.0,
         };
 
-        var station = new Station(id, kind, cell, dwell);
+        var station = new Station(id, kind, cell, dwell, serviceCapacity);
         station.Validate();
         return station;
     }
@@ -90,6 +109,14 @@ public sealed record Station(string Id, StationKind Kind, GridPosition Cell, dou
                 DwellSeconds,
                 "停留时长必须是非负有限数值。");
         }
+
+        if (ServiceCapacity < 1 || ServiceCapacity > MaxServiceCapacity)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ServiceCapacity),
+                ServiceCapacity,
+                $"站点服务容量必须在 1..{MaxServiceCapacity} 内。");
+        }
     }
 }
 
@@ -112,9 +139,13 @@ public sealed class StationMap
 {
     private readonly Dictionary<string, Station> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<GridPosition, Station> _byCell = new();
+    private readonly Dictionary<string, IReadOnlyList<GridPosition>> _queueCells =
+        new(StringComparer.Ordinal);
 
-    /// <summary>从站点序列构造。标识重复或格重复即抛异常。</summary>
-    public StationMap(IEnumerable<Station> stations)
+    /// <summary>从站点序列和可选的站外队列格构造。标识重复或格重复即抛异常。</summary>
+    public StationMap(
+        IEnumerable<Station> stations,
+        IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>? queueCells = null)
     {
         ArgumentNullException.ThrowIfNull(stations);
 
@@ -138,6 +169,86 @@ public sealed class StationMap
             _byId[station.Id] = station;
             _byCell[station.Cell] = station;
         }
+
+        var occupiedQueueCells = new Dictionary<GridPosition, string>();
+        foreach ((string stationId, IReadOnlyList<GridPosition> cells) in
+                 queueCells ?? new Dictionary<string, IReadOnlyList<GridPosition>>())
+        {
+            if (!_byId.TryGetValue(stationId, out Station? station))
+            {
+                throw new ArgumentException(
+                    $"队列格引用了不存在的站点 {stationId}。",
+                    nameof(queueCells));
+            }
+
+            ArgumentNullException.ThrowIfNull(cells);
+            GridPosition[] copy = cells.ToArray();
+            if (copy.Length > Station.MaxServiceCapacity - 1)
+            {
+                throw new ArgumentException(
+                    $"站点 {stationId} 的队列格数量超过上限。",
+                    nameof(queueCells));
+            }
+
+            if (station.ServiceCapacity > 1 + copy.Length)
+            {
+                throw new ArgumentException(
+                    $"站点 {stationId} 的服务容量 {station.ServiceCapacity} " +
+                    $"超过服务格与 {copy.Length} 个队列格的物理容量。",
+                    nameof(queueCells));
+            }
+
+            var stationQueueCells = new HashSet<GridPosition>();
+            for (int index = 0; index < copy.Length; index++)
+            {
+                GridPosition cell = copy[index];
+                if (cell.Row < 0 ||
+                    cell.Column < 0 ||
+                    cell == station.Cell ||
+                    !stationQueueCells.Add(cell))
+                {
+                    throw new ArgumentException(
+                        $"站点 {stationId} 的队列格必须非负、互不重复且不能等于服务格。",
+                        nameof(queueCells));
+                }
+
+                if (_byCell.ContainsKey(cell))
+                {
+                    throw new ArgumentException(
+                        $"队列格 {cell} 已被站点 {_byCell[cell].Id} 使用。",
+                        nameof(queueCells));
+                }
+
+                if (occupiedQueueCells.TryGetValue(cell, out string? owner))
+                {
+                    throw new ArgumentException(
+                        $"队列格 {cell} 同时属于站点 {owner} 和 {stationId}。",
+                        nameof(queueCells));
+                }
+
+                occupiedQueueCells[cell] = stationId;
+            }
+
+            _queueCells[stationId] = Array.AsReadOnly(copy);
+        }
+
+        foreach (Station station in _byId.Values)
+        {
+            int queueCount = _queueCells.GetValueOrDefault(
+                station.Id,
+                Array.Empty<GridPosition>()).Count;
+            if (station.ServiceCapacity > 1 + queueCount)
+            {
+                throw new ArgumentException(
+                    $"站点 {station.Id} 的服务容量 {station.ServiceCapacity} " +
+                    $"需要至少 {station.ServiceCapacity - 1} 个队列格。",
+                    nameof(queueCells));
+            }
+
+            _queueCells.TryAdd(
+                station.Id,
+                Array.Empty<GridPosition>());
+        }
     }
 
     /// <summary>空站点表。</summary>
@@ -156,6 +267,19 @@ public sealed class StationMap
     /// <summary>按格取站点。</summary>
     public Station? FindByCell(GridPosition cell) =>
         _byCell.TryGetValue(cell, out Station? station) ? station : null;
+
+    /// <summary>取站点站外队列格，顺序为从服务格近端到远端。</summary>
+    public IReadOnlyList<GridPosition> GetQueueCells(string stationId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stationId);
+        return _queueCells.TryGetValue(
+            stationId,
+            out IReadOnlyList<GridPosition>? cells)
+            ? cells
+            : throw new ArgumentException(
+                $"站点 {stationId} 不存在。",
+                nameof(stationId));
+    }
 
     /// <summary>取某一类型的全部站点，按标识升序，保证遍历顺序可复现。</summary>
     public IReadOnlyList<Station> GetByKind(StationKind kind) =>
@@ -189,6 +313,20 @@ public sealed class StationMap
             if (map.IsObstacle(station.Cell))
             {
                 problems.Add($"站点 {station.Id} 的格 {station.Cell} 是障碍格。");
+            }
+
+            foreach (GridPosition queueCell in _queueCells[station.Id])
+            {
+                if (!map.IsWithinBounds(queueCell))
+                {
+                    problems.Add(
+                        $"站点 {station.Id} 的队列格 {queueCell} 超出地图范围。");
+                }
+                else if (map.IsObstacle(queueCell))
+                {
+                    problems.Add(
+                        $"站点 {station.Id} 的队列格 {queueCell} 是障碍格。");
+                }
             }
         }
 

@@ -18,7 +18,7 @@
 | 主要实现类 | `TrafficController`（裁决 + 占用与等待状态）、`GridReservationTable`（格 → 主人）、`DeadlockRecoveryPolicy`（受害者选择）、`IntersectionMap`（路口识别，零消费者） |
 | 恢复与看门狗实现位置 | `FleetSimulation.PlanDeadlockRecovery`、`TryAdvanceRetreat`、`CompleteRetreat`、`FailRobot`、`EnforceBlockedStallWatchdog`、`EnforceCycleStallWatchdog` |
 | 主要测试文件 | `TrafficControllerTests`、`DeadlockRecoveryTests`、`DeadlockRecoveryPolicyTests`、`BlockedStallTests`、`ManualCommandArbitrationTests`、`FleetSimulationTests`、`ReservationWindowExperimentTests` |
-| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Proposed**）仅涉 PLAN/TRAF 互不依赖 |
+| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0019（**Proposed**）退让后活锁屏障；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Proposed**）仅涉 PLAN/TRAF 互不依赖 |
 | 成熟度基线 | 「一格一主」「原子授予」「先落表后释放」等结构性约束可作准入门禁；策略选择、恢复规则、全部阈值不可作为选型依据 |
 
 ## 2. 职责与边界
@@ -62,9 +62,10 @@
 | `FleetSimulation.PlanDeadlockRecovery` | 检出环 → 筛候选 → 选受害者 → 置退让意图 → 超限转失败；恢复尝试计数耗尽时在任何新退让意图前转局部失败态 | `Simulation/FleetSimulation.cs` | **越界实现；新增计数耗尽边界未验证** |
 | `TryFindRetreatTarget` / `IsRetreatCellBlocked` / `IsRetreatCellFree` / `CollectCycleRemainingCells` / `IsOnRouteAhead` / `IsAdjacent`；`TryAdvanceRetreat` / `AbortRetreat` / `FindPreviousCellOnRoute` | 安全格判定（两档优先级）；逐格退让、朝向处理、放弃 | 同上 | 越界实现（目标属 EXEC + VEH） |
 | `CompleteRetreat`；`PathExecutionController.TryShrinkReservationToCurrentCell`；`EnforceBlockedStallWatchdog` / `EnforceCycleStallWatchdog` / `FailRobot` | 游标回退；到达/收尾请求收缩单格并维护幂等状态；非环阻塞判停 / 环内淤积判停 / 停机转失败态 | 同上 / `Simulation/PathExecutionController.cs` | 收缩请求已属 EXEC；退让与看门狗仍越界 |
+| `DeadlockRecoveryState.PostRetreatBarrier` / `FleetSimulation.TryHoldForPostRetreatBarrier` | 退让时记录原阻塞格与阻塞方；退让完成后等待阻塞关系解除，达到可选上限后恢复；超时/阻塞方离开即清除 | `Simulation/DeadlockRecoveryState.cs`、`FleetSimulation.PlanDeadlockRecovery/TryAdvanceDispatch` | ADR-0019 Proposed；300 tick 候选有回退，默认关闭 |
 | `FleetSimulation.TryAdvanceDispatch` → `PathExecutionController.TryReserveNextSegment` | Fleet 决定本拍推进时点并映射运行状态；EXEC 控制器完成段规划、TRAF 申请、等待归因和授予后的段登记 | 同上 / `Simulation/PathExecutionController.cs` | D-01 的申请链已部分迁入 EXEC；设备下发仍由 Fleet 编排 |
 | `FleetSimulation.RobotPlan` | 当前只组合 `DispatchState`、`PathExecutionController` 和 `DeadlockRecoveryState`；原执行、等待、人工与恢复字段已迁入各自状态对象 | 同上 | D-02 已显著收敛；Fleet 编排职责仍待继续拆分 |
-| `FleetSimulation.Step` | 拍内顺序：非环看门狗 → 恢复决策 → 全部调度 → 续约 → 全部 `Advance` | 同上 | 编排 |
+| `FleetSimulation.Step` | 拍内顺序：非环看门狗 → 恢复决策 → 全部调度（含退让后屏障）→ 续约 → 全部 `Advance` | 同上 | 编排 |
 | `PutManualCommand` / `TryReserveManualStep` / `StartManualDirectMove` / `PutManualForwardRun` / `TryExtendManualForward` | 人工通道，全部传 `recordWaitRelation: false` | 同上 | **唯一隔离点** |
 | `AgvSnapshot` / `FleetSnapshot` / `DeadlockRecoveryCount` / `DeadlockAutoRetryCount`；`FleetTuningOptions`；`TryReplanAroundBlockage` / `CollectBlockedCells` / `IsDifferentRoute` | 对外快照与累计计数；八个参数 + `Default` / `EfficiencyFirst` / `WithSlidingWindow`；阻塞超阈值后换路（**无调用点**，D-11） | 同上 / `Simulation/FleetTuningOptions.cs` | 可观测性 / 参数 / 死代码 |
 
@@ -284,6 +285,7 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | `BlockedStallTicks` | 1200 | 300 | 非环阻塞阈值；默认取环判定的两倍（这条路径没有退让，一触发就是停车退出服务） | **经验值、无标定** |
 | `SegmentReservationCells` | 0（整段） | 0 | > 0 时改为滑动视窗，只预约前方 N 格 | 见 §9.3 |
 | `RetreatIntoPeersPath` | `false`（严格档） | `true` | 退让落点是否允许落在「对方还没走到」的格 | 见 §9.3 |
+| `PostRetreatBarrierTicks` | 0（关闭） | 0（关闭） | 退让后等待原阻塞方离开原阻塞格的最长 tick；超时恢复普通调度 | ADR-0019、EXP-0029；300 tick 候选出现回退，不设默认 |
 | `FailedRetryCooldownTicks` | 0（不自动重试） | 60 | 失败态停放多久后重新投入调度；0 或负 = 永久生效 | 经验值、无标定 |
 | `MaxExecutionRetryAttempts` | 3 | 3 | 连续执行失败最多自动重试次数；仅冷却为正时生效 | 安全边界，无实验标定 |
 
@@ -320,6 +322,7 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 规模敏感性（推理，非数据）：车数 ↑ → 拒绝率与等待图规模线性上升、环出现概率上升；直线段长 ↑ → 队头阻塞放大，后车等待与实际距离线性相关（ADR-0003 R1）；一格宽走廊 → 严格档恒无解，恢复退化为「等判停」；折点密度 ↑ → 换约频次上升。上述全部**未测量**：单拍仲裁耗时分布、拒绝率随车数变化、等待时长分布、格占用率、死锁发生率、恢复成功率与代价、阈值敏感性曲线。
 
 代码注释中另登记了两次**实测观测**（未登记 EXP，无种子与环境记录）：分拣中心 20 台车 12000 拍下，整段预约退让 15 次；视窗 3 格 2373 次、完成 0 单；视窗 5 格 2383 次、完成 4 单；视窗 8 格 4765 次、完成 1 单。`EfficiencyFirst` 同场景 20/20 完成、0 失败、退让 110 次；历史默认 7/20 完成、13 失败。注释同时指出：历史「开启重规划后死锁恢复 8 → 2374」与「视窗 3 = 2373」量级重合，**归因未经复核**。这些数字只支持「该场景该配置下视窗表现更差」，**不能**支持「整段独占优于逐格预约」的一般性结论。
+2026-12-04 EXP-0029 在容量 1、20 车、40 单、3 个固定种子下比较退让后屏障关闭/300 tick：退让 106→75，但完成数 35→36 且出现 14→8 的种子回退，不能设为默认；同格冲突为 0。
 
 ## 10. 当前实现与目标设计差距
 

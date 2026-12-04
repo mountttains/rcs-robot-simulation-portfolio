@@ -21,6 +21,8 @@ internal sealed class ExperimentComparisonDialog : Form
     private readonly Button _discoverRecordPairs = new();
     private readonly Button _saveBatchManifest = new();
     private readonly Button _exportComparison = new();
+    private readonly Button _quickRun = new();
+    private readonly Button _showOverview = new();
     private readonly Button _copyComparison = new();
     private readonly List<ExperimentComparisonReport> _batchReports = new();
     private readonly HashSet<string> _batchSignatures = new(StringComparer.Ordinal);
@@ -39,7 +41,7 @@ internal sealed class ExperimentComparisonDialog : Form
         _store = store ?? new JsonExperimentComparisonStore();
         _manifestStore =
             manifestStore ?? new JsonExperimentComparisonBatchManifestStore();
-        Text = "实验比较";
+        Text = "实验比较与候选总览";
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(1120, 760);
         MinimumSize = new Size(820, 560);
@@ -64,7 +66,7 @@ internal sealed class ExperimentComparisonDialog : Form
         _status.Dock = DockStyle.Fill;
         _status.TextAlign = ContentAlignment.MiddleLeft;
         _status.Text =
-            "选择两份由本程序导出的实验记录（当前 v3，兼容读取 v2；仅同格式版本可比较）；固定上下文不一致时会阻断完成数比较。";
+            "可选择实验记录比较，或直接“快速批跑”同场地、同任务、同种子的路径/交通候选；固定上下文不一致时会阻断完成数比较。";
 
         _result.Dock = DockStyle.Fill;
         _result.Multiline = true;
@@ -132,6 +134,18 @@ internal sealed class ExperimentComparisonDialog : Form
         _exportComparison.Click += (_, _) =>
             RunGuardedOperation("比较结果导出", ExportComparisonAsync);
 
+        _quickRun.Text = "快速批跑";
+        _quickRun.AccessibleName = "快速批跑算法候选对比";
+        _quickRun.AutoSize = true;
+        _quickRun.Click += (_, _) =>
+            RunGuardedOperation("快速算法批跑", RunQuickComparisonAsync);
+
+        _showOverview.Text = "对比总览";
+        _showOverview.AccessibleName = "查看候选对比总览";
+        _showOverview.AutoSize = true;
+        _showOverview.Enabled = false;
+        _showOverview.Click += (_, _) => RenderComparisonOverview();
+
         _copyComparison.Text = "复制结果";
         _copyComparison.AccessibleName = "复制实验比较结果";
         _copyComparison.AutoSize = true;
@@ -184,7 +198,17 @@ internal sealed class ExperimentComparisonDialog : Form
         AddPathRow(layout, 1, "候选记录", _variantPath, variantBrowse);
         layout.Controls.Add(_status, 0, 2);
         layout.SetColumnSpan(_status, 3);
-        layout.Controls.Add(
+        var resultHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        resultHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        resultHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        resultHeader.Controls.Add(
             new Label
             {
                 Text = "比较结果（只读）",
@@ -192,8 +216,21 @@ internal sealed class ExperimentComparisonDialog : Form
                 Anchor = AnchorStyles.Left,
             },
             0,
-            3);
-        layout.SetColumnSpan(layout.GetControlFromPosition(0, 3)!, 3);
+            0);
+        var resultActions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            Anchor = AnchorStyles.Right,
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+        };
+        resultActions.Controls.Add(_showOverview);
+        resultActions.Controls.Add(_quickRun);
+        resultHeader.Controls.Add(resultActions, 1, 0);
+        layout.Controls.Add(resultHeader, 0, 3);
+        layout.SetColumnSpan(resultHeader, 3);
         layout.Controls.Add(_result, 0, 4);
         layout.SetColumnSpan(_result, 3);
         layout.Controls.Add(buttonBar, 0, 5);
@@ -789,6 +826,65 @@ internal sealed class ExperimentComparisonDialog : Form
     {
         _result.Text = text;
         _copyComparison.Enabled = !string.IsNullOrWhiteSpace(text);
+        _showOverview.Enabled =
+            !_operationInFlight && CurrentReports().Count > 0;
+    }
+
+    private void RenderComparisonOverview()
+    {
+        IReadOnlyList<ExperimentComparisonReport> reports = CurrentReports();
+        if (reports.Count == 0)
+        {
+            SetStatus("当前没有可生成总览的比较报告。", isError: true);
+            return;
+        }
+
+        SetComparisonResultText(
+            ExperimentComparisonOverviewFormatter.Format(reports));
+        SetStatus(
+            $"已按候选聚合 {reports.Count} 对报告；总览不替代逐对反例与 ADR 评审。",
+            isError: false);
+    }
+
+    private async Task RunQuickComparisonAsync()
+    {
+        QuickAlgorithmComparisonOptions? options =
+            QuickAlgorithmComparisonDialog.Prompt(FindForm() ?? this);
+        if (options is null)
+        {
+            return;
+        }
+
+        _quickRun.Enabled = false;
+        UseWaitCursor = true;
+        SetStatus(
+            $"正在快速批跑 {FormatFamily(options.Family)} · " +
+            $"{options.Venue.Name} · {options.RobotCount} 车 · " +
+            $"{options.TaskCount} 任务…",
+            isError: false);
+        try
+        {
+            QuickAlgorithmComparisonResult result =
+                await Task.Run(() =>
+                    QuickAlgorithmComparisonRunner.Run(options));
+            ReplaceBatchState(
+                result.Reports,
+                Array.Empty<ExperimentComparisonBatchPair>());
+            _clearBatch.Enabled = true;
+            _saveBatchManifest.Enabled = false;
+            _addToBatch.Enabled = false;
+            _exportComparison.Enabled = true;
+            RenderComparisonOverview();
+            SetStatus(
+                $"快速批跑完成：{FormatFamily(options.Family)} · " +
+                $"{result.Reports.Count} 个候选 · seed {options.Seed} · " +
+                "仅用于交互预检，不构成 ADR 证据。",
+                isError: false);
+        }
+        finally
+        {
+            UseWaitCursor = false;
+        }
     }
 
     private IReadOnlyList<ExperimentComparisonReport> CurrentReports()
@@ -1016,7 +1112,18 @@ internal sealed class ExperimentComparisonDialog : Form
         _clearBatch.Enabled = idle && _batchReports.Count > 0;
         _copyComparison.Enabled =
             idle && !string.IsNullOrWhiteSpace(_result.Text);
+        _quickRun.Enabled = idle;
+        _showOverview.Enabled = idle && CurrentReports().Count > 0;
     }
+
+    private static string FormatFamily(QuickAlgorithmFamily family) =>
+        family switch
+        {
+            QuickAlgorithmFamily.PathPlanning => "路径规划",
+            QuickAlgorithmFamily.TrafficControl => "交通控制",
+            QuickAlgorithmFamily.EventReplanning => "事件重规划",
+            _ => family.ToString(),
+        };
 
     private static Button CreateBrowseButton(
         string text,

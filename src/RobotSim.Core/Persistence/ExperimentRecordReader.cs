@@ -364,6 +364,20 @@ public static class ExperimentRecordReader
             || (profile.Task.NoProgressTimeoutSeconds is { } timeout
                 && !IsPositiveFinite(timeout))
             || profile.Task.StandbyCellCount < 0
+            || (profile.Task.MinimumPickupServiceCapacity is not null) !=
+                (profile.Task.MaximumPickupServiceCapacity is not null)
+            || profile.Task.MinimumPickupServiceCapacity is { } minimumCapacity &&
+                (minimumCapacity < 1 ||
+                 profile.Task.MaximumPickupServiceCapacity is not { } maximumCapacity ||
+                 maximumCapacity < minimumCapacity ||
+                 maximumCapacity > 10_000)
+            || (profile.Task.MinimumPickupQueueCellCount is not null) !=
+                (profile.Task.MaximumPickupQueueCellCount is not null)
+            || profile.Task.MinimumPickupQueueCellCount is { } minimumQueueCount &&
+                (minimumQueueCount < 0 ||
+                 profile.Task.MaximumPickupQueueCellCount is not { } maximumQueueCount ||
+                 maximumQueueCount < minimumQueueCount ||
+                 maximumQueueCount > 10_000)
             || !IsPositiveFinite(profile.MaxSpeedMps)
             || !IsPositiveFinite(profile.AccelerationMps2)
             || !IsPositiveFinite(profile.AngularSpeedDegPerSec))

@@ -134,6 +134,29 @@ public sealed class StationDto
 
     [JsonPropertyName("dwellSeconds")]
     public double? DwellSeconds { get; set; }
+
+    /// <summary>同时在站服务或前往该站的机器人上限；缺省为 1。</summary>
+    [JsonPropertyName("serviceCapacity")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ServiceCapacity { get; set; }
+
+    /// <summary>站外排队格，顺序为从服务格近端到远端。</summary>
+    [JsonPropertyName("queueCells")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<StationQueueCellDto>? QueueCells { get; set; }
+}
+
+/// <summary>站外队列格 DTO；可空字段用于区分缺失与合法零格。</summary>
+public sealed class StationQueueCellDto
+{
+    [JsonPropertyName("row")]
+    public int? Row { get; set; }
+
+    [JsonPropertyName("column")]
+    public int? Column { get; set; }
+
+    public static StationQueueCellDto From(GridPosition cell) =>
+        new() { Row = cell.Row, Column = cell.Column };
 }
 
 /// <summary>
@@ -305,6 +328,14 @@ public static class MapFileService
                     Row = s.Cell.Row,
                     Column = s.Cell.Column,
                     DwellSeconds = s.DwellSeconds,
+                    ServiceCapacity = s.ServiceCapacity == Station.DefaultServiceCapacity
+                        ? null
+                        : s.ServiceCapacity,
+                    QueueCells = stations.GetQueueCells(s.Id) is { Count: > 0 } queueCells
+                        ? queueCells
+                            .Select(StationQueueCellDto.From)
+                            .ToList()
+                        : null,
                 })
                 .ToList(),
             Zones = (zones?.Zones ?? Enumerable.Empty<Zone>())
@@ -514,6 +545,9 @@ public static class MapFileService
         }
 
         var stationList = new List<Station>();
+        var stationQueueCells =
+            new Dictionary<string, IReadOnlyList<GridPosition>>(
+                StringComparer.Ordinal);
         foreach (StationDto stationDto in dto.Stations ?? new List<StationDto>())
         {
             if (string.IsNullOrWhiteSpace(stationDto.Id) ||
@@ -560,13 +594,54 @@ public static class MapFileService
                 continue;
             }
 
+            if (stationDto.ServiceCapacity is { } capacity &&
+                (capacity < 1 || capacity > Station.MaxServiceCapacity))
+            {
+                problems.Add(
+                    $"站点 {stationDto.Id} 的 serviceCapacity 必须在 " +
+                    $"1..{Station.MaxServiceCapacity} 内。");
+                continue;
+            }
+
+            var queueCells = new List<GridPosition>();
+            bool invalidQueueCell = false;
+            for (int index = 0;
+                 index < (stationDto.QueueCells?.Count ?? 0);
+                 index++)
+            {
+                StationQueueCellDto? queueDto = stationDto.QueueCells![index];
+                if (queueDto?.Row is not { } queueRow ||
+                    queueDto.Column is not { } queueColumn ||
+                    queueRow < 0 ||
+                    queueColumn < 0)
+                {
+                    problems.Add(
+                        $"站点 {stationDto.Id} 的 queueCells[{index}] " +
+                        "必须包含非负 row/column。");
+                    invalidQueueCell = true;
+                    break;
+                }
+
+                queueCells.Add(new GridPosition(queueRow, queueColumn));
+            }
+
+            if (invalidQueueCell)
+            {
+                continue;
+            }
+
             try
             {
                 stationList.Add(Station.Create(
                     stationDto.Id,
                     kind,
                     new GridPosition(row, column),
-                    stationDto.DwellSeconds));
+                    stationDto.DwellSeconds,
+                    stationDto.ServiceCapacity ?? Station.DefaultServiceCapacity));
+                if (queueCells.Count > 0)
+                {
+                    stationQueueCells[stationDto.Id] = queueCells.ToArray();
+                }
             }
             catch (ArgumentException ex)
             {
@@ -582,7 +657,7 @@ public static class MapFileService
         StationMap stations;
         try
         {
-            stations = new StationMap(stationList);
+            stations = new StationMap(stationList, stationQueueCells);
         }
         catch (ArgumentException ex)
         {

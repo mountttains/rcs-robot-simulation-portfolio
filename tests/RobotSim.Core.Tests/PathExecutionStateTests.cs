@@ -301,6 +301,42 @@ public class PathExecutionStateTests
     }
 
     [Fact]
+    public void EventDrivenReplanCooldown_IsOwnedAndCheckpointed()
+    {
+        var state = new PathExecutionState();
+
+        Assert.True(state.CanEventReplan(10, 20));
+        state.MarkEventReplan(10);
+        Assert.False(state.CanEventReplan(20, 20));
+        Assert.True(state.CanEventReplan(30, 20));
+        Assert.True(state.CanEventReplan(30, 20, maxEventReplansPerGoal: 2));
+        Assert.False(state.CanEventReplan(30, 20, maxEventReplansPerGoal: 1));
+        Assert.Equal(10, state.LastEventReplanTick);
+        Assert.Equal(1, state.EventReplanCount);
+
+        PathExecutionCheckpoint checkpoint = state.CaptureCheckpoint();
+        var restored = new PathExecutionState();
+        restored.RestoreCheckpoint(checkpoint);
+
+        Assert.Equal(10, restored.LastEventReplanTick);
+        Assert.Equal(1, restored.EventReplanCount);
+        Assert.False(restored.CanEventReplan(20, 20));
+        Assert.True(restored.CanEventReplan(30, 20));
+
+        restored.Clear();
+        Assert.Equal(-1, restored.LastEventReplanTick);
+        Assert.Equal(1, restored.EventReplanCount);
+        Assert.True(restored.CanEventReplan(30, 20));
+
+        restored.AssignGoal(new GridPosition(2, 2));
+        Assert.Equal(0, restored.EventReplanCount);
+        Assert.True(restored.CanEventReplan(
+            31,
+            20,
+            maxEventReplansPerGoal: 1));
+    }
+
+    [Fact]
     public void ManualDirectTarget_IsOwnedAndClearedByExecutionState()
     {
         var state = new PathExecutionState();

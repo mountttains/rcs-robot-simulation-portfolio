@@ -887,6 +887,23 @@ public sealed class PathExecutionController
         State.ClearBlockedCell();
     }
 
+    /// <summary>检查事件驱动重规划是否满足冷却。</summary>
+    public bool CanEventReplan(long tick, int cooldownTicks) =>
+        State.CanEventReplan(tick, cooldownTicks);
+
+    internal bool CanEventReplan(
+        long tick,
+        int cooldownTicks,
+        int maxEventReplansPerGoal) =>
+        State.CanEventReplan(
+            tick,
+            cooldownTicks,
+            maxEventReplansPerGoal);
+
+    /// <summary>记录一次事件驱动重规划。</summary>
+    public void MarkEventReplan(long tick) =>
+        State.MarkEventReplan(tick);
+
     /// <summary>开始一次自动执行重试，清除旧结果/阻塞观察并增加重试计数。</summary>
     public void BeginAutomaticExecutionRetry()
     {

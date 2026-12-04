@@ -42,6 +42,10 @@ namespace RobotSim.Core.Dispatch;
 /// 因此 <see cref="TaskState.Returning"/> 不是死状态，只是不再无条件经过。
 /// </para>
 /// </param>
+/// <remarks>
+/// 上料站是否可继续接纳机器人由站点自身的 <see cref="Station.ServiceCapacity"/> 决定。
+/// 容量满时任务保持 <see cref="TaskState.Created"/>，不提前绑定机器人。
+/// </remarks>
 public sealed record DispatchOptions(
     int MaxTasksPerRobot = 1,
     double? NoProgressTimeoutSeconds = 120.0,
@@ -630,6 +634,19 @@ public sealed class SortingDispatcher
             throw new ArgumentException(
                 "任务仓库产能、抢占计数或任务序号与任务状态不一致。",
                 nameof(state));
+        }
+
+        for (int index = 0; index < restoreGoals.Count; index++)
+        {
+            (SortingTask task, string robotId, GridPosition goal) =
+                restoreGoals[index];
+            if (task.State == TaskState.ToPickup)
+            {
+                restoreGoals[index] = (
+                    task,
+                    robotId,
+                    GetPickupTarget(task, tasks));
+            }
         }
 
         _fleet.RestoreTaskRepositoryClockAndGoals(
@@ -1274,6 +1291,7 @@ public sealed class SortingDispatcher
     {
         HandleExecutionFailures(snapshots, nowSeconds);
         TryApplyPreemption(snapshots, nowSeconds);
+        AdvancePickupQueues(snapshots, nowSeconds);
         AssignIdleRobots(snapshots, nowSeconds);
 
         foreach (SortingTask task in _tasks)
@@ -1330,9 +1348,7 @@ public sealed class SortingDispatcher
         switch (task.State)
         {
             case TaskState.ToPickup:
-                target = GetStationServiceCell(
-                    task.PickupStationId,
-                    StationKind.Pickup);
+                target = GetPickupTarget(task);
                 phase = TaskExecutionPhase.ToPickup;
                 break;
 
@@ -1811,6 +1827,8 @@ public sealed class SortingDispatcher
             return;
         }
 
+        Dictionary<string, int> activePickups = CountActivePickupAssignments();
+
         while (pending.Count > 0)
         {
             if (idle.Count == 0)
@@ -1818,11 +1836,19 @@ public sealed class SortingDispatcher
                 break;
             }
 
+            SortingTask[] eligible = pending
+                .Where(task => HasPickupCapacity(task, activePickups))
+                .ToArray();
+            if (eligible.Length == 0)
+            {
+                break;
+            }
+
             var request = new TaskPriorityRequest(
-                Array.AsReadOnly(pending.ToArray()),
+                Array.AsReadOnly(eligible),
                 nowSeconds);
             SortingTask? task = InvokeGuardedTaskPolicy(
-                pending.ToArray(),
+                eligible,
                 () => _priorityPolicy.SelectNextTask(request));
             if (task is null)
             {
@@ -1840,10 +1866,8 @@ public sealed class SortingDispatcher
             pending.RemoveAt(priorityIndex);
 
             Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
-            GridPosition pickupServiceCell = GetStationServiceCell(
-                pickup.Id,
-                StationKind.Pickup);
-            WorldPosition target = _map.GetCellCenter(pickupServiceCell);
+            GridPosition pickupTarget = GetPickupTarget(task);
+            WorldPosition target = _map.GetCellCenter(pickupTarget);
 
             string? selectedId = InvokeGuardedTaskPolicy(
                 new[] { task },
@@ -1874,7 +1898,7 @@ public sealed class SortingDispatcher
                 Handoff(
                     task,
                     best.RobotId,
-                    pickupServiceCell,
+                    pickupTarget,
                     TaskExecutionPhase.ToPickup);
             if (!handoff.IsAccepted)
             {
@@ -1893,6 +1917,164 @@ public sealed class SortingDispatcher
                 nowSeconds);
             RequireTransition(task, TaskState.Assigned, nowSeconds);
             RequireTransition(task, TaskState.ToPickup, nowSeconds);
+            activePickups[task.PickupStationId] =
+                activePickups.GetValueOrDefault(task.PickupStationId) + 1;
+        }
+    }
+
+    /// <summary>统计每个上料站当前已绑定、尚未完成取货的任务数。</summary>
+    private Dictionary<string, int> CountActivePickupAssignments()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (SortingTask task in _tasks)
+        {
+            if (task.AssignedRobotId is null ||
+                task.State is not (TaskState.ToPickup or TaskState.Picking))
+            {
+                continue;
+            }
+
+            counts[task.PickupStationId] =
+                counts.GetValueOrDefault(task.PickupStationId) + 1;
+        }
+
+        return counts;
+    }
+
+    private bool HasPickupCapacity(
+        SortingTask task,
+        IReadOnlyDictionary<string, int> activePickups)
+    {
+        Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
+        return activePickups.GetValueOrDefault(task.PickupStationId) <
+            pickup.ServiceCapacity;
+    }
+
+    /// <summary>按服务格、队列近端到远端的顺序返回上料站可用槽位。</summary>
+    private IReadOnlyList<GridPosition> GetPickupSlots(Station station)
+    {
+        var slots = new List<GridPosition>(
+            1 + _stations.GetQueueCells(station.Id).Count)
+        {
+            GetStationServiceCell(station.Id, StationKind.Pickup),
+        };
+        slots.AddRange(_stations.GetQueueCells(station.Id));
+        return slots;
+    }
+
+    /// <summary>计算任务应前往的上料站槽位。</summary>
+    private GridPosition GetPickupTarget(
+        SortingTask task,
+        IReadOnlyList<SortingTask>? taskSource = null)
+    {
+        Station station = RequireStation(
+            task.PickupStationId,
+            StationKind.Pickup);
+        IReadOnlyList<SortingTask> source = taskSource ?? _tasks;
+        List<SortingTask> active = source
+            .Where(candidate =>
+                string.Equals(
+                    candidate.PickupStationId,
+                    station.Id,
+                    StringComparison.Ordinal) &&
+                candidate.AssignedRobotId is not null &&
+                candidate.State is TaskState.ToPickup or TaskState.Picking)
+            .OrderBy(candidate =>
+                candidate.State == TaskState.Picking ? 0 : 1)
+            .ThenBy(candidate =>
+                candidate.StartedSeconds ?? double.MaxValue)
+            .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+            .ToList();
+
+        int index = active.IndexOf(task);
+        if (index < 0)
+        {
+            active.Add(task);
+            index = active.Count - 1;
+        }
+
+        IReadOnlyList<GridPosition> slots = GetPickupSlots(station);
+        if (index >= slots.Count)
+        {
+            throw new InvalidOperationException(
+                $"上料站 {station.Id} 的活动任务数超过服务格与队列格容量。");
+        }
+
+        return slots[index];
+    }
+
+    /// <summary>已到达队列格的车辆在站内前序任务释放后自动前移。</summary>
+    private void AdvancePickupQueues(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double nowSeconds)
+    {
+        foreach (Station station in _stations.GetByKind(StationKind.Pickup))
+        {
+            if (_stations.GetQueueCells(station.Id).Count == 0)
+            {
+                continue;
+            }
+
+            IReadOnlyList<GridPosition> slots = GetPickupSlots(station);
+            List<SortingTask> active = _tasks
+                .Where(candidate =>
+                    string.Equals(
+                        candidate.PickupStationId,
+                        station.Id,
+                        StringComparison.Ordinal) &&
+                    candidate.AssignedRobotId is not null &&
+                    candidate.State is TaskState.ToPickup or TaskState.Picking)
+                .OrderBy(candidate =>
+                    candidate.State == TaskState.Picking ? 0 : 1)
+                .ThenBy(candidate =>
+                    candidate.StartedSeconds ?? double.MaxValue)
+                .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+                .ToList();
+
+            for (int index = 0;
+                 index < active.Count && index < slots.Count;
+                 index++)
+            {
+                SortingTask task = active[index];
+                if (task.State != TaskState.ToPickup ||
+                    task.AssignedRobotId is not { } robotId)
+                {
+                    continue;
+                }
+
+                AgvSnapshot? robot = snapshots.FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+                if (robot is not { } arrivedRobot ||
+                    !arrivedRobot.HasValidCell ||
+                    arrivedRobot.State != DispatchState.Arrived)
+                {
+                    continue;
+                }
+
+                GridPosition target = slots[index];
+                if (arrivedRobot.ValidCell == target ||
+                    arrivedRobot.GoalCell == target)
+                {
+                    continue;
+                }
+
+                TaskExecutionHandoffResult handoff = Handoff(
+                    task,
+                    robotId,
+                    target,
+                    TaskExecutionPhase.ToPickup);
+                if (!handoff.IsAccepted)
+                {
+                    RequireFail(
+                        task,
+                        nowSeconds,
+                        "TASK_PICKUP_QUEUE_HANDOFF_REJECTED",
+                        handoff.Detail);
+                }
+            }
         }
     }
 
@@ -2146,14 +2328,12 @@ public sealed class SortingDispatcher
 
         _taskEvents.EnsureCanAppend(4);
         Station pickup = RequireStation(next.PickupStationId, StationKind.Pickup);
-        GridPosition pickupServiceCell = GetStationServiceCell(
-            pickup.Id,
-            StationKind.Pickup);
+        GridPosition pickupTarget = GetPickupTarget(next);
         TaskExecutionHandoffResult handoff =
             Handoff(
                 next,
                 robot.RobotId,
-                pickupServiceCell,
+                pickupTarget,
                 TaskExecutionPhase.ToPickup);
         if (!handoff.IsAccepted)
         {
@@ -2188,7 +2368,7 @@ public sealed class SortingDispatcher
     /// <summary>从待分配任务里挑离当前卸货口最近的一单。</summary>
     /// <remarks>
     /// <para>
-    /// **必须排除已被占用的上料站**：实测 12 车 24 单场景里，不加这一层的接力版
+    /// **必须排除容量已满的上料站**：实测 12 车 24 单场景里，不加这一层的接力版
     /// 完成 17 单、每单 57.9 m，比不接力的 21 单 / 43.3 m 更差。
     /// 原因是同一格口附近的最近上料站是同一处——四台车从不同格口出发却全选 P4，
     /// 上料口前排成一列，把「少跑空车」省下的时间全还给了站点争用。
@@ -2206,29 +2386,19 @@ public sealed class SortingDispatcher
     private SortingTask? SelectNextTaskFor(SortingTask current)
     {
         Station drop = RequireStation(current.DropStationId, StationKind.Drop);
-
-        var busyPickups = new HashSet<string>(StringComparer.Ordinal);
-        foreach (SortingTask other in _tasks)
-        {
-            if (ReferenceEquals(other, current) || other.IsTerminal)
-            {
-                continue;
-            }
-
-            if (other.State is TaskState.ToPickup or TaskState.Picking)
-            {
-                busyPickups.Add(other.PickupStationId);
-            }
-        }
+        Dictionary<string, int> activePickups = CountActivePickupAssignments();
 
         SortingTask? best = null;
-        SortingTask? bestFallback = null;
         int bestDistance = int.MaxValue;
-        int bestFallbackDistance = int.MaxValue;
 
         foreach (SortingTask candidate in _tasks)
         {
             if (ReferenceEquals(candidate, current) || candidate.State != TaskState.Created)
+            {
+                continue;
+            }
+
+            if (!HasPickupCapacity(candidate, activePickups))
             {
                 continue;
             }
@@ -2239,20 +2409,6 @@ public sealed class SortingDispatcher
                 Math.Abs(pickup.Cell.Row - drop.Cell.Row) +
                 Math.Abs(pickup.Cell.Column - drop.Cell.Column);
 
-            // 上料站已被别人占着：记入备选但不首选。
-            // **不直接排除**：任务池可能全部指向同一个上料站，
-            // 那时排除等于「宁可不干活」，车反而要空驶回待命格再被分配过来。
-            if (busyPickups.Contains(candidate.PickupStationId))
-            {
-                if (IsBetter(candidate, distance, bestFallback, bestFallbackDistance))
-                {
-                    bestFallback = candidate;
-                    bestFallbackDistance = distance;
-                }
-
-                continue;
-            }
-
             if (IsBetter(candidate, distance, best, bestDistance))
             {
                 best = candidate;
@@ -2260,7 +2416,7 @@ public sealed class SortingDispatcher
             }
         }
 
-        return best ?? bestFallback;
+        return best;
     }
 
     private static bool IsBetter(SortingTask candidate, int distance, SortingTask? current, int currentDistance)

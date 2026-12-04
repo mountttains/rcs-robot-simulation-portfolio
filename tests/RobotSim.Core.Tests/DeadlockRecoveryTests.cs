@@ -67,7 +67,8 @@ public class DeadlockRecoveryTests
     private static FleetSimulation CreateDeadlockFleet(
         DeadlockVictimRule rule = DeadlockVictimRule.LongestWaiting,
         int? seed = null,
-        IDeadlockVictimPolicy? victimPolicy = null)
+        IDeadlockVictimPolicy? victimPolicy = null,
+        FleetTuningOptions? tuning = null)
     {
         GridMap map = CreateInterlockingMap();
 
@@ -75,7 +76,8 @@ public class DeadlockRecoveryTests
             map,
             new IntersectionMap(map),
             stepSeconds: 0.05,
-            deadlockVictimPolicy: victimPolicy);
+            deadlockVictimPolicy: victimPolicy,
+            tuning: tuning);
         fleet.VictimRule = rule;
         fleet.VictimRandom = seed is { } value ? new Random(value) : null;
 
@@ -162,6 +164,59 @@ public class DeadlockRecoveryTests
         Assert.Contains(
             policy.LastRequest!.Value.Candidates,
             candidate => candidate.RobotId == "R01");
+    }
+
+    [Fact]
+    public void PostRetreatBarrier_IsObservedAndClearsDuringRecovery()
+    {
+        FleetTuningOptions tuning =
+            FleetTuningOptions.EfficiencyFirst with
+            {
+                RetreatCooldownTicks = 0,
+                PostRetreatBarrierTicks = 300,
+            };
+        FleetSimulation fleet = CreateDeadlockFleet(tuning: tuning);
+        SetDeadlockGoals(fleet);
+
+        bool observedBarrier = false;
+        bool observedClear = false;
+        for (int tick = 0; tick < 1000; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+            foreach (AgvSnapshot robot in snapshot.Robots)
+            {
+                if (fleet.TryGetPostRetreatBarrier(
+                        robot.RobotId,
+                        out PostRetreatBarrier _))
+                {
+                    observedBarrier = true;
+                    Assert.Equal(
+                        DispatchState.Recovering,
+                        robot.State);
+                }
+                else if (observedBarrier)
+                {
+                    observedClear = true;
+                }
+            }
+
+            if (observedClear &&
+                snapshot.Robots.All(robot =>
+                    robot.State == DispatchState.Arrived))
+            {
+                break;
+            }
+        }
+
+        Assert.True(
+            fleet.PostRetreatBarrierStartCount > 0,
+            "退让后屏障从未建立。");
+        Assert.True(observedBarrier, "未观察到退让后屏障。");
+        Assert.True(observedClear, "屏障未在阻塞关系解除后清除。");
+        Assert.All(
+            fleet.GetSnapshot().Robots,
+            robot => Assert.Equal(DispatchState.Arrived, robot.State));
     }
 
     [Fact]

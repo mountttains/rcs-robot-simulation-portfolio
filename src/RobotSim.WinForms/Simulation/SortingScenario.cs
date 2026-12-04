@@ -1052,6 +1052,12 @@ public sealed class SortingScenario : IDisposable
             Stations.Count,
             Zones.Count);
 
+        int[] pickupCapacities = Stations.GetByKind(StationKind.Pickup)
+            .Select(station => station.ServiceCapacity)
+            .ToArray();
+        int[] pickupQueueCellCounts = Stations.GetByKind(StationKind.Pickup)
+            .Select(station => Stations.GetQueueCells(station.Id).Count)
+            .ToArray();
         var taskProfile = new ExperimentTaskProfile(
             _dispatchOptions.MaxTasksPerRobot,
             _dispatchOptions.NoProgressTimeoutSeconds is { } timeout && double.IsFinite(timeout)
@@ -1059,7 +1065,15 @@ public sealed class SortingScenario : IDisposable
                 : null,
             _standbyCells.Length,
             _dispatchOptions.RelayAfterDrop,
-            AutoIssueEnabled);
+            AutoIssueEnabled,
+            pickupCapacities.Length == 0 ? null : pickupCapacities.Min(),
+            pickupCapacities.Length == 0 ? null : pickupCapacities.Max(),
+            pickupQueueCellCounts.Length == 0
+                ? null
+                : pickupQueueCellCounts.Min(),
+            pickupQueueCellCounts.Length == 0
+                ? null
+                : pickupQueueCellCounts.Max());
         TaskPolicyProfile taskPolicies = CaptureTaskPolicyProfile();
 
         return new ExperimentExecutionProfile(
