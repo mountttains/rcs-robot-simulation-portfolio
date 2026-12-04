@@ -53,18 +53,21 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 |---|---|
 | `AStarPathfinder` | 已实现 |
 | `DijkstraPathfinder` | 已实现 |
-| `IPathPlanner` / `PathfinderPlanner` | 已实现 |
+| `IPathPlanner` / `AStarPathPlanner` / `DijkstraPathPlanner` | 已实现 |
+| `PathfinderPlanner` | 兼容适配器 |
 | `PathPlanningRequest` | 已实现 |
 | `PathExecutionEstimator` | 已实现，估计未标定 |
 
 实现事实：
 
-1. `IPathPlanner` 已建立，`PathfinderPlanner` 适配两类静态实现。
-2. A* 和 Dijkstra 都使用带方向状态的搜索，并对等代价节点采用稳定入队顺序。
-3. `PathResult` 同时保留外部步数 `Cost`、内部目标代价 `ObjectiveCost`、扩展节点数和耗时。
-4. 规划请求支持起点朝向、硬阻塞集合、软格惩罚和运动参数。
-5. `PathExecutionEstimator` 当前是内部实现，估计不参与默认路径选择。
-6. `FleetSimulation` 仅在首次生成活动路径时读取交通上下文，运行中连续重规划默认不启用。
+1. `IPathPlanner` 已建立；A* 和 Dijkstra 直接实现端口，`PathfinderPlanner` 仅保留为旧枚举入口的兼容适配器。
+2. A* 和 Dijkstra 都使用带方向状态的搜索，并对等代价节点采用稳定入队顺序；直接实现使用稳定字符串标识，Fleet 拒绝空白、超限或含控制字符的外部算法标识。
+3. `PathResult` 同时保留外部步数 `Cost`、内部目标代价 `ObjectiveCost`、扩展节点数和耗时；外部实现通过公共 `CreateSuccess/CreateFailure` 工厂构造结果。
+4. 规划请求支持起点朝向、硬阻塞集合、软格惩罚和运动参数；Fleet 构造交通感知请求时，将内部硬阻塞 `HashSet` 和软代价 `Dictionary` 复制为冻结集合，外部规划器不能下转型修改回退判断所依赖的原始上下文。内置 A*/Dijkstra 的目标代价与启发使用饱和 int 加法，负格惩罚显式拒绝。执行时间估计在中间或总结果非有限时返回未知，不把无穷值交给结果工厂。
+5. 成功工厂复制路径为只读快照并拒绝空路径、负值/非有限统计量或非四邻接连续格；地图、请求起点/终点和硬阻塞语义由调用边界验收。
+6. `FleetSimulation` 在消费成功结果前要求路径从请求起点到请求终点、全部格可通行且不在硬阻塞集合中，并逐格满足四邻接连续性。
+7. `PathExecutionEstimator` 当前是内部实现，估计不参与默认路径选择。
+8. `FleetSimulation` 仅在首次生成活动路径时读取交通上下文，运行中连续重规划默认不启用。
 
 ## 4. 目标设计组件
 
@@ -80,6 +83,7 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 | 能力 | 端口/形式 | 当前状态 | 替换约束 |
 |---|---|---|---|
 | 单次路径求解 | `IPathPlanner` 命名接口 | 已存在 | 不改变调用方即可新增实现 |
+| 路径准备前沿 | `IExecutionPreparationFrontierPolicy` 与可选身份 | 已存在 | 前端候选选择与实验配置身份分离 |
 | 代价模型 | 纯函数与参数对象 | 当前为静态模型 | 权重语义变化必须通过 ADR 与实验 |
 | 动态上下文采集 | 调用方职责 | 当前在 `FleetSimulation` | 不应下沉到具体算法 |
 | 路径平滑 | 尚无独立环节 | 不在当前范围 | 必须另立 ADR，不能藏在搜索实现中 |
@@ -293,6 +297,6 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 - Q1/Q2：规划端口与参数契约最终形式。
 - ADR-0002 状态升级需实验记录。
 - Q15：运行中重规划准入条件与频率。
-- 动态交通上下文是否允许在首次规划中作为硬阻塞，见 ADR-0008（Provisional）。
+- 动态交通上下文是否允许在首次规划中作为硬阻塞，见 ADR-0008（Proposed）。
 - 代码位置：`src/RobotSim.Core/Pathfinding/IPathPlanner.cs`、`PathResult.cs`、`PathCostModel.cs`、`AStarPathfinder.cs`、`DijkstraPathfinder.cs`、`PathExecutionEstimator.cs`。
 - 人工直连代码位置：`FleetSimulation.StartManualDirectMove`、`TraceRun`、`AdvanceManualDirect`；该通道不属于 PLAN。

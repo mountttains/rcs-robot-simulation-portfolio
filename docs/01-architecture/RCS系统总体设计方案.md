@@ -658,7 +658,7 @@ sequenceDiagram
 
 #### 3.4.5 明确不负责
 - **不负责机器人运动执行。** 路径是格序列，不含速度、时间、朝向过程；如何把格序列变成位移指令属 VEH 与调度协调范畴。
-- **不负责多机器人资源预约。** 默认不直接读取机器人或交通状态，不判断某格当前是否被占用，不做让行。ADR-0008（**Provisional**）当前允许调用方把一份只读动态快照作为规划请求输入；PLAN 仍不持有交通状态，也不产生预约。
+- **不负责多机器人资源预约。** 默认不直接读取机器人或交通状态，不判断某格当前是否被占用，不做让行。ADR-0008（**Proposed**）当前允许调用方把一份只读动态快照作为规划请求输入；PLAN 仍不持有交通状态，也不产生预约。
 - **不负责业务语义。** 不知道任务、站点业务类型、优先级。
 - 不做路径平滑的最终裁决（是否引入平滑属**待决策**，且平滑必须作为可替换的独立环节，不内嵌进搜索实现）。
 
@@ -687,7 +687,7 @@ sequenceDiagram
 
 #### 3.5.3 输出
 - 每段通行申请：按行进顺序的格序列。
-- 底层指令：转向（带符号角度）与位移（带符号距离），**逐段下发**，不一次性下发整条路径。
+- 底层执行指令：转向（有符号角度）与前进（非负距离），**逐段下发**，不一次性下发整条路径。
 - 执行状态快照：活动路径、路径游标、当前段、段生命周期、等待归因。
 - **执行结果（不可变）**：到达 / 取消 / 规划失败 / 执行失败（含分类原因）。发布到可读位置，**不主动通知任何模块**。
 
@@ -1521,12 +1521,13 @@ sequenceDiagram
 | 运动参数 | 最大线速度、加速度、角速度 |
 | 执行状态 | 空闲 / 直线运动中 / 转向中 |
 | 指令进度 | 当前指令剩余量、是否完成 |
-| 底层指令 | 带符号位移、带符号角度、状态读取——**仅此三类** |
+| 执行指令 | 前进距离、有符号转角——**仅此两类**；状态由只读查询获取 |
 
 **约束**：
 
 - 底层指令总数应保持在「真实底盘所能接受」的最小集合内。业务概念（导航到某格、跟随整条路线、配置运动参数）**不得**出现在该契约中。
-- 指令覆盖语义必须显式：新指令到达即作废旧指令，且速度与未完成位移一并重置。
+- 手动按下发送长行程/长转角，松开发送同类型零值命令；速度与加速度不得作为控制命令下发。见 ADR-0015（Accepted）。
+- 指令覆盖语义必须显式：新的非零指令到达即作废旧指令；零值指令表示按底盘能力停止当前动作。
 - 每一类指令必须可独立断言其效果，不依赖渲染或界面。
 
 > **注意**：机器人运动状态（空闲 / 直线运动中 / 转向中）是一个独立状态域，**不得**用来表达任务进度或执行进度（A11，§2.4 五状态域对照）。
@@ -1907,9 +1908,9 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-004 | 决策类能力必须通过契约获取实现，调用方不得内部构造具体实现 | A1；M1；P4 | ADR-0007（**Provisional**，Q1/Q2 已给暂定结论） | 待定 | TEST-004 | 未实现（合规矩阵 A1/P4/M1 均记「不符合」） |
-| REQ-005 | 不得以枚举/类型分支在调用方固化算法清单 | P5；M7 | ADR-0007（**Provisional**） | 现状：`Pathfinding/Pathfinder` 静态枚举分派 | TEST-005 | 未实现（合规矩阵 P5 记「不符合」） |
-| REQ-006 | 新增实现不得要求修改调用方代码 | A1；M5 | ADR-0007（**Provisional**） | 待定 | TEST-006 | 未实现 |
+| REQ-004 | 决策类能力必须通过契约获取实现，调用方不得内部构造具体实现 | A1；M1；P4 | ADR-0007（**Provisional**，Q1/Q2 已给暂定结论） | `IPathPlanner`、`ITrafficPolicy`、`IPathExecutionPlanner`、TASK 分配/优先级/回流选址/抢占/执行失败处置、`IDeadlockVictimPolicy` 与路径准备前沿端口均已注入；兼容默认装配仍存在 | TEST-004 | 部分实现（A1 / P4 / M1 部分符合；兼容门面和默认装配尚未统一） |
+| REQ-005 | 不得以枚举/类型分支在调用方固化算法清单 | P5；M7 | ADR-0007（**Provisional**） | 新生产调用方依赖接口或稳定 `AlgorithmId`；兼容 `Pathfinding/Pathfinder` 仍保留枚举 switch | TEST-005 | 部分实现（P5 / M7 部分或结构符合；旧门面依赖未清除） |
+| REQ-006 | 新增实现不得要求修改调用方代码 | A1；M5 | ADR-0007（**Provisional**） | 路径、交通、执行、TASK 策略和死锁受害者端口支持构造注入；跨实现统一契约测试仍不完整 | TEST-006 | 部分实现（端口调用方可复用；兼容入口和契约矩阵仍有限） |
 
 ##### 路径规划比较（REQ-007 ~ REQ-009）
 
@@ -1925,7 +1926,7 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 |---|---|---|---|---|---|---|
 | REQ-010 | 裁决不得依赖集合内部遍历顺序：同一规范申请顺序下结果可重复；冲突申请之间的优先顺序须由显式规则决定 | A6；TRAF | ADR-0003（Provisional） | `Traffic/TrafficController.TryReserve` | TEST-010；EXP-0004 | 部分验证（可重复性有间接证据；「显式优先规则」未实现） |
 | REQ-011 | 等待原因须可归因到具体机器人与具体格 | A9；TRAF | ADR-0003（Provisional） | `Traffic/TrafficController._waitFor` | TEST-011 | 部分验证 |
-| REQ-012 | 交通策略须可替换（注入而非内部构造） | A1；M1；TRAF | ADR-0003（Provisional）；ADR-0007（**Provisional**） | 现状：`FleetSimulation` 构造内直接构造交通控制器 | TEST-012 | 未实现（合规矩阵 M1 记「不符合」） |
+| REQ-012 | 交通策略须可替换（注入而非内部构造） | A1；M1；TRAF | ADR-0003（Provisional）；ADR-0007（**Provisional**） | `ITrafficPolicy` 由 `FleetSimulation` 构造注入；默认仍装配 `TrafficController` | TEST-012 | 结构实现（可注入；替代策略与跨实现契约覆盖仍有限） |
 
 ##### 死锁检测与恢复（REQ-013 ~ REQ-016）
 
@@ -1934,7 +1935,7 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 | REQ-013 | 等待关系成环必须可检出，且能给出环内成员 | TRAF | ADR-0004（Provisional） | `Traffic/TrafficController.FindDeadlockCycle` | TEST-013；EXP-0006 | 部分验证（有单测） |
 | REQ-014 | 恢复动作必须产生真实位移，不得仅修改标志位 | A9；TRAF；VEH | ADR-0004（Provisional） | 引擎 `PlanDeadlockRecovery` / `TryAdvanceRetreat` / `CompleteRetreat` | TEST-014；EXP-0006 | 部分验证（有专项判据；反向实验记录待核） |
 | REQ-015 | 非环单向永久阻塞必须被独立识别，不得与死锁混同 | A9；TRAF | ADR-0004（Provisional） | 引擎 `EnforceBlockedStallWatchdog` | TEST-015；EXP-0006 | 部分验证 |
-| REQ-016 | 任何失败必须落到显式状态并以可观测形式暴露，不得静默卡死 | A9 | ADR-0004（Provisional）；Q5 未决 | 引擎显式失败态；界面仅有事件流文字告警 | TEST-016；EXP-0006 | 部分验证（失败态存在，业务处置空缺，属 Q5） |
+| REQ-016 | 任何失败必须落到显式状态并以可观测形式暴露，不得静默卡死 | A9 | ADR-0004（Provisional）；Q5 未决 | EXEC/Fleet 显式失败态；事件流、车辆侧栏、故障检查对话框与故障证据导出均提供按有界文本展示；业务处置策略仍为可注入候选且默认保持等待超时 | TEST-016；EXP-0006 | 部分实现（失败状态与观察入口已接；Q5 默认处置仍未定） |
 
 ##### 任务调度（REQ-017 ~ REQ-019）
 
@@ -1942,7 +1943,7 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 |---|---|---|---|---|---|---|
 | REQ-017 | 任务状态迁移须白名单化、作为纯函数、终态不可回迁 | A2；TASK | 无（尚未立 ADR） | `Tasks/TaskStateMachine` | TEST-017 | 部分验证（有充分单测；无 ADR 承载） |
 | REQ-018 | 任务状态推进须依据实体实际位置，不得依据「指令已下发」 | A8；TASK | 无 | `Dispatch/SortingDispatcher` | TEST-018 | 部分验证 |
-| REQ-019 | 任务分配规则须可替换，且分配与目标下发成对 | A1；TASK | 无（尚未立 ADR）；ADR-0007（**Provisional**） | `Dispatch/SortingDispatcher.AssignIdleRobots` | TEST-019 | 未实现（规则内嵌，无契约） |
+| REQ-019 | 任务分配规则须可替换，且分配与目标下发成对 | A1；TASK | 无（尚未立 ADR）；ADR-0007（**Provisional**） | `ITaskAssignmentPolicy`、`ITaskPriorityPolicy`、`ITaskPreemptionPolicy` 由 `SortingDispatcher` 注入；任务受理后经 `ITaskExecutionCommandPort` handoff 目标或确认路径 | TEST-019 | 结构实现（策略可注入；默认最近空闲/FIFO/不抢占，公平性与抢占仍为候选） |
 
 ##### 仿真可重复性（REQ-020 ~ REQ-021）
 
@@ -1955,33 +1956,33 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-022 | 界面不得持有可变仿真对象，不得直接改核心状态，只能投递命令与读快照 | A3；A8；A13；VIEW | ADR-0006（**Provisional**） | 现状：界面直接持有引擎并在 UI 线程推进 | TEST-022 | 未实现（合规矩阵 A3 / ARC-020 记「不符合」） |
-| REQ-023 | 仿真推进节奏与 UI 刷新频率解耦；快照必须完整不可变、整体替换、深度有限 | A3；A4；VIEW；SIM | ADR-0006（**Provisional**） | 现状：推进与刷新同线程同函数 | TEST-023 | 未实现（合规矩阵 ARC-021 记「部分符合」） |
+| REQ-022 | 界面不得持有可变仿真对象，不得直接改核心状态，只能投递命令与读快照 | A3；A8；A13；VIEW | ADR-0006（**Provisional**） | `MainForm` 只持有 `SortingScenarioHost` 与快照；生产写入口使用封闭 `SortingScenarioCommand<T>` 命令族和异步票据；场景宿主到 Core 仿真宿主的内部适配仍为回调 | TEST-022 | 部分实现（场景公开入口已收敛；类型化命令未验证） |
+| REQ-023 | 仿真推进节奏与 UI 刷新频率解耦；快照必须完整不可变、整体替换、深度有限 | A3；A4；VIEW；SIM | ADR-0006（**Provisional**） | 后台 `SimulationHost` 推进，UI Timer 只刷新；`SortingRuntimeSnapshot` 每拍整体替换，Fleet/任务集合冻结为只读快照 | TEST-023 | 结构实现（合规矩阵 ARC-021 静态判定符合；当前工作区未重新执行验证） |
 
 ##### 路径执行职责（REQ-024 ~ REQ-025）
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-024 | 活动路径与路径游标必须由**单一所有者**持有，TASK 不持有中间格序列 | A2；A8；A11；EXEC | ADR-0005（**Provisional**） | 目标：EXEC；现状：引擎 `RobotPlan` 内部 | TEST-024 | 未实现（现状路径与任务状态混存于引擎） |
-| REQ-025 | 进入每一段前必须先取得该段许可；未获许可不得下发位移指令 | A8；EXEC；TRAF；VEH | ADR-0005（**Provisional**）；ADR-0003（Provisional） | 目标：EXEC；现状：引擎内完成 | TEST-025 | 部分验证（引擎层有仲裁测试；执行侧无独立判据） |
+| REQ-024 | 活动路径与路径游标必须由**单一所有者**持有，TASK 不持有中间格序列 | A2；A8；A11；EXEC | ADR-0005（**Provisional**） | 每车 `PathExecutionState` 唯一持有活动路径与游标；TASK 只通过 handoff 移交目标或已确认路径，不持有活动路径和中间执行游标；Fleet 仍决定调用时点与运行状态映射 | TEST-024 | 结构实现（ADR-0005 保持 Provisional；Fleet 编排职责尚未完全移出） |
+| REQ-025 | 进入每一段前必须先取得该段许可；未获许可不得下发位移指令 | A8；EXEC；TRAF；VEH | ADR-0005（**Provisional**）；ADR-0003（Provisional） | `PathExecutionController.AdvanceReservedPath` 在段阶段为 `Unrequested` 时向 TRAF 申请，授予并登记后才规划、提交设备命令；拒绝时保持等待归因且不提交位移 | TEST-025 | 结构实现并有引擎层判据；当前工作区未重新执行验证 |
 
 ##### 运行状态与不变量监督（REQ-026 ~ REQ-027）
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-026 | 运行状态必须可查询且迁移受白名单约束；非法迁移被拒且状态不变 | A4；A11；SIM | ADR-0006（**Provisional**） | **无对应实现**（当前无运行状态机） | TEST-026 | 未实现 |
-| REQ-027 | 系统级不变量破坏必须可被检出并进入 `Faulted`；局部失败不得自动升级为系统故障 | A9；A11；SIM | ADR-0006（**Provisional**）；Q5 未决 | **无对应实现**（同格冲突无检出点） | TEST-027 | 未实现 |
+| REQ-026 | 运行状态必须可查询且迁移受白名单约束；非法迁移被拒且状态不变 | A4；A11；SIM | ADR-0006（**Provisional**） | `SimulationRunControl` 六态、宿主授予 tick 与白名单迁移；迁移窗口有界可查询，非法迁移显式拒绝并保持状态 | TEST-026 | 结构实现（ADR-0006 保持 Provisional；后台负载与跨硬件证据仍缺） |
+| REQ-027 | 系统级不变量破坏必须可被检出并进入 `Faulted`；局部失败不得自动升级为系统故障 | A9；A11；SIM | ADR-0006（**Provisional**）；Q5 未决 | `InvariantSupervisor` 只读检查同格冲突、预约所有权、TASK 绑定/阶段/事件因果等并产生故障证据；设备拒绝、无响应和单车执行失败收敛为局部失败；故障证据支持人工导出/检查、历史目录、后续故障自动归档和 HostException 有界输入轨迹 | TEST-027 | 部分实现（核心监督与证据持久化已接；HostException 轨迹尚非完整因果/重放输入，覆盖范围、历史浏览 UI、保留期、业务处置与后台负载证据仍不足） |
 
 ##### 任务、统计、视图与适配（REQ-028 ~ REQ-034）
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-028 | 任务同一时刻最多绑定一个活动机器人；终态必须释放绑定并可继续接单 | A8；TASK | ADR-0005（**Provisional**） | `Tasks/SortingTask`；`Dispatch/SortingDispatcher` | TEST-028 | 部分验证（分拣流程按任务号绑定；无独立仓库和 EXEC 收尾） |
-| REQ-029 | 任务必须在有限时间内到达完成、失败或取消，并为不可继续执行给出稳定原因 | A9；TASK | 无；Q5 未决 | `Dispatch/SortingDispatcher.OnTimeout` / `CancelTask` | TEST-029 | 部分验证（有超时和取消逻辑；失败后处置未决策） |
-| REQ-030 | STAT 只能观察，不得通过指标反向修改调度、交通或规划行为 | A2；A9；STAT | ADR-0007（**Provisional**） | `Metrics/MetricRegistry`；`Metrics/MetricsSnapshot`；统计页 KPI/分时图 | TEST-030 | 部分验证（统一只读快照已接入；最终指标集仍待 Q14） |
-| REQ-031 | 指标必须去重、记录样本数、时间基准、来源和定义版本；缺失样本不得伪造为 0 | A6；A10；STAT | 无；Q14 未决 | `Metrics/MetricRegistry`；`MetricsSnapshot`；`ThroughputMetrics` | TEST-031 | 部分验证（13 个指标有版本/来源/样本数；最终指标集仍待 Q14） |
-| REQ-032 | VIEW 只能读取完整不可变快照，不得持有可变仿真对象或直接修改核心状态 | A3；A8；A13；VIEW | ADR-0006（**Provisional**）；ADR-0009（**Accepted**） | 现状：`MainForm` 持有 `SortingScenario` 并调用写方法 | TEST-032 | 未实现（合规矩阵 A3 / ARC-027 记「不符合」） |
-| REQ-033 | VIEW 输入只能形成命令；视口、选中、筛选等展示状态必须与实体状态分离 | A3；A11；VIEW | ADR-0006（**Provisional**） | `MainForm`；`Controls/`；`Rendering/` | TEST-033 | 部分验证（展示状态大体独立；命令直调且无队列） |
+| REQ-028 | 任务同一时刻最多绑定一个活动机器人；终态必须释放绑定并可继续接单 | A8；TASK | ADR-0005（**Provisional**） | `SortingTask`、`SortingDispatcher` 与任务执行 handoff 共用任务/机器人映射；终态门禁释放绑定，强制撤车先迁移 Failed 再释放映射；`rcs-task-flow-v1` 可保存任务投影/事件窗口，`rcs-task-repository-v4` 保存场景/地图指纹、机器人位姿/格/运动配置、调度配置、交通/EXEC/自动任务仿真物理、人工直连、安全手动前进、死锁退让和手动转向安全停车检查点与完整 TASK 所有者状态并支持停止场景受限恢复；历史目录支持按场景+版本读取、分页摘要和选中记录详情 | TEST-028 | 部分实现（单绑定、终态释放、任务流历史与仿真现场恢复边界已接；真实设备现场及保留期仍缺） |
+| REQ-029 | 任务必须在有限时间内到达完成、失败或取消，并为不可继续执行给出稳定原因 | A9；TASK | 无；Q5 未决 | `SortingDispatcher.OnTimeout` / `CancelTask`；`ITaskExecutionFailurePolicy` 候选处置；稳定失败码与详情进入快照/WES/实验证据 | TEST-029 | 部分实现（超时、取消和显式失败路径已接；默认失败后处置仍待 Q5 决策） |
+| REQ-030 | STAT 只能观察，不得通过指标反向修改调度、交通或规划行为 | A2；A9；STAT | ADR-0007（**Provisional**） | `MetricRegistry`、`MetricsSnapshot`、统计页 KPI/分时图、WES 指标 DTO 与实验比较均只消费只读快照 | TEST-030 | 结构符合（ARC-025 静态判定；最终指标集仍待 Q14） |
+| REQ-031 | 指标必须去重、记录样本数、时间基准、来源和定义版本；缺失样本不得伪造为 0 | A6；A10；STAT | 无；Q14 未决 | `MetricRegistry`、`MetricsSnapshot`、`ThroughputMetrics`；21 个指标带稳定定义/样本数，无样本平均值保持 `null` | TEST-031 | 结构符合（ARC-026 静态判定；最终指标集与窗口口径仍待 Q14） |
+| REQ-032 | VIEW 只能读取完整不可变快照，不得持有可变仿真对象或直接修改核心状态 | A3；A8；A13；VIEW | ADR-0006（**Provisional**）；ADR-0009（**Accepted**） | `MainForm` 不持有 `SortingScenario`，只持有场景宿主并读取快照；宿主仍同时暴露命令与快照，尚未拆成独立 ViewStore | TEST-032 | 部分实现（合规矩阵 A3 / ARC-027 记「部分符合」） |
+| REQ-033 | VIEW 输入只能形成命令；视口、选中、筛选等展示状态必须与实体状态分离 | A3；A11；VIEW | ADR-0006（**Provisional**） | 视口、选中与筛选由 VIEW 自持；任务、参数、运行控制、人工控制、WES 任务和持久化写操作均形成封闭场景命令并通过异步票据执行 | TEST-033 | 部分实现（展示状态与场景命令已分离；命令执行内部适配仍待验证） |
 | REQ-034 | ADPT 必须以版本化 DTO 隔离外部形态，文件和协议失败不得产生半覆盖或部分业务状态 | A7；A13；ADPT | ADR-0010（**Proposed**） | `Persistence/MapFileService`；`Adapters/Devices`；`Adapters/Wes` | TEST-034 | 部分验证（场景、仿真设备端口与回环 WES 已实现；共享网络未实现） |
 
 ##### WES 外部协作（REQ-035 ~ REQ-040）
@@ -1990,10 +1991,10 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 |---|---|---|---|---|---|---|
 | REQ-035 | 非回环部署必须认证和授权；`principalId` 只来自认证上下文，任务写入口按 scope 授权 | A7；A13；ADPT/WES | ADR-0010（**Proposed**） | `WesTaskAdmissionValidator`；`WesLoopbackHttpServer` | TEST-035 | 部分验证（DevelopmentLoopback 已守卫且拒绝非回环；TLS/OIDC/mTLS 未实现） |
 | REQ-036 | HTTP/TCP/gRPC/UDP 必须显式协商传输协议、消息 schema 和能力版本；不兼容时显式拒绝 | A7；A9；ADPT/WES | ADR-0010（**Proposed**） | `WesLoopbackHttpServer`；`WesLoopbackTcpEventServer`；`WesLoopbackUdpObservationServer` | TEST-036 | 部分验证（HTTP/TCP/UDP 回环版本校验；gRPC 未实现） |
-| REQ-037 | 外部写请求必须持久幂等，并通过事务性 outbox 与内部消费端去重保证一次副作用 | A8；A9；A10；ADPT/WES | ADR-0010（**Proposed**） | `WesReliabilityStore`；`WesOutboxDispatcher` | TEST-037 | 部分验证（文件/内存 claim+outbox、重启恢复；生产介质未选，RCS 任务仓库未持久化） |
-| REQ-038 | 外部失败必须返回稳定错误码、可重试标识和关联号，且拒绝不产生部分业务状态 | A9；A10；ADPT/WES | ADR-0010（**Proposed**） | `WesLoopbackHttpServer`；`WesErrorResponse` | TEST-038 | 部分验证（HTTP 回环错误稳定；TCP/gRPC 错误未实现） |
-| REQ-039 | 入站和出站必须有界；慢客户端或队列饱和不得阻塞 SIM，过载时保留取消/查询能力 | A4；A9；A13；ADPT/WES | ADR-0010（**Proposed**） | outbox 容量；HTTP 查询；TCP/UDP 回环服务 | TEST-039 | 部分验证（容量拒绝、慢 HTTP tick、TCP拉取、UDP观测；长连接/gRPC 队列未实现） |
-| REQ-040 | 可靠事件必须支持确认序号和断线恢复；游标过期必须显式返回，不得静默漏事件 | A6；A9；ADPT/WES | ADR-0010（**Proposed**） | `BoundedWesEventJournal`；`WesLoopbackTcpEventServer` | TEST-040 | 部分验证（序号/游标/过期已实现；长连接确认与自动恢复未实现） |
+| REQ-037 | 外部写请求必须持久幂等，并通过事务性 outbox 与内部消费端去重保证一次副作用 | A8；A9；A10；ADPT/WES | ADR-0010（**Proposed**） | `WesReliabilityStore`；`WesOutboxDispatcher`；`TaskFlowSnapshot`/`JsonTaskFlowStore` 提供任务流单次快照，尚不等于外部命令事务仓库 | TEST-037 | 部分验证（文件/内存 claim+outbox、重启恢复；生产介质与任务历史/恢复仓库未选） |
+| REQ-038 | 外部失败必须返回稳定错误码、可重试标识和关联号，且拒绝不产生部分业务状态 | A9；A10；ADPT/WES | ADR-0010（**Proposed**） | `WesLoopbackHttpServer`、WES 错误目录与协议文本；TCP 帧使用规范化错误码，游标过期绑定 `EVENT_CURSOR_EXPIRED` | TEST-038 | 部分实现（HTTP 回环错误与 TCP 稳定码已接；TCP 尚未复用完整关联/重试包络，gRPC 未实现） |
+| REQ-039 | 入站和出站必须有界；慢客户端或队列饱和不得阻塞 SIM，过载时保留取消/查询能力 | A4；A9；A13；ADPT/WES | ADR-0010（**Proposed**） | outbox 容量与单批 1–4096 上界；后台 pump；HTTP 查询；TCP 长连接 ACK 窗口；UDP 独立单槽观测 | TEST-039 | 部分实现（回环容量、慢客户端隔离和 ACK 窗口已接；共享网络压力、gRPC 与生产阈值未决） |
+| REQ-040 | 可靠事件必须支持确认序号和断线恢复；游标过期必须显式返回，不得静默漏事件 | A6；A9；ADPT/WES | ADR-0010（**Proposed**） | `BoundedWesEventJournal`；TCP cursor/ACK 窗口与 `CursorExpired`；持久 journal 重启恢复；同场景幂等重放语义另受 ADR-0016 Proposed 约束 | TEST-040 | 部分实现（序号、ACK、恢复和过期错误已接；生产介质、保留期及跨场景重放语义未定） |
 
 ### 7.3 判据条目登记（TEST-xxx）
 
@@ -2100,7 +2101,7 @@ ADPT、STAT、运行状态机、路径执行和 WES 已分别通过 REQ-024～RE
 
 - 栅格地图与几何校验、格与世界坐标换算。
 - 连续位姿机器人：直线加减速、匀速、减速停车、匀速转向。
-- 三类底层指令与单槽覆盖语义。
+- 前进/转向两类执行指令、零值停止与单槽覆盖语义。
 - 单机器人键控、点击导航、路径高亮、取消目标。
 - 视图缩放、平移、复位。
 - 交通占用与等待关系、死锁环检出与告警。
@@ -2189,14 +2190,20 @@ flowchart TD
 | [`ADR-0005`](adr/ADR-0005-路径执行职责与状态归属.md) | 路径执行职责与状态归属（EXEC 引入） | **Provisional** |
 | [`ADR-0006`](adr/ADR-0006-仿真运行状态与故障收敛.md) | 仿真运行状态与故障收敛（RunControl / InvariantSupervisor） | **Provisional** |
 | [`ADR-0007`](adr/ADR-0007-决策能力端口契约.md) | 决策能力端口契约 | **Provisional** |
-| [`ADR-0008`](adr/ADR-0008-交通感知首次规划接入.md) | 交通感知首次规划接入 | **Provisional** |
+| [`ADR-0008`](adr/ADR-0008-交通感知首次规划接入.md) | 交通感知首次规划接入 | **Proposed** |
 | [`ADR-0009`](adr/ADR-0009-机器人身份与推算位姿所有权.md) | 机器人身份与推算位姿所有权 | **Accepted** |
 | [`ADR-0010`](adr/ADR-0010-WES外部接口治理边界.md) | WES 外部接口治理边界 | **Proposed** |
+| [`ADR-0011`](adr/ADR-0011-TASK执行失败处置策略.md) | TASK 执行失败处置策略 | **Proposed** |
+| [`ADR-0012`](adr/ADR-0012-TASK任务抢占准入策略.md) | TASK 任务抢占准入策略 | **Proposed** |
+| [`ADR-0013`](adr/ADR-0013-TASK路径准备前沿策略.md) | TASK 路径准备前沿策略 | **Provisional** |
+| [`ADR-0014`](adr/ADR-0014-WES联调控制台进程边界.md) | WES 联调控制台与 RCS 接入服务进程边界 | **Accepted** |
+| [`ADR-0015`](adr/ADR-0015-手动底盘命令与真实约束.md) | 手动底盘命令与真实约束 | **Accepted** |
+| [`ADR-0016`](adr/ADR-0016-WES跨场景幂等重放语义.md) | WES 跨场景幂等重放语义 | **Proposed** |
 
-> **状态纪律**：ADR-0001 是模板，不构成决策。ADR-0002～ADR-0008 中无一升级为 Accepted，
-> 引用时必须标注 Proposed / Provisional。ADR-0009 记录项目负责人确认的真实机器人边界，
-> 属于已接受设计约束，不是算法效果实验。ADR-0010 只是 WES 接口治理建议，
-> 在安全、持久幂等、事件恢复和背压判据完成前不得升级或描述为已实现。
+> **状态纪律**：ADR-0001 是模板，不构成决策。ADR-0002、0008、0010、0011、0012、0016
+> 为 Proposed；ADR-0003～0007、0013 为 Provisional。引用时必须标注对应状态。
+> ADR-0009、0014、0015 为 Accepted：前两者分别是项目负责人确认的真实机器人边界和进程职责拆分，
+> 后者是已确认的手动底盘命令约束，都不构成算法效果实验。
 >
 > **与 §2.6 的关系**：端口目录（P-01～P-08）的成熟度由 ADR-0007 决定，属**暂定、未试点**；本节只登记索引与状态，不重复其内容。
 
@@ -2261,7 +2268,7 @@ flowchart TD
 | 文档卷 | 内容 | 状态 |
 |---|---|---|
 | `01-architecture`（本卷） | 系统总体设计方案（ARCH-01，本文件） | ARCH-01 生效并为唯一事实源 |
-| `01-architecture/adr/` | 每项算法与结构性决策的决策记录 | 已建立，ADR-0001～0009；ADR-0009 为 Accepted，0002–0008 为 Proposed/Provisional；状态见 §9.2 |
+| `01-architecture/adr/` | 每项算法与结构性决策的决策记录 | 已建立，ADR-0001～0016；0009/0014/0015 为 Accepted，0002/0008/0010/0011/0012/0016 为 Proposed，其余决策为 Provisional；状态见 §9.2 |
 | `02-modules` | 每个模块的详细设计：数据结构、算法契约、时序细节 | **已启动**（TRAF 已建立，其余待建；见下方说明） |
 | `03-implementation` | 实现基线（源码事实）、设计符合性矩阵 | 已建立 |
 | `04-validation` | 算法对比实验、判据有效性验证（反向实验） | 已建立索引与模板，实验未开展 |

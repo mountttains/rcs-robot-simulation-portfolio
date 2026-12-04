@@ -15,8 +15,8 @@ VEH 的能力上限是“任意相对角度的原地转向”和“沿当前真�
 
 | 能力 | 语义 |
 |---|---|
-| 有限角度转向 | 接收带符号角度，按最短角方向匀速转到目标角 |
-| 持续转向 | 按住期间按当前角速度连续旋转，松手时停在真实角度 |
+| 有符号角度转向 | 接收带符号相对角，按给定方向匀速执行；自动执行层负责选择最短角 |
+| 手动长按转向 | 按下发送长转角，松手发送 Turn(0)，停在真实角度 |
 | 相对位移 | 前进非负距离；不支持倒车 |
 | 梯形直线运动 | 加速、匀速、减速和自然停车 |
 | 运行参数调整 | 速度、加速度和角速度可在线调整，不要求停车生效 |
@@ -59,23 +59,30 @@ VEH 的能力上限是“任意相对角度的原地转向”和“沿当前真�
 | `AgvRobot` | `src/RobotSim.Core/Robots/AgvRobot.cs` | 当前执行模型 |
 | `LinearMotionProfile` | `Robots/LinearMotionProfile.cs` | 已实现 |
 | `RotationMotion` | `Robots/RotationMotion.cs` | 已实现 |
-| `RobotMotionDelta` | `Simulation/RobotCommand.cs` | 已实现 |
+| `RobotMotionDelta` | `Robots/RobotCommand.cs` | 已实现；新增构造与本拍阶段边界已开发未验证 |
+| `RobotPhysicalCheckpoint` | `Robots/RobotPhysicalCheckpoint.cs` | **已开发未验证**：保存位姿、动作阶段、直线/转向内部进度、待执行命令和命令槽序号 |
 | `RobotTrack` | `Simulation/RobotTrack.cs` | 已实现 |
 
 `AgvRobot.RobotId/Pose/Advance` 仍保留为兼容镜像，Fleet 运行链使用
 `AdvanceMotion + RobotTrack`。
 
+自动任务的转向或位移检查点现由 `RobotPhysicalCheckpoint` 与 EXEC 段阶段共同表达。
+恢复时 `AgvRobot` 执行器、命令槽和 `RobotTrack.TrackedPose` 必须一致；手动机器人、
+人工直连和死锁退让仍不进入该检查点。仿真设备端口的最近命令结果由可选
+`IRobotDevicePortCheckpoint` 保存，真实设备只有在能够原子恢复对应现场时才应实现本端口。
+本切片未构建、未测试，不表示真机恢复能力。
+
 代码事实：
 
 | 事实 | 证据 | 性质 |
 |---|---|---|
-| `RobotCommand` 只有 `Move`、`Turn`、`ReadStatus` 三类 | `Simulation/RobotCommand.cs` | 当前指令契约 |
+| `RobotCommand` 只有 `Move`、`Turn` 两类执行指令 | `Robots/RobotCommand.cs` | 当前指令契约 |
 | 单槽覆盖会清空旧速度、旧剩余距离和旧转向 | `AgvRobot.PutCommand` | 当前执行语义 |
 | 直线运动按速度对时间积分，不按格数瞬移 | `LinearMotionProfile.Advance` | 当前运动学 |
-| 转向按最短角方向匀速到达 | `RotationMotion.Start` / `Advance` | 当前运动学 |
-| 持续转向可停在任意真实角度 | `BeginContinuousTurn` / `CancelContinuousTurn` | 当前手动能力 |
+| 转向按给定有符号角匀速执行 | `RotationMotion.Start` / `Advance` | 当前运动学 |
+| 手动长按转向可停在任意真实角度 | `Turn(HOLD_ANGLE)` / `Turn(0)` | 当前手动能力 |
 | 手动前进可沿非格方向执行 | `FleetSimulation.PutManualForwardRun` | 当前指挥层接入 |
-| 手动前进可受控制动 | `AgvRobot.BeginControlledStop` / `FleetSimulation.RequestManualForwardBrake` | 当前自由朝向模式接入 |
+| 手动前进松键发送 Move(0) | `AgvRobot.PutCommand` 零值分支 / `FleetSimulation.SubmitManualForwardStop` | 当前自由朝向模式接入 |
 | 人工直连目标进入快照 | `AgvSnapshot.ManualDirectTarget` | 当前 UI 直线轨迹契约 |
 | Fleet 快照位姿来自 `RobotTrack.TrackedPose` | `FleetSimulation.GetSnapshot` | ADR-0009 已落地部分 |
 | `AgvRobot.Pose` 仍存在并可被兼容入口更新 | `Advance` / `ApplyMotionDelta` | 待清理镜像 |
@@ -103,8 +110,7 @@ VEH 的能力上限是“任意相对角度的原地转向”和“沿当前真�
 ```text
 RobotCommand
 ├─ Move(非负距离)
-├─ Turn(带符号角度)
-└─ ReadStatus
+└─ Turn(带符号角度)
 
 RobotMotionDelta
 ├─ ForwardMeters
@@ -118,10 +124,27 @@ RobotMotionDelta
 | 指令 | 参数约束 | 语义 | 失败 |
 |---|---|---|---|
 | `Move(distanceMeters)` | 有限非负数 | 沿当前朝向前进指定距离 | 负数或非有限值在构造期拒绝 |
-| `Turn(angleDegrees)` | 有限值 | 转为相对角度，按最短方向执行 | 非有限值拒绝 |
-| `ReadStatus` | 无 | 读取状态，不产生运动 | 无 |
+| `Turn(angleDegrees)` | 有限值 | 按符号方向执行给定相对转角 | 非有限值拒绝 |
 
-零距离 `Move` 是合法值，调用方应避免无意义下发；是否下发由执行层决定，不由指令构造器抛异常。
+零值 `Move` / `Turn` 是停止命令：直线按可实现减速度停车，转向停在当前真实角度。
+
+`CommandSlot.Put` 在指令序号耗尽时于任何状态写入前失败，不改变当前指令、指令序号或覆盖计数；覆盖计数达到 `int.MaxValue` 后保持上限。该失败原子性已开发，尚未验证。
+
+`Move.DistanceMeters` 和 `Turn.AngleDegrees` 构造后只读；`with` 或对象初始化器不能绕过有限性、非负距离等构造校验。该边界已开发，尚未验证。
+
+`RobotMotionDelta` 的构造入口要求前进距离、转角、速度均为有限值，前进距离和速度非负，阶段为已定义枚举，并保证 `Moving` 只含前进、`Turning` 只含转角、`None` 不含前进/转角/速度。增量阶段表示本拍实际执行的轴，因此在运动恰好完成的拍仍为 `Moving`/`Turning`，不会因执行器下一拍已空闲而丢失本拍位移。该边界已开发，尚未验证。
+
+`Pose2D.Advance` / `ApplyMotion` 要求当前位姿和推进结果均为有限坐标/朝向；极大有限距离或损坏位姿在应用前拒绝，不生成 Infinity/NaN 快照。该边界已开发，尚未验证。
+
+`AgvRobot` 构造期要求机器人编号非空、最多 128 字符、无控制字符和首尾空白，初始位姿有限。`RobotTrack` 还要求跟踪编号与执行器编号一致。该边界已开发，尚未验证。
+
+Fleet 的全队停止、单机停止、普通手动拒绝、死锁恢复失败和执行失败收尾现从 `RobotTrack.TrackedPose` 读取当前格，不再从兼容镜像 `AgvRobot.Pose` 读取。该迁移保持当前每拍同步写入双位姿的行为，状态为**已开发未验证**。
+
+Fleet 的运行期位姿读取已完成收口：路径准备/确认、handoff、批量路径、自动换目标、正常调度与手动控制、死锁退让、运动指标均读取 `RobotTrack.TrackedPose`。只有加车初始化在创建 `RobotTrack` 前读取实体初始位姿；兼容镜像仍保留并每拍同步更新，但已退出 Fleet 运行决策链。该状态为**已开发未验证**。
+
+手动前进状态对外声明的方向为单位向量，但调用方可能提供任意非零有限向量。扫描和续约投影入口现先做安全归一化，避免非单位向量改变格边界时间、可达距离和预约窗口；状态中保存的原向量保持不变。该边界已开发，尚未验证。
+
+`LinearMotionProfile.Advance` 和 `AdvanceAtConstantSpeed` 都要求目标总位移为非负有限值、时间步长为正有限值，防止 NaN/Infinity 进入速度、距离和位姿计算。该边界已开发，尚未验证。
 
 ### 5.2 `RobotMotionDelta` 契约
 
@@ -130,7 +153,7 @@ RobotMotionDelta
 | `ForwardMeters` | m | 单 tick 非负，且不得超过速度与加速度约束 |
 | `TurnRadians` | rad | 带符号；有限角度转向到点后为零 |
 | `SpeedMps` | m/s | 非负且不超过当前最大速度 |
-| `Phase` | 枚举 | `None`、`Moving` 或 `Turning` |
+| `Phase` | 枚举 | `None`、`Moving` 或 `Turning`；表示本拍实际执行轴，`None` 时前进、转角与速度均为零 |
 
 一个 tick 只允许产生直行增量或转向增量之一，不支持边走边转。
 
@@ -161,12 +184,12 @@ RobotMotionDelta
 6. EXEC 在下一次决策时读取空闲状态。
 7. 动作完成后由 EXEC 结算当前段并决定下一段。
 
-### 6.2 持续转向执行
+### 6.2 手动长按转向执行
 
-1. VIEW 将按住转向键转换为一次持续转向开始命令。
-2. 指挥层清理旧动作和目标，调用 `BeginContinuousTurn`。
+1. VIEW 将按住转向键转换为一次 `Turn(±HOLD_ANGLE)` 命令。
+2. 指挥层经 `IRobotDevicePort` 下发该命令并清理旧动作和目标。
 3. VEH 每个 tick 按固定角速度返回带符号转角增量。
-4. VIEW 松开按键或输入失焦后发送停止持续转向命令。
+4. 松键或失焦后发送 `Turn(0)`。
 5. VEH 停止在当前真实角度，不吸附到 15°、30°、45° 或 90°。
 
 ### 6.3 指令覆盖
@@ -182,7 +205,7 @@ RobotMotionDelta
 - 新指令覆盖旧指令，速度与未完成动作重置。
 - 直行采用加速、匀速、减速的梯形曲线。
 - 转向按恒定角速度执行。
-- 持续手动转向无固定终点，松开时停止。
+- 手动长按转向使用大角度表示按压期间持续执行，零值命令停止。
 - VEH 不进行位置纠偏和地图吸附。
 
 直线运动核心约束为刹车距离：
@@ -201,7 +224,8 @@ max_step_angle = angular_speed × delta_time
 actual_step = min(max_step_angle, abs(remaining_angle))
 ```
 
-有限角度转向必须取最短差值。持续转向不做最短角归一化，因为其目标就是保持旋转。
+自动执行层负责把目标朝向换算成最短有符号角；VEH 忠实执行收到的符号与幅度。
+因此手动长转角不会被折成最短角，零值停止也仍是同一条 `Turn` 命令。
 
 速度、加速度和角速度参数的业务价值：
 
@@ -218,11 +242,11 @@ actual_step = min(max_step_angle, abs(remaining_angle))
 
 当前实现把两类方案显式分离为操控模式：
 
-- **格网朝向（默认）**：A/D 按住连续转向，短按最少 15°，松开后吸附到最近的 15°
+- **格网朝向（默认）**：A/D 按住发送长转角，短按最少 15°，松开发送 Turn(0) 后吸附到最近的 15°
   朝向；W 沿当前 15° 朝向量化方向按住连续跨格；
   松键按制动力收束。
-- **自由朝向**：A/D 按住连续转向，W 沿真实朝向连续前进；松键时按 `s = v² / (2a)`
-  收束当前位移目标并自然停车。
+- **自由朝向**：A/D 按住发送长转角，W 发送长行程；松键发送零值停止命令，
+  仿真底盘按 `s = v² / (2a)` 自然停车。
 
 角度档位与速度档位是输入策略，不得写入 `RobotCommand.Turn` 的能力限制。
 
@@ -232,8 +256,8 @@ actual_step = min(max_step_angle, abs(remaining_angle))
 |---|---|---|---|
 | INV-V1 | 单 tick 位移符合速度与加速度约束 | 运动曲线积分 | 出现超速或不可能加速度即失败 |
 | INV-V2 | 单 tick 转角不超过角速度乘步长 | 转向积分 | 转向步长超限即失败 |
-| INV-V3 | 有限转向走最短方向 | `ShortestDeltaRadians` | 350° 到 10° 选择 −340° 即失败 |
-| INV-V4 | **自由模式**持续转向停止时不吸附整角 | `CancelContinuousTurn` | 自由模式松开后角度被改为 15° 倍数即失败 |
+| INV-V3 | 自动转向命令传入最短有符号角，VEH 不改写方向 | `Pose2D.ShortestDeltaRadians`（EXEC）+ `RotationMotion.Start` | 自动规划应取最短角；VEH 对手动长转角保持符号 |
+| INV-V4 | **自由模式**手动转向停止时不吸附整角 | `Turn(0)` + `StopPreservingCurrent` | 自由模式松开后角度被改为 15° 倍数即失败 |
 | INV-V5 | 一 tick 不产生直行与转向双重增量 | 单一 `ActiveMotion` | 两个增量同时非零即失败 |
 | INV-V6 | 指令覆盖会丢弃旧动作而不叠加 | `PutCommand` 重置 | 覆盖后旧剩余距离继续执行即失败 |
 | INV-V7 | 空闲判定同时考虑待执行指令和活动动作 | `IsIdle` | 已有待执行指令却报告空闲即失败 |
@@ -246,7 +270,7 @@ actual_step = min(max_step_angle, abs(remaining_angle))
 | 参数非有限或非正 | 构造或重配置时拒绝 |
 | 负位移 | `RobotCommand.Move` 构造期拒绝 |
 | 无当前直线动作时延长位移 | `ExtendCurrentMove` 返回 false |
-| 持续转向停止时已不处于持续模式 | `CancelContinuousTurn` 返回 false |
+| 零值停止时已没有活动动作 | 停止命令为幂等无操作 |
 | 外部坐标丢失 | VEH 不处理，由操作层恢复或使系统进入故障态 |
 
 兼容迁移约束：
@@ -304,8 +328,8 @@ actual_step = min(max_step_angle, abs(remaining_angle))
 |---|---|---|---|
 | VEH-T01 梯形曲线 | 加速、匀速、减速、自然停车 | 改为每 tick 恒定速度 | 已有单元测试 |
 | VEH-T02 参数边界 | 非正或非有限参数拒绝 | 接受零加速度 | 已有单元测试 |
-| VEH-T03 最短转角 | 任意角度取最短方向 | 固定顺时针转向 | 已有单元测试 |
-| VEH-T04 持续转向 | 按住、反向、松开均保持真实角度 | 松开时吸附到整角 | 已有单元测试，需核对覆盖度 |
+| VEH-T03 有符号转角 | VEH 忠实执行给定方向和幅度；自动执行层生成最短角 | 把正转角强制改成负角 | `RotationMotionTests`、`PathExecutionPlannerTests` |
+| VEH-T04 手动长按转向 | 长转角、反向、Turn(0) 均保持真实角度 | 松开时吸附到整角 | `ManualRealCommandConstraintTests`、`RotationMotionTests` |
 | VEH-T05 单槽覆盖 | 新指令清空旧动作并计数 | 保留旧速度叠加新位移 | 已有单元测试 |
 | VEH-T06 空闲判定 | 待执行和正在执行均非空闲 | 只看活动动作判断 | 已有单元测试，需核对 |
 | VEH-T07 运行参数调整 | 新参数生效且不产生位置跳变 | 重配置时直接改速度 | 已有单元测试，需核对 |
@@ -322,4 +346,6 @@ actual_step = min(max_step_angle, abs(remaining_angle))
 - 差速、全向和挂载模型不在当前范围。
 - 人工角度档位采用哪些值、是否配置化，待 VIEW 交互设计确定。
 - 速度、加速度和角速度是否共享一套“效率档位”，待实验与界面评审。
-- 代码位置：`src/RobotSim.Core/Robots/AgvRobot.cs`、`LinearMotionProfile.cs`、`RotationMotion.cs`、`Pose2D.cs`、`src/RobotSim.Core/Simulation/RobotCommand.cs`、`RobotTrack.cs`。
+- 代码位置：`src/RobotSim.Core/Robots/AgvRobot.cs`、`RobotCommand.cs`、`LinearMotionProfile.cs`、`RotationMotion.cs`、`Pose2D.cs`；`RobotTrack.cs` 仍归 SIM 编排层。
+
+2026-12-04 静态开发补充：`FleetSimulation.Robots` 返回缓存只读包装，保留实时机器人视图并阻断向下转型增删内部列表。该边界已开发未验证。
