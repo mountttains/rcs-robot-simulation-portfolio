@@ -1,5 +1,6 @@
-param(
-    [string]$ExePath = 'D:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
+﻿param(
+    [string]$RcsExePath = 'D:\Projects\RcsRobotSimulation\src\RobotSim.WinForms\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WinForms.exe',
+    [string]$ConsoleExePath = 'D:\Projects\RcsRobotSimulation\src\RobotSim.WesConsole\bin\Debug\net10.0-windows10.0.19041.0\RobotSim.WesConsole.exe',
     [int]$HttpPort = 5199,
     [int]$TcpEventPort = 5200,
     [int]$UdpObservationPort = 5201
@@ -9,17 +10,30 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-if (-not (Test-Path -LiteralPath $ExePath)) {
-    throw "未找到可执行文件：$ExePath"
+foreach ($path in @($RcsExePath, $ConsoleExePath)) {
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw "未找到可执行文件：$path"
+    }
 }
 
-Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue |
-    Stop-Process -Force
-$process = Start-Process `
-    -FilePath $ExePath `
-    -ArgumentList @('--view', 'wes') `
-    -PassThru `
-    -WindowStyle Normal
+function WaitForWindow(
+    [System.Diagnostics.Process]$process,
+    [int]$timeoutMs = 15000) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $timeoutMs) {
+        Start-Sleep -Milliseconds 150
+        $process.Refresh()
+        if ($process.HasExited) {
+            throw "进程提前退出：$($process.ProcessName)"
+        }
+
+        if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
+            return $process.MainWindowHandle
+        }
+    }
+
+    throw "窗口未出现：$($process.ProcessName)"
+}
 
 function GetAccessibleText(
     [System.Windows.Automation.AutomationElement]$root) {
@@ -75,13 +89,6 @@ function InvokeButton(
     return $true
 }
 
-function SetPortField(
-    [System.Windows.Automation.AutomationElement]$root,
-    [string]$name,
-    [int]$value) {
-    return SetEditValue $root $name $value.ToString()
-}
-
 function SetEditValue(
     [System.Windows.Automation.AutomationElement]$root,
     [string]$name,
@@ -109,7 +116,7 @@ function SetEditValue(
 function WaitForText(
     [System.Windows.Automation.AutomationElement]$root,
     [string]$pattern,
-    [int]$timeoutMs = 8000) {
+    [int]$timeoutMs = 10000) {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     while ($watch.ElapsedMilliseconds -lt $timeoutMs) {
         if ((GetAccessibleText $root) -match $pattern) {
@@ -120,106 +127,122 @@ function WaitForText(
     return $false
 }
 
+$rcsProcess = $null
+$consoleProcess = $null
 try {
-    for ($attempt = 0; $attempt -lt 80; $attempt++) {
-        Start-Sleep -Milliseconds 200
-        $process.Refresh()
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
-            break
+    $rcsProcess = Start-Process `
+        -FilePath $RcsExePath `
+        -ArgumentList @(
+            '--view', 'monitor',
+            '--wes-loopback', $HttpPort,
+            '--wes-tcp-events', $TcpEventPort,
+            '--wes-udp-observations', $UdpObservationPort) `
+        -PassThru `
+        -WindowStyle Normal
+    [void](WaitForWindow $rcsProcess)
+
+    $endpointReady = $false
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        try {
+            $response = Invoke-WebRequest `
+                -UseBasicParsing `
+                -TimeoutSec 1 `
+                -Uri "http://127.0.0.1:$HttpPort/api/v1/system/capabilities"
+            if ($response.StatusCode -eq 200) {
+                $endpointReady = $true
+                break
+            }
+        }
+        catch {
+            Start-Sleep -Milliseconds 150
         }
     }
-    if ($process.MainWindowHandle -eq [IntPtr]::Zero) {
-        throw '主窗口未出现'
+    if (-not $endpointReady) {
+        throw 'RCS WES 接入端点未就绪'
     }
 
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle(
-        $process.MainWindowHandle)
-    $pageVisible = WaitForText $root 'WES 开发联调' 8000
-    $initialStopped = WaitForText $root '状态：未运行' 8000
-    $portsSet =
-        (SetPortField $root 'HTTP 端口' $HttpPort) -and
-        (SetPortField $root 'TCP 事件端口' $TcpEventPort) -and
-        (SetPortField $root 'UDP 观测目标端口' $UdpObservationPort)
-    if (-not $portsSet) {
-        throw '无法设置 WES 页面端口'
-    }
+    $consoleProcess = Start-Process `
+        -FilePath $ConsoleExePath `
+        -ArgumentList @(
+            '--url', "http://127.0.0.1:$HttpPort/",
+            '--tcp', $TcpEventPort,
+            '--udp', $UdpObservationPort,
+            '--pickup', 'P1',
+            '--drop', 'D1') `
+        -PassThru `
+        -WindowStyle Normal
+    $consoleHandle = WaitForWindow $consoleProcess
+    $consoleRoot =
+        [System.Windows.Automation.AutomationElement]::FromHandle($consoleHandle)
 
-    if (-not (InvokeButton $root '启动 WES 回环端点')) {
-        throw '无法从页面启动 WES 回环'
+    $windowVisible = $consoleRoot.Current.Name -eq 'RCS WES 联调控制台'
+    $clientVisible = WaitForText $consoleRoot 'RCS 接入端点.*任务下发' 8000
+    $connected = $false
+    if (InvokeButton $consoleRoot '检查连接') {
+        $connected = WaitForText $consoleRoot '状态：已连接.*DevelopmentLoopback' 8000
     }
-    $startedFromUi = WaitForText $root '状态：运行中' 8000
 
     $manualTaskId = 'UI-SMOKE-' + [Guid]::NewGuid().ToString('N')
-    $manualIdSet = SetEditValue $root 'WES 外部任务编号' $manualTaskId
-    $manualCreated = $false
-    $manualQueried = $false
-    $manualCancelled = $false
-    if ($manualIdSet) {
-        if (-not (InvokeButton $root '通过 WES 创建任务')) {
-            throw '无法从页面创建 WES 任务'
-        }
-        $manualCreated = WaitForText $root "PASS.*WES 创建任务.*$manualTaskId.*ACCEPTED" 8000
-
-        if (-not (InvokeButton $root '通过 WES 查询任务')) {
-            throw '无法从页面查询 WES 任务'
-        }
-        $manualQueried = WaitForText $root "PASS.*WES 查询任务.*$manualTaskId.*Created" 8000
-
-        if (-not (InvokeButton $root '通过 WES 取消任务')) {
-            throw '无法从页面取消 WES 任务'
-        }
-        $manualCancelled = WaitForText $root "PASS.*WES 取消任务.*$manualTaskId.*ACCEPTED" 8000
+    $manualIdSet = SetEditValue `
+        $consoleRoot `
+        'WES 外部任务编号' `
+        $manualTaskId
+    $created = $false
+    $queried = $false
+    $cancelled = $false
+    if ($manualIdSet -and (InvokeButton $consoleRoot '创建任务')) {
+        $created = WaitForText `
+            $consoleRoot `
+            "PASS.*创建任务 $manualTaskId.*ACCEPTED" `
+            8000
+    }
+    if (InvokeButton $consoleRoot '查询任务') {
+        $queried = WaitForText `
+            $consoleRoot `
+            "PASS.*查询任务 $manualTaskId.*Created" `
+            8000
+    }
+    if (InvokeButton $consoleRoot '取消任务') {
+        $cancelled = WaitForText `
+            $consoleRoot `
+            "PASS.*取消任务 $manualTaskId.*ACCEPTED" `
+            8000
     }
 
-    if (-not (InvokeButton $root '运行 WES 回环自检')) {
-        throw '无法运行 WES 界面自检'
+    $selfTest = $false
+    if (InvokeButton $consoleRoot '运行端到端自检') {
+        $selfTest = WaitForText $consoleRoot '状态：自检 9/9 通过' 20000
     }
 
-    $selfTestPassed = WaitForText $root '最近自检：12/12 通过' 15000
-    $checks = WaitForText $root 'PASS.*能力声明.*PASS.*创建任务.*PASS.*幂等重放.*PASS.*TCP 可靠事件.*PASS.*UDP robotObservation' 15000
-    $negativeChecks = WaitForText $root 'PASS.*拒绝坏协议版本.*PASS.*拒绝坏 schema 版本.*PASS.*相同幂等键不同载荷冲突' 15000
-    if (-not (InvokeButton $root '读取 WES TCP 可靠事件')) {
-        throw '无法从页面读取 TCP 事件'
-    }
-    $eventsVisible = WaitForText $root 'PASS.*TCP 事件读取.*count=[1-9]' 8000
-
-    if (-not (InvokeButton $root '停止 WES 回环端点')) {
-        throw '无法停止 WES 回环'
-    }
-    $stopped = WaitForText $root '状态：未运行' 5000
-
-    $process.Refresh()
     $results = [ordered]@{
-        'WES 导航页可见' = $pageVisible
-        '页面初始状态为未运行' = $initialStopped
-        '页面按钮可启动回环' = $startedFromUi
-        '三个端口可编辑' = $portsSet
+        '独立控制台窗口' = $windowVisible
+        '联调区可见' = $clientVisible
+        '连接 RCS 端点' = $connected
         '外部任务编号可编辑' = $manualIdSet
-        '页面创建任务' = $manualCreated
-        '页面查询任务' = $manualQueried
-        '页面取消任务' = $manualCancelled
-        '界面自检 12/12 通过' = $selfTestPassed
-        'HTTP/TCP/UDP 判据可见' = $checks
-        '坏版本与幂等冲突判据可见' = $negativeChecks
-        'TCP 事件内容可读取' = $eventsVisible
-        '停止后回环未运行' = $stopped
-        '窗口进程存活' = -not $process.HasExited
+        '创建任务' = $created
+        '查询任务' = $queried
+        '取消任务' = $cancelled
+        '端到端自检 9/9' = $selfTest
+        '控制台进程存活' = -not $consoleProcess.HasExited
     }
 }
 finally {
-    if (-not $process.HasExited) {
-        Stop-Process -Id $process.Id -Force
+    if ($null -ne $consoleProcess -and -not $consoleProcess.HasExited) {
+        Stop-Process -Id $consoleProcess.Id -Force
+    }
+    if ($null -ne $rcsProcess -and -not $rcsProcess.HasExited) {
+        Stop-Process -Id $rcsProcess.Id -Force
     }
 }
 
-Write-Host '=== WES UI 交互验收 ==='
+Write-Host '=== WES 独立控制台验收 ==='
 $allPassed = $true
 foreach ($name in $results.Keys) {
     $passed = $results[$name]
     if (-not $passed) {
         $allPassed = $false
     }
-    Write-Host ("  {0,-30} {1}" -f $name, $(if ($passed) { 'PASS' } else { 'FAIL' }))
+    Write-Host ("  {0,-24} {1}" -f $name, $(if ($passed) { 'PASS' } else { 'FAIL' }))
 }
 
 if (-not $allPassed) {
@@ -227,3 +250,4 @@ if (-not $allPassed) {
 }
 
 Write-Host 'ALL PASS'
+

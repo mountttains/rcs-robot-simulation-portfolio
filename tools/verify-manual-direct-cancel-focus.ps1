@@ -116,6 +116,20 @@ function GetSpeed([System.Windows.Automation.AutomationElement]$root) {
     return -1.0
 }
 
+function WaitForSpeedBelow(
+    [System.Windows.Automation.AutomationElement]$root,
+    [double]$maximum,
+    [int]$timeoutMs = 4000) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $timeoutMs) {
+        if ((GetSpeed $root) -lt $maximum) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    return $false
+}
+
 function ClickCanvasCell(
     [IntPtr]$canvas,
     [int]$row,
@@ -206,12 +220,17 @@ try {
     [void][ManualDirectNative]::PostMessage($script:canvas, [ManualDirectNative]::WM_KEYUP, [IntPtr]0x1B, [IntPtr]0)
     $escapeCancelled = $directStarted -and
         (WaitForTextToClear $root '人工直连' 3000)
+    [void](WaitForSpeedBelow $root 0.05 3000)
 
     ClickCanvasCell $script:canvas 0 0 $false
     $secondDirectStarted = WaitForText $root '人工直连' 3000
+    if (-not $secondDirectStarted) {
+        Write-Host "[diagnostic] second direct did not start: $(GetAllText $root)"
+    }
     ClickCanvasCell $script:canvas 0 0 $true
     $rightCancelled = $secondDirectStarted -and
         (WaitForTextToClear $root '人工直连' 3000)
+    [void](WaitForSpeedBelow $root 0.05 3000)
 
     [void][ManualDirectNative]::PostMessage($script:canvas, [ManualDirectNative]::WM_KEYDOWN, [IntPtr]0x57, [IntPtr]0)
     Start-Sleep -Milliseconds 500

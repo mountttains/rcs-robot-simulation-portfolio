@@ -12,7 +12,7 @@ param(
 # 因此这里走真实窗口：调 UIAutomation 点按钮、读文本，观察状态序列。
 #
 # 判据：
-#   ① 点「创建任务」后任务出现在列表里
+#   ① 点「派发模拟任务」后任务出现在列表里
 #   ② 任务状态随机器人实际移动推进（不是停在「去上货」，且机器人行出现「移动中」）
 #   ③ 一个任务完整走完 → 已完成，产能完成数 +1
 #   ④ 取消任务后状态变「已取消」，产能完成数不变、取消数 +1
@@ -27,7 +27,7 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out
 Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
-$proc = Start-Process -FilePath $ExePath -PassThru
+$proc = Start-Process -FilePath $ExePath -ArgumentList @('--view', 'tasks') -PassThru
 [void]$proc.WaitForInputIdle(10000)
 Start-Sleep -Milliseconds 2500
 $proc.Refresh()
@@ -158,13 +158,18 @@ $results['界面显示分拣任务区'] = ($status0 -match '分拣任务')
 $results['界面显示产能看板'] = ($null -ne $throughput0)
 
 # ---------- ① 创建任务 ----------
-$created = InvokeButton '创建任务'
+if (-not (InvokeButton '开始仿真')) {
+    Write-Host 'FAIL: 未找到“开始仿真”按钮'
+    $proc.Kill()
+    exit 1
+}
+$created = InvokeButton '派发模拟任务'
 Start-Sleep -Milliseconds 900
 $taskRows1 = GetTaskRows
 Write-Host "[create] invoked=$created tasks=$($taskRows1 -join ',')"
 Write-Host "[create] rows: $($taskRows1.Values -join ' ;; ')"
 
-$results['点创建任务后任务出现在列表'] = ($created -and $taskRows1.Count -eq 1)
+$results['点派发模拟任务后任务出现在列表'] = ($created -and $taskRows1.Count -eq 1)
 
 if ($taskRows1.Count -eq 0) {
     Write-Host 'FAIL: 未创建出任务，后续判据无法执行'
@@ -199,6 +204,10 @@ for ($i = 0; $i -lt 150; $i++) {
         if ($state -eq '移动中') { $robotMoved = $true }
     }
 
+    if ((GetStatusText) -match '机器人 R\d+ · 移动中') {
+        $robotMoved = $true
+    }
+
     if ($rows.ContainsKey($firstTaskId) -and $rows[$firstTaskId] -match '已完成') {
         $completed = $true
         $throughputAtCompletion = GetThroughput
@@ -217,7 +226,7 @@ $results['任务走完进入已完成'] = $completed
 $results['完成后产能完成数为1'] = ($null -ne $throughputAtCompletion -and $throughputAtCompletion.Completed -eq 1)
 
 # ---------- ③ 取消任务 ----------
-$created2 = InvokeButton '创建任务'
+$created2 = InvokeButton '派发模拟任务'
 Start-Sleep -Milliseconds 900
 
 $rowsBefore = GetTaskRows
@@ -237,13 +246,26 @@ Write-Host "[cancel] before cancel: $(if ($rowsMid.ContainsKey($secondTaskId)) {
 
 $selectedRow = SelectTaskRow $secondTaskId
 $cancelEnabled = $true
-$cancelButton = FindButton '取消任务'
+$cancelButton = FindButton '取消所选任务'
 if ($null -ne $cancelButton) { $cancelEnabled = $cancelButton.Current.IsEnabled }
 
-$cancelled = InvokeButton '取消任务'
-Start-Sleep -Milliseconds 1200
+$cancelled = $false
+for ($i = 0; $i -lt 5 -and -not $cancelled; $i++) {
+    $cancelled = InvokeButton '取消所选任务'
+    if (-not $cancelled) {
+        Start-Sleep -Milliseconds 250
+    }
+}
 
-$rowsAfter = GetTaskRows
+$rowsAfter = $null
+for ($i = 0; $i -lt 50; $i++) {
+    Start-Sleep -Milliseconds 100
+    $rowsAfter = GetTaskRows
+    if ($rowsAfter.ContainsKey($secondTaskId) -and
+        $rowsAfter[$secondTaskId] -match '已取消') {
+        break
+    }
+}
 $throughputAfterCancel = GetThroughput
 Write-Host "[cancel] selected=$selectedRow buttonEnabled=$cancelEnabled invoked=$cancelled"
 Write-Host "[cancel] after: $(if ($rowsAfter.ContainsKey($secondTaskId)) { $rowsAfter[$secondTaskId] } else { '<gone>' })"

@@ -105,6 +105,22 @@ function PressKey([int]$virtualKey) {
     Start-Sleep -Milliseconds 700
 }
 
+function InvokeButton([string]$name) {
+    try { $root = [System.Windows.Automation.AutomationElement]::FromHandle($h) } catch { return $false }
+    $nameCondition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty,
+        $name)
+    $typeCondition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    $andCondition = New-Object System.Windows.Automation.AndCondition($nameCondition, $typeCondition)
+    $button = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $andCondition)
+    if ($null -eq $button) { return $false }
+    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 500
+    return $true
+}
+
 # 机身色（六种状态）与白箭头。
 function TestBodyColor([int]$r, [int]$g, [int]$b) {
     $colors = @(
@@ -176,7 +192,7 @@ function GetHeadingDegrees {
         [System.Windows.Automation.ControlType]::Text)
     $texts = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
     foreach ($t in $texts) {
-        $m = [regex]::Match($t.Current.Name, '朝向(-?[\d.]+)°')
+        $m = [regex]::Match($t.Current.Name, '朝向\s*(-?[\d.]+)°')
         if ($m.Success) { return [double]$m.Groups[1].Value }
     }
     return $null
@@ -186,6 +202,12 @@ function GetHeadingDegrees {
 function ExpectedUnit([double]$degrees) {
     $rad = $degrees * [Math]::PI / 180.0
     return @{ X = [Math]::Cos($rad); Y = [Math]::Sin($rad) }
+}
+
+if (-not (InvokeButton '开始仿真')) {
+    Write-Host 'FAIL: 未找到“开始仿真”按钮'
+    $proc.Kill()
+    exit 1
 }
 
 $bmp0 = Capture

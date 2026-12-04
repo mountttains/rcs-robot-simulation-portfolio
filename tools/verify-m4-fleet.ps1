@@ -5,16 +5,17 @@ param(
 
 # M4 多机可视化与选中交互的窗口级验收。
 #
-# 单元测试覆盖不到「三台车同时画出来」「点左栏换车」「换了车后操作只作用于新车」，
+# 单元测试覆盖不到「四台车同时画出来」「点左栏换车」「换了车后操作只作用于新车」，
 # 因此这里走真实窗口：截屏数像素、UIAutomation 读文本、向真实控件投递鼠标消息。
 #
 # 判据：
-#   ① 画布上同时存在 3 台车的机身色像素块（连通分量计数，不是像素总数）
-#   ② 左栏出现 3 个机器人行（R01/R02/R03）
+#   ① 画布上同时存在 4 台车的机身色像素块（连通分量计数，不是像素总数）
+#   ② 左栏出现 4 个机器人行（R01–R04）
 #   ③ 给 R02 设目标后，R01 的格坐标不变（选中隔离有效）
 #   ④ 切换选中项后，右栏详情的编号随之变化
-#   ⑤ 顶部「在线车辆」显示真实台数 3 / 3
+#   ⑤ 顶部「在线车辆」显示真实台数 4
 #   ⑥ 给 R02 设目标后 R02 自己确实动了（否则 ③ 可能只是「谁都没动」）
+#   ⑦ 设置页把车辆数改为 30，当前操作车辆切到 R30，监控页同步显示 30 车
 Add-Type -TypeDefinition @"
 using System;
 using System.Text;
@@ -40,6 +41,10 @@ public class FleetNative {
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_KEYUP = 0x0101;
+    public const uint BM_CLICK = 0x00F5;
+    public const int VK_SPACE = 0x20;
 
     public static IntPtr MakeLParam(int x, int y) {
         return (IntPtr)((y << 16) | (x & 0xFFFF));
@@ -52,17 +57,31 @@ Add-Type -AssemblyName UIAutomationTypes
 
 [void][FleetNative]::SetProcessDPIAware()
 
+$launchedProcessIds = New-Object System.Collections.Generic.List[int]
+
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 
 Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
 $proc = Start-Process -FilePath $ExePath -PassThru
+$launchedProcessIds.Add($proc.Id)
 [void]$proc.WaitForInputIdle(10000)
-Start-Sleep -Milliseconds 2200
-$proc.Refresh()
-$h = $proc.MainWindowHandle
-if ($h -eq [IntPtr]::Zero) { Write-Host 'FAIL: 无主窗口句柄'; exit 1 }
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 200
+    $proc.Refresh()
+    $h = $proc.MainWindowHandle
+    if ($h -ne [IntPtr]::Zero) { break }
+}
+if ($h -eq [IntPtr]::Zero) {
+    Write-Host 'FAIL: 无主窗口句柄'
+    if (-not $proc.HasExited) {
+        $proc.Kill()
+        $proc.WaitForExit(2000) | Out-Null
+    }
+    exit 1
+}
 
 $scale = [FleetNative]::GetDpiForWindow($h) / 96.0
 Write-Host "PID=$($proc.Id) hwnd=$h dpi scale=$scale"
@@ -132,6 +151,14 @@ function GetStatusText([IntPtr]$handle) {
     return ((GetUiTexts $handle) -join ' | ')
 }
 
+function StopTestProcess([System.Diagnostics.Process]$process) {
+    if ($null -eq $process -or $process.HasExited) { return }
+    $process.CloseMainWindow() | Out-Null
+    if ($process.WaitForExit(2000)) { return }
+    $process.Kill()
+    $process.WaitForExit(2000) | Out-Null
+}
+
 function GetRobotId($status) {
     $m = [regex]::Match($status, '机器人\s*(\S+?)\s*·')
     if (-not $m.Success) { return '' }
@@ -146,8 +173,47 @@ function GetRobotCell($status) {
 
 function GetDetailHeader($status) {
     $m = [regex]::Match($status, '当前选中\s*·\s*(R\d+)')
-    if (-not $m.Success) { return '' }
-    return $m.Groups[1].Value
+    if ($m.Success) { return $m.Groups[1].Value }
+
+    # 当前版本已移除“当前选中 · Rxx”独立标题，详情状态行本身就是选中事实。
+    return GetRobotId $status
+}
+
+function InvokeButton([string]$name) {
+    try { $root = [System.Windows.Automation.AutomationElement]::FromHandle($h) } catch { return $false }
+    $nameCondition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty,
+        $name)
+    $typeCondition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    $andCondition = New-Object System.Windows.Automation.AndCondition($nameCondition, $typeCondition)
+    $button = $root.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $andCondition)
+    if ($null -eq $button) { return $false }
+
+    try {
+        $pattern = $button.GetCurrentPattern(
+            [System.Windows.Automation.InvokePattern]::Pattern)
+        $pattern.Invoke()
+    }
+    catch {
+        # UIAutomation 在页面切换瞬间偶发 E_UNEXPECTED；按钮可能已完成点击，
+        # 也可能仍存活。先等待，再向原 HWND 投递 BM_CLICK；已销毁的句柄为无害 no-op，
+        # 后续状态判据仍会决定成功与否。
+        Start-Sleep -Milliseconds 250
+        $buttonHandle = [IntPtr]$button.Current.NativeWindowHandle
+        if ($buttonHandle -ne [IntPtr]::Zero) {
+            [void][FleetNative]::PostMessage(
+                $buttonHandle,
+                [FleetNative]::BM_CLICK,
+                [IntPtr]::Zero,
+                [IntPtr]::Zero)
+        }
+    }
+    Start-Sleep -Milliseconds 500
+    return $true
 }
 
 # 左栏机器人行在 UIA 树里的形态是 "R01 · 空闲"。返回出现的行编号集合。
@@ -191,34 +257,57 @@ function CountRobotBlobs($bmp) {
         }
     }
 
-    # 按距离聚簇：机身直径远小于格间距，14px 邻域不会把两台车并进同一簇。
+    # 按邻域连通聚簇。机身是空心圆环，若只用簇质心判断，圆环两侧的采样点
+    # 可能被拆成多个碎片；这里用单链接（任意已知采样点在 14px 内）合并。
+    # 格间距远大于 14px，因此不会把相邻车辆并进同一簇。
     $clusters = New-Object System.Collections.ArrayList
     foreach ($hit in $hits) {
-        $placed = $false
-        foreach ($cl in $clusters) {
-            if ([Math]::Abs($cl.SumX / $cl.Count - $hit[0]) -le 14 -and [Math]::Abs($cl.SumY / $cl.Count - $hit[1]) -le 14) {
-                $cl.SumX += $hit[0]; $cl.SumY += $hit[1]; $cl.Count++
-                $placed = $true
-                break
+        $matching = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $clusters.Count; $i++) {
+            foreach ($point in $clusters[$i].Points) {
+                if ([Math]::Abs($point[0] - $hit[0]) -le 14 -and [Math]::Abs($point[1] - $hit[1]) -le 14) {
+                    [void]$matching.Add($i)
+                    break
+                }
             }
         }
-        if (-not $placed) {
-            [void]$clusters.Add([pscustomobject]@{ SumX = $hit[0]; SumY = $hit[1]; Count = 1 })
+
+        if ($matching.Count -eq 0) {
+            $points = New-Object System.Collections.ArrayList
+            [void]$points.Add(@($hit[0], $hit[1]))
+            [void]$clusters.Add([pscustomobject]@{ Points = $points })
+            continue
+        }
+
+        $target = $clusters[$matching[0]]
+        [void]$target.Points.Add(@($hit[0], $hit[1]))
+
+        # 当前采样点可能桥接此前分离的环碎片，需要把这些碎片一并合并。
+        for ($i = $matching.Count - 1; $i -ge 1; $i--) {
+            $other = $clusters[$matching[$i]]
+            foreach ($point in $other.Points) {
+                [void]$target.Points.Add($point)
+            }
+            $clusters.RemoveAt($matching[$i])
         }
     }
 
-    $solid = @($clusters | Where-Object { $_.Count -ge 8 })
+    $solid = @($clusters | Where-Object { $_.Points.Count -ge 8 })
     return @{ Total = $clusters.Count; Solid = $solid.Count; Hits = $hits.Count }
 }
 
 # 点击画布客户区坐标（相对画布左上角）。
 function ClickCanvas([int]$cx, [int]$cy) {
     $lp = [FleetNative]::MakeLParam($cx, $cy)
+    [void][FleetNative]::PostMessage($canvasHandle, [FleetNative]::WM_KEYDOWN, [IntPtr][FleetNative]::VK_SPACE, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
     [void][FleetNative]::PostMessage($canvasHandle, [FleetNative]::WM_MOUSEMOVE, [IntPtr]::Zero, $lp)
     Start-Sleep -Milliseconds 120
     [void][FleetNative]::PostMessage($canvasHandle, [FleetNative]::WM_LBUTTONDOWN, [IntPtr]1, $lp)
     Start-Sleep -Milliseconds 120
     [void][FleetNative]::PostMessage($canvasHandle, [FleetNative]::WM_LBUTTONUP, [IntPtr]::Zero, $lp)
+    Start-Sleep -Milliseconds 80
+    [void][FleetNative]::PostMessage($canvasHandle, [FleetNative]::WM_KEYUP, [IntPtr][FleetNative]::VK_SPACE, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 350
 }
 
@@ -264,7 +353,7 @@ function ProbeCell([int]$cx, [int]$cy) {
 
 $results = [ordered]@{}
 
-# ---------- 基线：三台车都画出来、左栏三行都在 ----------
+# ---------- 基线：四台车都画出来、左栏四行都在 ----------
 $shot0 = Capture
 $blob0 = CountRobotBlobs $shot0.Bitmap
 $status0 = GetStatusText $h
@@ -274,18 +363,24 @@ Write-Host "[baseline] robot blobs=$($blob0.Solid) (all=$($blob0.Total) hits=$($
 Write-Host "[baseline] rows=$($rowIds0 -join ',')"
 Write-Host "[baseline] status: $status0"
 
-$results['画布同时存在3台车'] = ($blob0.Solid -eq 3)
-$results['左栏出现3个机器人行'] = (($rowIds0 | Select-Object -Unique).Count -eq 3)
-$results['三个行编号为R01R02R03'] = (
-    ($rowIds0 -contains 'R01') -and ($rowIds0 -contains 'R02') -and ($rowIds0 -contains 'R03'))
-# UIA 遍历顺序是 z-order 而不是视觉顺序，指标卡的值与口径可能前后颠倒，
-# 因此两种排列都接受：只要「3 / 3」紧邻「在线车辆」即可。
+$results['画布同时存在4台车'] = ($blob0.Solid -eq 4)
+$results['左栏出现4个机器人行'] = (($rowIds0 | Select-Object -Unique).Count -eq 4)
+$results['四个行编号为R01R02R03R04'] = (
+    ($rowIds0 -contains 'R01') -and ($rowIds0 -contains 'R02') -and
+    ($rowIds0 -contains 'R03') -and ($rowIds0 -contains 'R04'))
+# 当前版本 KPI 口径为「业务态势 | 4 车 · 0 任务」。
 $results['在线车辆显示真实台数'] = (
-    ($status0 -match '在线车辆\s*\|\s*3\s*/\s*3') -or ($status0 -match '3\s*/\s*3\s*\|\s*在线车辆'))
+    $status0 -match '业务态势\s*\|\s*4\s*车\s*·')
 $results['默认选中R01'] = ((GetDetailHeader $status0) -eq 'R01') -and ((GetRobotId $status0) -eq 'R01')
 
 $shot0.Bitmap.Save((Join-Path $OutDir 'm4_fleet_baseline.png'), [System.Drawing.Imaging.ImageFormat]::Png)
 $shot0.Bitmap.Dispose()
+
+if (-not (InvokeButton '开始仿真')) {
+    Write-Host 'FAIL: 未找到“开始仿真”按钮'
+    $proc.Kill()
+    exit 1
+}
 
 # ---------- 切换到 R02 ----------
 $clicked = SelectRow 'R02'
@@ -369,17 +464,110 @@ $results['给R02设目标不影响R01位置'] = (
     ($null -ne $r01Cell0) -and ($null -ne $r01Cell1) -and
     ($r01Cell0.Row -eq $r01Cell1.Row) -and ($r01Cell0.Column -eq $r01Cell1.Column))
 
-# ---------- 再次确认三台车都还在画布上 ----------
+# ---------- 再次确认四台车都还在画布上 ----------
 $shot3 = Capture
 $blob3 = CountRobotBlobs $shot3.Bitmap
 Write-Host "[final] robot blobs=$($blob3.Solid) (all=$($blob3.Total))"
-$results['移动后仍画出3台车'] = ($blob3.Solid -eq 3)
+$results['移动后仍画出4台车'] = ($blob3.Solid -eq 4)
 $shot3.Bitmap.Save((Join-Path $OutDir 'm4_fleet_final.png'), [System.Drawing.Imaging.ImageFormat]::Png)
 $shot3.Bitmap.Dispose()
 
-$proc.CloseMainWindow() | Out-Null
-Start-Sleep -Milliseconds 600
-if (-not $proc.HasExited) { $proc.Kill() }
+StopTestProcess $proc
+
+# ---------- 设置页车队规模调整：4 → 30，再回到监控页 ----------
+$proc = Start-Process -FilePath $ExePath -ArgumentList @('--view', 'settings') -PassThru
+$launchedProcessIds.Add($proc.Id)
+for ($i = 0; $i -lt 80; $i++) {
+    Start-Sleep -Milliseconds 150
+    $proc.Refresh()
+    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+        break
+    }
+}
+
+if ($proc.MainWindowHandle -eq [IntPtr]::Zero) {
+    if (-not $proc.HasExited) { $proc.Kill() }
+    Write-Host 'FAIL: 设置页主窗口未出现'
+    exit 1
+}
+
+Start-Sleep -Milliseconds 700
+$h = $proc.MainWindowHandle
+try {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+    $inputCondition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Edit),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            '车辆数量输入'))
+    $countInput = $root.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $inputCondition)
+}
+catch {
+    $countInput = $null
+}
+
+if ($null -eq $countInput) {
+    Write-Host 'FAIL: 未找到“车辆数量输入”'
+    $proc.Kill()
+    exit 1
+}
+
+$countValue = $countInput.GetCurrentPattern(
+    [System.Windows.Automation.ValuePattern]::Pattern)
+$countInput.SetFocus()
+$countValue.SetValue('30')
+Start-Sleep -Milliseconds 150
+[void][FleetNative]::PostMessage(
+    [IntPtr]$countInput.Current.NativeWindowHandle,
+    [FleetNative]::WM_KEYDOWN,
+    [IntPtr]0x0D,
+    [IntPtr]::Zero)
+[void][FleetNative]::PostMessage(
+    [IntPtr]$countInput.Current.NativeWindowHandle,
+    [FleetNative]::WM_KEYUP,
+    [IntPtr]0x0D,
+    [IntPtr]::Zero)
+
+$resizeStatus = ''
+for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 200
+    $resizeStatus = GetStatusText $h
+    if ($resizeStatus -match '当前操作车辆：R30' -and
+        $resizeStatus -match '机器人 R30\s*·') {
+        break
+    }
+}
+Write-Host "[resize] input=$($countValue.Current.Value) status: $resizeStatus"
+$results['设置页可将车辆数调整为30'] =
+    $countValue.Current.Value -eq '30'
+$results['调整后当前操作车辆为R30'] =
+    ($resizeStatus -match '当前操作车辆：R30') -and
+    ($resizeStatus -match '机器人 R30\s*·')
+
+$openedMonitor = InvokeButton '前往监控页选择当前操作车辆'
+$monitorStatus = ''
+for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 200
+    $monitorStatus = GetStatusText $h
+    if ($monitorStatus -match '业务态势\s*\|\s*30\s*车\s*·') {
+        break
+    }
+}
+Write-Host "[resize] openedMonitor=$openedMonitor status: $monitorStatus"
+$results['监控页同步显示30车'] =
+    $openedMonitor -and
+    ($monitorStatus -match '业务态势\s*\|\s*30\s*车\s*·')
+$results['监控页保留当前操作车辆R30'] =
+    $monitorStatus -match '机器人 R30\s*·'
+
+StopTestProcess $proc
+foreach ($processId in $launchedProcessIds) {
+    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ''
 Write-Host '=== M4 多机可视化与选中交互验收结果 ==='

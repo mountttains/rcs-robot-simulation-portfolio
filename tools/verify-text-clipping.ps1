@@ -1,6 +1,8 @@
 param(
     [string]$ExePath,
-    [string]$OutDir
+    [string]$OutDir,
+    [ValidateSet('monitor', 'tasks', 'stats', 'settings')]
+    [string]$View = 'monitor'
 )
 
 # 文字裁切验收：按子窗口矩形裁出每块区域，检查文字下沿与容器下沿之间的留白。
@@ -49,15 +51,21 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out
 Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
-$proc = Start-Process -FilePath $ExePath -PassThru
+$proc = Start-Process -FilePath $ExePath -ArgumentList @('--view', $View) -PassThru
 [void]$proc.WaitForInputIdle(10000)
-Start-Sleep -Milliseconds 1800
+for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 150
+    $proc.Refresh()
+    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { break }
+}
+
+Start-Sleep -Milliseconds 1200
 $proc.Refresh()
 $h = $proc.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Write-Host 'FAIL: 无主窗口句柄'; exit 1 }
 
 $scale = [ClipNative]::GetDpiForWindow($h) / 96.0
-Write-Host "DPI scale = $scale"
+Write-Host "view = $View | DPI scale = $scale"
 [void][ClipNative]::MoveWindow($h, 40, 40, [int](1500 * $scale), [int](950 * $scale), $true)
 [void][ClipNative]::SetForegroundWindow($h)
 Start-Sleep -Milliseconds 1800
@@ -72,7 +80,7 @@ $g = [System.Drawing.Graphics]::FromImage($bmp)
 $hdc = $g.GetHdc()
 $ok = [ClipNative]::PrintWindow($h, $hdc, 2)
 $g.ReleaseHdc($hdc); $g.Dispose()
-$shot = Join-Path $OutDir 'clip_check.png'
+$shot = Join-Path $OutDir "clip_check-$View.png"
 $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
 Write-Host "PrintWindow=$ok saved=$shot"
 
@@ -92,6 +100,10 @@ foreach ($row in $rows) {
 
     # 只跳过画布（画布内容不是文字，且面积最大）。
     if ($w -lt 40 -or $ht -lt 14) { continue }
+    if ($cls -match 'RichEdit|Edit|Button') {
+        Write-Host ("  [SKIP] {0,-8} {1,4}x{2,-4} 输入/日志/按钮容器边框" -f $kind, $w, $ht)
+        continue
+    }
     if ($w -gt ($winW * 0.5) -and $ht -gt ($winH * 0.5)) { continue }
 
     $x0 = $left - $winRect.Left
@@ -113,6 +125,31 @@ foreach ($row in $rows) {
 
     if ($textCount -lt 20 -or $lowestText -lt 0) { continue }
 
+    # 下沿描边、选中页签下划线和按钮边框也会被算成“深色像素”。
+    # 若最后两行几乎被连续深色覆盖，说明命中的是边框而不是文字。
+    $longestBottomRun = 0
+    for ($y = [Math]::Max($ht - 2, 0); $y -lt $ht; $y++) {
+        $currentRun = 0
+        for ($x = 0; $x -lt $w; $x++) {
+            $c = $bmp.GetPixel($x0 + $x, $y0 + $y)
+            $lum = 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B
+            if ($lum -lt 150) {
+                $currentRun++
+                if ($currentRun -gt $longestBottomRun) {
+                    $longestBottomRun = $currentRun
+                }
+            }
+            else {
+                $currentRun = 0
+            }
+        }
+    }
+
+    if ($longestBottomRun -gt ($w * 0.2)) {
+        Write-Host ("  [SKIP] {0,-8} {1,4}x{2,-4} 下沿为边框/下划线，非文字裁切" -f $kind, $w, $ht)
+        continue
+    }
+
     # 深色像素占整块一半以上，说明这是「整块填充色」（如主按钮的强调色底），
     # 不是文字。对这类块「最低深色行」恒等于下边界，按文字判定必然误报，跳过。
     $totalPx = $w * $ht
@@ -125,7 +162,7 @@ foreach ($row in $rows) {
     $margin = ($ht - 1) - $lowestText
     $status = if ($margin -ge $minMargin) { 'OK' } else { 'CLIP?' }
     if ($margin -lt $minMargin) { $failed++ }
-    Write-Host ("  [{0}] {1,-8} {2,4}x{3,-4} textPx={4,5} lowestRow={5,3} margin={6,2} (need>={7})" -f $status, $kind, $w, $ht, $textCount, $lowestText, $margin, $minMargin)
+    Write-Host ("  [{0}] {1,-8} {2,4}x{3,-4} at=({4},{5}) textPx={6,5} lowestRow={7,3} margin={8,2} (need>={9})" -f $status, $kind, $w, $ht, $x0, $y0, $textCount, $lowestText, $margin, $minMargin)
 }
 
 $bmp.Dispose()
