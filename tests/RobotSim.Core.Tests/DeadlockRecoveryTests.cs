@@ -240,6 +240,55 @@ public class DeadlockRecoveryTests
     }
 
     [Fact]
+    public void RealDeadlock_ExecutingAfterRetreat_DoesNotResetAttempts()
+    {
+        FleetSimulation fleet = CreateDeadlockFleet();
+        SetDeadlockGoals(fleet);
+
+        string? recoveringRobotId = null;
+        int attemptsDuringRecovery = 0;
+        bool observedExecutingAfterRetreat = false;
+
+        for (int tick = 0; tick < 800; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+
+            if (recoveringRobotId is null)
+            {
+                AgvSnapshot? recovering = snapshot.Robots.FirstOrDefault(
+                    robot =>
+                        robot.State == DispatchState.Recovering &&
+                        robot.RecoveryAttempts > 0);
+                if (recovering is { } victim)
+                {
+                    recoveringRobotId = victim.RobotId;
+                    attemptsDuringRecovery = victim.RecoveryAttempts;
+                }
+
+                continue;
+            }
+
+            AgvSnapshot tracked = snapshot.Robots.Single(
+                robot => robot.RobotId == recoveringRobotId);
+            if (tracked.State == DispatchState.Executing)
+            {
+                Assert.True(
+                    tracked.RecoveryAttempts >= attemptsDuringRecovery,
+                    $"{tracked.RobotId} 退让后开始执行时 RecoveryAttempts " +
+                    $"从 {attemptsDuringRecovery} 降到 {tracked.RecoveryAttempts}；" +
+                    "同一路径游标上的执行动作不应清除无进展尝试。");
+                observedExecutingAfterRetreat = true;
+                break;
+            }
+        }
+
+        Assert.True(
+            observedExecutingAfterRetreat,
+            "真实互锁场景未观察到退让后重新进入 Executing 的判据时机。");
+    }
+
+    [Fact]
     public void InterlockingCorridors_Recovery_NeverTeleports()
     {
         // 位移必须符合运动学：每一 tick 的位移不得超过「最大速度 × 步长」。

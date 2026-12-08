@@ -4091,10 +4091,11 @@ public sealed class FleetSimulation : IDisposable
 
         BeginPostRetreatBarrier(victim.RobotId, victimPlan);
         victimPlan.SetDispatchState(DispatchState.Recovering);
-        victimPlan.Deadlock.RecordAttempt();
+        victimPlan.Deadlock.RecordAttempt(
+            victimPlan.Execution.State.PathIndex);
 
         // 连续退让无效果：判定恢复无解，转入可观测失败态，不再无限重试。
-        if (victimPlan.Deadlock.RecoveryAttempts > _tuning.MaxRecoveryAttempts)
+        if (victimPlan.Deadlock.RecoveryAttempts >= _tuning.MaxRecoveryAttempts)
         {
             FailRobot(victim.RobotId, victimPlan);
         }
@@ -5193,7 +5194,8 @@ public sealed class FleetSimulation : IDisposable
         {
             if (!plan.Deadlock.TryBeginAutomaticRetry(
                     _tickCount,
-                    _tuning.FailedRetryCooldownTicks))
+                    _tuning.FailedRetryCooldownTicks,
+                    _tuning.MaxRecoveryAttempts))
             {
                 return false;
             }
@@ -5401,6 +5403,8 @@ public sealed class FleetSimulation : IDisposable
                 _traffic,
                 _tuning.SegmentReservationCells,
                 _tickCount);
+        plan.Deadlock.ObservePathProgress(
+            plan.Execution.State.PathIndex);
         switch (executionStep.Status)
         {
             case ExecutionPathStepStatus.Arrived:
@@ -5445,7 +5449,6 @@ public sealed class FleetSimulation : IDisposable
 
             case ExecutionPathStepStatus.Executing:
                 plan.SetDispatchState(DispatchState.Executing);
-                plan.Deadlock.ResetAttempts();
                 plan.Execution.MarkExecutionTickStarted();
                 return true;
 
@@ -5621,6 +5624,8 @@ public sealed class FleetSimulation : IDisposable
         }
 
         plan.Execution.InstallExecutablePath(replanned.Cells);
+        plan.Deadlock.ResetForNewPathContext(
+            plan.Execution.State.PathIndex);
         _eventReplanInstalledCount = SaturatingIncrement(
             _eventReplanInstalledCount);
         plan.Execution.MarkEventReplan(_tickCount);

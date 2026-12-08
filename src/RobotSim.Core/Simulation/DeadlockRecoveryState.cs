@@ -16,7 +16,8 @@ public readonly record struct DeadlockRecoveryCheckpoint(
     long RetryNotBeforeTick,
     GridPosition? PostRetreatBarrierCell = null,
     string? PostRetreatBarrierRobotId = null,
-    long PostRetreatBarrierUntilTick = 0);
+    long PostRetreatBarrierUntilTick = 0,
+    int FurthestPathIndex = -1);
 
 /// <summary>
 /// 单车死锁恢复策略状态。
@@ -29,6 +30,12 @@ public sealed class DeadlockRecoveryState
 {
     /// <summary>连续死锁退让次数。</summary>
     public int RecoveryAttempts { get; private set; }
+
+    /// <summary>
+    /// 当前恢复上下文中已经达到的最远路径游标。
+    /// 只有超过此值才视为实质前进；仅返回同一格或执行动作不重置尝试次数。
+    /// </summary>
+    public int FurthestPathIndex { get; private set; } = -1;
 
     /// <summary>退让冷却截止 tick。</summary>
     public long RetreatCooldownUntilTick { get; private set; }
@@ -56,11 +63,43 @@ public sealed class DeadlockRecoveryState
         ClearCycle();
         ClearPostRetreatBarrier();
         RetryNotBeforeTick = 0;
+        FurthestPathIndex = -1;
     }
 
     public void ResetAttempts()
     {
         RecoveryAttempts = 0;
+    }
+
+    /// <summary>
+    /// 在新路径上下文中重置失败循环。调用方必须确认路径已被成功替换，
+    /// 而不是仅因自动重试重新规划了同一目标。
+    /// </summary>
+    public void ResetForNewPathContext(int pathIndex)
+    {
+        ValidatePathIndex(pathIndex);
+        ResetAttemptsAndCooldown();
+        ClearCycle();
+        RetryNotBeforeTick = 0;
+        ClearPostRetreatBarrier();
+        FurthestPathIndex = pathIndex;
+    }
+
+    /// <summary>
+    /// 仅当路径游标超过当前恢复代的历史最远值时，才把尝试次数视为已有实质进展并清零。
+    /// </summary>
+    /// <returns>本次观察到新的最远游标时返回 true。</returns>
+    public bool ObservePathProgress(int pathIndex)
+    {
+        ValidatePathIndex(pathIndex);
+        if (pathIndex <= FurthestPathIndex)
+        {
+            return false;
+        }
+
+        FurthestPathIndex = pathIndex;
+        ResetAttempts();
+        return true;
     }
 
     public void RecordAttempt()
@@ -72,6 +111,20 @@ public sealed class DeadlockRecoveryState
         }
 
         RecoveryAttempts++;
+    }
+
+    /// <summary>
+    /// 记录一次退让尝试，并把当前路径游标纳入无进展判定基线。
+    /// </summary>
+    public void RecordAttempt(int pathIndex)
+    {
+        ValidatePathIndex(pathIndex);
+        if (pathIndex > FurthestPathIndex)
+        {
+            FurthestPathIndex = pathIndex;
+        }
+
+        RecordAttempt();
     }
 
     public void BeginRetreatCooldown(long nowTick, long durationTicks)
@@ -210,7 +263,8 @@ public sealed class DeadlockRecoveryState
             RetryNotBeforeTick,
             _postRetreatBarrierCell,
             _postRetreatBarrierRobotId,
-            _postRetreatBarrierUntilTick);
+            _postRetreatBarrierUntilTick,
+            FurthestPathIndex);
 
     internal void RestoreCheckpoint(
         DeadlockRecoveryCheckpoint checkpoint)
@@ -228,6 +282,7 @@ public sealed class DeadlockRecoveryState
             checkpoint.PostRetreatBarrierRobotId;
         _postRetreatBarrierUntilTick =
             checkpoint.PostRetreatBarrierUntilTick;
+        FurthestPathIndex = checkpoint.FurthestPathIndex;
     }
 
     internal static void ValidateCheckpoint(
@@ -237,6 +292,7 @@ public sealed class DeadlockRecoveryState
             || checkpoint.RetreatCooldownUntilTick < 0
             || checkpoint.DeadlockSinceTick < -1
             || checkpoint.RetryNotBeforeTick < 0
+            || checkpoint.FurthestPathIndex < -1
             || checkpoint.PostRetreatBarrierUntilTick < 0
             || checkpoint.PostRetreatBarrierCell is { } barrierCell &&
                 (barrierCell.Row < 0 ||
@@ -266,19 +322,39 @@ public sealed class DeadlockRecoveryState
     /// <returns>允许自动重试时返回 true；冷却禁用或尚未到期时状态不变。</returns>
     public bool TryBeginAutomaticRetry(
         long nowTick,
-        long cooldownTicks)
+        long cooldownTicks,
+        int maxRecoveryAttempts)
     {
         ValidateTick(nowTick, nameof(nowTick));
         ValidateTick(cooldownTicks, nameof(cooldownTicks));
-        if (cooldownTicks <= 0 ||
+        if (maxRecoveryAttempts < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxRecoveryAttempts),
+                maxRecoveryAttempts,
+                "最大恢复尝试次数不能为负。");
+        }
+
+        if (RecoveryAttempts >= maxRecoveryAttempts ||
+            cooldownTicks <= 0 ||
             nowTick < RetryNotBeforeTick)
         {
             return false;
         }
 
-        ResetAttempts();
         ClearCycle();
         return true;
+    }
+
+    private static void ValidatePathIndex(int pathIndex)
+    {
+        if (pathIndex < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(pathIndex),
+                pathIndex,
+                "路径游标不能为负。");
+        }
     }
 
     private static void ValidateTick(long tick, string parameterName)

@@ -24,7 +24,8 @@ public sealed record TaskRepositoryDeadlockRecoveryCheckpoint(
     [property: JsonRequired] long RetryNotBeforeTick,
     TaskRepositoryCell? PostRetreatBarrierCell = null,
     string? PostRetreatBarrierRobotId = null,
-    long PostRetreatBarrierUntilTick = 0);
+    long PostRetreatBarrierUntilTick = 0,
+    int FurthestPathIndex = -1);
 
 public sealed record TaskRepositoryRobotCommandCheckpoint(
     [property: JsonRequired] string Kind,
@@ -358,7 +359,10 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                             ? RequireCell(barrierCell)
                             : null,
                         deadlock.PostRetreatBarrierRobotId,
-                        deadlock.PostRetreatBarrierUntilTick);
+                        deadlock.PostRetreatBarrierUntilTick,
+                        deadlock.FurthestPathIndex >= 0
+                            ? deadlock.FurthestPathIndex
+                            : robot.PathIndex);
                 DeadlockRecoveryState.ValidateCheckpoint(
                     deadlockCheckpoint);
                 RobotPhysicalCheckpoint? physical =
@@ -410,7 +414,8 @@ public sealed record TaskRepositoryExecutionCheckpoint(
             checkpoint.PostRetreatBarrierRobotId,
             checkpoint.PostRetreatBarrierCell is null
                 ? 0
-                : checkpoint.PostRetreatBarrierUntilTick);
+                : checkpoint.PostRetreatBarrierUntilTick,
+            checkpoint.FurthestPathIndex);
 
     private static TaskRepositoryCell? CaptureOptionalCell(
         GridPosition? cell) =>
