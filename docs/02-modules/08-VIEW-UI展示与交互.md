@@ -294,6 +294,7 @@ VIEW 事件：
 | VIEW-T10 | 窗口级核心流程可自动复现 | 去掉应用启动路径，判据必须失败 |
 | VIEW-T11 | 实验比较对话框读取真实记录、显示改善/阻断并在关闭后保持运行状态 | 不同种子仍显示完成数结论，或比较后仿真状态变化即失败 |
 | VIEW-T12 | 异步事件实现的同步前缀、业务等待或后处理异常必须被统一观察，窗口有效时形成故障事件 | 移除受观察边界后异常越过事件处理器，判据必须失败 |
+| VIEW-T13 | 20/30 车时车辆列表的最后一行可由滚轮和垂直滚动条到达；运行刷新保持当前滚动位置 | 最后一行不可见，或刷新后回顶即失败 |
 
 当前窗口证据：
 
@@ -303,11 +304,13 @@ VIEW 事件：
 - `ManualControlCommandAdapterTests`：路径/直连命令形成、Esc/右键来源和非法机器人编号拒绝。
 - `ManualControlInputStateTests`：重复按下、多键互斥、失败撤销和失焦 `ReleaseAll`；反向删除清理后判据 FAIL。
 - `verify-manual-direct-cancel-focus.ps1`：真实空格+左键进入 ManualDirect，Esc/右键退出直连，失焦后 W 前进停止；5/5 通过。
+- `verify-view-sidepanel-scroll.ps1`：固定窗口实例覆盖 20/30 车；两档均验证滚轮、垂直滚动条可到达 `R20`/`R30`，并在运行刷新前后保持滚动位置；2026-12-08 最终 14/14 通过。
 - `verify-wes-embedded-ui.ps1`：在 RCS 主窗口打开 WES 页，检查内嵌视图、默认回环连接、创建/查询/取消任务和 9 项端到端自检；2026-12-08 实际为 8/8 通过。
 - `verify-wes-ui.ps1`：保留独立 `RobotSim.WesConsole` 进程路径，2026-12-08 实际为 9/9 通过。
 - `verify-venue-switch-confirm.ps1`：验证有运行数据时的取消/确认、取消保留与确认重置，并确认任务、产能和仿真时间归零；14/14 通过。场地选项以独立 RadioButton 可访问目标暴露。
 - `verify-segmented-control.ps1`：验证监控页倍速与任务页筛选的独立选项、选择效果和实际行集合；10/10 通过。
 - `verify-navigation-rail.ps1`：五个页面项均以独立 TabItem 暴露，逐页点击后对应页面内容出现；7/7 通过。
+- 2026-12-08 VIEW v0.1 独立 worktree 复验：`verify-navigation-rail.ps1` 为 6/7；任务、统计、WES、设置通过，唯一失败为设置页启动后首次点击监控未观察到对应页面文本。上述历史 7/7 保留，但本次不能宣称五页全部可达。
 - 自绘导航和分段控件的子项具有 Selected/Checked 无障碍状态及状态变更通知；当前 Windows UIA 桥未向客户端公开标准 `SelectionItemPattern`/`TogglePattern`，该限制仍待后续解决。
 - `verify-stat-experiment-export.ps1`：验证路径归因、实验导出元数据入口、双文件比较、完成改善、地图指纹、不同种子/布局阻断、关闭后运行状态不变；20/20 通过。
 - `verify-sim-fault-ui.ps1`：真实窗口验证故障、检查入口、导出入口、复位和重建；禁用验证前历史为 13/13。原生文件选择后的重放预检结果对话框尚未自动化。

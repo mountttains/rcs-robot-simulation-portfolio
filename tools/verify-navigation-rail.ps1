@@ -11,10 +11,16 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class NavigationNative {
-    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-    public const uint WM_LBUTTONDOWN = 0x0201;
-    public const uint WM_LBUTTONUP = 0x0202;
-    public static IntPtr MakeLParam(int x, int y) => (IntPtr)((y << 16) | (x & 0xFFFF));
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(
+        uint flags,
+        uint dx,
+        uint dy,
+        uint data,
+        UIntPtr extraInfo);
+    public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    public const uint MOUSEEVENTF_LEFTUP = 0x0004;
 }
 "@
 
@@ -26,7 +32,7 @@ Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue |
     Stop-Process -Force
 $proc = Start-Process `
     -FilePath $ExePath `
-    -ArgumentList @('--view', 'monitor') `
+    -ArgumentList @('--view', 'settings') `
     -PassThru `
     -WindowStyle Normal
 
@@ -51,19 +57,23 @@ function FindTabItem([string]$name) {
 function ClickElement(
     [System.Windows.Automation.AutomationElement]$element) {
     $bounds = $element.Current.BoundingRectangle
-    $lParam = [NavigationNative]::MakeLParam(
-        [int]($bounds.Width / 2),
-        [int]($bounds.Height / 2))
-    [void][NavigationNative]::PostMessage(
-        [IntPtr]$element.Current.NativeWindowHandle,
-        [NavigationNative]::WM_LBUTTONDOWN,
-        [IntPtr]1,
-        $lParam)
-    [void][NavigationNative]::PostMessage(
-        [IntPtr]$element.Current.NativeWindowHandle,
-        [NavigationNative]::WM_LBUTTONUP,
-        [IntPtr]::Zero,
-        $lParam)
+    [void][NavigationNative]::SetForegroundWindow($proc.MainWindowHandle)
+    [void][NavigationNative]::SetCursorPos(
+        [int]($bounds.Left + ($bounds.Width / 2)),
+        [int]($bounds.Top + ($bounds.Height / 2)))
+    Start-Sleep -Milliseconds 60
+    [NavigationNative]::mouse_event(
+        [NavigationNative]::MOUSEEVENTF_LEFTDOWN,
+        0,
+        0,
+        0,
+        [UIntPtr]::Zero)
+    [NavigationNative]::mouse_event(
+        [NavigationNative]::MOUSEEVENTF_LEFTUP,
+        0,
+        0,
+        0,
+        [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 350
 }
 
