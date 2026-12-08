@@ -19,206 +19,34 @@ public static class StatExportNative {
 
 if (-not (Test-Path $ExePath)) { throw "未找到可执行文件：$ExePath" }
 
-function New-AlgorithmProfileId([string]$PriorityPolicy) {
-    $components = @(
-        'Dijkstra',
-        'TrafficController',
-        'DefaultPathExecutionPlanner',
-        'FirstAwaitingExecutionFrontierPolicy',
-        'ConfiguredDeadlockVictimPolicy',
-        'NearestIdleRobotAssignmentPolicy',
-        'DefaultTaskReturnPolicy',
-        $PriorityPolicy,
-        'NeverPreemptTaskPreemptionPolicy',
-        'PreserveTaskExecutionFailurePolicy'
-    )
-    $canonical = ($components | ForEach-Object {
-        '{0}:{1}' -f $_.Length, $_
-    }) -join '|'
-    $hash = [System.Security.Cryptography.SHA256]::HashData(
-        [System.Text.Encoding]::UTF8.GetBytes($canonical))
-    return 'algorithm-profile-v1-' +
-        ([System.Convert]::ToHexString($hash).ToLowerInvariant())
-}
-
-function New-ExperimentFixture(
-    [string]$Path,
-    [int]$CompletedTasks,
-    [string]$PriorityPolicy,
-    [int]$Seed = 20261201,
-    [string]$MapFingerprint = ('a' * 64)
-) {
-    $profile = [ordered]@{
-        scenarioId = 'sorting-center'
-        scenarioName = '分拣中心'
-        generationSeed = $Seed
-        map = [ordered]@{
-            rows = 30
-            columns = 30
-            cellSizeMeters = 0.55
-            obstacleCount = 72
-            walkableCellCount = 828
-            stationCount = 12
-            zoneCount = 2
-        }
-        mapFingerprintAlgorithm = 'SHA-256'
-        mapFingerprint = $MapFingerprint
-        robotCount = 4
-        pathPlanner = 'Dijkstra'
-        trafficPolicy = 'TrafficController'
-        algorithmProfileId = New-AlgorithmProfileId $PriorityPolicy
-        fleetTuning = [ordered]@{
-            maxRecoveryAttempts = 3
-            retreatCooldownTicks = 80
-            deadlockStallTicks = 600
-            blockedStallTicks = 1200
-            segmentReservationCells = 0
-            retreatIntoPeersPath = $false
-            failedRetryCooldownTicks = 0
-            trafficAwarePlanning = $false
-            plannedRouteCellPenalty = 25
-            maxExecutionRetryAttempts = 3
-        }
-        task = [ordered]@{
-            maxTasksPerRobot = 2
-            noProgressTimeoutSeconds = 120.0
-            standbyCellCount = 4
-            relayAfterDrop = $false
-            autoIssueEnabled = $false
-        }
-        taskPolicies = [ordered]@{
-            assignmentPolicy = 'NearestIdleRobotAssignmentPolicy'
-            returnPolicy = 'DefaultTaskReturnPolicy'
-            priorityPolicy = $PriorityPolicy
-            preemptionPolicy = 'NeverPreemptTaskPreemptionPolicy'
-            executionFailurePolicy = 'PreserveTaskExecutionFailurePolicy'
-        }
-        maxSpeedMps = 1.5
-        accelerationMps2 = 2.0
-        angularSpeedDegPerSec = 90.0
-    }
-
-    $tasks = for ($index = 1; $index -le 10; $index++) {
-        $isCompleted = $index -le $CompletedTasks
-        [ordered]@{
-            taskId = ('T{0:000}' -f $index)
-            pickupStationId = 'P01'
-            dropStationId = 'D01'
-            state = $(if ($isCompleted) { 6 } else { 0 })
-            assignedRobotId = $null
-            createdSeconds = [double]$index
-            finishedSeconds = $(if ($isCompleted) { [double]$index + 10 } else { $null })
-            cycleSeconds = $(if ($isCompleted) { 10.0 } else { $null })
-            priority = 0
-            failureCode = $null
-            failureDetail = $null
-            executionFailureCode = $null
-            executionFailureDetail = $null
-            executionReassignmentCount = 0
-        }
-    }
-
-    $record = [ordered]@{
-        manifest = [ordered]@{
-            formatVersion = 'rcs-experiment-v2'
-            experimentId = 'EXP-0011'
-            recordedAtUtc = '2026-12-03T00:00:00Z'
-            linkedAdrIds = @('ADR-0007')
-            execution = $profile
-            environment = [ordered]@{
-                coreAssemblyVersion = 'test'
-                runtimeVersion = '.NET 11'
-                operatingSystem = 'Windows'
-                processArchitecture = 'X64'
-            }
-            notes = 'STAT comparison window fixture'
-        }
-        snapshot = [ordered]@{
-            version = 12
-            fleet = [ordered]@{
-                robots = @()
-                tickCount = 2400
-                simulatedSeconds = 120.0
-                deadlockCycle = @()
-            }
-            tasks = @($tasks)
-            throughput = [ordered]@{
-                completedTasks = $CompletedTasks
-                failedTasks = 0
-                cancelledTasks = 0
-                throughputPerMinute = ($CompletedTasks / 2.0)
-                averageCycleSeconds = 10.0
-            }
-            runtimeMetrics = [ordered]@{
-                tickCount = 2400
-                simulatedSeconds = 120.0
-                totalDrivingDistanceMeters = 0.0
-                totalTurnDegrees = 0.0
-                waitingRobotTicks = 0
-                reservationRejectionCount = 0
-                pathPlanningCount = 0
-                totalPathPlanningMilliseconds = 0.0
-                deadlockRecoveryCount = 0
-                deadlockAutoRetryCount = 0
-                trafficAwarePlanningCount = 0
-                trafficAwarePlanningFallbackCount = 0
-                executionFailureCount = 0
-                executionRetryCount = 0
-                preparedPathCount = 0
-                preparedPathAcceptedCount = 0
-                preparedPathRejectedCount = 0
-                frontierPathPlanningCount = 0
-                frontierPathAcceptedCount = 0
-            }
-            deadlockRecoveryCount = 0
-            taskPreemptionCount = 0
-            autoIssueEnabled = $false
-            executionProfile = $profile
-            metrics = [ordered]@{
-                schemaVersion = 'rcs-metrics-v1'
-                sampleSequence = 12
-                sampleTick = 2400
-                sampleSimTime = 120.0
-                metrics = @(
-                    [ordered]@{
-                        definition = [ordered]@{
-                            metricId = 'STAT-TASK-COMPLETED-001'
-                            displayName = '完成任务数'
-                            unit = '单'
-                            timeBasis = 0
-                            aggregation = 0
-                            source = 0
-                            maturity = 0
-                            numerator = $null
-                            denominator = $null
-                            description = '按唯一任务号去重后进入 Completed 终态的任务数。'
-                        }
-                        value = $CompletedTasks
-                        sampleCount = $CompletedTasks
-                    }
-                )
-                throughputBuckets = @()
-            }
-        }
-    }
-
-    $json = $record | ConvertTo-Json -Depth 20
-    [System.IO.File]::WriteAllText(
-        $Path,
-        $json,
-        [System.Text.UTF8Encoding]::new($false))
-}
-
 $fixtureDir = Join-Path $env:TEMP ('RcsRobotSimulation\stat-comparison-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
 $baselineFixture = Join-Path $fixtureDir 'baseline.json'
 $variantFixture = Join-Path $fixtureDir 'variant.json'
 $blockedFixture = Join-Path $fixtureDir 'blocked.json'
 $mapMismatchFixture = Join-Path $fixtureDir 'map-mismatch.json'
-New-ExperimentFixture $baselineFixture 8 'FifoTaskPriorityPolicy'
-New-ExperimentFixture $variantFixture 9 'HighestPriorityThenFifoTaskPriorityPolicy'
-New-ExperimentFixture $blockedFixture 9 'HighestPriorityThenFifoTaskPriorityPolicy' 20261202
-New-ExperimentFixture $mapMismatchFixture 9 'HighestPriorityThenFifoTaskPriorityPolicy' 20261201 ('b' * 64)
+$fixtureGeneratorProject = Join-Path `
+    $PSScriptRoot `
+    'RobotSim.StatFixtureGenerator\RobotSim.StatFixtureGenerator.csproj'
+$dotnet = (Get-Command dotnet -ErrorAction SilentlyContinue)?.Source
+if ([string]::IsNullOrWhiteSpace($dotnet)) {
+    $dotnet = 'C:\Program Files\dotnet\dotnet.exe'
+}
+if (-not (Test-Path -LiteralPath $dotnet)) {
+    throw "未找到 dotnet：$dotnet"
+}
+if (-not (Test-Path -LiteralPath $fixtureGeneratorProject)) {
+    throw "未找到 STAT 夹具生成器：$fixtureGeneratorProject"
+}
+
+& $dotnet run `
+    --project $fixtureGeneratorProject `
+    --configuration Release `
+    --no-launch-profile `
+    -- $fixtureDir
+if ($LASTEXITCODE -ne 0) {
+    throw "STAT 夹具生成失败，退出码 $LASTEXITCODE"
+}
 
 Get-Process -Name RobotSim.WinForms -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
