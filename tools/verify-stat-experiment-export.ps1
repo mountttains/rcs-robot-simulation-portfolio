@@ -19,6 +19,28 @@ public static class StatExportNative {
 
 if (-not (Test-Path $ExePath)) { throw "未找到可执行文件：$ExePath" }
 
+function New-AlgorithmProfileId([string]$PriorityPolicy) {
+    $components = @(
+        'Dijkstra',
+        'TrafficController',
+        'DefaultPathExecutionPlanner',
+        'FirstAwaitingExecutionFrontierPolicy',
+        'ConfiguredDeadlockVictimPolicy',
+        'NearestIdleRobotAssignmentPolicy',
+        'DefaultTaskReturnPolicy',
+        $PriorityPolicy,
+        'NeverPreemptTaskPreemptionPolicy',
+        'PreserveTaskExecutionFailurePolicy'
+    )
+    $canonical = ($components | ForEach-Object {
+        '{0}:{1}' -f $_.Length, $_
+    }) -join '|'
+    $hash = [System.Security.Cryptography.SHA256]::HashData(
+        [System.Text.Encoding]::UTF8.GetBytes($canonical))
+    return 'algorithm-profile-v1-' +
+        ([System.Convert]::ToHexString($hash).ToLowerInvariant())
+}
+
 function New-ExperimentFixture(
     [string]$Path,
     [int]$CompletedTasks,
@@ -44,6 +66,7 @@ function New-ExperimentFixture(
         robotCount = 4
         pathPlanner = 'Dijkstra'
         trafficPolicy = 'TrafficController'
+        algorithmProfileId = New-AlgorithmProfileId $PriorityPolicy
         fleetTuning = [ordered]@{
             maxRecoveryAttempts = 3
             retreatCooldownTicks = 80

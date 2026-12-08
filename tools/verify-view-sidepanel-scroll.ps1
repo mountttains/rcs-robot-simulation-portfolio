@@ -396,14 +396,14 @@ function Run-FleetCase(
                 $root `
                 ([System.Windows.Automation.ControlType]::List) `
                 '业务态势列表滚动区')
-        }.GetNewClosure()) 5000)
+        }) 5000)
         $scrollHost = Find-Element `
             $root `
             ([System.Windows.Automation.ControlType]::List) `
             '业务态势列表滚动区'
         $rowPresent = Wait-For ({
             $null -ne (Find-RobotRow $root $robotId)
-        }.GetNewClosure()) 5000
+        }) 5000
         Add-Result `
             $results `
             "$count 车最后一行存在" `
@@ -417,7 +417,7 @@ function Run-FleetCase(
         Send-VerticalScroll $scrollHost ([ViewSidePanelScrollNative]::SB_TOP)
         [void](Wait-For ({
             Test-ScrollAtTop (Get-VerticalScrollInfo $scrollHost)
-        }.GetNewClosure()))
+        }))
         $topInfo = Get-VerticalScrollInfo $scrollHost
         $topReachable = Test-ScrollAtTop $topInfo
 
@@ -455,11 +455,11 @@ function Run-FleetCase(
         Send-VerticalScroll $scrollHost ([ViewSidePanelScrollNative]::SB_TOP)
         [void](Wait-For ({
             Test-ScrollAtTop (Get-VerticalScrollInfo $scrollHost)
-        }.GetNewClosure()))
+        }))
         Send-VerticalScroll $scrollHost ([ViewSidePanelScrollNative]::SB_BOTTOM)
         $barReached = Wait-For ({
             Test-RobotRowReachable $root $scrollHost $robotId
-        }.GetNewClosure()) 3000
+        }) 3000
         $barInfo = Get-VerticalScrollInfo $scrollHost
         $barAtBottom = Test-ScrollAtBottom $barInfo
         Add-Result `
