@@ -9522,3 +9522,18 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 
 未执行项：未运行全部长实验矩阵，未重跑 TaskRepository 窗口级恢复；任务仓库源码路径仍以
 五类策略身份相等作为恢复门禁。`EXP-0026` 未执行，本次不形成其行为结论，也不纳入 v0.1。
+
+## 测试批次 — 2026-12-08 路径规划算法可插拔
+
+| 项目 | 结果 |
+|---|---|
+| Release 解决方案构建 | **0 警告 / 0 错误** |
+| `AlgorithmProfileTests`、`QuickAlgorithmComparisonRunnerTests`、`SortingRuntimeSnapshotTests` 定向 | **17 / 17 通过** |
+| 默认 Profile / Dijkstra Profile 装配 | 通过 |
+| 未知、空白、重复、null 配置拒绝 | 通过 |
+| Stopped 状态切换并重建、Running 状态拒绝 | 通过 |
+| 相同场景、种子与 Profile 的确定性状态复现 | 通过；墙钟规划耗时不计入确定性判据 |
+| `PathPlannerId` 进入快照与实验 JSON 并回读 | 通过 |
+| QuickComparison 与主场景共用路径规划创建入口 | 通过 |
+
+未执行：完整 Core 全量回归、真实窗口级算法选择和运行中禁用状态自动化。

@@ -203,6 +203,9 @@ public sealed record SortingRuntimeSnapshot
 
     public ExperimentExecutionProfile ExecutionProfile { get; }
 
+    /// <summary>本次快照实际使用的路径规划实现稳定 ID。</summary>
+    public string PathPlannerId => ExecutionProfile.PathPlanner;
+
     public MetricsSnapshot Metrics { get; }
 
     /// <summary>

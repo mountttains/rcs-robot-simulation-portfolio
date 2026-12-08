@@ -1,6 +1,7 @@
 using System.Text;
 using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Adapters.Wes;
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
@@ -256,12 +257,19 @@ public sealed class MainForm : Form
     private readonly UiSwitch _autoArchiveTaskFlowCheck = new();
     private readonly UiSwitch _autoArchiveFaultEvidenceCheck = new();
     private readonly SegmentedControl _venueSegment = new();
+    private readonly SegmentedControl _pathPlannerSegment = new();
+    private readonly Label _pathPlannerIdLabel = new();
+    private readonly Label _pathPlannerNote = new();
     private readonly Label _venueNote = new();
     private readonly Label _mapFileNote = new();
     private readonly UiButton _openMapButton = new();
     private readonly UiButton _saveMapButton = new();
     private readonly UiButton _openMonitorButton = new();
     private readonly List<ShowcaseVenue> _venues = new(ShowcaseVenue.All);
+    private readonly AlgorithmCatalog _algorithmCatalog =
+        AlgorithmCatalog.Default;
+    private AlgorithmProfile _algorithmProfile =
+        AlgorithmProfile.Default;
     private string? _currentMapPath;
     private bool _mapFileOperationInFlight;
 
@@ -1684,6 +1692,7 @@ public sealed class MainForm : Form
         // 三个复选框加间距已超过原先给的高度；
         // 而三张卡片的行高各自写死，也会让卡片高度与内容多少脱钩。
         var venueCard = BuildVenueCard();
+        var algorithmCard = BuildAlgorithmSettingsCard();
         var fleetCard = BuildFleetSettingsCard();
         var motionCard = BuildMotionSettingsCard();
         var displayCard = BuildDisplaySettingsCard();
@@ -1691,19 +1700,34 @@ public sealed class MainForm : Form
         // 先让容器按默认尺寸完成一次布局，否则子控件的 Height 还是构造时的初始值，
         // 量出来的卡片高度会明显偏小（实测某张卡只量到 206px，内容需要 400+px）。
         _settingsView.Controls.Add(venueCard);
+        _settingsView.Controls.Add(algorithmCard);
         _settingsView.Controls.Add(fleetCard);
         _settingsView.Controls.Add(motionCard);
         _settingsView.Controls.Add(displayCard);
         _settingsView.PerformLayout();
 
         // 用绝对定位纵向堆叠，理由见 RelayoutSettingsCards 的注释。
-        foreach (CardPanel card in new[] { venueCard, fleetCard, motionCard, displayCard })
+        foreach (CardPanel card in new[]
+                 {
+                     venueCard,
+                     algorithmCard,
+                     fleetCard,
+                     motionCard,
+                     displayCard,
+                 })
         {
             card.Dock = DockStyle.None;
             card.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         }
 
-        _settingsCards = new[] { venueCard, fleetCard, motionCard, displayCard };
+        _settingsCards = new[]
+        {
+            venueCard,
+            algorithmCard,
+            fleetCard,
+            motionCard,
+            displayCard,
+        };
 
         // 初始先按当前量到的宽度摆一遍，真实尺寸在窗口定下来后再重排。
         RelayoutSettingsCards();
@@ -1722,7 +1746,7 @@ public sealed class MainForm : Form
         };
     }
 
-    /// <summary>设置页三张卡片，按此顺序自上而下摆放。</summary>
+    /// <summary>设置页卡片，按此顺序自上而下摆放。</summary>
     private CardPanel[] _settingsCards = Array.Empty<CardPanel>();
 
     /// <summary>按当前视图宽度重新摆放三张设置卡片，左对齐、宽度一致、高度按内容实测。</summary>
@@ -1748,11 +1772,15 @@ public sealed class MainForm : Form
         int y = _settingsView.Padding.Top;
         int left = _settingsView.Padding.Left;
 
-        // 第一张场地卡横跨整行；其余设置按可用宽度选择单列或双列。
+        // 场地卡与算法卡横跨整行；其余设置按可用宽度选择单列或双列。
         // 宽屏仍纵向堆会留下大块无意义留白，也让滑杆过长、读数离轨道过远。
         CardPanel venueCard = _settingsCards[0];
         venueCard.SetBounds(left, y, available, CardHeight(venueCard));
         y = venueCard.Bottom + cardGap;
+
+        CardPanel algorithmCard = _settingsCards[1];
+        algorithmCard.SetBounds(left, y, available, CardHeight(algorithmCard));
+        y = algorithmCard.Bottom + cardGap;
 
         bool twoColumns = available >= UiTheme.Scale(SettingsTwoColumnMinWidthDesign);
         if (twoColumns)
@@ -1760,19 +1788,19 @@ public sealed class MainForm : Form
             int columnGap = UiTheme.Scale(12);
             int columnWidth = Math.Max((available - columnGap) / 2, UiTheme.Scale(360));
 
-            CardPanel fleetCard = _settingsCards[1];
-            CardPanel motionCard = _settingsCards[2];
+            CardPanel fleetCard = _settingsCards[2];
+            CardPanel motionCard = _settingsCards[3];
             int rowHeight = Math.Max(CardHeight(fleetCard), CardHeight(motionCard));
             fleetCard.SetBounds(left, y, columnWidth, rowHeight);
             motionCard.SetBounds(left + columnWidth + columnGap, y, columnWidth, rowHeight);
             y += rowHeight + cardGap;
 
-            CardPanel displayCard = _settingsCards[3];
+            CardPanel displayCard = _settingsCards[4];
             displayCard.SetBounds(left, y, available, CardHeight(displayCard));
             return;
         }
 
-        for (int i = 1; i < _settingsCards.Length; i++)
+        for (int i = 2; i < _settingsCards.Length; i++)
         {
             CardPanel card = _settingsCards[i];
             card.SetBounds(left, y, available, CardHeight(card));
@@ -1907,6 +1935,173 @@ public sealed class MainForm : Form
 
         card.AddContent(layout);
         return card;
+    }
+
+    private CardPanel BuildAlgorithmSettingsCard()
+    {
+        var card = new CardPanel(
+            "路径规划算法",
+            "仅允许在 Stopped 状态应用；切换会重建场景、任务、统计和预约")
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, UiTheme.Scale(10)),
+        };
+
+        var layout = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = false,
+            BackColor = UiTheme.Card,
+            Padding = new Padding(0, UiTheme.Scale(4), 0, 0),
+            Margin = Padding.Empty,
+        };
+
+        _pathPlannerSegment.SetOptions(
+            _algorithmCatalog.PathPlanners
+                .Select(registration => registration.DisplayName)
+                .ToArray());
+        _pathPlannerSegment.AccessibleName = "路径规划算法";
+        _pathPlannerSegment.AccessibleDescription =
+            "运行中禁用；停止后选择会重建当前场景。";
+        _pathPlannerSegment.Margin =
+            new Padding(0, 0, 0, UiTheme.Scale(8));
+
+        _pathPlannerIdLabel.AutoSize = false;
+        _pathPlannerIdLabel.Height =
+            TextRenderer.MeasureText("国", UiTheme.FontTitle).Height +
+            UiTheme.Scale(8);
+        _pathPlannerIdLabel.Font = UiTheme.FontTitle;
+        _pathPlannerIdLabel.ForeColor = UiTheme.TextPrimary;
+        _pathPlannerIdLabel.BackColor = UiTheme.Card;
+        _pathPlannerIdLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _pathPlannerIdLabel.Margin =
+            new Padding(0, 0, 0, UiTheme.Scale(4));
+        _pathPlannerIdLabel.AccessibleName = "当前路径规划算法 ID";
+
+        _pathPlannerNote.AutoSize = false;
+        _pathPlannerNote.Height =
+            TextRenderer.MeasureText("国", UiTheme.FontSmall).Height * 2 +
+            UiTheme.Scale(12);
+        _pathPlannerNote.Font = UiTheme.FontSmall;
+        _pathPlannerNote.ForeColor = UiTheme.TextMuted;
+        _pathPlannerNote.BackColor = UiTheme.Card;
+        _pathPlannerNote.TextAlign = ContentAlignment.MiddleLeft;
+        _pathPlannerNote.Margin = Padding.Empty;
+        _pathPlannerNote.Text =
+            "A* 是当前运行默认；Dijkstra 仅作为实验候选。" +
+            "\r\n本阶段不提供运行中热切换，也不改变 TRAF、EXEC、TASK 或死锁默认策略。";
+
+        layout.Controls.Add(_pathPlannerSegment);
+        layout.Controls.Add(_pathPlannerIdLabel);
+        layout.Controls.Add(_pathPlannerNote);
+        layout.Height = layout.Padding.Vertical +
+            _pathPlannerSegment.Height + _pathPlannerSegment.Margin.Vertical +
+            _pathPlannerIdLabel.Height + _pathPlannerIdLabel.Margin.Vertical +
+            _pathPlannerNote.Height + _pathPlannerNote.Margin.Vertical;
+
+        void SyncRowWidths()
+        {
+            int available =
+                layout.ClientSize.Width - layout.Padding.Horizontal;
+            if (available <= 0)
+            {
+                return;
+            }
+
+            _pathPlannerIdLabel.Width = available;
+            _pathPlannerNote.Width = available;
+        }
+
+        layout.Resize += (_, _) => SyncRowWidths();
+        card.AddContent(layout);
+        SyncRowWidths();
+        SyncPathPlannerSelection();
+        UpdatePathPlannerDisplay(_algorithmProfile.PathPlannerId);
+        return card;
+    }
+
+    private void ApplyPathPlannerSelection(int index)
+    {
+        if (index < 0 || index >= _algorithmCatalog.PathPlanners.Count)
+        {
+            SyncPathPlannerSelection();
+            return;
+        }
+
+        string requestedId =
+            _algorithmCatalog.PathPlanners[index].Id;
+        if (string.Equals(
+                requestedId,
+                _algorithmProfile.PathPlannerId,
+                StringComparison.Ordinal))
+        {
+            SyncPathPlannerSelection();
+            return;
+        }
+
+        string? stateRejection =
+            ScenarioCompositionRoot.ValidateAlgorithmSelectionState(
+                _runControl.State);
+        if (stateRejection is not null)
+        {
+            SyncPathPlannerSelection();
+            _eventLog.Append(
+                "警示",
+                stateRejection);
+            return;
+        }
+
+        AlgorithmProfile requestedProfile =
+            _algorithmProfile.WithPathPlannerId(requestedId);
+        try
+        {
+            ResetScenarioForNewRun(
+                _host.Venue,
+                _currentMapPath,
+                requestedProfile);
+            _eventLog.Append(
+                "参数",
+                $"路径规划算法已应用 · {requestedId} · 场景、任务、统计和预约已重建");
+        }
+        catch (Exception ex)
+        {
+            SyncPathPlannerSelection();
+            ReportSceneTransitionFailure("路径规划算法切换失败", ex);
+        }
+    }
+
+    private void SyncPathPlannerSelection()
+    {
+        int index = -1;
+        for (int i = 0; i < _algorithmCatalog.PathPlanners.Count; i++)
+        {
+            if (string.Equals(
+                    _algorithmCatalog.PathPlanners[i].Id,
+                    _algorithmProfile.PathPlannerId,
+                    StringComparison.Ordinal))
+            {
+                index = i;
+                break;
+            }
+        }
+
+        if (index >= 0)
+        {
+            _pathPlannerSegment.SetSelectedIndex(index);
+        }
+    }
+
+    private void UpdatePathPlannerDisplay(string pathPlannerId)
+    {
+        _pathPlannerIdLabel.Text = $"当前 PathPlannerId：{pathPlannerId}";
+        _pathPlannerIdLabel.AccessibleDescription =
+            $"当前实际路径规划算法为 {pathPlannerId}。";
+        _pathPlannerSegment.AccessibleDescription =
+            _runControl.IsStopped
+                ? $"当前实际路径规划算法为 {pathPlannerId}；可选择并重建场景。"
+                : $"当前实际路径规划算法为 {pathPlannerId}；运行中禁止切换。";
     }
 
     /// <summary>
@@ -2177,7 +2372,8 @@ public sealed class MainForm : Form
     /// </summary>
     private void ResetScenarioForNewRun(
         ShowcaseVenue venue,
-        string? currentMapPath)
+        string? currentMapPath,
+        AlgorithmProfile? algorithmProfile = null)
     {
         if (_sceneGeneration == long.MaxValue)
         {
@@ -2185,17 +2381,22 @@ public sealed class MainForm : Form
                 "UI 场景代次已达到可表示上限。");
         }
 
+        AlgorithmProfile requestedProfile =
+            algorithmProfile ?? _algorithmProfile;
         ActivatePreparedScenarioHost(
-            PrepareScenarioHost(venue),
+            PrepareScenarioHost(venue, requestedProfile),
             venue,
-            currentMapPath);
+            currentMapPath,
+            requestedProfile);
     }
 
     private void ActivatePreparedScenarioHost(
         SortingScenarioHost nextHost,
         ShowcaseVenue venue,
-        string? currentMapPath)
+        string? currentMapPath,
+        AlgorithmProfile algorithmProfile)
     {
+        ArgumentNullException.ThrowIfNull(algorithmProfile);
         if (_sceneGeneration == long.MaxValue)
         {
             throw new InvalidOperationException(
@@ -2253,6 +2454,7 @@ public sealed class MainForm : Form
         WesGatewayStatus wesGatewayStatus =
             _wesGatewayHost.CaptureStatus();
         _sceneGeneration++;
+        _algorithmProfile = algorithmProfile;
         _currentMapPath = currentMapPath;
 
         Exception? previousHostDisposeFailure = null;
@@ -2295,6 +2497,7 @@ public sealed class MainForm : Form
         UpdateMapCardMeta();
         _venueNote.Text = venue.Description;
         SyncVenueSelection();
+        SyncPathPlannerSelection();
         UpdateMapFileNote();
 
         RefreshEverything(_host.Snapshot);
@@ -2529,7 +2732,9 @@ public sealed class MainForm : Form
         }
     }
 
-    private SortingScenarioHost PrepareScenarioHost(ShowcaseVenue venue)
+    private SortingScenarioHost PrepareScenarioHost(
+        ShowcaseVenue venue,
+        AlgorithmProfile? algorithmProfile = null)
     {
         int robotCount = Math.Clamp(
             _robotCountTrackBar.Value,
@@ -2539,7 +2744,8 @@ public sealed class MainForm : Form
             venue,
             robotCount,
             _accelerationTrackBar.Value / 10.0,
-            _angularSpeedTrackBar.Value);
+            _angularSpeedTrackBar.Value,
+            algorithmProfile: algorithmProfile);
         return PrepareScenarioHost(
             scenario,
             applyMotionControls: true);
@@ -2598,31 +2804,36 @@ public sealed class MainForm : Form
         int robotCount,
         double accelerationMps2,
         double angularSpeedDegPerSec,
-        IReadOnlyList<RobotPlacement>? robotPlacements = null)
+        IReadOnlyList<RobotPlacement>? robotPlacements = null,
+        AlgorithmProfile? algorithmProfile = null)
     {
+        AlgorithmProfile profile =
+            algorithmProfile ?? _algorithmProfile;
 #if DEBUG
         if (_testDeviceFailure is { } failureAcceptance)
         {
-            return new SortingScenario(
+            return ScenarioCompositionRoot.CreateSortingScenario(
                 venue,
                 robotCount,
                 accelerationMps2,
                 angularSpeedDegPerSec,
+                profile,
+                _algorithmCatalog,
                 devicePortFactory: robot =>
                     new FaultInjectingSimulationDeviceAdapter(
                         robot,
                         failureAcceptance,
                         failureCount: _testDeviceFailureCount),
-                pathPlanner: new AStarPathPlanner(),
                 robotPlacements: robotPlacements);
         }
 #endif
-        return new SortingScenario(
+        return ScenarioCompositionRoot.CreateSortingScenario(
             venue,
             robotCount,
             accelerationMps2,
             angularSpeedDegPerSec,
-            pathPlanner: new AStarPathPlanner(),
+            profile,
+            _algorithmCatalog,
             robotPlacements: robotPlacements);
     }
 
@@ -3235,6 +3446,11 @@ public sealed class MainForm : Form
             RunGuardedUiAction(
                 "切换场地",
                 () => HandleVenueSelection(index));
+
+        _pathPlannerSegment.SelectionChanged += (_, index) =>
+            RunGuardedUiAction(
+                "切换路径规划算法",
+                () => ApplyPathPlannerSelection(index));
     }
 
     /// <summary>监控页只有画布持有焦点时，窗体才转发控制键。</summary>
@@ -3979,6 +4195,8 @@ public sealed class MainForm : Form
             stableOperational && !_taskCreateInFlight;
         _exportTaskFlowButton.Enabled = !_taskFlowExportInFlight;
         _taskHistoryButton.Enabled = !_taskHistoryBrowseInFlight;
+        _pathPlannerSegment.Enabled = _runControl.IsStopped;
+        UpdatePathPlannerDisplay(_host.Snapshot.PathPlannerId);
         UpdateCancelTaskState();
         UpdateFaultBanner();
         LayoutTopBar();
@@ -5082,7 +5300,8 @@ public sealed class MainForm : Form
             ActivatePreparedScenarioHost(
                 candidateHost,
                 venue,
-                mapPath);
+                mapPath,
+                _algorithmProfile);
             activated = true;
             candidateHost = null;
 
@@ -7582,6 +7801,7 @@ public sealed class MainForm : Form
         RefreshSidePanel(snapshot, visualStates);
         RefreshStatus(snapshot, visualStates);
         UpdateFleetNote();
+        UpdatePathPlannerDisplay(runtimeSnapshot.PathPlannerId);
         UpdateCancelTaskState();
 
         if (_activeView == ViewTasks)

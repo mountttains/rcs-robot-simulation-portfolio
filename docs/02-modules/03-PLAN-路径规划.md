@@ -306,3 +306,11 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 - 动态交通上下文是否允许在首次规划中作为硬阻塞，见 ADR-0008（Proposed）。
 - 代码位置：`src/RobotSim.Core/Pathfinding/IPathPlanner.cs`、`PathResult.cs`、`PathCostModel.cs`、`AStarPathfinder.cs`、`DijkstraPathfinder.cs`、`PathExecutionEstimator.cs`。
 - 人工直连代码位置：`FleetSimulation.StartManualDirectMove`、`TraceRun`、`AdvanceManualDirect`；该通道不属于 PLAN。
+
+## 13. 2026-12-08 可插拔装配实现
+
+- `AlgorithmProfile` 是场景算法配置的稳定入口；当前只应用 `PathPlannerId`，TRAF/EXEC/死锁/TASK 字段只保留结构。
+- `AlgorithmCatalog` 登记 A*（当前默认）与 Dijkstra（实验候选），目录拒绝 null、空白、未知和重复 ID。
+- `ScenarioCompositionRoot` 从 Profile 创建 `IPathPlanner` 并装配 `SortingScenario`；`SortingScenario` 已移入 Core 的 `Simulation` 命名空间，保持纯 Core 装配。
+- `QuickAlgorithmComparisonRunner` 的 A*、Dijkstra 和加权 A* 基础搜索复用该创建入口。场景切换只允许在 `Stopped` 状态执行，切换后重建任务、统计和预约。
+- `SortingRuntimeSnapshot.PathPlannerId` 与实验记录 `execution.pathPlanner` 保存实际实现 ID。固定判据 `AlgorithmProfileTests` 已验证默认 A*、Dijkstra 装配、输入拒绝、停止态重建、运行态拒绝、可复现性及快照/实验追溯。

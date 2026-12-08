@@ -333,3 +333,5 @@ VIEW 事件：
 - `src/RobotSim.Core/Simulation/SimulationHost.cs`（**已测试并接入生产**）
 
 2026-12-04 静态开发补充：`SortingScenario.StandbyCells` 返回包装内部数组的只读视图，调用方不能改写回流待命格。该边界已开发未验证。
+
+2026-12-08 路径算法设置补充：设置页新增“路径规划算法”卡片，选项来自 `AlgorithmCatalog`。控件只在 `Stopped` 状态启用；应用选择时通过 `ScenarioCompositionRoot` 重建当前场景，任务、统计和预约随旧场景一并丢弃。设置页显示实际 `PathPlannerId`，运行中切换由 UI 禁用和 `SimulationRunState` 判据双重拒绝。固定 Core 判据 `AlgorithmProfileTests` 已覆盖停止态重建和运行态拒绝。

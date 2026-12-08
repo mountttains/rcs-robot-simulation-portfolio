@@ -1,3 +1,4 @@
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
@@ -305,7 +306,7 @@ public static class QuickAlgorithmComparisonRunner
             {
                 new CandidateDefinition(
                     "current-a-star",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral,
                     IsBaseline: true),
                 new CandidateDefinition(
@@ -324,7 +325,7 @@ public static class QuickAlgorithmComparisonRunner
                     IsBaseline: false),
                 new CandidateDefinition(
                     "dijkstra-default",
-                    new DijkstraPathPlanner(),
+                    CreateDijkstraPathPlanner(),
                     neutral,
                     IsBaseline: false),
             },
@@ -332,17 +333,17 @@ public static class QuickAlgorithmComparisonRunner
             {
                 new CandidateDefinition(
                     "hard-soft-current",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with { TrafficAwarePlanning = true },
                     IsBaseline: true),
                 new CandidateDefinition(
                     "traffic-off",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral,
                     IsBaseline: false),
                 new CandidateDefinition(
                     "soft-only",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with
                     {
                         TrafficAwarePlanning = true,
@@ -351,7 +352,7 @@ public static class QuickAlgorithmComparisonRunner
                     IsBaseline: false),
                 new CandidateDefinition(
                     "hard-soft-max8",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with
                     {
                         TrafficAwarePlanning = true,
@@ -364,12 +365,12 @@ public static class QuickAlgorithmComparisonRunner
             {
                 new CandidateDefinition(
                     "first-only",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with { TrafficAwarePlanning = true },
                     IsBaseline: true),
                 new CandidateDefinition(
                     "event-unlimited",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with
                     {
                         TrafficAwarePlanning = true,
@@ -393,7 +394,7 @@ public static class QuickAlgorithmComparisonRunner
                     IsBaseline: false),
                 new CandidateDefinition(
                     "event-budget-2",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with
                     {
                         TrafficAwarePlanning = true,
@@ -404,7 +405,7 @@ public static class QuickAlgorithmComparisonRunner
                     IsBaseline: false),
                 new CandidateDefinition(
                     "event-budget-4",
-                    new AStarPathPlanner(),
+                    CreateAStarPathPlanner(),
                     neutral with
                     {
                         TrafficAwarePlanning = true,
@@ -417,6 +418,15 @@ public static class QuickAlgorithmComparisonRunner
             _ => throw new ArgumentOutOfRangeException(nameof(family)),
         };
     }
+
+    internal static IPathPlanner CreateAStarPathPlanner() =>
+        ScenarioCompositionRoot.CreatePathPlanner(
+            AlgorithmProfile.Default);
+
+    internal static IPathPlanner CreateDijkstraPathPlanner() =>
+        ScenarioCompositionRoot.CreatePathPlanner(
+            new AlgorithmProfile(
+                AlgorithmCatalog.DijkstraPathPlannerId));
 
     private static string CandidateAdr(QuickAlgorithmFamily family) =>
         family switch
@@ -456,10 +466,13 @@ public static class QuickAlgorithmComparisonRunner
         string algorithmId,
         PathCostModel.PathCostWeights weights) : IPathPlanner
     {
+        private readonly IPathPlanner _basePlanner =
+            QuickAlgorithmComparisonRunner.CreateAStarPathPlanner();
+
         public string AlgorithmId { get; } = algorithmId;
 
         public PathResult Plan(PathPlanningRequest request) =>
-            AStarPathfinder.FindPath(
+            _basePlanner.Plan(
                 request with { CostWeights = weights });
     }
 }
