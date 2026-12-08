@@ -310,3 +310,12 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 - `ScenarioCompositionRoot` 从 Profile 创建 `IPathPlanner` 并装配 `SortingScenario`；`SortingScenario` 已移入 Core 的 `Simulation` 命名空间，保持纯 Core 装配。
 - `QuickAlgorithmComparisonRunner` 的 A*、Dijkstra 和加权 A* 基础搜索复用该创建入口。场景切换只允许在 `Stopped` 状态执行，切换后重建任务、统计和预约。
 - `SortingRuntimeSnapshot.PathPlannerId` 与实验记录 `execution.pathPlanner` 保存实际实现 ID。固定判据 `AlgorithmProfileTests` 已验证默认 A*、Dijkstra 装配、输入拒绝、停止态重建、运行态拒绝、可复现性及快照/实验追溯。
+
+## 14. 2026-12-08 前沿策略接入
+
+- `ExecutionAlgorithmProfile` 同时保存 `PlannerId` 与 `FrontierPolicyId`；
+  `ScenarioCompositionRoot` 通过类别工厂创建并注入路径执行规划器和路径准备前沿策略。
+- 默认仍是固定第一调度位 `FirstAwaitingExecutionFrontierPolicy`。最长等待和最高任务优先级
+  只作为 `ExperimentalCandidate`，不改变生产默认。
+- `AlgorithmProfile.ProfileId` 同时覆盖路径规划、执行规划和前沿身份，并进入快照、
+  实验记录、故障证据和运行恢复。Profile 或前沿身份不一致时恢复拒绝。

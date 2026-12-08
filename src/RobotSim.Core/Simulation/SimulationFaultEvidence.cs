@@ -65,6 +65,7 @@ public sealed record SimulationFaultReplayContext(
     double StepSeconds,
     string PathPlanner,
     string TrafficPolicy,
+    string AlgorithmProfileId,
     TaskPolicyProfile TaskPolicies,
     double? NoProgressTimeoutSeconds,
     bool RelayAfterDrop,

@@ -131,6 +131,7 @@ public sealed record SimulationFaultReplayContextDocument(
     double StepSeconds,
     string PathPlanner,
     string TrafficPolicy,
+    string AlgorithmProfileId,
     SimulationFaultTaskPolicyProfileDocument TaskPolicies,
     double? NoProgressTimeoutSeconds,
     bool RelayAfterDrop,
@@ -463,6 +464,7 @@ public static class SimulationFaultEvidenceExporter
             context.StepSeconds,
             context.PathPlanner,
             context.TrafficPolicy,
+            context.AlgorithmProfileId,
             new SimulationFaultTaskPolicyProfileDocument(
                 context.TaskPolicies.AssignmentPolicy,
                 context.TaskPolicies.ReturnPolicy,
@@ -610,6 +612,9 @@ public static class SimulationFaultEvidenceExporter
         PolicyIdentityText.Normalize(
             context.TrafficPolicy,
             nameof(context.TrafficPolicy));
+        PolicyIdentityText.Normalize(
+            context.AlgorithmProfileId,
+            nameof(context.AlgorithmProfileId));
         if (context.ExecutionPlanner is { } executionPlanner)
         {
             PolicyIdentityText.Normalize(

@@ -1812,6 +1812,10 @@ public static class SimulationFaultEvidenceReader
             errors,
             context.TrafficPolicy,
             "replayContext.trafficPolicy");
+        RequirePolicyIdentity(
+            errors,
+            context.AlgorithmProfileId,
+            "replayContext.algorithmProfileId");
         RequireOptionalPolicyIdentity(
             errors,
             context.ExecutionPlanner,

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
@@ -6,7 +8,7 @@ using RobotSim.Core.Traffic;
 namespace RobotSim.Core.Algorithms;
 
 /// <summary>
-/// 交通控制策略的稳定身份结构。当前阶段只保留字段，不参与实现选择。
+/// 交通控制策略的稳定身份结构。
 /// </summary>
 public sealed record TrafficAlgorithmProfile
 {
@@ -22,23 +24,38 @@ public sealed record TrafficAlgorithmProfile
 }
 
 /// <summary>
-/// 路径执行规划策略的稳定身份结构。当前阶段不改变 EXEC 默认实现。
+/// 路径执行规划与路径准备前沿策略的稳定身份结构。
 /// </summary>
 public sealed record ExecutionAlgorithmProfile
 {
     public static ExecutionAlgorithmProfile Default { get; } = new(
-        nameof(DefaultPathExecutionPlanner));
+        nameof(DefaultPathExecutionPlanner),
+        nameof(FirstAwaitingExecutionFrontierPolicy));
 
     public ExecutionAlgorithmProfile(string plannerId)
+        : this(
+            plannerId,
+            nameof(FirstAwaitingExecutionFrontierPolicy))
+    {
+    }
+
+    public ExecutionAlgorithmProfile(
+        string plannerId,
+        string frontierPolicyId)
     {
         PlannerId = AlgorithmIdentity.Normalize(plannerId, nameof(plannerId));
+        FrontierPolicyId = AlgorithmIdentity.Normalize(
+            frontierPolicyId,
+            nameof(frontierPolicyId));
     }
 
     public string PlannerId { get; }
+
+    public string FrontierPolicyId { get; }
 }
 
 /// <summary>
-/// 死锁恢复策略的稳定身份结构。当前阶段不改变死锁默认行为。
+/// 死锁恢复策略的稳定身份结构。
 /// </summary>
 public sealed record DeadlockAlgorithmProfile
 {
@@ -103,11 +120,13 @@ public sealed record TaskAlgorithmProfile
 }
 
 /// <summary>
-/// 一次仿真装配所使用的算法配置。当前仅 PathPlannerId 是可选入口；
-/// 其余结构已稳定落位，但不会因本类型出现而改变 TRAF、EXEC、死锁或 TASK 行为。
+/// 一次仿真装配所使用的算法配置。ProfileId 是由全部组件稳定 ID 派生的
+/// 组合身份，用于快照、实验记录、故障证据和运行恢复的一致性校验。
 /// </summary>
 public sealed record AlgorithmProfile
 {
+    public const string ProfileIdPrefix = "algorithm-profile-v1-";
+
     public AlgorithmProfile(string pathPlannerId)
         : this(
             pathPlannerId,
@@ -137,6 +156,17 @@ public sealed record AlgorithmProfile
         Execution = execution;
         Deadlock = deadlock;
         Task = task;
+        ProfileId = CreateProfileId(
+            PathPlannerId,
+            Traffic.PolicyId,
+            Execution.PlannerId,
+            Execution.FrontierPolicyId,
+            Deadlock.VictimPolicyId,
+            Task.AssignmentPolicyId,
+            Task.ReturnPolicyId,
+            Task.PriorityPolicyId,
+            Task.PreemptionPolicyId,
+            Task.ExecutionFailurePolicyId);
     }
 
     /// <summary>
@@ -146,6 +176,8 @@ public sealed record AlgorithmProfile
         AlgorithmCatalog.AStarPathPlannerId);
 
     public string PathPlannerId { get; }
+
+    public string ProfileId { get; }
 
     public TrafficAlgorithmProfile Traffic { get; }
 
@@ -162,6 +194,62 @@ public sealed record AlgorithmProfile
             Execution,
             Deadlock,
             Task);
+
+    public AlgorithmProfile WithTrafficPolicyId(string policyId) =>
+        new(
+            PathPlannerId,
+            new TrafficAlgorithmProfile(policyId),
+            Execution,
+            Deadlock,
+            Task);
+
+    public AlgorithmProfile WithExecutionPlannerId(string plannerId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            new ExecutionAlgorithmProfile(
+                plannerId,
+                Execution.FrontierPolicyId),
+            Deadlock,
+            Task);
+
+    public AlgorithmProfile WithExecutionPreparationFrontierPolicyId(
+        string frontierPolicyId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            new ExecutionAlgorithmProfile(
+                Execution.PlannerId,
+                frontierPolicyId),
+            Deadlock,
+            Task);
+
+    public AlgorithmProfile WithDeadlockVictimPolicyId(string victimPolicyId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            Execution,
+            new DeadlockAlgorithmProfile(victimPolicyId),
+            Task);
+
+    private static string CreateProfileId(
+        params string[] componentIds)
+    {
+        string canonical = string.Join(
+            '|',
+            componentIds.Select(id => $"{id.Length}:{id}"));
+        byte[] hash = SHA256.HashData(
+            Encoding.UTF8.GetBytes(canonical));
+        return ProfileIdPrefix +
+            Convert.ToHexString(hash).ToLowerInvariant();
+    }
+}
+
+/// <summary>可选目录中算法实现的成熟度声明。</summary>
+public enum AlgorithmMaturity
+{
+    CurrentDefault = 1,
+    ExperimentalCandidate = 2,
 }
 
 /// <summary>路径规划候选的成熟度。CurrentDefault 只表示当前运行默认。</summary>
@@ -232,8 +320,27 @@ public sealed class AlgorithmCatalog
 
     public AlgorithmCatalog(
         IEnumerable<PathPlannerRegistration> pathPlanners)
+        : this(
+            pathPlanners,
+            TrafficAlgorithmFactory.Default,
+            DeadlockAlgorithmFactory.Default,
+            ExecutionAlgorithmFactory.Default,
+            ExecutionPreparationFrontierAlgorithmFactory.Default)
+    {
+    }
+
+    public AlgorithmCatalog(
+        IEnumerable<PathPlannerRegistration> pathPlanners,
+        TrafficAlgorithmFactory trafficPolicies,
+        DeadlockAlgorithmFactory deadlockPolicies,
+        ExecutionAlgorithmFactory executionPlanners,
+        ExecutionPreparationFrontierAlgorithmFactory preparationFrontiers)
     {
         ArgumentNullException.ThrowIfNull(pathPlanners);
+        ArgumentNullException.ThrowIfNull(trafficPolicies);
+        ArgumentNullException.ThrowIfNull(deadlockPolicies);
+        ArgumentNullException.ThrowIfNull(executionPlanners);
+        ArgumentNullException.ThrowIfNull(preparationFrontiers);
 
         PathPlannerRegistration[] registrations = pathPlanners.ToArray();
         if (registrations.Length == 0)
@@ -288,11 +395,26 @@ public sealed class AlgorithmCatalog
             registration => registration.Id,
             StringComparer.Ordinal);
         DefaultPathPlannerId = defaults[0].Id;
+        TrafficPolicies = trafficPolicies;
+        DeadlockPolicies = deadlockPolicies;
+        ExecutionPlanners = executionPlanners;
+        PreparationFrontiers = preparationFrontiers;
     }
 
     public IReadOnlyList<PathPlannerRegistration> PathPlanners { get; }
 
     public string DefaultPathPlannerId { get; }
+
+    public TrafficAlgorithmFactory TrafficPolicies { get; }
+
+    public DeadlockAlgorithmFactory DeadlockPolicies { get; }
+
+    public ExecutionAlgorithmFactory ExecutionPlanners { get; }
+
+    public ExecutionPreparationFrontierAlgorithmFactory PreparationFrontiers
+    {
+        get;
+    }
 
     public PathPlannerRegistration GetPathPlanner(string? id)
     {
@@ -335,6 +457,24 @@ public sealed class AlgorithmCatalog
         ArgumentNullException.ThrowIfNull(profile);
         return CreatePathPlanner(profile.PathPlannerId);
     }
+
+    public ITrafficPolicy CreateTrafficPolicy(
+        TrafficAlgorithmProfile? profile,
+        IntersectionMap intersections) =>
+        TrafficPolicies.Create(profile, intersections);
+
+    public IDeadlockVictimPolicy CreateDeadlockVictimPolicy(
+        DeadlockAlgorithmProfile? profile) =>
+        DeadlockPolicies.Create(profile);
+
+    public IPathExecutionPlanner CreateExecutionPlanner(
+        ExecutionAlgorithmProfile? profile) =>
+        ExecutionPlanners.Create(profile);
+
+    public IExecutionPreparationFrontierPolicy
+        CreateExecutionPreparationFrontierPolicy(
+            ExecutionAlgorithmProfile? profile) =>
+        PreparationFrontiers.Create(profile);
 }
 
 internal static class AlgorithmIdentity

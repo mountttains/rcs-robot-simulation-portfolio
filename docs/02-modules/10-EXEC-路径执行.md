@@ -399,3 +399,8 @@ Unrequested -> Requesting -> Granted -> Turning -> Moving -> Completed
 - 活动路径替换是否允许原子覆盖，还是必须先取消完成。
 - 代码位置：`src/RobotSim.Core/Simulation/PathExecutionController.cs` 的 `AdvanceReservedPath`、`TryReserveNextSegment`、`CompleteMovingSegment`、`CompleteTurnIfNeeded`、`TryShrinkReservationToCurrentCell`、`SubmitCommand`、`FailExecution`；`FleetSimulation.cs` 的 `TryAdvanceDispatch`、`ShrinkReservationToCurrentCell`、`ArriveFromManualDirect`。
 - 指令计划代码位置：`src/RobotSim.Core/Pathfinding/RouteCommandBuilder.cs`。
+
+2026-12-08 EXEC 类别工厂接入：`ExecutionAlgorithmFactory` 通过稳定 ID 创建
+`IPathExecutionPlanner`，`ScenarioCompositionRoot` 从统一 Profile 注入。
+生产默认仍为 `DefaultPathExecutionPlanner`，执行动作顺序、整段空间预约和等待语义未改变。
+Profile 及执行策略身份进入快照、实验、故障证据和 `rcs-task-repository-v5` 恢复门禁。

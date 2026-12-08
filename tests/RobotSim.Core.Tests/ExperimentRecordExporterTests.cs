@@ -1,3 +1,4 @@
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
@@ -219,6 +220,8 @@ public class ExperimentRecordExporterTests
             RobotCount: 1,
             PathPlanner: "Dijkstra",
             TrafficPolicy: "TrafficController",
+            AlgorithmProfileId:
+                new AlgorithmProfile("Dijkstra").ProfileId,
             FleetTuning: FleetTuningOptions.EfficiencyFirst,
             Task: task ?? new ExperimentTaskProfile(
                 MaxTasksPerRobot: 1,

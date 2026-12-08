@@ -2370,3 +2370,14 @@ flowchart TD
 > 1. §6 出现具体数字（阀值）时，必须同时有实验编号（NF-R2）；否则该数字应删除。
 > 2. §7 的「当前状态」列若与实现基线不一致，**以实现基线为准**，并修正本文件。
 
+## 附录 C · 2026-12-08 统一算法 Profile 状态补充
+
+`AlgorithmProfile` 已从只应用 PathPlanner 的试点扩展为 TRAF、死锁、EXEC
+和路径准备前沿的真实装配入口。类别工厂负责稳定 ID、成熟度和具体创建；
+`ScenarioCompositionRoot` 负责统一组合。当前生产默认仍为
+`TrafficController`、`ConfiguredDeadlockVictimPolicy`、
+`DefaultPathExecutionPlanner` 与 `FirstAwaitingExecutionFrontierPolicy`。
+组合 Profile ID 与策略身份已进入快照、实验记录、故障证据和
+`rcs-task-repository-v5` 恢复校验。本文相关历史表格中的 v4 状态以实现基线和
+模块文档的 2026-12-08 补充为准；本补充不改变任何算法选型成熟度。
+

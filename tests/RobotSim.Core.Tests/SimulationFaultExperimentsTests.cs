@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
@@ -363,6 +364,7 @@ public class SimulationFaultExperimentsTests
             StepSeconds: StepSeconds,
             PathPlanner: "AStar",
             TrafficPolicy: "TrafficController",
+            AlgorithmProfileId: AlgorithmProfile.Default.ProfileId,
             TaskPolicies: new TaskPolicyProfile(
                 "NearestIdleRobotAssignmentPolicy",
                 "DefaultTaskReturnPolicy",

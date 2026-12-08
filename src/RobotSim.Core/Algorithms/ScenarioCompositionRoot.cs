@@ -3,6 +3,7 @@ using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Algorithms;
 
@@ -45,13 +46,30 @@ public static class ScenarioCompositionRoot
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(catalog);
+        ShowcaseVenue resolvedVenue = venue ?? ShowcaseVenue.Default;
+        var intersections = new IntersectionMap(resolvedVenue.Map);
         IPathPlanner pathPlanner = CreatePathPlanner(profile, catalog);
+        ITrafficPolicy trafficPolicy = catalog.CreateTrafficPolicy(
+            profile.Traffic,
+            intersections);
+        IDeadlockVictimPolicy deadlockVictimPolicy =
+            catalog.CreateDeadlockVictimPolicy(profile.Deadlock);
+        IPathExecutionPlanner executionPlanner =
+            catalog.CreateExecutionPlanner(profile.Execution);
+        IExecutionPreparationFrontierPolicy preparationFrontierPolicy =
+            catalog.CreateExecutionPreparationFrontierPolicy(
+                profile.Execution);
         return new SortingScenario(
-            venue,
+            resolvedVenue,
             robotCount,
             accelerationMps2,
             angularSpeedDegPerSec,
             pathPlanner: pathPlanner,
+            trafficPolicy: trafficPolicy,
+            executionPlanner: executionPlanner,
+            deadlockVictimPolicy: deadlockVictimPolicy,
+            executionPreparationFrontierPolicy: preparationFrontierPolicy,
+            algorithmProfileId: profile.ProfileId,
             devicePortFactory: devicePortFactory,
             robotPlacements: robotPlacements);
     }

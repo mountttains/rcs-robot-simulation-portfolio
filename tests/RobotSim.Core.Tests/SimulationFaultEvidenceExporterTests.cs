@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Persistence;
@@ -54,6 +55,11 @@ public class SimulationFaultEvidenceExporterTests
             "sorting-center",
             root.GetProperty("replayContext")
                 .GetProperty("scenarioId")
+                .GetString());
+        Assert.Equal(
+            AlgorithmProfile.Default.ProfileId,
+            root.GetProperty("replayContext")
+                .GetProperty("algorithmProfileId")
                 .GetString());
         Assert.Equal(
             new string('a', 64),
@@ -546,6 +552,7 @@ public class SimulationFaultEvidenceExporterTests
                 MapFingerprint = new string('c', 64),
                 RobotCount = 8,
                 PathPlanner = "Dijkstra",
+                AlgorithmProfileId = "algorithm-profile-v1-incompatible",
                 TaskPolicies = new TaskPolicyProfile(
                     baseline.TaskPolicies.AssignmentPolicy,
                     baseline.TaskPolicies.ReturnPolicy,
@@ -578,6 +585,9 @@ public class SimulationFaultEvidenceExporterTests
             difference => difference.Code == "PATH_PLANNER");
         Assert.Contains(
             result.Differences,
+            difference => difference.Code == "ALGORITHM_PROFILE");
+        Assert.Contains(
+            result.Differences,
             difference => difference.Code == "TASK_PRIORITY_POLICY");
         Assert.Contains(
             result.Differences,
@@ -606,6 +616,7 @@ public class SimulationFaultEvidenceExporterTests
             document.StepSeconds,
             document.PathPlanner,
             document.TrafficPolicy,
+            document.AlgorithmProfileId,
             new TaskPolicyProfile(
                 document.TaskPolicies.AssignmentPolicy,
                 document.TaskPolicies.ReturnPolicy,
@@ -724,6 +735,7 @@ public class SimulationFaultEvidenceExporterTests
                 StepSeconds: 0.05,
                 PathPlanner: "AStar",
                 TrafficPolicy: "TrafficController",
+                AlgorithmProfileId: AlgorithmProfile.Default.ProfileId,
                 TaskPolicies: new TaskPolicyProfile(
                     "NearestIdleRobotAssignmentPolicy",
                     "DefaultTaskReturnPolicy",

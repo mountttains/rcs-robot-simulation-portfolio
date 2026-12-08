@@ -100,6 +100,7 @@ public sealed class SortingScenario : IDisposable
     private readonly IReadOnlyList<GridPosition> _standbyCellsView;
     private readonly DispatchOptions _dispatchOptions;
     private readonly string _mapFingerprint;
+    private readonly string _algorithmProfileId;
 
     private double _maxSpeedMps;
     private double _angularSpeedDegPerSec;
@@ -111,10 +112,20 @@ public sealed class SortingScenario : IDisposable
         double accelerationMps2,
         double angularSpeedDegPerSec,
         IPathPlanner pathPlanner,
+        ITrafficPolicy trafficPolicy,
+        IPathExecutionPlanner executionPlanner,
+        IDeadlockVictimPolicy deadlockVictimPolicy,
+        IExecutionPreparationFrontierPolicy executionPreparationFrontierPolicy,
+        string algorithmProfileId,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
         IReadOnlyList<RobotPlacement>? robotPlacements = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanner);
+        ArgumentNullException.ThrowIfNull(trafficPolicy);
+        ArgumentNullException.ThrowIfNull(executionPlanner);
+        ArgumentNullException.ThrowIfNull(deadlockVictimPolicy);
+        ArgumentNullException.ThrowIfNull(
+            executionPreparationFrontierPolicy);
         if (robotCount < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(robotCount), robotCount, "车辆数至少为 1。");
@@ -129,6 +140,9 @@ public sealed class SortingScenario : IDisposable
         _standbyCellsView = Array.AsReadOnly(_standbyCells);
         _maxSpeedMps = RobotDefaults.MaxSpeedMps;
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
+        _algorithmProfileId = PolicyIdentityText.Normalize(
+            algorithmProfileId,
+            nameof(algorithmProfileId));
 
         // 交通层用「效率优先」参数组，不用历史默认值。
         //
@@ -147,9 +161,14 @@ public sealed class SortingScenario : IDisposable
             RobotDefaults.SimulationStepSeconds,
             FleetTuningOptions.EfficiencyFirst,
             pathPlanner,
-            devicePortFactory: devicePortFactory,
+            trafficPolicy,
+            executionPlanner,
             robotTaskPriority: robotId =>
-                dispatcher?.GetAssignedTaskPriority(robotId) ?? 0);
+                dispatcher?.GetAssignedTaskPriority(robotId) ?? 0,
+            deadlockVictimPolicy: deadlockVictimPolicy,
+            devicePortFactory: devicePortFactory,
+            executionPreparationFrontierPolicy:
+                executionPreparationFrontierPolicy);
 
         AdmitRobots(
             robotCount,
@@ -305,6 +324,7 @@ public sealed class SortingScenario : IDisposable
             Fleet.StepSeconds,
             Fleet.PathPlannerId,
             Fleet.TrafficPolicyId,
+            _algorithmProfileId,
             CaptureTaskPolicyProfile(),
             _dispatchOptions.NoProgressTimeoutSeconds,
             _dispatchOptions.RelayAfterDrop,
@@ -414,7 +434,8 @@ public sealed class SortingScenario : IDisposable
                 Fleet.TrafficPolicyId,
                 Fleet.ExecutionPlannerPolicyId,
                 Fleet.DeadlockVictimPolicyId,
-                Fleet.ExecutionPreparationFrontierPolicyId),
+                Fleet.ExecutionPreparationFrontierPolicyId,
+                _algorithmProfileId),
             Array.AsReadOnly(robots),
             new TaskRepositoryDispatchOptions(
                 _dispatchOptions.MaxTasksPerRobot,
@@ -489,7 +510,8 @@ public sealed class SortingScenario : IDisposable
                 Fleet.TrafficPolicyId,
                 Fleet.ExecutionPlannerPolicyId,
                 Fleet.DeadlockVictimPolicyId,
-                Fleet.ExecutionPreparationFrontierPolicyId);
+                Fleet.ExecutionPreparationFrontierPolicyId,
+                _algorithmProfileId);
         if (document.FleetPolicies != currentFleetPolicies)
         {
             return TaskRepositoryRestoreResult.Reject(
@@ -1068,6 +1090,7 @@ public sealed class SortingScenario : IDisposable
             Fleet.RobotCount,
             Fleet.PathPlannerId,
             Fleet.TrafficPolicyId,
+            _algorithmProfileId,
             Fleet.Tuning,
             taskProfile,
             taskPolicies,

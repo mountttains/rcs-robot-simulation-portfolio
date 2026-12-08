@@ -52,6 +52,9 @@ public static class TaskRepositoryInspectionFormatter
             $"{document.FleetPolicies.ExecutionPreparationFrontierPolicy}");
         Add(
             lines,
+            $"算法 Profile：{document.FleetPolicies.AlgorithmProfileId}");
+        Add(
+            lines,
             $"调度参数：每车任务 {document.DispatchOptions.MaxTasksPerRobot} · " +
             $"超时 {(document.DispatchOptions.NoProgressTimeoutSeconds is { } timeout ? $"{timeout:0.###} s" : "未启用")} · " +
             $"接力 {(document.DispatchOptions.RelayAfterDrop ? "开" : "关")} · " +

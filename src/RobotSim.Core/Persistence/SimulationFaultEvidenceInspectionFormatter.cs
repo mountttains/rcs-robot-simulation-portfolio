@@ -521,6 +521,8 @@ public static class SimulationFaultEvidenceInspectionFormatter
         if (document.ReplayContext is { } replay)
         {
             detail.AppendLine(
+                $"算法 Profile：{replay.AlgorithmProfileId}");
+            detail.AppendLine(
                 $"路径规划：{replay.PathPlanner}");
             detail.AppendLine(
                 $"交通策略：{replay.TrafficPolicy}");
