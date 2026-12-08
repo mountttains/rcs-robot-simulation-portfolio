@@ -8,7 +8,8 @@ public class TaskPriorityPolicyTests
     [Fact]
     public void DefaultPolicy_RemainsFifoEvenWhenLaterTaskHasHigherPriority()
     {
-        var policy = new FifoTaskPriorityPolicy();
+        ITaskPriorityPolicy policy =
+            TaskPriorityPolicyFactory.CreateDefault();
         var first = new SortingTask("T0001", "P1", "D1", 0.0, priority: 1);
         var second = new SortingTask("T0002", "P1", "D1", 1.0, priority: 100);
 

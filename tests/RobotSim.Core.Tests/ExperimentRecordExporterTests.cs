@@ -46,8 +46,17 @@ public class ExperimentRecordExporterTests
         Assert.Contains("\"pathPlanner\": \"Dijkstra\"", json);
         Assert.Contains("\"trafficPolicy\": \"TrafficController\"", json);
         Assert.Contains("\"taskPolicies\"", json);
+        Assert.Contains(
+            "\"assignmentPolicy\": \"NearestIdleRobotAssignmentPolicy\"",
+            json);
+        Assert.Contains(
+            "\"returnPolicy\": \"DefaultTaskReturnPolicy\"",
+            json);
         Assert.Contains("\"priorityPolicy\": \"FifoTaskPriorityPolicy\"", json);
         Assert.Contains("\"preemptionPolicy\": \"NeverPreemptTaskPreemptionPolicy\"", json);
+        Assert.Contains(
+            "\"executionFailurePolicy\": \"PreserveTaskExecutionFailurePolicy\"",
+            json);
         Assert.Contains("\"minimumPickupServiceCapacity\": 1", json);
         Assert.Contains("\"maximumPickupServiceCapacity\": 1", json);
         Assert.Contains("\"minimumPickupQueueCellCount\": 0", json);

@@ -211,7 +211,11 @@ public readonly record struct FleetRuntimeMetrics(
     int PreparedPathAcceptedCount = 0,
     int PreparedPathRejectedCount = 0,
     int FrontierPathPlanningCount = 0,
-    int FrontierPathAcceptedCount = 0)
+    int FrontierPathAcceptedCount = 0,
+    int EventReplanAttemptCount = 0,
+    int EventReplanSkippedUnchangedCount = 0,
+    int EventReplanInstalledCount = 0,
+    int EventReplanQualityRejectedCount = 0)
 {
     public double AveragePathPlanningMilliseconds =>
         PathPlanningCount > 0
@@ -231,6 +235,16 @@ public readonly record struct BatchPathGoal(
     string RobotId,
     GridPosition GoalCell,
     bool ClearBlockedCellObservation = false);
+
+/// <summary>批量应用目标后准备哪些机器人路径。</summary>
+public enum BatchPathPreparationScope
+{
+    /// <summary>为批次内所有可准备机器人生成候选路径。</summary>
+    AllRobots = 0,
+
+    /// <summary>在当前完整批次候选上只选择一个稳定前沿机器人。</summary>
+    SelectedFrontier = 1,
+}
 
 /// <summary>批量 handoff 收集与提交之间必须保持不变的机器人上下文。</summary>
 public readonly record struct BatchHandoffRobotContext(
@@ -351,6 +365,8 @@ public sealed class FleetSimulation : IDisposable
     private readonly SortedSet<string> _pendingBatchPathRobotIds =
         new(StringComparer.Ordinal);
     private readonly List<BatchPathGoal> _pendingBatchPathGoals = new();
+    private BatchPathPreparationScope _pendingBatchPathPreparationScope =
+        BatchPathPreparationScope.AllRobots;
     private Dictionary<string, IReadOnlyList<GridPosition>>? _batchPlanningShadow;
     private Dictionary<GridPosition, string>? _batchPlanningSegmentOwners;
     private long _tickCount;
@@ -364,6 +380,10 @@ public sealed class FleetSimulation : IDisposable
     private int _preparedPathRejectedCount;
     private int _frontierPathPlanningCount;
     private int _frontierPathAcceptedCount;
+    private int _eventReplanAttemptCount;
+    private int _eventReplanSkippedUnchangedCount;
+    private int _eventReplanInstalledCount;
+    private int _eventReplanQualityRejectedCount;
     private double _totalDrivingDistanceMeters;
     private double _totalTurnDegrees;
     private long _waitingRobotTicks;
@@ -957,7 +977,11 @@ public sealed class FleetSimulation : IDisposable
             _preparedPathAcceptedCount,
             _preparedPathRejectedCount,
             _frontierPathPlanningCount,
-            _frontierPathAcceptedCount);
+            _frontierPathAcceptedCount,
+            _eventReplanAttemptCount,
+            _eventReplanSkippedUnchangedCount,
+            _eventReplanInstalledCount,
+            _eventReplanQualityRejectedCount);
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -1108,7 +1132,8 @@ public sealed class FleetSimulation : IDisposable
                 robot.RobotId,
                 _traffic,
                 "stop-all",
-                CellOf(TrackedPoseOf(robot)));
+                CellOf(TrackedPoseOf(robot)),
+                _tickCount);
             robot.Stop();
             plan.SetDispatchState(DispatchState.Idle);
             plan.Deadlock.ResetForNewContext();
@@ -1570,7 +1595,8 @@ public sealed class FleetSimulation : IDisposable
         if (plan.Execution.CompleteManualDirectArrival(
                 robot.RobotId,
                 _traffic,
-                CellOf(TrackedPoseOf(robot))))
+                CellOf(TrackedPoseOf(robot)),
+                _tickCount))
         {
             plan.SetDispatchState(DispatchState.Idle);
         }
@@ -2162,7 +2188,8 @@ public sealed class FleetSimulation : IDisposable
         plan.Execution.RejectManualCommand(
             code,
             detail,
-            cell);
+            cell,
+            _tickCount);
     }
 
     /// <summary>
@@ -2719,7 +2746,8 @@ public sealed class FleetSimulation : IDisposable
             robot.RobotId,
             _traffic,
             "robot-stop",
-            CellOf(TrackedPoseOf(robot)));
+            CellOf(TrackedPoseOf(robot)),
+            _tickCount);
         robot.Stop();
         plan.Deadlock.ResetForNewContext();
         plan.SetDispatchState(DispatchState.Idle);
@@ -3008,9 +3036,20 @@ public sealed class FleetSimulation : IDisposable
     /// 路径仍处于 staging；下一拍逐车预约前由
     /// <see cref="InstallPendingBatchPaths"/> 一次性安装。
     /// </remarks>
-    public void ApplyBatchPathGoals(IReadOnlyList<BatchPathGoal> goals)
+    public void ApplyBatchPathGoals(
+        IReadOnlyList<BatchPathGoal> goals,
+        BatchPathPreparationScope preparationScope =
+            BatchPathPreparationScope.AllRobots)
     {
         ArgumentNullException.ThrowIfNull(goals);
+        if (!Enum.IsDefined(preparationScope))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(preparationScope),
+                preparationScope,
+                "批量路径准备范围未定义。");
+        }
+
         EnsureBatchPathGoalsCanBeApplied();
 
         BatchPathGoal[] snapshot = goals.ToArray();
@@ -3211,6 +3250,7 @@ public sealed class FleetSimulation : IDisposable
         _pendingBatchPathGoals.Clear();
         _pendingBatchPathGoals.AddRange(
             ordered.Select(application => application.Goal));
+        _pendingBatchPathPreparationScope = preparationScope;
     }
 
     private (string RobotId, GridPosition[] Cells)[] CaptureBatchHeldCells(
@@ -3303,8 +3343,28 @@ public sealed class FleetSimulation : IDisposable
             new Dictionary<GridPosition, string>();
         try
         {
+            string? selectedFrontierRobotId = null;
+            if (_pendingBatchPathPreparationScope ==
+                BatchPathPreparationScope.SelectedFrontier)
+            {
+                selectedFrontierRobotId = SelectPendingBatchFrontier();
+                if (selectedFrontierRobotId is null)
+                {
+                    return;
+                }
+            }
+
             foreach (BatchPathGoal goal in _pendingBatchPathGoals)
             {
+                if (selectedFrontierRobotId is { } selected &&
+                    !string.Equals(
+                        goal.RobotId,
+                        selected,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 AgvRobot robot = FindRobot(goal.RobotId)
                     ?? throw new InvalidOperationException(
                         $"批量 handoff 后找不到机器人 {goal.RobotId}。");
@@ -3313,6 +3373,14 @@ public sealed class FleetSimulation : IDisposable
                     start == goal.GoalCell)
                 {
                     continue;
+                }
+
+                bool isSelectedFrontier =
+                    selectedFrontierRobotId is not null;
+                if (isSelectedFrontier)
+                {
+                    _frontierPathPlanningCount = SaturatingIncrement(
+                        _frontierPathPlanningCount);
                 }
 
                 PathResult path = PlanPath(robot, start, goal.GoalCell);
@@ -3361,14 +3429,84 @@ public sealed class FleetSimulation : IDisposable
 
                 _pendingBatchPathRobotIds.Add(goal.RobotId);
                 _preparedPathCount = SaturatingIncrement(_preparedPathCount);
+                if (isSelectedFrontier)
+                {
+                    _frontierPathAcceptedCount = SaturatingIncrement(
+                        _frontierPathAcceptedCount);
+                }
             }
         }
         finally
         {
             _pendingBatchPathGoals.Clear();
+            _pendingBatchPathPreparationScope =
+                BatchPathPreparationScope.AllRobots;
             _batchPlanningShadow = null;
             _batchPlanningSegmentOwners = null;
         }
+    }
+
+    private string? SelectPendingBatchFrontier()
+        => SelectExecutionPreparationFrontier(_pendingBatchPathGoals);
+
+    internal string? SelectExecutionPreparationFrontier(
+        IReadOnlyList<BatchPathGoal> goals)
+    {
+        var candidates = new List<ExecutionPreparationCandidate>(
+            goals.Count);
+        foreach (BatchPathGoal goal in goals)
+        {
+            AgvRobot? robot = FindRobot(goal.RobotId);
+            if (robot is not { IsIdle: true } ||
+                CellOf(TrackedPoseOf(robot)) is not { } start ||
+                start == goal.GoalCell ||
+                !_plans.TryGetValue(goal.RobotId, out RobotPlan? plan))
+            {
+                continue;
+            }
+
+            long waitingSince = plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waitingObservation) &&
+                waitingObservation.SinceTick >= 0
+                    ? waitingObservation.SinceTick
+                    : long.MaxValue;
+            candidates.Add(new ExecutionPreparationCandidate(
+                goal.RobotId,
+                Math.Max(0, _robots.FindIndex(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        goal.RobotId,
+                        StringComparison.Ordinal))),
+                waitingSince,
+                _robotTaskPriority(goal.RobotId)));
+        }
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        IReadOnlyList<ExecutionPreparationCandidate> snapshot =
+            Array.AsReadOnly(candidates.ToArray());
+        ExecutionPreparationFrontierRequestValidation.Validate(snapshot);
+        if (_executionPreparationFrontierPolicy is null)
+        {
+            return snapshot
+                .OrderBy(candidate => candidate.DispatchOrder)
+                .ThenBy(candidate => candidate.RobotId, StringComparer.Ordinal)
+                .First()
+                .RobotId;
+        }
+
+        ExecutionPreparationCandidate selected =
+            _executionPreparationFrontierPolicy.SelectFrontier(snapshot);
+        if (!snapshot.Contains(selected))
+        {
+            throw new InvalidOperationException(
+                "路径准备前沿策略返回了批量请求之外的机器人。");
+        }
+
+        return selected.RobotId;
     }
 
     /// <summary>在逐车预约前一次性安装同一批候选路径。</summary>
@@ -3442,7 +3580,71 @@ public sealed class FleetSimulation : IDisposable
         string robotId,
         PreparedPathPlan path,
         out string? rejection,
+        bool clearBlockedCellObservation = false) =>
+        TrySetGoalWithConfirmedPathCore(
+            robotId,
+            path,
+            out rejection,
+            clearBlockedCellObservation,
+            requireTrafficRevision: true,
+            requireClearPath: false,
+            requireClearPrefixCells: 0);
+
+    /// <summary>
+    /// 安装确认路径；允许交通版本推进，但安装前要求整条路径逐格无他人持有。
+    /// </summary>
+    public bool TrySetGoalWithRebindableConfirmedPath(
+        string robotId,
+        PreparedPathPlan path,
+        out string? rejection,
+        bool clearBlockedCellObservation = false) =>
+        TrySetGoalWithConfirmedPathCore(
+            robotId,
+            path,
+            out rejection,
+            clearBlockedCellObservation,
+            requireTrafficRevision: false,
+            requireClearPath: true,
+            requireClearPrefixCells: 0);
+
+    /// <summary>
+    /// 安装确认路径；允许交通版本推进，但要求起点后的指定格数当前无他人持有。
+    /// </summary>
+    public bool TrySetGoalWithPrefixRebindableConfirmedPath(
+        string robotId,
+        PreparedPathPlan path,
+        int clearPrefixCells,
+        out string? rejection,
         bool clearBlockedCellObservation = false)
+    {
+        if (clearPrefixCells < 1)
+        {
+            rejection = "确认路径重绑定的前置清除格数无效。";
+            return false;
+        }
+
+        int effectiveClearPrefixCells = Math.Min(
+            clearPrefixCells,
+            Math.Max(0, path.Cells.Count - 1));
+
+        return TrySetGoalWithConfirmedPathCore(
+            robotId,
+            path,
+            out rejection,
+            clearBlockedCellObservation,
+            requireTrafficRevision: false,
+            requireClearPath: false,
+            requireClearPrefixCells: effectiveClearPrefixCells);
+    }
+
+    private bool TrySetGoalWithConfirmedPathCore(
+        string robotId,
+        PreparedPathPlan path,
+        out string? rejection,
+        bool clearBlockedCellObservation,
+        bool requireTrafficRevision,
+        bool requireClearPath,
+        int requireClearPrefixCells)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(path);
@@ -3500,11 +3702,11 @@ public sealed class FleetSimulation : IDisposable
             robotId,
             path.GoalCell,
             clearBlockedCellObservation);
-        // 调用方可确认路线，但不能用准备模式标志绕过执行前的交通版本门禁。
         _plans[robotId].Execution.StagePath(path with
         {
-            RequireTrafficRevision = true,
-            RequireClearPath = false,
+            RequireTrafficRevision = requireTrafficRevision,
+            RequireClearPath = requireClearPath,
+            RequireClearPrefixCells = requireClearPrefixCells,
         });
         _preparedPathCount = SaturatingIncrement(_preparedPathCount);
         return true;
@@ -4580,7 +4782,8 @@ public sealed class FleetSimulation : IDisposable
         plan.Execution.FailDeadlockRecovery(
             "DEADLOCK_RECOVERY_FAILED",
             "deadlock-recovery-failed",
-            cell);
+            cell,
+            _tickCount);
 
         plan.Deadlock.DeferRetryUntil(
             SaturatingTickAdd(
@@ -4634,7 +4837,8 @@ public sealed class FleetSimulation : IDisposable
             detail,
             SaturatingTickAdd(
                 _tickCount,
-                _tuning.FailedRetryCooldownTicks));
+                _tuning.FailedRetryCooldownTicks),
+            _tickCount);
         plan.SetDispatchState(DispatchState.ExecutionFailed);
         _executionFailureCount = SaturatingIncrement(_executionFailureCount);
     }
@@ -5127,13 +5331,14 @@ public sealed class FleetSimulation : IDisposable
         // 已到达目标格且动作完成 → 完成。
         if (plan.Execution.TryPublishArrivalAtGoal(
                 currentCell,
-                robot.IsIdle))
+                robot.IsIdle,
+                _tickCount))
         {
             plan.SetDispatchState(DispatchState.Arrived);
             return true;
         }
 
-        TryReplanAfterWaitCleared(
+        TryReplanOnEvent(
             robot,
             plan,
             currentCell,
@@ -5328,9 +5533,9 @@ public sealed class FleetSimulation : IDisposable
     }
 
     /// <summary>
-    /// 上一次等待的阻塞关系解除后，事件驱动地重算一次剩余路径。
+    /// 按配置的准入事件重算一次剩余路径。
     /// </summary>
-    private void TryReplanAfterWaitCleared(
+    private void TryReplanOnEvent(
         AgvRobot robot,
         RobotPlan plan,
         GridPosition currentCell,
@@ -5367,11 +5572,20 @@ public sealed class FleetSimulation : IDisposable
                 StringComparison.Ordinal) &&
             originalBlocker is not null &&
             CellOf(TrackedPoseOf(originalBlocker)) == blockedCell.Cell;
-        if (originalRelationStillExists)
+        if (!IsEventReplanTriggered(
+                _tuning.EventReplanTrigger,
+                originalRelationStillExists,
+                blockedCell.Cell,
+                goal,
+                blockedCell.SinceTick,
+                _tickCount,
+                _tuning.EventReplanBlockedTicks))
         {
             return;
         }
 
+        _eventReplanAttemptCount =
+            SaturatingIncrement(_eventReplanAttemptCount);
         PathResult replanned = PlanPath(robot, currentCell, goal);
         _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
         if (!replanned.Success)
@@ -5380,9 +5594,272 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
+        IReadOnlyList<GridPosition> currentRemaining =
+            plan.Execution.GetRemainingPathCopy();
+        if (!ShouldReplaceEventReplanPath(
+                _tuning.EventReplanReplacementPolicy,
+                currentRemaining,
+                replanned.Cells))
+        {
+            _eventReplanSkippedUnchangedCount = SaturatingIncrement(
+                _eventReplanSkippedUnchangedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
+
+        if (!IsEventReplanQualityAccepted(
+                robot,
+                currentCell,
+                goal,
+                currentRemaining,
+                replanned))
+        {
+            _eventReplanQualityRejectedCount = SaturatingIncrement(
+                _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
+
         plan.Execution.InstallExecutablePath(replanned.Cells);
+        _eventReplanInstalledCount = SaturatingIncrement(
+            _eventReplanInstalledCount);
         plan.Execution.MarkEventReplan(_tickCount);
         plan.SetDispatchState(DispatchState.AwaitingReservation);
+    }
+
+    internal static bool IsEventReplanTriggered(
+        EventReplanTrigger trigger,
+        bool originalRelationStillExists,
+        GridPosition blockedCell,
+        GridPosition goal,
+        long blockedSinceTick,
+        long tick,
+        int persistentBlockTicks) =>
+        trigger switch
+        {
+            EventReplanTrigger.AnyWaitCleared =>
+                !originalRelationStillExists,
+            EventReplanTrigger.TargetGoalCellCleared =>
+                !originalRelationStillExists &&
+                blockedCell == goal,
+            EventReplanTrigger.PersistentBlock =>
+                IsPersistentBlock(
+                    originalRelationStillExists,
+                    blockedSinceTick,
+                    tick,
+                    persistentBlockTicks),
+            EventReplanTrigger.WaitClearedOrPersistentBlock =>
+                !originalRelationStillExists ||
+                IsPersistentBlock(
+                    originalRelationStillExists,
+                    blockedSinceTick,
+                    tick,
+                    persistentBlockTicks),
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(trigger),
+                trigger,
+                "事件重规划触发规则未定义。"),
+        };
+
+    private static bool IsPersistentBlock(
+        bool originalRelationStillExists,
+        long blockedSinceTick,
+        long tick,
+        int persistentBlockTicks) =>
+        originalRelationStillExists &&
+        blockedSinceTick >= 0 &&
+        tick >= blockedSinceTick &&
+        tick - blockedSinceTick >= persistentBlockTicks;
+
+    internal static bool ShouldReplaceEventReplanPath(
+        EventReplanReplacementPolicy policy,
+        IReadOnlyList<GridPosition> currentRemainingPath,
+        IReadOnlyList<GridPosition> replannedPath) =>
+        policy switch
+        {
+            EventReplanReplacementPolicy.AlwaysReplace => true,
+            EventReplanReplacementPolicy.SkipUnchanged =>
+                !currentRemainingPath.SequenceEqual(replannedPath),
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(policy),
+                policy,
+                "事件重规划路径替换规则未定义。"),
+        };
+
+    internal static bool IsEventReplanQualityAccepted(
+        EventReplanQualityPolicy policy,
+        int currentObjectiveCost,
+        int replannedObjectiveCost)
+    {
+        if (currentObjectiveCost < 0 || replannedObjectiveCost < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(currentObjectiveCost),
+                "事件重规划路径目标代价不能为负。");
+        }
+
+        return policy switch
+        {
+            EventReplanQualityPolicy.AcceptAny => true,
+            EventReplanQualityPolicy.RequireLowerObjectiveCost =>
+                replannedObjectiveCost < currentObjectiveCost,
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(policy),
+                policy,
+                "事件重规划路径质量规则未定义。"),
+        };
+    }
+
+    internal static bool IsPeerPathPressureLower(
+        int currentOverlapCells,
+        int currentPressure,
+        int replannedOverlapCells,
+        int replannedPressure)
+    {
+        if (currentOverlapCells < 0 ||
+            currentPressure < 0 ||
+            replannedOverlapCells < 0 ||
+            replannedPressure < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(currentOverlapCells),
+                "同伴路径重合指标不能为负。");
+        }
+
+        return replannedPressure < currentPressure ||
+            replannedPressure == currentPressure &&
+            replannedOverlapCells < currentOverlapCells;
+    }
+
+    private bool IsEventReplanQualityAccepted(
+        AgvRobot robot,
+        GridPosition currentCell,
+        GridPosition goal,
+        IReadOnlyList<GridPosition> currentRemaining,
+        PathResult replanned)
+    {
+        switch (_tuning.EventReplanQualityPolicy)
+        {
+            case EventReplanQualityPolicy.AcceptAny:
+                return true;
+
+            case EventReplanQualityPolicy.RequireLowerObjectiveCost:
+                return HasLowerObjectiveCost(
+                    robot,
+                    currentCell,
+                    goal,
+                    currentRemaining,
+                    replanned);
+
+            case EventReplanQualityPolicy.RequireLowerPeerPathPressure:
+                return HasLowerPeerPathPressure(
+                    robot.RobotId,
+                    currentRemaining,
+                    replanned.Cells);
+
+            case EventReplanQualityPolicy
+                .RequireLowerObjectiveCostOrPeerPathPressure:
+                return HasLowerObjectiveCost(
+                        robot,
+                        currentCell,
+                        goal,
+                        currentRemaining,
+                        replanned) ||
+                    HasLowerPeerPathPressure(
+                        robot.RobotId,
+                        currentRemaining,
+                        replanned.Cells);
+
+            default:
+                throw new ArgumentOutOfRangeException(
+                    nameof(_tuning.EventReplanQualityPolicy),
+                    _tuning.EventReplanQualityPolicy,
+                    "事件重规划路径质量规则未定义。");
+        }
+    }
+
+    private bool HasLowerObjectiveCost(
+        AgvRobot robot,
+        GridPosition currentCell,
+        GridPosition goal,
+        IReadOnlyList<GridPosition> currentRemaining,
+        PathResult replanned)
+    {
+        IReadOnlyDictionary<GridPosition, int>? penalties = null;
+        if (_tuning.TrafficAwarePlanning)
+        {
+            penalties = CollectTrafficPlanningContext(robot.RobotId)
+                .CellPenalties
+                .ToFrozenDictionary();
+        }
+
+        var request = new PathPlanningRequest(
+            _map,
+            currentCell,
+            goal,
+            InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
+            CellPenalties: penalties);
+        int currentCost = PathCostModel.EvaluatePathCost(
+            request,
+            currentRemaining);
+        int replannedCost = PathCostModel.EvaluatePathCost(
+            request,
+            replanned.Cells);
+        return IsEventReplanQualityAccepted(
+            EventReplanQualityPolicy.RequireLowerObjectiveCost,
+            currentCost,
+            replannedCost);
+    }
+
+    private bool HasLowerPeerPathPressure(
+        string selfId,
+        IReadOnlyList<GridPosition> currentRemaining,
+        IReadOnlyList<GridPosition> replannedPath)
+    {
+        (int currentOverlap, int currentPressure) =
+            MeasurePeerPathPressure(selfId, currentRemaining);
+        (int replannedOverlap, int replannedPressure) =
+            MeasurePeerPathPressure(selfId, replannedPath);
+        return IsPeerPathPressureLower(
+            currentOverlap,
+            currentPressure,
+            replannedOverlap,
+            replannedPressure);
+    }
+
+    private (int OverlapCells, int Pressure) MeasurePeerPathPressure(
+        string selfId,
+        IReadOnlyList<GridPosition> path)
+    {
+        var pathCells = path.Skip(1).ToHashSet();
+        int overlap = 0;
+        int pressure = 0;
+        foreach (AgvRobot other in _robots)
+        {
+            if (string.Equals(
+                    other.RobotId,
+                    selfId,
+                    StringComparison.Ordinal) ||
+                !_plans.TryGetValue(other.RobotId, out RobotPlan? otherPlan))
+            {
+                continue;
+            }
+
+            IReadOnlyList<GridPosition> otherRemaining =
+                otherPlan.Execution.GetRemainingPathCopy();
+            for (int index = 0; index < otherRemaining.Count; index++)
+            {
+                if (!pathCells.Contains(otherRemaining[index]))
+                {
+                    continue;
+                }
+
+                overlap++;
+                pressure += otherRemaining.Count - index;
+            }
+        }
+
+        return (overlap, pressure);
     }
 
     private PathResult PlanWithPathPort(PathPlanningRequest request)
@@ -5593,6 +6070,92 @@ public sealed class FleetSimulation : IDisposable
         double dx = cellCenter.XMeters - pose.XMeters;
         double dy = cellCenter.YMeters - pose.YMeters;
         return Math.Sqrt((dx * dx) + (dy * dy));
+    }
+
+    /// <summary>
+    /// 采集 EXP-0008 所需的拍末只读预测上下文。
+    /// </summary>
+    /// <remarks>
+    /// 该方法不推进仿真、不规划路径、不申请预约，也不改变任何默认策略。
+    /// 调用方应在 <see cref="Step"/> 完成后读取，再交给实验观测器。
+    /// </remarks>
+    public IReadOnlyList<FleetArrivalPredictionContext>
+        CaptureArrivalPredictionContexts()
+    {
+        var contexts = new List<FleetArrivalPredictionContext>(
+            _robots.Count);
+        foreach (AgvRobot robot in _robots
+                     .OrderBy(item => item.RobotId, StringComparer.Ordinal))
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            IReadOnlyList<GridPosition> activePath =
+                plan.Execution.TryGetActivePath(
+                    out IReadOnlyList<GridPosition> path,
+                    out int pathIndex)
+                    ? path
+                    : Array.Empty<GridPosition>();
+            GridPosition? goal =
+                plan.Execution.TryGetGoal(out GridPosition currentGoal)
+                    ? currentGoal
+                    : null;
+            PathExecutionOutcome? outcome =
+                plan.Execution.TryGetExecutionOutcome(
+                    out PathExecutionOutcome? currentOutcome)
+                    ? currentOutcome
+                    : null;
+            bool hasWaiting = plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting);
+            bool hasBlockedCell = plan.Execution.TryGetBlockedCell(
+                out BlockedCellObservation blockedCell);
+            bool hasRetreat = plan.Execution.TryGetDeadlockRetreat(
+                out DeadlockRetreatState retreat);
+
+            contexts.Add(new FleetArrivalPredictionContext(
+                _tickCount,
+                _simulatedSeconds,
+                StepSeconds,
+                robot.RobotId,
+                _tracks[robot.RobotId].TrackedPose,
+                CellOf(_tracks[robot.RobotId].TrackedPose),
+                plan.State,
+                goal,
+                outcome,
+                plan.Execution.PathRevision,
+                pathIndex,
+                activePath,
+                plan.Execution.SegmentPhase,
+                hasRetreat,
+                hasRetreat ? retreat.Target : null,
+                hasWaiting ? waiting.SinceTick : -1,
+                hasWaiting ? waiting.BlockingRobotId : null,
+                hasBlockedCell ? blockedCell.Cell : null,
+                new PathMotionParameters(
+                    robot.LinearMotion.MaxSpeedMps,
+                    robot.LinearMotion.AccelerationMps2,
+                    robot.Rotation.AngularSpeedDegPerSec)));
+        }
+
+        return contexts.AsReadOnly();
+    }
+
+    /// <summary>
+    /// 采集 EXP-0048 所需的逐机器人事件重规划只读观察；不改变任何运行状态。
+    /// </summary>
+    public IReadOnlyDictionary<string, EventReplanObservation>
+        CaptureEventReplanObservations()
+    {
+        var observations =
+            new SortedDictionary<string, EventReplanObservation>(
+                StringComparer.Ordinal);
+        foreach (AgvRobot robot in _robots
+                     .OrderBy(item => item.RobotId, StringComparer.Ordinal))
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            observations[robot.RobotId] =
+                plan.Execution.EventReplanObservation;
+        }
+
+        return observations;
     }
 
     /// <summary>读取全部机器人快照与死锁状态。</summary>

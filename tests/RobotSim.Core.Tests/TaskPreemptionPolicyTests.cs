@@ -8,7 +8,8 @@ public class TaskPreemptionPolicyTests
     [Fact]
     public void NeverPreemptPolicy_RejectsEveryRequest()
     {
-        var policy = new NeverPreemptTaskPreemptionPolicy();
+        ITaskPreemptionPolicy policy =
+            TaskPreemptionPolicyFactory.CreateDefault();
         var low = new SortingTask(
             "T0001",
             "P1",

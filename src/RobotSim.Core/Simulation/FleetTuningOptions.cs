@@ -2,6 +2,58 @@ using RobotSim.Core.Pathfinding;
 
 namespace RobotSim.Core.Simulation;
 
+/// <summary>自动等待阻塞关系解除后，允许触发事件重规划的条件。</summary>
+public enum EventReplanTrigger
+{
+    /// <summary>任意一次自动等待的阻塞关系解除都可触发。</summary>
+    AnyWaitCleared = 0,
+
+    /// <summary>
+    /// 只有原等待阻塞格就是当前自动目标格时才触发。
+    /// 分拣任务中该目标格由站点服务格解析得到，因此用于验证“目标站入口阻塞解除”候选。
+    /// </summary>
+    TargetGoalCellCleared = 1,
+
+    /// <summary>
+    /// 原等待阻塞关系仍存在，且同一阻塞格已持续达到配置阈值时触发。
+    /// </summary>
+    PersistentBlock = 2,
+
+    /// <summary>
+    /// 等待关系解除时触发；若关系仍未解除，则在持续阻塞达到阈值时也触发。
+    /// </summary>
+    WaitClearedOrPersistentBlock = 3,
+}
+
+/// <summary>事件重规划成功后如何处置活动路径。</summary>
+public enum EventReplanReplacementPolicy
+{
+    /// <summary>保持历史实验语义：任何成功的新路径都替换活动路径并重置路径历史。</summary>
+    AlwaysReplace = 0,
+
+    /// <summary>
+    /// 新路径与当前游标起的剩余路径完全相同时，只记录重规划冷却和统计，
+    /// 保留原活动路径及其已走过历史。
+    /// </summary>
+    SkipUnchanged = 1,
+}
+
+/// <summary>事件重规划候选路径相对当前剩余路径的质量准入。</summary>
+public enum EventReplanQualityPolicy
+{
+    /// <summary>保持历史语义：只要路径可执行就允许替换。</summary>
+    AcceptAny = 0,
+
+    /// <summary>候选路径在当前动态上下文下的目标代价必须严格低于原剩余路径。</summary>
+    RequireLowerObjectiveCost = 1,
+
+    /// <summary>候选路径与其他机器人剩余路径的重合压力必须严格更低。</summary>
+    RequireLowerPeerPathPressure = 2,
+
+    /// <summary>候选路径目标代价更低，或同伴路径压力更低，即允许安装。</summary>
+    RequireLowerObjectiveCostOrPeerPathPressure = 3,
+}
+
 /// <summary>
 /// 多机调度的可调阈值。默认值与历史 <c>const</c> 完全一致，因此不传参数时行为不变。
 /// </summary>
@@ -65,6 +117,18 @@ namespace RobotSim.Core.Simulation;
 /// 每个自动目标最多允许的事件重规划次数；int.MaxValue 表示不限制。
 /// 新目标会重新获得完整预算，路径替换本身不重置次数。
 /// </param>
+/// <param name="EventReplanTrigger">
+/// 哪类等待阻塞关系解除才允许触发事件重规划。默认保持历史候选的任意等待解除语义。
+/// </param>
+/// <param name="EventReplanReplacementPolicy">
+/// 成功重规划后始终替换路径，或跳过与当前剩余路径完全相同的无变化结果。
+/// </param>
+/// <param name="EventReplanBlockedTicks">
+/// `PersistentBlock` 触发前，同一阻塞格必须持续的 tick 数。
+/// </param>
+/// <param name="EventReplanQualityPolicy">
+/// 成功重规划后是否要求候选路径具有更低目标代价。
+/// </param>
 /// <param name="MaxExecutionRetryAttempts">
 /// 自动目标出现连续执行失败时，冷却恢复最多允许重试的次数。成功受理动作后计数归零。
 /// 默认 3；仅在 <paramref name="FailedRetryCooldownTicks"/> 为正时生效。
@@ -103,7 +167,15 @@ public sealed record FleetTuningOptions(
     bool EventDrivenReplanning = FleetTuningOptions.DefaultEventDrivenReplanning,
     int EventReplanCooldownTicks = FleetTuningOptions.DefaultEventReplanCooldownTicks,
     int MaxEventReplansPerGoal =
-        FleetTuningOptions.DefaultMaxEventReplansPerGoal)
+        FleetTuningOptions.DefaultMaxEventReplansPerGoal,
+    EventReplanTrigger EventReplanTrigger =
+        FleetTuningOptions.DefaultEventReplanTrigger,
+    EventReplanReplacementPolicy EventReplanReplacementPolicy =
+        FleetTuningOptions.DefaultEventReplanReplacementPolicy,
+    int EventReplanBlockedTicks =
+        FleetTuningOptions.DefaultEventReplanBlockedTicks,
+    EventReplanQualityPolicy EventReplanQualityPolicy =
+        FleetTuningOptions.DefaultEventReplanQualityPolicy)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -163,6 +235,23 @@ public sealed record FleetTuningOptions(
 
     /// <summary>默认不限制每个自动目标的事件重规划次数，保持显式开启前的候选行为。</summary>
     public const int DefaultMaxEventReplansPerGoal = int.MaxValue;
+
+    /// <summary>显式开启事件重规划时，默认保持“任意等待解除”历史候选语义。</summary>
+    public const EventReplanTrigger DefaultEventReplanTrigger =
+        EventReplanTrigger.AnyWaitCleared;
+
+    /// <summary>默认保持历史“成功结果总是替换路径”语义。</summary>
+    public const EventReplanReplacementPolicy
+        DefaultEventReplanReplacementPolicy =
+            EventReplanReplacementPolicy.AlwaysReplace;
+
+    /// <summary>持续阻塞事件默认在阻塞 120 tick（6 秒 @20Hz）后触发。</summary>
+    public const int DefaultEventReplanBlockedTicks = 120;
+
+    /// <summary>默认接受任何可执行重规划结果，保持历史实验语义。</summary>
+    public const EventReplanQualityPolicy
+        DefaultEventReplanQualityPolicy =
+            EventReplanQualityPolicy.AcceptAny;
 
     /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
     public const int DefaultMaxExecutionRetryAttempts = 3;
@@ -227,7 +316,12 @@ public sealed record FleetTuningOptions(
         MaxHardTrafficBlockerCells: DefaultMaxHardTrafficBlockerCells,
         EventDrivenReplanning: DefaultEventDrivenReplanning,
         EventReplanCooldownTicks: DefaultEventReplanCooldownTicks,
-        MaxEventReplansPerGoal: DefaultMaxEventReplansPerGoal);
+        MaxEventReplansPerGoal: DefaultMaxEventReplansPerGoal,
+        EventReplanTrigger: DefaultEventReplanTrigger,
+        EventReplanReplacementPolicy:
+            DefaultEventReplanReplacementPolicy,
+        EventReplanBlockedTicks: DefaultEventReplanBlockedTicks,
+        EventReplanQualityPolicy: DefaultEventReplanQualityPolicy);
 
     /// <summary>
     /// 滑动视窗配置：每次只预约前方 <paramref name="cells"/> 格。
@@ -309,6 +403,38 @@ public sealed record FleetTuningOptions(
                 nameof(MaxEventReplansPerGoal),
                 MaxEventReplansPerGoal,
                 "每个自动目标的事件重规划次数不能为负。");
+        }
+
+        if (!Enum.IsDefined(EventReplanTrigger))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(EventReplanTrigger),
+                EventReplanTrigger,
+                "事件重规划触发规则未定义。");
+        }
+
+        if (!Enum.IsDefined(EventReplanReplacementPolicy))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(EventReplanReplacementPolicy),
+                EventReplanReplacementPolicy,
+                "事件重规划路径替换规则未定义。");
+        }
+
+        if (EventReplanBlockedTicks < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(EventReplanBlockedTicks),
+                EventReplanBlockedTicks,
+                "持续阻塞事件阈值必须为正。");
+        }
+
+        if (!Enum.IsDefined(EventReplanQualityPolicy))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(EventReplanQualityPolicy),
+                EventReplanQualityPolicy,
+                "事件重规划路径质量规则未定义。");
         }
     }
 }

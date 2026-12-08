@@ -273,7 +273,7 @@ immutable internal snapshot/event
 - 已实现 RCS→WES 回环 UDP `robotObservation` 发布器并由 WinForms `--wes-udp-observations` 接线；发布器只读取应用快照，不持有任务应用端口。
 - 解码器和测试接收端只接受机器人观测并拒绝控制消息；发布器级负向测试把伪造 `createTask` 回灌到来源端口，应用零命令、任务数不变，后续帧仍为 `robotObservation`。
 - 已实现 `SortingWesApplicationAdapter` 与生产 WinForms 宿主适配；进程级 smoke 可同时启动 HTTP、TCP 可靠事件和 UDP 观测发布，并验证创建、重放、查询、取消、机器人、指标、TCP 事件、外部 UDP 收包，以及回灌 `createTask`/`cancelTask` 均无任务副作用。
-- 历史记录：曾实现 WinForms 第五个 `WES` 联调页并通过窗口操作；后续按 ADR-0014 将客户端拆为独立 `RobotSim.WesConsole`，RCS 主导航不再包含 WES 页面。当前控制台提供连接、任务、机器人快照、TCP/UDP 和 9 项自检入口。
+- 历史记录：曾实现 WinForms 第五个 `WES` 联调页并通过窗口操作；后续按 ADR-0014 将客户端拆为独立 `RobotSim.WesConsole`，RCS 主导航不再包含 WES 页面。2026-12-08 按 ADR-0021 将同一协议客户端视图重新嵌入 RCS 主窗口，同时保留独立控制台用于无窗口自检和跨进程诊断；ADR-0010 的生产治理边界不变。
 - TCP 已支持显式 `ackCursor` 与每连接未确认事件窗口；未确认达到上限时停止继续发送，慢订阅者只终止自己的连接。
 - 仍未实现 TLS/OIDC/mTLS、ControlledNetwork 认证、gRPC、生产持久介质选型、保留期/限速策略和生产多客户端压力验证。
 - 外部 `priority` 当前只进入受控 DTO，不驱动现有调度优先级；`deadline` 只做过期准入，不形成任务超时。

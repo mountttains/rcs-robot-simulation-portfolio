@@ -134,13 +134,16 @@ public sealed class SortingDispatcher
                 StationServiceCell.Resolve(map, station);
         }
         _options = options ?? DispatchOptions.Default;
-        _assignmentPolicy = assignmentPolicy ?? new NearestIdleRobotAssignmentPolicy();
-        _returnPolicy = returnPolicy ?? new DefaultTaskReturnPolicy();
-        _priorityPolicy = priorityPolicy ?? new FifoTaskPriorityPolicy();
+        _assignmentPolicy =
+            TaskAssignmentPolicyFactory.Create(assignmentPolicy);
+        _returnPolicy = TaskReturnPolicyFactory.Create(returnPolicy);
+        _priorityPolicy =
+            TaskPriorityPolicyFactory.Create(priorityPolicy);
         _executionFailurePolicy =
-            executionFailurePolicy ?? new PreserveTaskExecutionFailurePolicy();
+            TaskExecutionFailurePolicyFactory.Create(
+                executionFailurePolicy);
         _preemptionPolicy =
-            preemptionPolicy ?? new NeverPreemptTaskPreemptionPolicy();
+            TaskPreemptionPolicyFactory.Create(preemptionPolicy);
         // 默认只为当前第一个调度位准备完整候选路径；其余机器人持有目标，
         // 在各自执行拍到来时由 EXEC 即时规划，避免同批候选被前序预约集体失效。
         // 确认路径通过 staging 提交，不在 TASK 阶段安装活动路径，保持原执行时序。

@@ -458,6 +458,17 @@ TASK 对执行端口结果统一要求非空稳定码、非负交通版本、`Is
 2026-12-04 已接入上料站容量准入：容量 1 时只放行一个 `ToPickup/Picking` 任务，FIFO 头部被满站挡住时允许其他站任务继续分配，卸货后接力不再使用满站兜底。定向判据覆盖容量 1/2、跨站跳过与地图 `serviceCapacity` 读写；EXP-0027 在 20 车、40 单、3 个固定种子下完成数 3/3 改善，ADR-0017 保持 Provisional。
 2026-12-04 后续接入显式上料队列：可选 `queueCells` 由 StationMap 校验并冻结，调度器按稳定顺序把活动任务映射到服务格和队列格，已停稳车辆在前车完成后逐格前移。三车服务格/队列 0/队列 1 与前移判据通过；EXP-0028 的临时队列布局完成数 35/22/19，未超过单槽容量 1，ADR-0018 保持 Proposed，默认不启用。
 
+2026-12-08 TASK 策略身份接入（已验证）：五类默认策略改由
+`TaskAssignmentPolicyFactory`、`TaskReturnPolicyFactory`、
+`TaskPriorityPolicyFactory`、`TaskPreemptionPolicyFactory` 和
+`TaskExecutionFailurePolicyFactory` 创建；Factory 同时调用
+`TaskPolicyIdentity.Describe` 验证注入实现的身份，未提供有效 `PolicyId` 的外部策略在
+装配期拒绝。默认仍分别为最近空闲车、待命格优先、FIFO、不抢占和失败后等待超时，
+未新增任务业务规则。五个身份通过 `TaskPolicyProfile` 完整进入运行时快照和实验导出；
+任务仓库与故障重放继续按五类身份执行恢复兼容门禁。实验比较保留稳定的
+`taskPolicies` 聚合差异，并显式列出发生变化的 TASK 维度；两个及以上 TASK 策略同时变化时，
+报告增加“不能归因于单一策略”的限制。
+
 ## 12. 待决策与代码索引
 
 待决策：
@@ -477,6 +488,8 @@ TASK 对执行端口结果统一要求非空稳定码、非负交通版本、`Is
 - `src/RobotSim.Core/Tasks/SortingTask.cs`
 - `src/RobotSim.Core/Tasks/TaskStateMachine.cs`
 - `src/RobotSim.Core/Dispatch/SortingDispatcher.cs`
+- `src/RobotSim.Core/Dispatch/TaskPolicyIdentity.cs`
+- `src/RobotSim.Core/Dispatch/TaskPolicyFactories.cs`
 - `src/RobotSim.Core/Sites/StationMap.cs`
 - `src/RobotSim.Core/Dispatch/TaskReturnPolicy.cs`
 - `src/RobotSim.Core/Dispatch/TaskPriorityPolicy.cs`

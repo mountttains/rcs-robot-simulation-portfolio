@@ -174,6 +174,18 @@ public sealed class ReservationWindowExperimentTests
         Assert.Equal(
             FleetTuningOptions.DefaultMaxEventReplansPerGoal,
             options.MaxEventReplansPerGoal);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventReplanTrigger,
+            options.EventReplanTrigger);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventReplanReplacementPolicy,
+            options.EventReplanReplacementPolicy);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventReplanBlockedTicks,
+            options.EventReplanBlockedTicks);
+        Assert.Equal(
+            FleetTuningOptions.DefaultEventReplanQualityPolicy,
+            options.EventReplanQualityPolicy);
 
         // 默认必须是整段预约（0 = 不限制）。
         Assert.Equal(0, options.SegmentReservationCells);
@@ -217,6 +229,36 @@ public sealed class ReservationWindowExperimentTests
                 intersections,
                 StepSeconds,
                 new FleetTuningOptions(MaxEventReplansPerGoal: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    EventReplanTrigger: (EventReplanTrigger)int.MaxValue)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    EventReplanReplacementPolicy:
+                        (EventReplanReplacementPolicy)int.MaxValue)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    EventReplanBlockedTicks: 0)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    EventReplanQualityPolicy:
+                        (EventReplanQualityPolicy)int.MaxValue)));
     }
 
     [Fact]

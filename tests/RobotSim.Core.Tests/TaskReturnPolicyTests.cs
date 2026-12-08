@@ -8,7 +8,7 @@ public class TaskReturnPolicyTests
     [Fact]
     public void DefaultPolicy_PrefersNearestUnoccupiedStandbyCell()
     {
-        var policy = new DefaultTaskReturnPolicy();
+        ITaskReturnPolicy policy = TaskReturnPolicyFactory.CreateDefault();
         var request = new TaskReturnRequest(
             DropCell: new GridPosition(10, 10),
             StandbyCells: new[]
@@ -30,7 +30,7 @@ public class TaskReturnPolicyTests
     [Fact]
     public void DefaultPolicy_WhenAllStandbyCellsAreOccupied_UsesNearestCell()
     {
-        var policy = new DefaultTaskReturnPolicy();
+        ITaskReturnPolicy policy = TaskReturnPolicyFactory.CreateDefault();
         var request = new TaskReturnRequest(
             DropCell: new GridPosition(10, 10),
             StandbyCells: new[]
@@ -54,7 +54,7 @@ public class TaskReturnPolicyTests
     [Fact]
     public void DefaultPolicy_WithoutStandbyCells_PrefersChargingOverNearerParking()
     {
-        var policy = new DefaultTaskReturnPolicy();
+        ITaskReturnPolicy policy = TaskReturnPolicyFactory.CreateDefault();
         var request = new TaskReturnRequest(
             DropCell: new GridPosition(5, 5),
             StandbyCells: Array.Empty<GridPosition>(),

@@ -53,7 +53,7 @@ internal sealed class QuickAlgorithmComparisonDialog : Form
             "交通控制：hard+soft / off / soft-only / hard-max8"));
         _family.Items.Add(new FamilyOption(
             QuickAlgorithmFamily.EventReplanning,
-            "事件重规划：first-only / unlimited / budget 2 / budget 4"));
+            "事件重规划：first-only / 任意解除 / 目标格解除 / budget 2 / budget 4"));
         _family.SelectedIndex = 0;
         AddField(layout, 0, "候选族", _family);
 

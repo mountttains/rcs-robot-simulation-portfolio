@@ -1,6 +1,11 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
+using RobotSim.Core.Persistence;
+using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Tests;
 
@@ -223,34 +228,47 @@ public class PathExecutionStateTests
     }
 
     [Fact]
-    public void ExecutionOutcome_IsPublishedAndClearedWhenANewPathIsAccepted()
+    public void ExecutionOutcome_IsPublishedWithPathIdentityAndClearedByNewPath()
     {
         var state = new PathExecutionState();
         var goal = new GridPosition(8, 8);
 
         state.Accept(new[] { new GridPosition(8, 7), goal });
-        state.PublishArrival(goal);
+        state.PublishArrival(goal, eventTick: 42);
 
         Assert.Equal(PathExecutionOutcomeKind.Arrived, state.LastOutcome?.Kind);
         Assert.Equal<GridPosition?>(goal, state.LastOutcome?.Cell);
         Assert.Equal(1, state.LastOutcome?.Sequence);
+        Assert.Equal(1, state.LastOutcome?.PathRevision);
+        Assert.Equal(42, state.LastOutcome?.EventTick);
 
         state.Accept(new[] { new GridPosition(8, 7), new GridPosition(8, 6) });
 
         Assert.Null(state.LastOutcome);
 
-        state.PublishCancellation("manual-stop", goal);
+        state.PublishCancellation(
+            "manual-stop",
+            goal,
+            eventTick: 43);
 
         Assert.Equal(PathExecutionOutcomeKind.Cancelled, state.LastOutcome?.Kind);
         Assert.Equal("manual-stop", state.LastOutcome?.Reason);
         Assert.Equal(2, state.LastOutcome?.Sequence);
+        Assert.Equal(2, state.LastOutcome?.PathRevision);
+        Assert.Equal(43, state.LastOutcome?.EventTick);
 
-        state.PublishFailure("EXEC_TEST_FAILED", "执行通道测试失败", goal);
+        state.PublishFailure(
+            "EXEC_TEST_FAILED",
+            "执行通道测试失败",
+            goal,
+            eventTick: 44);
 
         Assert.Equal(PathExecutionOutcomeKind.Failed, state.LastOutcome?.Kind);
         Assert.Equal("EXEC_TEST_FAILED", state.LastOutcome?.Code);
         Assert.Equal("执行通道测试失败", state.LastOutcome?.Reason);
         Assert.Equal(3, state.LastOutcome?.Sequence);
+        Assert.Equal(2, state.LastOutcome?.PathRevision);
+        Assert.Equal(44, state.LastOutcome?.EventTick);
 
         state.ClearOutcome();
 
@@ -298,6 +316,93 @@ public class PathExecutionStateTests
 
         state.RecordFailureReason(PathFailureReason.Unreachable);
         Assert.Equal(PathFailureReason.Unreachable, state.LastFailure);
+    }
+
+    [Fact]
+    public void AgvSnapshotJson_PreservesOutcomeIdentityAndAcceptsLegacyMissingFields()
+    {
+        var cell = new GridPosition(3, 4);
+        var outcome = new PathExecutionOutcome(
+            PathExecutionOutcomeKind.Arrived,
+            cell,
+            sequence: 7,
+            pathRevision: 11,
+            eventTick: 240);
+        var snapshot = new AgvSnapshot(
+            "R01",
+            new Pose2D(1.0, 2.0, 0.0),
+            DispatchState.Arrived,
+            cell,
+            SpeedMps: 0.0,
+            GoalCell: cell,
+            WaitingForRobotId: null,
+            RemainingPath: Array.Empty<GridPosition>(),
+            ExecutionOutcome: outcome);
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web);
+
+        string json = JsonSerializer.Serialize(snapshot, options);
+        AgvSnapshot restored =
+            JsonSerializer.Deserialize<AgvSnapshot>(json, options)!;
+
+        Assert.Equal(11, restored.ExecutionOutcome?.PathRevision);
+        Assert.Equal(240, restored.ExecutionOutcome?.EventTick);
+
+        JsonObject root = JsonNode.Parse(json)!.AsObject();
+        JsonObject legacyOutcome = root["executionOutcome"]!.AsObject();
+        legacyOutcome.Remove("pathRevision");
+        legacyOutcome.Remove("eventTick");
+        AgvSnapshot legacy = JsonSerializer.Deserialize<AgvSnapshot>(
+            root.ToJsonString(),
+            options)!;
+
+        Assert.Null(legacy.ExecutionOutcome?.PathRevision);
+        Assert.Null(legacy.ExecutionOutcome?.EventTick);
+    }
+
+    [Fact]
+    public void TaskRepositoryExecutionCheckpoint_PreservesOutcomeIdentity()
+    {
+        var cell = new GridPosition(3, 4);
+        var state = new PathExecutionState();
+        state.AssignGoal(cell);
+        state.Accept(new[] { cell });
+        state.PublishArrival(cell, eventTick: 42);
+        state.Clear();
+        PathExecutionCheckpoint execution = state.CaptureCheckpoint();
+        var traffic = new TrafficCheckpoint(
+            Revision: 0,
+            Holds: [new TrafficReservationHold("R01", [cell])],
+            WaitFor: []);
+        var checkpoint = new FleetExecutionCheckpoint(
+            TickCount: 42,
+            SimulatedSeconds: 2.1,
+            traffic,
+            [
+                new RobotExecutionCheckpoint(
+                    "R01",
+                    cell,
+                    DispatchState.Arrived,
+                    default,
+                    execution,
+                    Physical: null,
+                    DevicePort: null),
+            ]);
+
+        TaskRepositoryExecutionCheckpoint document =
+            TaskRepositoryExecutionCheckpoint.Capture(checkpoint);
+        TaskRepositoryExecutionOutcome outcome =
+            Assert.IsType<TaskRepositoryExecutionOutcome>(
+                Assert.Single(document.Robots).LastOutcome);
+        Assert.Equal(1, outcome.PathRevision);
+        Assert.Equal(42, outcome.EventTick);
+
+        FleetExecutionCheckpoint restored = document.RestoreRuntime();
+        PathExecutionOutcome restoredOutcome =
+            Assert.IsType<PathExecutionOutcome>(
+                Assert.Single(restored.Robots)
+                    .Execution.LastOutcome);
+        Assert.Equal(1, restoredOutcome.PathRevision);
+        Assert.Equal(42, restoredOutcome.EventTick);
     }
 
     [Fact]

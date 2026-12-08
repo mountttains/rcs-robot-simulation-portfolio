@@ -13,7 +13,8 @@ public sealed record PreparedPathPlan(
     long TrafficRevision,
     IReadOnlyList<GridPosition> Cells,
     bool RequireTrafficRevision = true,
-    bool RequireClearPath = false);
+    bool RequireClearPath = false,
+    int RequireClearPrefixCells = 0);
 
 public enum PreparedPathTakeStatus
 {
@@ -66,6 +67,11 @@ public readonly record struct ExecutionWaitObservation(
 public readonly record struct ExecutionRetryObservation(
     int Count,
     long NotBeforeTick);
+
+/// <summary>EXEC 事件重规划计数和最近一次记账 tick 的只读投影。</summary>
+public readonly record struct EventReplanObservation(
+    int Count,
+    long LastEventReplanTick);
 
 /// <summary>
 /// 单台机器人的路径执行控制器。
@@ -133,6 +139,13 @@ public sealed class PathExecutionController
                 "交通版本号不能为负。");
         }
 
+        if (prepared.RequireClearPrefixCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(prepared),
+                "待安装路径的清除前置格数不能为负。");
+        }
+
         _preparedPath = prepared with
         {
             Cells = Array.AsReadOnly(cells),
@@ -174,7 +187,13 @@ public sealed class PathExecutionController
              prepared.TrafficRevision == trafficRevision) &&
             (!prepared.RequireClearPath ||
              (isPathCellAvailable is not null &&
-              prepared.Cells.Skip(1).All(isPathCellAvailable)));
+              prepared.Cells.Skip(1).All(isPathCellAvailable))) &&
+            (prepared.RequireClearPrefixCells == 0 ||
+             (isPathCellAvailable is not null &&
+              prepared.Cells
+                  .Skip(1)
+                  .Take(prepared.RequireClearPrefixCells)
+                  .All(isPathCellAvailable)));
         return new PreparedPathTakeResult(
             matches
                 ? PreparedPathTakeStatus.Accepted
@@ -355,7 +374,8 @@ public sealed class PathExecutionController
     public bool CompleteManualDirectArrival(
         string robotId,
         ITrafficPolicy traffic,
-        GridPosition? landedCell)
+        GridPosition? landedCell,
+        long? eventTick = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -382,7 +402,7 @@ public sealed class PathExecutionController
 
         State.ClearManualDirectTarget();
         State.MarkReservationShrunk();
-        State.PublishArrival(arrivalCell);
+        State.PublishArrival(arrivalCell, eventTick);
         State.ClearWaiting();
         State.ClearBlockedCell();
         return true;
@@ -726,7 +746,8 @@ public sealed class PathExecutionController
             return CompleteArrival(
                 robotId,
                 traffic,
-                currentCell);
+                currentCell,
+                tick);
         }
 
         if (!isRobotIdle)
@@ -782,7 +803,8 @@ public sealed class PathExecutionController
             return CompleteArrival(
                 robotId,
                 traffic,
-                currentCell);
+                currentCell,
+                tick);
         }
 
         if (!turnJustFinished)
@@ -1198,7 +1220,8 @@ public sealed class PathExecutionController
     /// </summary>
     public bool TryPublishArrivalAtGoal(
         GridPosition currentCell,
-        bool robotIsIdle)
+        bool robotIsIdle,
+        long? eventTick = null)
     {
         ValidateMapCell(currentCell, nameof(currentCell));
         if (!robotIsIdle ||
@@ -1211,7 +1234,7 @@ public sealed class PathExecutionController
         if (!HasPublishedArrivalAt(currentCell))
         {
             State.EnsureCanPublishOutcome();
-            State.PublishArrival(currentCell);
+            State.PublishArrival(currentCell, eventTick);
         }
 
         State.ClearWaiting();
@@ -1239,6 +1262,14 @@ public sealed class PathExecutionController
     /// <summary>当前是否存在可执行的活动路径。</summary>
     public bool HasActivePath =>
         State.HasActivePath;
+
+    /// <summary>活动路径单调版本；没有活动路径时保留最近版本。</summary>
+    internal long PathRevision =>
+        State.PathRevision;
+
+    /// <summary>当前同向段生命周期阶段，供只读实验观测使用。</summary>
+    internal PathExecutionSegmentPhase SegmentPhase =>
+        State.SegmentPhase;
 
     /// <summary>读取活动路径及其当前游标。</summary>
     public bool TryGetActivePath(
@@ -1345,6 +1376,12 @@ public sealed class PathExecutionController
         new(
             State.ExecutionRetryCount,
             State.ExecutionRetryNotBeforeTick);
+
+    /// <summary>读取事件重规划计数与最近一次记账 tick。</summary>
+    public EventReplanObservation EventReplanObservation =>
+        new(
+            State.EventReplanCount,
+            State.LastEventReplanTick);
 
     /// <summary>读取最近一次已发布的执行结果；尚无结果时返回 false。</summary>
     public bool TryGetExecutionOutcome(out PathExecutionOutcome? outcome)
@@ -1483,7 +1520,8 @@ public sealed class PathExecutionController
     private ExecutionPathStepResult CompleteArrival(
         string robotId,
         ITrafficPolicy traffic,
-        GridPosition currentCell)
+        GridPosition currentCell,
+        long? eventTick)
     {
         State.EnsureCanPublishOutcome();
         RequireReservationShrunkToCurrentCell(
@@ -1492,7 +1530,7 @@ public sealed class PathExecutionController
             currentCell);
         if (!HasPublishedArrivalAt(currentCell))
         {
-            State.PublishArrival(currentCell);
+            State.PublishArrival(currentCell, eventTick);
         }
 
         State.ClearWaiting();
@@ -1629,7 +1667,8 @@ public sealed class PathExecutionController
         GridPosition? currentCell,
         string code,
         string? detail,
-        long retryNotBeforeTick)
+        long retryNotBeforeTick,
+        long? eventTick = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -1668,7 +1707,8 @@ public sealed class PathExecutionController
         State.PublishFailure(
             code,
             detail ?? code,
-            currentCell);
+            currentCell,
+            eventTick);
         State.ResetReservationShrink();
         State.ClearManualForwardRun();
         State.ClearManualDirectTarget();
@@ -1685,7 +1725,8 @@ public sealed class PathExecutionController
     public void RejectManualCommand(
         string code,
         string? detail,
-        GridPosition? cell)
+        GridPosition? cell,
+        long? eventTick = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(code);
         if (cell is { } rejectionCell)
@@ -1707,7 +1748,8 @@ public sealed class PathExecutionController
         State.PublishRejection(
             code,
             rejectionDetail,
-            cell);
+            cell,
+            eventTick);
         State.ResetReservationShrink();
     }
 
@@ -1721,7 +1763,8 @@ public sealed class PathExecutionController
     public void FailDeadlockRecovery(
         string code,
         string? detail,
-        GridPosition? cell)
+        GridPosition? cell,
+        long? eventTick = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(code);
         if (cell is { } failureCell)
@@ -1738,7 +1781,8 @@ public sealed class PathExecutionController
         State.PublishFailure(
             code,
             detail ?? code,
-            cell);
+            cell,
+            eventTick);
         State.ResetReservationShrink();
         State.ClearManualForwardRun();
         State.ClearManualDirectTarget();
@@ -2074,14 +2118,16 @@ public sealed class PathExecutionController
         string robotId,
         ITrafficPolicy traffic,
         string reason,
-        GridPosition? cell)
+        GridPosition? cell,
+        long? eventTick = null)
     {
         CancelAndReleaseReservation(
             robotId,
             traffic,
             reason,
             cell,
-            clearBlockedCell: true);
+            clearBlockedCell: true,
+            eventTick: eventTick);
     }
 
     /// <summary>
@@ -2091,14 +2137,16 @@ public sealed class PathExecutionController
         string robotId,
         ITrafficPolicy traffic,
         string reason,
-        GridPosition? cell)
+        GridPosition? cell,
+        long? eventTick = null)
     {
         CancelAndReleaseReservation(
             robotId,
             traffic,
             reason,
             cell,
-            clearBlockedCell: false);
+            clearBlockedCell: false,
+            eventTick: eventTick);
     }
 
     private void ValidateExecutablePath(
@@ -2239,7 +2287,8 @@ public sealed class PathExecutionController
         ITrafficPolicy traffic,
         string reason,
         GridPosition? cell,
-        bool clearBlockedCell)
+        bool clearBlockedCell,
+        long? eventTick)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -2264,7 +2313,7 @@ public sealed class PathExecutionController
             ReleaseTraffic(traffic, robotId, "停止收尾");
         }
 
-        Cancel(reason, cell, clearBlockedCell);
+        Cancel(reason, cell, clearBlockedCell, eventTick);
     }
 
     private void RequireLandingCellReservation(
@@ -2303,7 +2352,8 @@ public sealed class PathExecutionController
     private void Cancel(
         string reason,
         GridPosition? cell,
-        bool clearBlockedCell)
+        bool clearBlockedCell,
+        long? eventTick)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
         PathExecutionState.ValidateCancellationReason(reason);
@@ -2316,7 +2366,7 @@ public sealed class PathExecutionController
         State.ClearGoal();
         State.Clear();
         ClearStagedPath();
-        State.PublishCancellation(reason, cell);
+        State.PublishCancellation(reason, cell, eventTick);
         State.ClearWaiting();
         if (clearBlockedCell)
         {

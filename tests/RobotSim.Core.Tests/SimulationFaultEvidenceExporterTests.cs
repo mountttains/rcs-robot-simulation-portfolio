@@ -655,7 +655,8 @@ public class SimulationFaultEvidenceExporterTests
                         : Enum.Parse<TaskState>(taskEvent.ToState),
                     taskEvent.Code,
                     taskEvent.Detail))
-                .ToArray());
+                .ToArray(),
+            FleetTuning: document.FleetTuning);
 
     private static SimulationFaultEvidence CreateEvidence()
     {
@@ -810,7 +811,17 @@ public class SimulationFaultEvidenceExporterTests
                         TaskState.Created,
                         null,
                         null),
-                }),
+                },
+                FleetTuning: new FleetTuningOptions(
+                    EventDrivenReplanning: true,
+                    EventReplanCooldownTicks: 60,
+                    MaxEventReplansPerGoal: 2,
+                    EventReplanTrigger:
+                        EventReplanTrigger.TargetGoalCellCleared,
+                    EventReplanReplacementPolicy:
+                        EventReplanReplacementPolicy.SkipUnchanged,
+                    EventReplanQualityPolicy:
+                        EventReplanQualityPolicy.RequireLowerObjectiveCost)),
             InvariantViolations: new[]
             {
                 new InvariantViolation(

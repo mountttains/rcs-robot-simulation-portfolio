@@ -43,7 +43,7 @@ internal static class WesConsoleStateNames
         RobotStates.Contains(value);
 }
 
-internal sealed record WesConsoleOptions
+public sealed record WesConsoleOptions
 {
     public static WesConsoleOptions Default { get; } = new(
         new Uri("http://127.0.0.1:5199/"),

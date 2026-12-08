@@ -6,6 +6,43 @@ namespace RobotSim.Core.Tests;
 public class TaskPolicyIdentityTests
 {
     [Fact]
+    public void DefaultPolicyFactories_CreateTraceableLegacyEquivalentPolicies()
+    {
+        ITaskAssignmentPolicy assignment =
+            TaskAssignmentPolicyFactory.CreateDefault();
+        ITaskReturnPolicy returnPolicy =
+            TaskReturnPolicyFactory.CreateDefault();
+        ITaskPriorityPolicy priority =
+            TaskPriorityPolicyFactory.CreateDefault();
+        ITaskPreemptionPolicy preemption =
+            TaskPreemptionPolicyFactory.CreateDefault();
+        ITaskExecutionFailurePolicy executionFailure =
+            TaskExecutionFailurePolicyFactory.CreateDefault();
+
+        Assert.IsType<NearestIdleRobotAssignmentPolicy>(assignment);
+        Assert.IsType<DefaultTaskReturnPolicy>(returnPolicy);
+        Assert.IsType<FifoTaskPriorityPolicy>(priority);
+        Assert.IsType<NeverPreemptTaskPreemptionPolicy>(preemption);
+        Assert.IsType<PreserveTaskExecutionFailurePolicy>(
+            executionFailure);
+        Assert.Equal(
+            nameof(NearestIdleRobotAssignmentPolicy),
+            TaskPolicyIdentity.Describe(assignment));
+        Assert.Equal(
+            nameof(DefaultTaskReturnPolicy),
+            TaskPolicyIdentity.Describe(returnPolicy));
+        Assert.Equal(
+            nameof(FifoTaskPriorityPolicy),
+            TaskPolicyIdentity.Describe(priority));
+        Assert.Equal(
+            nameof(NeverPreemptTaskPreemptionPolicy),
+            TaskPolicyIdentity.Describe(preemption));
+        Assert.Equal(
+            nameof(PreserveTaskExecutionFailurePolicy),
+            TaskPolicyIdentity.Describe(executionFailure));
+    }
+
+    [Fact]
     public void DefaultPolicies_HaveStableIdentities()
     {
         Assert.Equal(
@@ -68,8 +105,26 @@ public class TaskPolicyIdentityTests
             profile.AssignmentPolicy);
     }
 
+    [Fact]
+    public void CategoryFactory_RejectsInjectedPolicyWithMissingIdentity()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            TaskPriorityPolicyFactory.Create(
+                new MissingIdentityPriorityPolicy()));
+    }
+
     private sealed class CustomPriorityPolicy : ITaskPriorityPolicy
     {
         public SortingTask? SelectNextTask(TaskPriorityRequest request) => null;
+    }
+
+    private sealed class MissingIdentityPriorityPolicy
+        : ITaskPriorityPolicy,
+          ITaskPolicyIdentity
+    {
+        public string PolicyId => " ";
+
+        public SortingTask? SelectNextTask(
+            TaskPriorityRequest request) => null;
     }
 }

@@ -23,6 +23,19 @@ public enum TaskPathPreparationMode
     LeadingRobotOnly,
 }
 
+/// <summary>确认路径安装时的交通版本准入方式。</summary>
+public enum ConfirmedPathAdmissionMode
+{
+    /// <summary>交通版本必须与准备时完全一致。</summary>
+    StrictRevision = 0,
+
+    /// <summary>允许版本推进，但安装前要求整条路径逐格无他人持有。</summary>
+    RebindIfClear = 1,
+
+    /// <summary>允许版本推进，但安装前要求路径起点后的指定格数无他人持有。</summary>
+    RebindIfPrefixClear = 2,
+}
+
 /// <summary>
 /// TASK 到 EXEC 的不可变目标移交。
 /// </summary>
@@ -229,12 +242,21 @@ internal static class TaskExecutionHandoffValidation
 /// 不改变取消、故障处置等拍外命令的即时语义。
 /// </remarks>
 public sealed class BatchedConfirmedPathTaskExecutionPort(
-    FleetSimulation fleet)
+    FleetSimulation fleet,
+    BatchPathPreparationScope preparationScope =
+        BatchPathPreparationScope.AllRobots)
     : ITaskExecutionBatchCommandPort,
       ITaskExecutionGoalReleasePort
 {
     private readonly FleetSimulation _fleet =
         fleet ?? throw new ArgumentNullException(nameof(fleet));
+    private readonly BatchPathPreparationScope _preparationScope =
+        Enum.IsDefined(preparationScope)
+            ? preparationScope
+            : throw new ArgumentOutOfRangeException(
+                nameof(preparationScope),
+                preparationScope,
+                "批量路径准备范围未定义。");
     private readonly FleetTaskExecutionPort _immediate =
         new(fleet, TaskPathPreparationMode.None);
     private readonly List<PendingBatchHandoff> _pending = new();
@@ -381,7 +403,7 @@ public sealed class BatchedConfirmedPathTaskExecutionPort(
                 pending.Handoff.GoalCell,
                 pending.Handoff.Phase == TaskExecutionPhase.Park))
             .ToArray();
-        _fleet.ApplyBatchPathGoals(goals);
+        _fleet.ApplyBatchPathGoals(goals, _preparationScope);
         _pending.Clear();
         _pendingRobotIds.Clear();
     }
@@ -414,6 +436,216 @@ public sealed class BatchedConfirmedPathTaskExecutionPort(
 }
 
 /// <summary>
+/// 收集一拍 handoff，稳定选择一个确认路径前沿，再按原 handoff 顺序应用目标。
+/// </summary>
+public sealed class OrderedConfirmedPathTaskExecutionPort(
+    FleetSimulation fleet,
+    bool deferSelectedHandoffToEnd = true,
+    ConfirmedPathAdmissionMode confirmedPathAdmissionMode =
+        ConfirmedPathAdmissionMode.StrictRevision,
+    int confirmedPathRebindClearCells = 8)
+    : ITaskExecutionBatchCommandPort,
+      ITaskExecutionGoalReleasePort
+{
+    private readonly FleetSimulation _fleet =
+        fleet ?? throw new ArgumentNullException(nameof(fleet));
+    private readonly FleetTaskExecutionPort _immediate =
+        new(
+            fleet,
+            TaskPathPreparationMode.None,
+            confirmedPathAdmissionMode,
+            confirmedPathRebindClearCells);
+    private readonly FleetTaskExecutionPathPreparationPort _preparation =
+        new(fleet, TaskPathPreparationMode.AllRobots);
+    private readonly bool _deferSelectedHandoffToEnd =
+        deferSelectedHandoffToEnd;
+    private readonly List<PendingHandoff> _pending = new();
+    private readonly HashSet<string> _pendingRobotIds =
+        new(StringComparer.Ordinal);
+    private bool _collecting;
+
+    private sealed record PendingHandoff(
+        TaskExecutionHandoff Handoff,
+        BatchHandoffRobotContext Context);
+
+    public void BeginBatch()
+    {
+        if (_collecting)
+        {
+            throw new InvalidOperationException("handoff 批次已经开始。");
+        }
+
+        if (_pending.Count > 0 || _pendingRobotIds.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "上一批 handoff 尚未提交或 Abort，不能开始新批次。");
+        }
+
+        _collecting = true;
+    }
+
+    public TaskExecutionHandoffResult Handoff(TaskExecutionHandoff handoff)
+    {
+        ArgumentNullException.ThrowIfNull(handoff);
+        if (TaskExecutionHandoffValidation.RejectMalformed(handoff)
+            is { } malformed)
+        {
+            return malformed;
+        }
+
+        if (!_collecting)
+        {
+            return _immediate.Handoff(handoff);
+        }
+
+        if (handoff.ConfirmedPath is not null)
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "ORDERED_CONFIRMED_PATH_UNSUPPORTED",
+                "有序前沿端口不接受调用方预先准备的确认路径。");
+        }
+
+        if (!_fleet.TryCaptureBatchHandoffContext(
+                handoff.RobotId,
+                out BatchHandoffRobotContext context))
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "ROBOT_CONTEXT_UNAVAILABLE",
+                $"无法读取机器人 {handoff.RobotId} 的 handoff 上下文。");
+        }
+
+        if (!_pendingRobotIds.Add(handoff.RobotId))
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "DUPLICATE_ROBOT_HANDOFF",
+                $"同一批次重复移交机器人 {handoff.RobotId}。");
+        }
+
+        _pending.Add(new PendingHandoff(handoff, context));
+        return TaskExecutionHandoffResult.Accepted;
+    }
+
+    public void CommitBatch()
+    {
+        if (!_collecting)
+        {
+            throw new InvalidOperationException("handoff 批次尚未开始。");
+        }
+
+        _collecting = false;
+        if (_pending.Count == 0)
+        {
+            return;
+        }
+
+        foreach (PendingHandoff pending in _pending)
+        {
+            if (!_fleet.TryCaptureBatchHandoffContext(
+                    pending.Handoff.RobotId,
+                    out BatchHandoffRobotContext current) ||
+                current != pending.Context)
+            {
+                throw new InvalidOperationException(
+                    "ORDERED_HANDOFF_CONTEXT_CHANGED: " +
+                    $"机器人 {pending.Handoff.RobotId} 的 handoff " +
+                    "上下文在提交前发生变化。");
+            }
+
+            if (!_fleet.TryValidateHandoffGoal(
+                    pending.Handoff.RobotId,
+                    pending.Handoff.GoalCell,
+                    out string? rejection))
+            {
+                throw new InvalidOperationException(
+                    $"机器人 {pending.Handoff.RobotId} 的目标在提交前失效：" +
+                    rejection);
+            }
+        }
+
+        BatchPathGoal[] goals = _pending
+            .Select(pending => new BatchPathGoal(
+                pending.Handoff.RobotId,
+                pending.Handoff.GoalCell,
+                pending.Handoff.Phase == TaskExecutionPhase.Park))
+            .ToArray();
+        string? selectedRobotId =
+            _fleet.SelectExecutionPreparationFrontier(goals);
+
+        IEnumerable<PendingHandoff> orderedHandoffs =
+            !_deferSelectedHandoffToEnd || selectedRobotId is null
+                ? _pending
+                : _pending
+                    .Where(pending =>
+                        !string.Equals(
+                            pending.Handoff.RobotId,
+                            selectedRobotId,
+                            StringComparison.Ordinal))
+                    .Concat(_pending.Where(pending =>
+                        string.Equals(
+                            pending.Handoff.RobotId,
+                            selectedRobotId,
+                            StringComparison.Ordinal)));
+        foreach (PendingHandoff pending in orderedHandoffs)
+        {
+            TaskExecutionHandoff handoff = pending.Handoff;
+            if (string.Equals(
+                    pending.Handoff.RobotId,
+                    selectedRobotId,
+                    StringComparison.Ordinal))
+            {
+                PreparedPathPlan? confirmedPath =
+                    _preparation.TryPrepare(
+                        pending.Handoff.RobotId,
+                        pending.Handoff.GoalCell);
+                if (confirmedPath is not null)
+                {
+                    handoff = handoff with
+                    {
+                        ConfirmedPath = confirmedPath,
+                    };
+                }
+            }
+
+            TaskExecutionHandoffResult result = _immediate.Handoff(handoff);
+            if (!result.IsAccepted)
+            {
+                throw new InvalidOperationException(
+                    $"有序 handoff 提交被拒绝：{result.Code} " +
+                    $"{result.Detail}");
+            }
+        }
+
+        _pending.Clear();
+        _pendingRobotIds.Clear();
+    }
+
+    public void AbortBatch()
+    {
+        _collecting = false;
+        _pending.Clear();
+        _pendingRobotIds.Clear();
+    }
+
+    public IReadOnlyList<TaskExecutionHandoff> GetPendingHandoffs() =>
+        Array.AsReadOnly(
+            _pending.Select(pending => pending.Handoff).ToArray());
+
+    public TaskExecutionHandoffResult ReleaseGoal(
+        string taskId,
+        string robotId)
+    {
+        if (_collecting)
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "ORDERED_GOAL_RELEASE_UNSUPPORTED",
+                "有序前沿事务期间不能释放旧机器人目标。");
+        }
+
+        return _immediate.ReleaseGoal(taskId, robotId);
+    }
+}
+
+/// <summary>
 /// 通过 Fleet 设置目标，并尝试准备一条带交通版本的完整路径。
 /// </summary>
 public sealed class FleetTaskExecutionPort
@@ -422,27 +654,54 @@ public sealed class FleetTaskExecutionPort
 {
     private readonly FleetSimulation _fleet;
     private readonly TaskPathPreparationMode _pathPreparationMode;
+    private readonly ConfirmedPathAdmissionMode _confirmedPathAdmissionMode;
+    private readonly int _confirmedPathRebindClearCells;
 
     public FleetTaskExecutionPort(
         FleetSimulation fleet,
-        bool prepareFullPath = true)
+        bool prepareFullPath = true,
+        ConfirmedPathAdmissionMode confirmedPathAdmissionMode =
+            ConfirmedPathAdmissionMode.StrictRevision,
+        int confirmedPathRebindClearCells = 8)
         : this(
             fleet,
             prepareFullPath
                 ? TaskPathPreparationMode.AllRobots
-                : TaskPathPreparationMode.None)
+                : TaskPathPreparationMode.None,
+            confirmedPathAdmissionMode,
+            confirmedPathRebindClearCells)
     {
     }
 
     public FleetTaskExecutionPort(
         FleetSimulation fleet,
-        TaskPathPreparationMode pathPreparationMode)
+        TaskPathPreparationMode pathPreparationMode,
+        ConfirmedPathAdmissionMode confirmedPathAdmissionMode =
+            ConfirmedPathAdmissionMode.StrictRevision,
+        int confirmedPathRebindClearCells = 8)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         _fleet = fleet;
         _pathPreparationMode =
             TaskExecutionHandoffValidation.ValidatePreparationMode(
                 pathPreparationMode);
+        _confirmedPathAdmissionMode =
+            Enum.IsDefined(confirmedPathAdmissionMode)
+                ? confirmedPathAdmissionMode
+                : throw new ArgumentOutOfRangeException(
+                    nameof(confirmedPathAdmissionMode),
+                    confirmedPathAdmissionMode,
+                    "确认路径交通版本准入方式未定义。");
+        if (confirmedPathRebindClearCells < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(confirmedPathRebindClearCells),
+                confirmedPathRebindClearCells,
+                "确认路径重绑定前置清除格数必须为正。");
+        }
+
+        _confirmedPathRebindClearCells =
+            confirmedPathRebindClearCells;
     }
 
     public TaskExecutionHandoffResult Handoff(TaskExecutionHandoff handoff)
@@ -470,12 +729,40 @@ public sealed class FleetTaskExecutionPort
                     "确认路径目标与 handoff 目标不一致。");
             }
 
-            if (!_fleet.TrySetGoalWithConfirmedPath(
-                    handoff.RobotId,
-                    confirmedPath,
-                    out string? rejection,
-                    clearBlockedCellObservation:
-                        handoff.Phase == TaskExecutionPhase.Park))
+            bool accepted;
+            string? rejection;
+            switch (_confirmedPathAdmissionMode)
+            {
+                case ConfirmedPathAdmissionMode.RebindIfClear:
+                    accepted = _fleet.TrySetGoalWithRebindableConfirmedPath(
+                        handoff.RobotId,
+                        confirmedPath,
+                        out rejection,
+                        clearBlockedCellObservation:
+                            handoff.Phase == TaskExecutionPhase.Park);
+                    break;
+
+                case ConfirmedPathAdmissionMode.RebindIfPrefixClear:
+                    accepted =
+                        _fleet.TrySetGoalWithPrefixRebindableConfirmedPath(
+                            handoff.RobotId,
+                            confirmedPath,
+                            _confirmedPathRebindClearCells,
+                            out rejection,
+                            clearBlockedCellObservation:
+                                handoff.Phase == TaskExecutionPhase.Park);
+                    break;
+
+                default:
+                    accepted = _fleet.TrySetGoalWithConfirmedPath(
+                        handoff.RobotId,
+                        confirmedPath,
+                        out rejection,
+                        clearBlockedCellObservation:
+                            handoff.Phase == TaskExecutionPhase.Park);
+                    break;
+            }
+            if (!accepted)
             {
                 return TaskExecutionHandoffResult.Rejected(
                     "EXEC_PATH_INVALID",

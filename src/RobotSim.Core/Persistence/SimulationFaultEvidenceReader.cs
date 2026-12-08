@@ -869,6 +869,11 @@ public static class SimulationFaultEvidenceReader
             "maxHardTrafficBlockerCells",
             "eventDrivenReplanning",
             "eventReplanCooldownTicks",
+            "maxEventReplansPerGoal",
+            "eventReplanTrigger",
+            "eventReplanReplacementPolicy",
+            "eventReplanBlockedTicks",
+            "eventReplanQualityPolicy",
         };
 
         var errors = new List<string>();

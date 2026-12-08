@@ -13,6 +13,7 @@ using RobotSim.Core.Tasks;
 using RobotSim.WinForms.Controls;
 using RobotSim.WinForms.Rendering;
 using RobotSim.WinForms.Simulation;
+using RobotSim.WesConsole;
 
 namespace RobotSim.WinForms.Forms;
 
@@ -100,7 +101,11 @@ public sealed class MainForm : Form
     private const int ViewMonitor = 0;
     private const int ViewTasks = 1;
     private const int ViewStats = 2;
-    private const int ViewSettings = 3;
+    private const int ViewWes = 3;
+    private const int ViewSettings = 4;
+    private const int DefaultWesLoopbackPort = 5199;
+    private const int DefaultWesTcpEventPort = 5200;
+    private const int DefaultWesUdpObservationPort = 5201;
 
     private enum TaskFilter
     {
@@ -231,6 +236,11 @@ public sealed class MainForm : Form
         new JsonTaskRepositoryStore();
     private readonly ISimulationFaultReplayAuditStore _faultReplayAuditStore =
         new JsonSimulationFaultReplayAuditStore();
+
+    // ---------------------------------------------------------------- WES 页
+
+    private readonly Panel _wesView = new();
+    private readonly WesConsoleView _wesConsoleView;
 
     // ---------------------------------------------------------------- 设置页
 
@@ -477,11 +487,12 @@ public sealed class MainForm : Form
     {
         ArgumentNullException.ThrowIfNull(venue);
 
-        _wesLoopbackPort = wesLoopbackPort;
+        _wesLoopbackPort = wesLoopbackPort ?? DefaultWesLoopbackPort;
         _testUiBlockOnStartMs = testUiBlockOnStartMs;
         _testManualDirectCell = testManualDirectCell;
-        _wesTcpEventPort = wesTcpEventPort;
-        _wesUdpObservationPort = wesUdpObservationPort;
+        _wesTcpEventPort = wesTcpEventPort ?? DefaultWesTcpEventPort;
+        _wesUdpObservationPort =
+            wesUdpObservationPort ?? DefaultWesUdpObservationPort;
         _testDeviceFailure = testDeviceFailure
             ?? (testRejectDevice
                 ? DeviceCommandAcceptance.Rejected
@@ -496,6 +507,14 @@ public sealed class MainForm : Form
             SortingScenario.DefaultAngularSpeedDegPerSec);
         _host = new SortingScenarioHost(scenario);
         _wesGatewayHost = new WesGatewayHost(() => _host);
+        _wesConsoleView = new WesConsoleView(
+            new WesConsoleOptions(
+                new Uri(
+                    $"http://127.0.0.1:{_wesLoopbackPort.Value}/"),
+                _wesTcpEventPort.Value,
+                _wesUdpObservationPort.Value,
+                "P1",
+                "D1"));
 
         // 场景装载完成不等于开始运行。默认进入手动演示：车辆已就位，但既不推进时钟，
         // 也不自动补单，操作者必须先点击「开始仿真」。
@@ -513,6 +532,7 @@ public sealed class MainForm : Form
         BuildMonitorView();
         BuildTaskView();
         BuildStatsView();
+        BuildWesView();
         BuildSettingsView();
 
         AssembleControls();
@@ -657,14 +677,9 @@ public sealed class MainForm : Form
         UpdateHintText();
 
         _simulationTimer.Start();
-        if (_wesLoopbackPort is not null
-            || _wesTcpEventPort is not null
-            || _wesUdpObservationPort is not null)
-        {
-            RunGuardedUiOperation(
-                "WES DevelopmentLoopback 启动",
-                StartWesEndpointsAsync);
-        }
+        RunGuardedUiOperation(
+            "WES DevelopmentLoopback 启动",
+            StartWesEndpointsAsync);
 
 #if DEBUG
         if (_testInvariantFault)
@@ -794,7 +809,7 @@ public sealed class MainForm : Form
 
             _eventLog.Append(
                 "系统",
-                "WES DevelopmentLoopback 接入服务已启动；使用独立 WES 控制台联调");
+                "WES DevelopmentLoopback 接入服务已启动；可在 WES 页面联调");
             AppendWesGatewayDiagnostics(_wesGatewayHost.CaptureStatus());
         }
         catch (Exception ex)
@@ -845,6 +860,7 @@ public sealed class MainForm : Form
         _rail.AddItem(NavigationIcon.Monitor, "监控");
         _rail.AddItem(NavigationIcon.Tasks, "任务");
         _rail.AddItem(NavigationIcon.Analytics, "统计");
+        _rail.AddItem(NavigationIcon.Wes, "WES");
         _rail.AddItem(NavigationIcon.Settings, "设置");
         _rail.SelectionChanged += (_, index) =>
             RunGuardedUiAction(
@@ -1636,6 +1652,24 @@ public sealed class MainForm : Form
         container.Controls.Add(attributionCard, 0, 2);
 
         _statsView.Controls.Add(container);
+    }
+
+    /// <summary>
+    /// WES 联调页复用独立控制台的协议客户端视图。
+    /// 页面只通过本机端点访问 RCS，不持有场景或任务对象。
+    /// </summary>
+    private void BuildWesView()
+    {
+        _wesView.Dock = DockStyle.Fill;
+        _wesView.BackColor = UiTheme.Shell;
+        _wesView.Padding = new Padding(
+            UiTheme.Scale(8),
+            UiTheme.Scale(4),
+            UiTheme.Scale(8),
+            UiTheme.Scale(8));
+
+        _wesConsoleView.Dock = DockStyle.Fill;
+        _wesView.Controls.Add(_wesConsoleView);
     }
 
     private void BuildSettingsView()
@@ -3003,6 +3037,7 @@ public sealed class MainForm : Form
         Controls.Add(_mapArea);
         Controls.Add(_taskView);
         Controls.Add(_statsView);
+        Controls.Add(_wesView);
         Controls.Add(_settingsView);
 
         // 监控页外围：业务栏在右，事件流横贯底部。
@@ -3016,6 +3051,7 @@ public sealed class MainForm : Form
 
         _taskView.Visible = false;
         _statsView.Visible = false;
+        _wesView.Visible = false;
         _settingsView.Visible = false;
     }
 
@@ -3291,6 +3327,7 @@ public sealed class MainForm : Form
 
         _taskView.Visible = index == ViewTasks;
         _statsView.Visible = index == ViewStats;
+        _wesView.Visible = index == ViewWes;
         _settingsView.Visible = index == ViewSettings;
 
         // 地图缩放与网格坐标只对监控页有意义。其他页面继续显示会让用户误以为
@@ -8585,6 +8622,10 @@ public sealed class MainForm : Form
                 "按 30 s 仿真时间统计 · 完成、失败、取消与死锁恢复口径见卡片说明",
                 "按 30 s 仿真时间统计",
                 "30 s 统计区间"),
+            ViewWes => (
+                "WES 页面只通过本机 HTTP/TCP/UDP 协议联调 · 不直接访问仿真状态",
+                "WES 仅通过本机协议联调",
+                "WES 协议联调"),
             ViewSettings => (
                 "设置即时生效 · 切换场地会重建场景并清空任务与统计",
                 "设置即时生效 · 切换场地会清空运行数据",

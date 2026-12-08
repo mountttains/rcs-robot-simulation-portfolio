@@ -108,16 +108,17 @@ try {
     Start-Sleep -Milliseconds 700
 
     $tabs = @{}
-    foreach ($name in @('监控', '任务', '统计', '设置')) {
+    foreach ($name in @('监控', '任务', '统计', 'WES', '设置')) {
         $tabs[$name] = FindTabItem $name
     }
-    $results['四个页面项均暴露为TabItem'] = (
-        @($tabs.Values | Where-Object { $null -ne $_ }).Count -eq 4)
+    $results['五个页面项均暴露为TabItem'] = (
+        @($tabs.Values | Where-Object { $null -ne $_ }).Count -eq 5)
 
     $expectations = [ordered]@{
         '监控' = '空格\+左键设目的地'
         '任务' = '派发模拟任务'
         '统计' = '分时产能'
+        'WES' = 'WES.*本机.*协议'
         '设置' = '场地切换'
     }
     foreach ($name in $expectations.Keys) {

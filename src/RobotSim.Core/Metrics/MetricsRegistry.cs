@@ -832,7 +832,23 @@ public static class MetricRegistry
             || runtime.FrontierPathPlanningCount
                 > runtime.PathPlanningCount
             || runtime.FrontierPathAcceptedCount
-                > runtime.FrontierPathPlanningCount)
+                > runtime.FrontierPathPlanningCount
+            || runtime.EventReplanAttemptCount < 0
+            || runtime.EventReplanAttemptCount
+                > runtime.PathPlanningCount
+            || runtime.EventReplanSkippedUnchangedCount < 0
+            || runtime.EventReplanSkippedUnchangedCount
+                > runtime.EventReplanAttemptCount
+            || runtime.EventReplanInstalledCount < 0
+            || runtime.EventReplanInstalledCount
+                > runtime.EventReplanAttemptCount
+            || runtime.EventReplanQualityRejectedCount < 0
+            || runtime.EventReplanQualityRejectedCount
+                > runtime.EventReplanAttemptCount
+            || (long)runtime.EventReplanSkippedUnchangedCount +
+                runtime.EventReplanInstalledCount +
+                runtime.EventReplanQualityRejectedCount >
+                runtime.EventReplanAttemptCount)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(runtime),

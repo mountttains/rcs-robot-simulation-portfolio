@@ -70,6 +70,35 @@ public class ExperimentComparisonTests
     }
 
     [Fact]
+    public void Compare_TaskPolicyCombinationChangeBlocksSinglePolicyAttribution()
+    {
+        ExperimentRecord baseline = CreateRecord(
+            completedTasks: 8,
+            priorityPolicy: "FifoTaskPriorityPolicy",
+            preemptionPolicy: "NeverPreemptTaskPreemptionPolicy");
+        ExperimentRecord variant = CreateRecord(
+            completedTasks: 9,
+            priorityPolicy: "HighestPriorityThenFifoTaskPriorityPolicy",
+            preemptionPolicy:
+                "BeforePickupHigherPriorityTaskPreemptionPolicy(minimumPriorityGap=1)");
+
+        ExperimentComparisonReport report =
+            ExperimentComparisonEvaluator.Compare(baseline, variant);
+
+        ExperimentComparisonDifference changed = Assert.Single(
+            report.ConfigurationDifferences);
+        Assert.Equal("taskPolicies", changed.Field);
+        Assert.Contains(
+            report.Limitations,
+            limitation =>
+                limitation.Contains("TASK 策略组合同时改变 2 个维度", StringComparison.Ordinal)
+                && limitation.Contains("优先级", StringComparison.Ordinal)
+                && limitation.Contains("抢占", StringComparison.Ordinal)
+                && limitation.Contains("不能把完成数差异归因于其中单一策略", StringComparison.Ordinal));
+        Assert.False(report.CanSupportDecision);
+    }
+
+    [Fact]
     public void Compare_DifferentSeedBlocksCompletionComparison()
     {
         ExperimentRecord baseline = CreateRecord(seed: 20261201);
@@ -483,6 +512,7 @@ public class ExperimentComparisonTests
         string scenarioId = "sorting-center",
         int seed = 20261201,
         string priorityPolicy = "FifoTaskPriorityPolicy",
+        string preemptionPolicy = "NeverPreemptTaskPreemptionPolicy",
         int? taskCount = null,
         string? mapFingerprint = null,
         int pickupCapacity = 1,
@@ -558,7 +588,8 @@ public class ExperimentComparisonTests
             priorityPolicy,
             mapFingerprint ?? new string('a', 64),
             pickupCapacity,
-            pickupQueueCellCount);
+            pickupQueueCellCount,
+            preemptionPolicy);
         CompletedTaskMetricFact[] completedTaskFacts = tasks
             .Where(task => task.State == TaskState.Completed)
             .Select(task => new CompletedTaskMetricFact(
@@ -604,7 +635,8 @@ public class ExperimentComparisonTests
         string priorityPolicy,
         string mapFingerprint,
         int pickupCapacity,
-        int pickupQueueCellCount) =>
+        int pickupQueueCellCount,
+        string preemptionPolicy) =>
         new(
             ScenarioId: scenarioId,
             ScenarioName: scenarioId,
@@ -637,7 +669,7 @@ public class ExperimentComparisonTests
                 assignmentPolicy: "NearestIdleRobotAssignmentPolicy",
                 returnPolicy: "DefaultTaskReturnPolicy",
                 priorityPolicy: priorityPolicy,
-                preemptionPolicy: "NeverPreemptTaskPreemptionPolicy",
+                preemptionPolicy: preemptionPolicy,
                 executionFailurePolicy: "PreserveTaskExecutionFailurePolicy"),
             MaxSpeedMps: 1.5,
             AccelerationMps2: 2.0,

@@ -1,6 +1,6 @@
 # RobotSim.WesConsole
 
-独立 WES 联调客户端。它只通过 HTTP/TCP/UDP 访问 RCS，不引用 `RobotSim.Core` 或 `RobotSim.WinForms`。
+可复用的 WES 联调客户端视图与独立窗口入口。它只通过 HTTP/TCP/UDP 访问 RCS，不引用 `RobotSim.Core` 或 `RobotSim.WinForms`。日常联调优先使用 RCS 主窗口的 `WES` 导航页；本目录的独立窗口和无窗口模式保留用于跨进程诊断与自检。
 
 ## 启动 RCS 接入服务
 
@@ -11,9 +11,9 @@ dotnet run --project ..\RobotSim.WinForms\RobotSim.WinForms.csproj -- `
   --wes-udp-observations 5201
 ```
 
-普通启动 RCS 不会自动开放 WES 端点。
+普通启动 RCS 会默认开放本机回环端点 `5199/5200/5201`；命令行参数可覆盖端口。
 
-## 启动控制台
+## 启动独立控制台
 
 ```powershell
 dotnet run --project RobotSim.WesConsole.csproj -- `

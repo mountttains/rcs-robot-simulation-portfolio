@@ -13,7 +13,8 @@ public class TaskAssignmentPolicyTests
     [Fact]
     public void NearestPolicy_ChoosesNearestAndBreaksTieByRobotId()
     {
-        var policy = new NearestIdleRobotAssignmentPolicy();
+        ITaskAssignmentPolicy policy =
+            TaskAssignmentPolicyFactory.CreateDefault();
         var task = new SortingTask("T0001", "P1", "D1", 0.0);
         WorldPosition pickup = new(5.0, 5.0);
         var request = new TaskAssignmentRequest(

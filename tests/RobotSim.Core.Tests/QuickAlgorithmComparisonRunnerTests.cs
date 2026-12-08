@@ -91,11 +91,12 @@ public class QuickAlgorithmComparisonRunnerTests
     }
 
     [Theory]
-    [InlineData(QuickAlgorithmFamily.TrafficControl, "ADR-0008")]
-    [InlineData(QuickAlgorithmFamily.EventReplanning, "ADR-0020")]
+    [InlineData(QuickAlgorithmFamily.TrafficControl, "ADR-0008", 3)]
+    [InlineData(QuickAlgorithmFamily.EventReplanning, "ADR-0020", 4)]
     public void NonPathFamilies_ProduceComparableCandidateReports(
         QuickAlgorithmFamily family,
-        string expectedAdr)
+        string expectedAdr,
+        int expectedReportCount)
     {
         var options = new QuickAlgorithmComparisonOptions(
             ShowcaseVenue.Default,
@@ -108,7 +109,7 @@ public class QuickAlgorithmComparisonRunnerTests
         QuickAlgorithmComparisonResult result =
             QuickAlgorithmComparisonRunner.Run(options);
 
-        Assert.Equal(3, result.Reports.Count);
+        Assert.Equal(expectedReportCount, result.Reports.Count);
         Assert.All(
             result.Reports,
             report => Assert.Equal(
@@ -117,6 +118,13 @@ public class QuickAlgorithmComparisonRunnerTests
         Assert.All(
             result.Reports,
             report => Assert.Contains(expectedAdr, report.LinkedAdrIds));
+        if (family == QuickAlgorithmFamily.EventReplanning)
+        {
+            Assert.Contains(
+                result.Reports,
+                report => report.VariantComparison?.CandidateId ==
+                    "target-goal-cell-cleared");
+        }
     }
 
     [Fact]

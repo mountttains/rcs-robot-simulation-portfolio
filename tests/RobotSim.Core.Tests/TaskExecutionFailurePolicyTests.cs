@@ -16,7 +16,7 @@ public class TaskExecutionFailurePolicyTests
     public void DefaultPolicy_PreservesTaskUntilTimeout()
     {
         RunResult result = Run(
-            new PreserveTaskExecutionFailurePolicy());
+            TaskExecutionFailurePolicyFactory.CreateDefault());
 
         Assert.Equal(TaskState.Failed, result.Task.State);
         Assert.Equal("TASK_NO_PROGRESS_TIMEOUT", result.Task.LastFailureCode);

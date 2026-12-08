@@ -575,7 +575,11 @@ public static class ExperimentComparisonEvaluator
                 baselineExecution.Task),
             DescribePickupQueueCells(
                 variantExecution.Task));
-        if (baselineExecution.TaskPolicies != variantExecution.TaskPolicies)
+        string[] changedTaskPolicyDimensions =
+            GetChangedTaskPolicyDimensions(
+                baselineExecution.TaskPolicies,
+                variantExecution.TaskPolicies);
+        if (changedTaskPolicyDimensions.Length > 0)
         {
             configuration.Add(new ExperimentComparisonDifference(
                 "taskPolicies",
@@ -614,6 +618,13 @@ public static class ExperimentComparisonEvaluator
             if (baselineExecution.TaskPolicies == variantExecution.TaskPolicies)
             {
                 limitations.Add("两次运行的 TASK 策略相同，该成对结果不能支持 TASK 策略选型。");
+            }
+            else if (changedTaskPolicyDimensions.Length > 1)
+            {
+                limitations.Add(
+                    $"TASK 策略组合同时改变 {changedTaskPolicyDimensions.Length} 个维度" +
+                    $"（{string.Join("、", changedTaskPolicyDimensions)}），" +
+                    "不能把完成数差异归因于其中单一策略。");
             }
         }
 
@@ -881,6 +892,54 @@ public static class ExperimentComparisonEvaluator
             profile.PriorityPolicy,
             profile.PreemptionPolicy,
             profile.ExecutionFailurePolicy);
+
+    private static string[] GetChangedTaskPolicyDimensions(
+        TaskPolicyProfile baseline,
+        TaskPolicyProfile variant)
+    {
+        var changed = new List<string>(5);
+        if (!string.Equals(
+                baseline.AssignmentPolicy,
+                variant.AssignmentPolicy,
+                StringComparison.Ordinal))
+        {
+            changed.Add("分配");
+        }
+
+        if (!string.Equals(
+                baseline.ReturnPolicy,
+                variant.ReturnPolicy,
+                StringComparison.Ordinal))
+        {
+            changed.Add("回流");
+        }
+
+        if (!string.Equals(
+                baseline.PriorityPolicy,
+                variant.PriorityPolicy,
+                StringComparison.Ordinal))
+        {
+            changed.Add("优先级");
+        }
+
+        if (!string.Equals(
+                baseline.PreemptionPolicy,
+                variant.PreemptionPolicy,
+                StringComparison.Ordinal))
+        {
+            changed.Add("抢占");
+        }
+
+        if (!string.Equals(
+                baseline.ExecutionFailurePolicy,
+                variant.ExecutionFailurePolicy,
+                StringComparison.Ordinal))
+        {
+            changed.Add("执行失败处置");
+        }
+
+        return changed.ToArray();
+    }
 
     private static string DescribeFixedTaskProfile(
         ExperimentTaskProfile profile) =>

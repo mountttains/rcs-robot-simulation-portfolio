@@ -33,6 +33,24 @@ public class SortingRuntimeSnapshotTests
         Assert.Equal(0, snapshot.Throughput.CompletedTasks);
         Assert.True(snapshot.AutoIssueEnabled);
         Assert.Equal("Dijkstra", snapshot.ExecutionProfile.PathPlanner);
+        Assert.Equal(
+            dispatcher.TaskPolicies,
+            snapshot.ExecutionProfile.TaskPolicies);
+        Assert.Equal(
+            nameof(NearestIdleRobotAssignmentPolicy),
+            snapshot.ExecutionProfile.TaskPolicies.AssignmentPolicy);
+        Assert.Equal(
+            nameof(DefaultTaskReturnPolicy),
+            snapshot.ExecutionProfile.TaskPolicies.ReturnPolicy);
+        Assert.Equal(
+            nameof(FifoTaskPriorityPolicy),
+            snapshot.ExecutionProfile.TaskPolicies.PriorityPolicy);
+        Assert.Equal(
+            nameof(NeverPreemptTaskPreemptionPolicy),
+            snapshot.ExecutionProfile.TaskPolicies.PreemptionPolicy);
+        Assert.Equal(
+            nameof(PreserveTaskExecutionFailurePolicy),
+            snapshot.ExecutionProfile.TaskPolicies.ExecutionFailurePolicy);
         Assert.Equal(MetricRegistry.SchemaVersion, snapshot.Metrics.SchemaVersion);
         Assert.Equal((long)7, snapshot.Metrics.SampleSequence);
         Assert.Equal(snapshot.Fleet.TickCount, snapshot.Metrics.SampleTick);

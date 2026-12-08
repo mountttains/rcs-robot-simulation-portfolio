@@ -29,10 +29,15 @@ public sealed record PathExecutionOutcome
         GridPosition? cell,
         string? reason = null,
         long sequence = 0,
-        string? code = null)
+        string? code = null,
+        long? pathRevision = null,
+        long? eventTick = null)
     {
         if (!Enum.IsDefined(kind)
             || sequence < 0
+            || pathRevision is < 0
+            || eventTick is < 0
+            || (pathRevision is null) != (eventTick is null)
             || cell is { Row: < 0 } or { Column: < 0 }
             || reason is { Length: > 4_096 }
             || reason?.Any(char.IsControl) == true
@@ -50,7 +55,7 @@ public sealed record PathExecutionOutcome
                 && (string.IsNullOrWhiteSpace(reason) || code is not null))
         {
             throw new ArgumentException(
-                "路径执行结果的分类、格、原因、序号或稳定码不一致。");
+                "路径执行结果的分类、格、原因、序号、稳定码或路径时间身份不一致。");
         }
 
         Kind = kind;
@@ -58,6 +63,8 @@ public sealed record PathExecutionOutcome
         Reason = reason;
         Sequence = sequence;
         Code = code;
+        PathRevision = pathRevision;
+        EventTick = eventTick;
     }
 
     public PathExecutionOutcomeKind Kind { get; }
@@ -69,6 +76,12 @@ public sealed record PathExecutionOutcome
     public long Sequence { get; }
 
     public string? Code { get; }
+
+    /// <summary>结果对应的活动路径版本；旧记录缺失时为 null。</summary>
+    public long? PathRevision { get; }
+
+    /// <summary>结果发布的仿真 tick；旧记录缺失时为 null。</summary>
+    public long? EventTick { get; }
 }
 
 /// <summary>
@@ -356,6 +369,7 @@ public sealed class PathExecutionState
 
     private IReadOnlyList<GridPosition>? _activePath;
     private long _outcomeSequence;
+    private long _pathRevision;
 
     /// <summary>当前自动执行目标；无目标或人工接管后为 null。</summary>
     public GridPosition? GoalCell { get; private set; }
@@ -372,6 +386,14 @@ public sealed class PathExecutionState
     public IReadOnlyList<GridPosition>? ActivePath => _activePath;
 
     public bool HasActivePath => _activePath is { Count: > 0 };
+
+    /// <summary>
+    /// 已接受活动路径的单调版本号。每次安装新路径时递增，供实验观测绑定路径身份。
+    /// </summary>
+    /// <remarks>
+    /// 该版本只标识“路径已被重新接受”，不表达交通状态，也不参与执行决策。
+    /// </remarks>
+    public long PathRevision => _pathRevision;
 
     public int PathIndex { get; private set; }
 
@@ -549,6 +571,13 @@ public sealed class PathExecutionState
             ValidateCell(cell, nameof(path));
         }
 
+        if (_pathRevision == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "活动路径版本已达到可表示上限。");
+        }
+
+        _pathRevision++;
         _activePath = Array.AsReadOnly(snapshot);
         PathIndex = 0;
         ResetSegment();
@@ -761,16 +790,23 @@ public sealed class PathExecutionState
         BlockedSinceTick = -1;
     }
 
-    public void PublishArrival(GridPosition cell)
+    public void PublishArrival(
+        GridPosition cell,
+        long? eventTick = null)
     {
         ValidateCell(cell, nameof(cell));
         LastOutcome = new PathExecutionOutcome(
             PathExecutionOutcomeKind.Arrived,
             cell,
-            sequence: NextOutcomeSequence());
+            sequence: NextOutcomeSequence(),
+            pathRevision: eventTick is null ? null : _pathRevision,
+            eventTick: eventTick);
     }
 
-    public void PublishCancellation(string reason, GridPosition? cell = null)
+    public void PublishCancellation(
+        string reason,
+        GridPosition? cell = null,
+        long? eventTick = null)
     {
         ValidateCancellationReason(reason);
         ValidateOptionalCell(cell, nameof(cell));
@@ -778,10 +814,15 @@ public sealed class PathExecutionState
             PathExecutionOutcomeKind.Cancelled,
             cell,
             reason,
-            NextOutcomeSequence());
+            NextOutcomeSequence(),
+            pathRevision: eventTick is null ? null : _pathRevision,
+            eventTick: eventTick);
     }
 
-    public void PublishFailure(string reason, GridPosition? cell = null)
+    public void PublishFailure(
+        string reason,
+        GridPosition? cell = null,
+        long? eventTick = null)
     {
         ValidateFailureOutcome(UnspecifiedFailureCode, reason);
         ValidateOptionalCell(cell, nameof(cell));
@@ -790,13 +831,16 @@ public sealed class PathExecutionState
             cell,
             reason,
             NextOutcomeSequence(),
-            UnspecifiedFailureCode);
+            UnspecifiedFailureCode,
+            eventTick is null ? null : _pathRevision,
+            eventTick);
     }
 
     public void PublishFailure(
         string code,
         string detail,
-        GridPosition? cell = null)
+        GridPosition? cell = null,
+        long? eventTick = null)
     {
         ValidateFailureOutcome(code, detail);
         ValidateOptionalCell(cell, nameof(cell));
@@ -805,13 +849,16 @@ public sealed class PathExecutionState
             cell,
             detail,
             NextOutcomeSequence(),
-            code);
+            code,
+            eventTick is null ? null : _pathRevision,
+            eventTick);
     }
 
     public void PublishRejection(
         string code,
         string detail,
-        GridPosition? cell = null)
+        GridPosition? cell = null,
+        long? eventTick = null)
     {
         ValidateFailureOutcome(code, detail);
         ValidateOptionalCell(cell, nameof(cell));
@@ -820,7 +867,9 @@ public sealed class PathExecutionState
             cell,
             detail,
             NextOutcomeSequence(),
-            code);
+            code,
+            eventTick is null ? null : _pathRevision,
+            eventTick);
     }
 
     public void ClearOutcome()
