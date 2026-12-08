@@ -1180,3 +1180,17 @@
 WES 成功连接验证受本机现有
 `%LOCALAPPDATA%\RcsRobotSimulation\wes-state.json` 反序列化失败阻断。该文件未被删除或
 覆盖；后续需单独确认其版本兼容或污染来源。
+
+---
+
+## 2026-12-08 路径规划算法可插拔
+
+| 项目 | 状态 |
+|---|---|
+| `AlgorithmProfile` / `AlgorithmCatalog` / `ScenarioCompositionRoot` | 已实现 |
+| 设置页停止态算法选择与整场景重建 | 已实现；固定 Core 判据覆盖状态门禁 |
+| 快速比较与主场景复用路径规划创建入口 | 已实现 |
+| 快照与实验记录实际 `PathPlannerId` | 已实现并回读验证 |
+| Release 构建与定向测试 | Release 0 警告/0 错误；17/17 通过 |
+
+下一个最高价值动作：补充一次真实窗口级设置页操作验证，确认控件禁用状态和重建后的界面显示；本节点不进入 TRAF/EXEC/TASK 实现。

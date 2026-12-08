@@ -10,7 +10,7 @@ using RobotSim.Core.Sites;
 using RobotSim.Core.Tasks;
 using RobotSim.Core.Traffic;
 
-namespace RobotSim.WinForms.Simulation;
+namespace RobotSim.Core.Simulation;
 
 /// <summary>
 /// 分拣演示场景：把一个 <see cref="ShowcaseVenue"/> 装成可推进的仿真。
@@ -105,32 +105,16 @@ public sealed class SortingScenario : IDisposable
     private double _angularSpeedDegPerSec;
     private double _nextIssueSeconds;
 
-    public SortingScenario(
+    internal SortingScenario(
         ShowcaseVenue? venue,
         int robotCount,
         double accelerationMps2,
         double angularSpeedDegPerSec,
-        PathfindingAlgorithm pathfindingAlgorithm,
-        Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null)
-        : this(
-            venue,
-            robotCount,
-            accelerationMps2,
-            angularSpeedDegPerSec,
-            new PathfinderPlanner(pathfindingAlgorithm),
-            devicePortFactory)
-    {
-    }
-
-    public SortingScenario(
-        ShowcaseVenue? venue = null,
-        int robotCount = DefaultRobotCount,
-        double accelerationMps2 = DefaultAccelerationMps2,
-        double angularSpeedDegPerSec = DefaultAngularSpeedDegPerSec,
-        IPathPlanner? pathPlanner = null,
+        IPathPlanner pathPlanner,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
         IReadOnlyList<RobotPlacement>? robotPlacements = null)
     {
+        ArgumentNullException.ThrowIfNull(pathPlanner);
         if (robotCount < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(robotCount), robotCount, "车辆数至少为 1。");
@@ -157,14 +141,12 @@ public sealed class SortingScenario : IDisposable
         // 负优化，数据与根因见 `FleetTuningOptions.EfficiencyFirst` 注释。
         // 以上都是**方向性调整，未做 A/B 标定**，参数值取自 FleetTuningOptions 的注释说明。
         SortingDispatcher? dispatcher = null;
-        IPathPlanner resolvedPathPlanner =
-            pathPlanner ?? new AStarPathPlanner();
         Fleet = new FleetSimulation(
             Map,
             new IntersectionMap(Map),
             RobotDefaults.SimulationStepSeconds,
             FleetTuningOptions.EfficiencyFirst,
-            resolvedPathPlanner,
+            pathPlanner,
             devicePortFactory: devicePortFactory,
             robotTaskPriority: robotId =>
                 dispatcher?.GetAssignedTaskPriority(robotId) ?? 0);
@@ -1252,9 +1234,26 @@ public sealed class SortingScenario : IDisposable
         }
 
         activeTask = _dispatcher.Tasks.First(task => task.TaskId == decision.BlockingTaskId);
-        reason = $"{activeTask.TaskId} {TaskStateText.Describe(activeTask.State)}";
+        reason =
+            $"{activeTask.TaskId} {DescribeTaskState(activeTask.State)}";
         return true;
     }
+
+    private static string DescribeTaskState(TaskState state) => state switch
+    {
+        TaskState.Created => "待分配",
+        TaskState.Assigned => "已分配",
+        TaskState.ToPickup => "去上货",
+        TaskState.Picking => "上货中",
+        TaskState.ToDrop => "去卸货",
+        TaskState.Dropping => "卸货中",
+        TaskState.Completed => "已完成",
+        TaskState.Failed => "已失败",
+        TaskState.Cancelled => "已取消",
+        TaskState.Returning => "回流中",
+        TaskState.AwaitingReassignment => "等待改派",
+        _ => state.ToString(),
+    };
 
     /// <summary>查询指定机器人是否允许被人工接管。</summary>
     public ManualTakeoverDecision EvaluateManualTakeover(string robotId) =>

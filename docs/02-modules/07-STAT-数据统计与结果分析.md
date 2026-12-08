@@ -335,3 +335,5 @@ MetricsSnapshot
 `MetricDefinition` 构造期校验 MetricId、显示名、单位、时间/聚合/来源/成熟度枚举、分子/分母和说明。该边界已开发未验证。
 
 `MetricSample` 构造期要求定义非空、值有限、样本数非负；默认值由指标快照逐项校验拒绝。该边界已开发未验证。
+
+2026-12-08 路径算法追溯补充：`SortingRuntimeSnapshot.PathPlannerId` 直接投影本次运行实际使用的路径规划算法；实验记录同时保留 `snapshot.pathPlannerId` 与 `manifest.execution.pathPlanner`。`AlgorithmProfileTests` 已实际验证 Dijkstra 场景导出、JSON 回读及两个字段的一致性；实际 A* 默认仍不变。
