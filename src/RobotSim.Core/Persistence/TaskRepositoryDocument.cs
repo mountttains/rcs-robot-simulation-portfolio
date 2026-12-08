@@ -42,11 +42,12 @@ public sealed record TaskRepositoryFleetPolicyProfile(
     [property: JsonRequired] string ExecutionPlanner,
     [property: JsonRequired] string DeadlockVictimPolicy,
     [property: JsonRequired]
-        string ExecutionPreparationFrontierPolicy);
+        string ExecutionPreparationFrontierPolicy,
+    [property: JsonRequired] string AlgorithmProfileId);
 
 public sealed record TaskRepositoryDocument
 {
-    public const string CurrentSchemaVersion = "rcs-task-repository-v4";
+    public const string CurrentSchemaVersion = "rcs-task-repository-v5";
     public const int MaxTasks = 200_000;
     public const int MaxRobots = 10_000;
 
@@ -89,6 +90,7 @@ public sealed record TaskRepositoryDocument
             || !IsPolicyText(FleetPolicies.DeadlockVictimPolicy)
             || !IsPolicyText(
                 FleetPolicies.ExecutionPreparationFrontierPolicy)
+            || !IsPolicyText(FleetPolicies.AlgorithmProfileId)
             || SnapshotVersion < 0
             || MapRows <= 0
             || MapColumns <= 0

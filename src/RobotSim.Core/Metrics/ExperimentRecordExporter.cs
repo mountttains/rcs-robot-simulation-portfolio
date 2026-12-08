@@ -145,6 +145,7 @@ public sealed record ExperimentExecutionProfile
         int RobotCount,
         string PathPlanner,
         string TrafficPolicy,
+        string AlgorithmProfileId,
         FleetTuningOptions FleetTuning,
         ExperimentTaskProfile Task,
         TaskPolicyProfile TaskPolicies,
@@ -217,6 +218,7 @@ public sealed record ExperimentExecutionProfile
         this.RobotCount = RobotCount;
         this.PathPlanner = PathPlanner;
         this.TrafficPolicy = TrafficPolicy;
+        this.AlgorithmProfileId = AlgorithmProfileId;
         this.FleetTuning = FleetTuning;
         this.Task = Task;
         this.TaskPolicies = TaskPolicies;
@@ -250,6 +252,8 @@ public sealed record ExperimentExecutionProfile
 
     public string TrafficPolicy { get; }
 
+    public string AlgorithmProfileId { get; }
+
     public FleetTuningOptions FleetTuning { get; }
 
     public ExperimentTaskProfile Task { get; }
@@ -272,6 +276,9 @@ public sealed record ExperimentExecutionProfile
     {
         PolicyIdentityText.Normalize(PathPlanner, nameof(PathPlanner));
         PolicyIdentityText.Normalize(TrafficPolicy, nameof(TrafficPolicy));
+        PolicyIdentityText.Normalize(
+            AlgorithmProfileId,
+            nameof(AlgorithmProfileId));
         if (ExecutionPlanner is { } executionPlanner)
         {
             PolicyIdentityText.Normalize(

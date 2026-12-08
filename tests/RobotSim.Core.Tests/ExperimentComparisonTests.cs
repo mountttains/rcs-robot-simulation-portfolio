@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
@@ -6,6 +7,7 @@ using RobotSim.Core.Persistence;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Tests;
 
@@ -654,6 +656,13 @@ public class ExperimentComparisonTests
             RobotCount: 4,
             PathPlanner: "Dijkstra",
             TrafficPolicy: "TrafficController",
+            AlgorithmProfileId: CreateAlgorithmProfileId(
+                "Dijkstra",
+                "TrafficController",
+                "DefaultPathExecutionPlanner",
+                "FirstAwaitingExecutionFrontierPolicy",
+                "ConfiguredDeadlockVictimPolicy",
+                priorityPolicy),
             FleetTuning: FleetTuningOptions.Default,
             Task: new ExperimentTaskProfile(
                 MaxTasksPerRobot: 2,
@@ -705,6 +714,16 @@ public class ExperimentComparisonTests
             profile.RobotCount,
             pathPlanner,
             profile.TrafficPolicy,
+            CreateAlgorithmProfileId(
+                pathPlanner,
+                profile.TrafficPolicy,
+                profile.ExecutionPlanner ??
+                    nameof(DefaultPathExecutionPlanner),
+                profile.ExecutionPreparationFrontierPolicy ??
+                    nameof(FirstAwaitingExecutionFrontierPolicy),
+                profile.DeadlockVictimPolicy ??
+                    nameof(ConfiguredDeadlockVictimPolicy),
+                profile.TaskPolicies.PriorityPolicy),
             profile.FleetTuning,
             profile.Task,
             profile.TaskPolicies,
@@ -714,4 +733,26 @@ public class ExperimentComparisonTests
             profile.ExecutionPlanner,
             profile.DeadlockVictimPolicy,
             profile.ExecutionPreparationFrontierPolicy);
+
+    private static string CreateAlgorithmProfileId(
+        string pathPlanner,
+        string trafficPolicy,
+        string executionPlanner,
+        string frontierPolicy,
+        string deadlockPolicy,
+        string priorityPolicy) =>
+        new AlgorithmProfile(
+            pathPlanner,
+            new TrafficAlgorithmProfile(trafficPolicy),
+            new ExecutionAlgorithmProfile(
+                executionPlanner,
+                frontierPolicy),
+            new DeadlockAlgorithmProfile(deadlockPolicy),
+            new TaskAlgorithmProfile(
+                nameof(NearestIdleRobotAssignmentPolicy),
+                nameof(DefaultTaskReturnPolicy),
+                priorityPolicy,
+                nameof(NeverPreemptTaskPreemptionPolicy),
+                nameof(PreserveTaskExecutionFailurePolicy)))
+        .ProfileId;
 }

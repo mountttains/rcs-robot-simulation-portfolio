@@ -206,6 +206,9 @@ public sealed record SortingRuntimeSnapshot
     /// <summary>本次快照实际使用的路径规划实现稳定 ID。</summary>
     public string PathPlannerId => ExecutionProfile.PathPlanner;
 
+    /// <summary>本次快照实际使用的组合算法 Profile 稳定 ID。</summary>
+    public string AlgorithmProfileId => ExecutionProfile.AlgorithmProfileId;
+
     public MetricsSnapshot Metrics { get; }
 
     /// <summary>

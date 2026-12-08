@@ -113,12 +113,26 @@ public static class QuickAlgorithmComparisonRunner
         CandidateDefinition candidate,
         CancellationToken cancellationToken)
     {
+        AlgorithmProfile algorithmProfile =
+            CreateAlgorithmProfile(candidate);
+        var intersections = new IntersectionMap(options.Venue.Map);
         var fleet = new FleetSimulation(
             options.Venue.Map,
-            new IntersectionMap(options.Venue.Map),
+            intersections,
             StepSeconds,
             candidate.Tuning,
-            candidate.PathPlanner);
+            candidate.PathPlanner,
+            TrafficAlgorithmFactory.Default.Create(
+                algorithmProfile.Traffic,
+                intersections),
+            ExecutionAlgorithmFactory.Default.Create(
+                algorithmProfile.Execution),
+            deadlockVictimPolicy:
+                DeadlockAlgorithmFactory.Default.Create(
+                    algorithmProfile.Deadlock),
+            executionPreparationFrontierPolicy:
+                ExecutionPreparationFrontierAlgorithmFactory.Default.Create(
+                    algorithmProfile.Execution));
         AddRobots(
             fleet,
             options.Venue,
@@ -279,6 +293,7 @@ public static class QuickAlgorithmComparisonRunner
             options.RobotCount,
             candidate.PathPlanner.AlgorithmId,
             fleet.TrafficPolicyId,
+            CreateAlgorithmProfile(candidate).ProfileId,
             candidate.Tuning,
             taskProfile,
             dispatcher.TaskPolicies,
@@ -427,6 +442,11 @@ public static class QuickAlgorithmComparisonRunner
         ScenarioCompositionRoot.CreatePathPlanner(
             new AlgorithmProfile(
                 AlgorithmCatalog.DijkstraPathPlannerId));
+
+    private static AlgorithmProfile CreateAlgorithmProfile(
+        CandidateDefinition candidate) =>
+        AlgorithmProfile.Default.WithPathPlannerId(
+            candidate.PathPlanner.AlgorithmId);
 
     private static string CandidateAdr(QuickAlgorithmFamily family) =>
         family switch

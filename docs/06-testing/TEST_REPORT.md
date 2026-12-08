@@ -9537,3 +9537,23 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | QuickComparison 与主场景共用路径规划创建入口 | 通过 |
 
 未执行：完整 Core 全量回归、真实窗口级算法选择和运行中禁用状态自动化。
+
+---
+
+## 测试批次 — 2026-12-08 TRAF/EXEC/死锁统一 Profile
+
+| 项目 | 结果 |
+|---|---|
+| Release 解决方案构建 | **0 警告 / 0 错误** |
+| Profile 与策略契约定向测试 | **50 / 50 通过** |
+| Core 全量测试 | **972 / 972 通过**，耗时 14 分 42 秒 |
+| 默认 Profile 行为等价 | 通过；四类默认实现均保持原具体类型和稳定身份，快照仍为 A* / `TrafficController` / `ConfiguredDeadlockVictimPolicy(rule=LongestWaiting)` / `DefaultPathExecutionPlanner` / `FirstAwaitingExecutionFrontierPolicy` |
+| 按 ID 创建 | 通过；四类工厂和目录聚合入口均创建对应实现 |
+| 未知、空白、null ID | 通过；全部类别显式拒绝 |
+| Profile 组合进入快照与实验记录 | 通过；JSON 写出并回读 `algorithmProfileId` 及策略身份 |
+| 故障证据 Profile 追溯 | 通过；重放上下文写出 `algorithmProfileId`，兼容比较可产生关键差异 |
+| 恢复策略身份不兼容 | 通过；Profile 或策略身份变化时任务仓库恢复拒绝 |
+| 实验候选门禁 | 通过；两个路径准备前沿候选只声明为 `ExperimentalCandidate` |
+
+本轮没有改变整段空间预约、等待关系、死者选择规则或生产默认。未实现时间窗预约、
+时空 A* 和 UI 选择器；这些均不属于本节点完成范围。

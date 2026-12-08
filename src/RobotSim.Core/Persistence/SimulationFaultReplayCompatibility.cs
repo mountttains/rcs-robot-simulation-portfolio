@@ -214,6 +214,12 @@ public static class SimulationFaultReplayCompatibility
             expected.TrafficPolicy,
             current.TrafficPolicy,
             "交通策略");
+        CompareCritical(
+            differences,
+            "ALGORITHM_PROFILE",
+            expected.AlgorithmProfileId,
+            current.AlgorithmProfileId,
+            "算法 Profile");
         CompareOptionalCritical(
             differences,
             "EXECUTION_PLANNER",

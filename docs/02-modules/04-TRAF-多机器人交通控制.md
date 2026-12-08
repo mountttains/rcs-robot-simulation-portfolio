@@ -429,3 +429,10 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | §8.1 INV-T15 写入点 | `SetGoal`、`FailRobot`、拒绝分支中的单格重占 | 三处，未被断言 |
 
 2026-12-04 静态开发补充：`IntersectionMap.Intersections` 返回缓存只读包装，调用方不能向下转型修改路口候选集合。该边界已开发未验证。
+
+2026-12-08 TRAF Profile 接入：`TrafficAlgorithmFactory` 与
+`DeadlockAlgorithmFactory` 分别登记 `ITrafficPolicy` 和 `IDeadlockVictimPolicy`
+稳定 ID、成熟度及工厂；`ScenarioCompositionRoot` 从统一 Profile 创建并注入。
+当前目录只有默认 `TrafficController` 和 `ConfiguredDeadlockVictimPolicy`，
+整段空间预约、等待关系和死者选择规则均未改变。Profile 与策略身份已进入
+快照、实验、故障证据和 `rcs-task-repository-v5` 恢复校验；不兼容身份恢复拒绝。

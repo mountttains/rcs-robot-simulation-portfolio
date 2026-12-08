@@ -112,7 +112,10 @@ public static class SimulationFaultReplayTaskRepositoryFactory
                 "replayContext.deadlockVictimPolicy"),
             RequirePolicy(
                 context.ExecutionPreparationFrontierPolicy,
-                "replayContext.executionPreparationFrontierPolicy"));
+                "replayContext.executionPreparationFrontierPolicy"),
+            RequirePolicy(
+                context.AlgorithmProfileId,
+                "replayContext.algorithmProfileId"));
         var taskPolicies = new TaskPolicyProfile(
             taskPolicyDocument.AssignmentPolicy,
             taskPolicyDocument.ReturnPolicy,
