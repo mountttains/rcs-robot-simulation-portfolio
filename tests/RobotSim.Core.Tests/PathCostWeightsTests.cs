@@ -69,4 +69,45 @@ public class PathCostWeightsTests
         Assert.Throws<ArgumentOutOfRangeException>(
             () => DijkstraPathfinder.FindPath(request));
     }
+
+    [Fact]
+    public void EvaluatePathCost_MatchesPlannerObjectiveWithPenalties()
+    {
+        var map = new GridMap(10, 10, 0.55);
+        var request = new PathPlanningRequest(
+            map,
+            new GridPosition(5, 5),
+            new GridPosition(5, 9),
+            InitialHeadingRadians: Math.PI,
+            CellPenalties: new Dictionary<GridPosition, int>
+            {
+                [new GridPosition(5, 7)] = 12_345,
+            });
+
+        PathResult result = AStarPathfinder.FindPath(request);
+
+        Assert.True(result.Success);
+        Assert.Equal(
+            result.ObjectiveCost,
+            PathCostModel.EvaluatePathCost(request, result.Cells));
+    }
+
+    [Fact]
+    public void EvaluatePathCost_RejectsPathWithMismatchedEndpoints()
+    {
+        var map = new GridMap(10, 10, 0.55);
+        var request = new PathPlanningRequest(
+            map,
+            new GridPosition(5, 5),
+            new GridPosition(5, 9));
+
+        Assert.Throws<ArgumentException>(() =>
+            PathCostModel.EvaluatePathCost(
+                request,
+                new[]
+                {
+                    new GridPosition(5, 5),
+                    new GridPosition(5, 6),
+                }));
+    }
 }

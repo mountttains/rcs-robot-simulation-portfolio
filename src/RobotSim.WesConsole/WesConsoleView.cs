@@ -1,6 +1,10 @@
 namespace RobotSim.WesConsole;
 
-internal sealed class WesConsoleForm : Form
+/// <summary>
+/// WES 联调视图。可由独立控制台窗口承载，也可嵌入 RCS 主窗口。
+/// 所有操作仍只通过 HTTP/TCP/UDP 协议完成，不直接访问仿真状态。
+/// </summary>
+public sealed class WesConsoleView : UserControl
 {
     private enum StatusTone
     {
@@ -60,7 +64,7 @@ internal sealed class WesConsoleForm : Form
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private int _lifetimeState;
 
-    public WesConsoleForm(WesConsoleOptions options)
+    public WesConsoleView(WesConsoleOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -69,12 +73,9 @@ internal sealed class WesConsoleForm : Form
             _dpiScale = Math.Max(desktop.DpiX / 96f, 0.75f);
         }
 
-        Text = "RCS WES 联调控制台";
-        StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.None;
         BackColor = ShellColor;
         Font = new Font("Microsoft YaHei UI", 9f);
-        ConfigureInitialBounds();
 
         _baseAddress.Text = options.BaseAddress.ToString();
         ConfigurePort(_tcpPort, options.TcpEventPort);
@@ -92,23 +93,7 @@ internal sealed class WesConsoleForm : Form
         BuildLayout();
         WireEndpointValidation();
         ApplyConnectionGate();
-        AppendLog("控制台已启动。RCS 侧需先启动 WES 接入端点。");
-    }
-
-    private void ConfigureInitialBounds()
-    {
-        Rectangle work = Screen.PrimaryScreen?.WorkingArea
-            ?? new Rectangle(0, 0, 1280, 800);
-        int clientWidth = Math.Min(
-            Scale(1100),
-            Math.Max(work.Width - Scale(24), Scale(720)));
-        int clientHeight = Math.Min(
-            Scale(760),
-            Math.Max(work.Height - Scale(40), Scale(620)));
-        ClientSize = new Size(clientWidth, clientHeight);
-        MinimumSize = new Size(
-            Math.Min(Scale(900), clientWidth),
-            Math.Min(Scale(680), clientHeight));
+        AppendLog("联调视图已就绪。请先检查连接；内嵌页面默认使用本机开发回环。");
     }
 
     private void BuildLayout()
@@ -304,8 +289,8 @@ internal sealed class WesConsoleForm : Form
         {
             Dock = DockStyle.Fill,
             Text =
-                "RCS 启动示例：RobotSim.WinForms.exe --wes-loopback 5199 " +
-                "--wes-tcp-events 5200 --wes-udp-observations 5201",
+                "默认本机端点 127.0.0.1:5199/5200/5201；" +
+                "可通过 RCS 启动参数覆盖端口",
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Color.FromArgb(82, 96, 116),
             Padding = new Padding(Scale(4), 0, 0, 0),

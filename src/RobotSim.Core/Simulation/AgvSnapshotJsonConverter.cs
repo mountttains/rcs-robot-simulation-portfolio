@@ -374,7 +374,9 @@ public sealed class AgvSnapshotJsonConverter : JsonConverter<AgvSnapshot>
                 outcome.Cell,
                 outcome.Reason,
                 outcome.Sequence,
-                outcome.Code);
+                outcome.Code,
+                outcome.PathRevision,
+                outcome.EventTick);
         }
         catch (ArgumentException exception)
         {

@@ -22,6 +22,7 @@ internal sealed class SidePanel : Panel
     private readonly List<Tab> _tabs = new();
     private readonly Panel _tabStrip;
     private readonly Panel _pageHost;
+    private readonly Panel _pageCanvas;
     private readonly Panel _filterHost;
     private readonly Panel _filterFrame;
     private readonly TextBox _filterBox;
@@ -130,7 +131,17 @@ internal sealed class SidePanel : Panel
             Dock = DockStyle.Fill,
             BackColor = UiTheme.Card,
             AutoScroll = true,
+            TabStop = true,
+            AccessibleRole = AccessibleRole.List,
+            AccessibleName = "业务态势列表滚动区",
         };
+        _pageCanvas = new Panel
+        {
+            BackColor = UiTheme.Card,
+            Location = Point.Empty,
+        };
+        _pageHost.Controls.Add(_pageCanvas);
+        _pageHost.Resize += (_, _) => LayoutPageCanvas();
 
         Controls.Add(_pageHost);
         Controls.Add(_filterHost);
@@ -247,7 +258,7 @@ internal sealed class SidePanel : Panel
     private void BuildPage(int index)
     {
         // 切页时清空，等待下一次 SetRows 填内容。
-        foreach (Control control in _pageHost.Controls.Cast<Control>().ToArray())
+        foreach (Control control in _pageCanvas.Controls.Cast<Control>().ToArray())
         {
             control.Dispose();
         }
@@ -257,6 +268,8 @@ internal sealed class SidePanel : Panel
         _lastSignature = null;
         _sourceRows = Array.Empty<RowModel>();
         _sourceEmptyText = "暂无数据";
+        _pageHost.AutoScrollPosition = Point.Empty;
+        LayoutPageCanvas(0);
 
         if (_filterBox.TextLength > 0)
         {
@@ -287,6 +300,7 @@ internal sealed class SidePanel : Panel
         }
 
         _lastSignature = key;
+        LayoutPageCanvas(rows.Count);
 
         while (_rows.Count > rows.Count)
         {
@@ -302,7 +316,7 @@ internal sealed class SidePanel : Panel
         }
 
         int rowWidth = Math.Max(
-            _pageHost.ClientSize.Width > 0 ? _pageHost.ClientSize.Width - 2 : Width - 2,
+            _pageCanvas.Width > 0 ? _pageCanvas.Width - 2 : Width - 2,
             20);
 
         for (int i = 0; i < rows.Count; i++)
@@ -342,7 +356,7 @@ internal sealed class SidePanel : Panel
         {
             if (_emptyHint is not null)
             {
-                _pageHost.Controls.Remove(_emptyHint);
+                _pageCanvas.Controls.Remove(_emptyHint);
                 _emptyHint.Dispose();
                 _emptyHint = null;
             }
@@ -364,12 +378,12 @@ internal sealed class SidePanel : Panel
                 Top = 0,
                 Height = _rowHeight,
             };
-            _pageHost.Controls.Add(_emptyHint);
+            _pageCanvas.Controls.Add(_emptyHint);
         }
 
         _emptyHint.Text = text;
         _emptyHint.Width = Math.Max(
-            _pageHost.ClientSize.Width > 0 ? _pageHost.ClientSize.Width - 2 : Width - 2,
+            _pageCanvas.Width > 0 ? _pageCanvas.Width - 2 : Width - 2,
             20);
         _emptyHint.BringToFront();
     }
@@ -379,7 +393,7 @@ internal sealed class SidePanel : Panel
         // 用面板自身宽度兜底：_pageHost 是 Dock=Fill，构建早期 ClientSize 可能还是 0，
         // 按它算会让每一行宽度只有兜底的 20px，文字被压成一条。
         int currentWidth = Math.Max(
-            _pageHost.ClientSize.Width > 0 ? _pageHost.ClientSize.Width - 2 : Width - 2,
+            _pageCanvas.Width > 0 ? _pageCanvas.Width - 2 : Width - 2,
             20);
 
         var host = new Panel
@@ -432,7 +446,7 @@ internal sealed class SidePanel : Panel
         host.Controls.Add(badge);
         host.Controls.Add(sub);
         host.Controls.Add(dot);
-        _pageHost.Controls.Add(host);
+        _pageCanvas.Controls.Add(host);
 
         var view = new RowView(host, dot, title, badge, sub, _rowHeight);
 
@@ -459,15 +473,53 @@ internal sealed class SidePanel : Panel
         return view;
     }
 
+    /// <summary>
+    /// 滚动区只移动一个固定高度的内容面板，行控件保持相对坐标。
+    /// </summary>
+    /// <remarks>
+    /// 直接把行放在 <see cref="ScrollableControl.AutoScroll"/> 控件里时，滚动后
+    /// <see cref="Control.Top"/> 会包含负滚动偏移；实时刷新再把 Top 写回绝对位置，
+    /// 就会与滚动位置互相覆盖，表现为列表来回跳或到不了底部。
+    /// </remarks>
+    private void LayoutPageCanvas(int? contentRowCount = null)
+    {
+        int rows = contentRowCount ??
+            (_rows.Count > 0
+                ? _rows.Count
+                : _emptyHint is null ? 0 : 1);
+        int contentHeight = Math.Max(
+            rows * _rowHeight,
+            _pageHost.ClientSize.Height);
+        bool needsVerticalScroll = contentHeight > _pageHost.ClientSize.Height;
+        int contentWidth = Math.Max(
+            _pageHost.ClientSize.Width -
+                (needsVerticalScroll
+                    ? SystemInformation.VerticalScrollBarWidth
+                    : 0) -
+                2,
+            20);
+
+        if (_pageCanvas.Width != contentWidth)
+        {
+            _pageCanvas.Width = contentWidth;
+        }
+
+        if (_pageCanvas.Height != contentHeight)
+        {
+            _pageCanvas.Height = contentHeight;
+        }
+
+        _pageHost.AutoScrollMinSize = new Size(0, contentHeight);
+    }
+
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
 
         _tabStrip.Invalidate();
+        LayoutPageCanvas();
 
-        int width = Math.Max(
-            _pageHost.ClientSize.Width > 0 ? _pageHost.ClientSize.Width - 2 : Width - 2,
-            20);
+        int width = Math.Max(_pageCanvas.Width - 2, 20);
         foreach (RowView row in _rows)
         {
             row.SetWidth(width);

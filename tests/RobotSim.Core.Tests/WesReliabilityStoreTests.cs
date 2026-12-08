@@ -234,6 +234,56 @@ public class WesReliabilityStoreTests
     }
 
     [Fact]
+    public async Task FileStore_MigratesLegacyStateWithoutEventWindow()
+    {
+        string directory = Path.Combine(
+            Path.GetTempPath(),
+            "RcsRobotSimulation",
+            Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(directory, "wes.json");
+
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(
+                path,
+                """
+                {
+                  "records": {},
+                  "outbox": []
+                }
+                """);
+
+            var store = new FileWesReliabilityStore(path);
+            WesOutboxCommand command = CreateCommand("R-legacy", "W-legacy");
+            WesClaimResult claimed = await store.ClaimAndEnqueueAsync(
+                command.PrincipalId,
+                command.Operation,
+                command.RequestId,
+                "hash-legacy",
+                command,
+                Now);
+
+            Assert.Equal(WesClaimStatus.New, claimed.Status);
+            Assert.Single(await store.ReadPendingAsync(10));
+
+            var recovered = new FileWesReliabilityStore(path);
+            Assert.Single(await recovered.ReadPendingAsync(10));
+            string migrated = await File.ReadAllTextAsync(path);
+            Assert.Contains("\"schemaVersion\":1", migrated);
+            Assert.Contains("\"events\":[]", migrated);
+            Assert.Contains("\"eventSequenceHighWater\":0", migrated);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void BoundedEventJournal_ReturnsCursorExpiredInsteadOfSilentGap()
     {
         var journal = new BoundedWesEventJournal(capacity: 3);

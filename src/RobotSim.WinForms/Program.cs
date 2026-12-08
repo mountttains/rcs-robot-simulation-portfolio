@@ -22,7 +22,7 @@ internal static class Program
             ? ShowcaseVenue.Default
             : ShowcaseVenue.FindByIdOrFirst(venueId);
 
-        // 可选的启动视图：--view <monitor|tasks|stats|settings>。
+        // 可选的启动视图：--view <monitor|tasks|stats|wes|settings>。
         // 主要给截图工具用：模拟点击在不同窗口状态下容易落空，
         // 而「截图拍到的是哪一页」必须可靠，否则会对着错页面做评审。
         int? view = ParseViewIndex(args);
@@ -85,7 +85,8 @@ internal static class Program
                 "monitor" => 0,
                 "tasks" => 1,
                 "stats" => 2,
-                "settings" => 3,
+                "wes" => 3,
+                "settings" => 4,
                 _ => null,
             };
         }

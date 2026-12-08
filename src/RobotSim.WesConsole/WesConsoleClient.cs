@@ -480,7 +480,7 @@ internal sealed class WesConsoleClient : IDisposable
                     errorCode,
                     "EVENT_CURSOR_EXPIRED",
                     StringComparison.Ordinal) ||
-            !cursorExpired && events.GetArrayLength() != 0)
+            !ok && events.GetArrayLength() != 0)
         {
             throw new InvalidOperationException(
                 "TCP 事件响应状态、错误码或事件集合不一致。");

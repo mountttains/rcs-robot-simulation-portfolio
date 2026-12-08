@@ -78,7 +78,7 @@ internal static class Program
 
         if (reportPath is null)
         {
-            Application.Run(new WesConsoleForm(options));
+            Application.Run(new WesConsoleWindow(options));
             return;
         }
 

@@ -379,6 +379,19 @@ public static class QuickAlgorithmComparisonRunner
                     },
                     IsBaseline: false),
                 new CandidateDefinition(
+                    "target-goal-cell-cleared",
+                    new AStarPathPlanner(),
+                    neutral with
+                    {
+                        TrafficAwarePlanning = true,
+                        EventDrivenReplanning = true,
+                        EventReplanCooldownTicks = 60,
+                        MaxEventReplansPerGoal = int.MaxValue,
+                        EventReplanTrigger =
+                            EventReplanTrigger.TargetGoalCellCleared,
+                    },
+                    IsBaseline: false),
+                new CandidateDefinition(
                     "event-budget-2",
                     new AStarPathPlanner(),
                     neutral with

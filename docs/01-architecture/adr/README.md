@@ -5,19 +5,20 @@
 | 目录 | `docs/01-architecture/adr/` |
 | 模板 | `ADR-0001-决策记录模板.md` |
 | 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` |
-| 最近更新 | 2026-12-04 |
+| 最近更新 | 2026-12-08 |
 
 ## 最近登记
 
 | 编号 | 标题 | 状态 | 影响模块 | 关联约束 | 决策依据 |
 |---|---|---|---|---|---|
-| ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 项目负责人确认按职责拆分；RCS 保留接入服务，独立 WES 控制台只通过协议交互 |
+| ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 项目负责人确认真实底盘只接受前进/转向；按下发送长行程或长转角，松开发送零值停止，命令统一经设备端口 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 已建立候选与 EXP-0026 未执行矩阵；场景生命周期与全局幂等边界待人工评审 |
 | ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | EXP-0027 有限场景 3/3 改善；容量 1 已接入，最终容量与站外队列仍待实验 |
 | ADR-0018 | 上料站显式队列前移策略 | **Proposed** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 显式队列与前移机制已实现；EXP-0028 容量 2/3 未超过单槽准入，默认不启用 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | EXP-0029 改善 2 / 回退 1，已否定用于默认 |
-| ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | EXP-0036/0037：冷却和目标预算均未消除 29–31 个完成回退；默认关闭 |
+| ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | EXP-0036～0044：冷却、预算、事件类型、组合、目标代价/同伴压力质量门禁及预算均未形成默认替换 |
+| ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | 项目负责人确认日常入口合并；嵌入式视图仍只通过 HTTP/TCP/UDP 协议访问 RCS |
 
 ## 编号规则
 
@@ -54,14 +55,15 @@
 | ADR-0010 | WES 外部接口治理边界 | **Proposed** | ADPT、TASK、SIM、STAT、VIEW | A1、A7、A8、A9、A10、A13；REQ-035～REQ-040 | DevelopmentLoopback 的崩溃恢复、幂等/outbox、TCP ACK 背压与进程 smoke 有有限证据；生产认证、共享网络压力与生产介质无决策证据 |
 | ADR-0011 | TASK 执行失败处置策略 | **Proposed** | TASK、EXEC、TRAF、SIM、VIEW、STAT、ADPT/WES | A9、A10；Q5 | 默认保持等待；取货前改派在 EXP-0012 的 48 对中改善 39 / 回退 5 / 持平 4，仍不足以改变默认 |
 | ADR-0012 | TASK 任务抢占准入策略 | **Proposed** | TASK、EXEC、TRAF、PLAN | A1、A2、A8、A9、A10；P2、M4、M6 | 默认 `NeverPreempt`；EXP-0023 无界候选回退 50/144，最严格有界候选仍回退 15/144 |
-| ADR-0013 | TASK 路径准备前沿策略 | **Provisional** | TASK、EXEC、PLAN、TRAF | A1、A6、A10；P2、M4、M6 | EXP-0024：固定首调度位 770/770、额外规划 0；EXP-0025：动态等待/优先级前沿均无完成收益且增加 213 次失配，撤销为候选 |
-| ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 项目负责人确认按职责拆分；RCS 保留接入服务，独立 WES 控制台只通过协议交互 |
+| ADR-0013 | TASK 路径准备前沿策略 | **Provisional** | TASK、EXEC、PLAN、TRAF | A1、A6、A10；P2、M4、M6 | EXP-0045 稳定批量前沿完成 5/2、拒绝 0；EXP-0046 prefix1 改善/回退 3/1、拒绝 106；fixed-first 保持默认 |
+| ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 手动控制只使用前进/转向两条执行命令；设备端口验证按下与零值停止序列 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 当前持久键无场景身份；跨场景返回旧结果、场景键隔离、场景不一致拒绝与重置清理均待 EXP-0026 比较 |
 | ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 当前默认上料站容量 1；EXP-0027 仅覆盖 sorting-center、20 车、40 单和三个种子 |
 | ADR-0018 | 上料站显式队列前移策略 | **Proposed** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 默认无队列；可选 `queueCells` 已实现并验证前移，EXP-0028 未证明吞吐更优 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | 可配置机制已实现；Default 与 EfficiencyFirst 均关闭 |
-| ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | 仅在原等待阻塞关系解除后触发；当前默认关闭 |
+| ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | 目标代价门禁 combined-120 回退 5；budget-4 回退 7；同伴压力门禁回退 26，不能替代目标代价 |
+| ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | RCS 默认启动本机回环端点，主窗口复用协议客户端视图；独立控制台保留为自检与跨进程诊断入口 |
 
 > **现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。
 >
@@ -75,7 +77,7 @@
 
 > **ADR-0019 的 Proposed 含义**：退让后 300 tick 有界屏障只作为实验候选；EXP-0029 出现 14→8 的完成数回退，不得描述为已验证优化。
 
-> **ADR-0020 的 Proposed 含义**：事件驱动重规划不是默认策略。EXP-0036 四档冷却虽提高平均完成数，但每个成对上下文平均额外 19.563–70.014 次规划，并出现 29–31 个完成回退，当前关闭。
+> **ADR-0020 的 Proposed 含义**：事件驱动重规划不是默认策略。EXP-0036～0041 已否定冷却、预算、当前等待事件和组合的稳定默认化。EXP-0042 的目标代价门禁把 all-wait 完成回退从 29 降到 6、combined-120 降到 5，但平均规划增加 86.194；EXP-0043 budget-4 降低成本却使回退回升到 7；EXP-0044 同伴路径压力仍有 26 个回退，且 OR 组合相对目标代价门禁回退 35。当前关闭并停止默认化研究，重新开启需要新的业务事件或更强的全局质量模型。
 
 ## 待立 ADR
 

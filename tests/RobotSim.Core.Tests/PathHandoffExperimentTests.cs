@@ -653,6 +653,459 @@ public sealed class PathHandoffExperimentTests(ITestOutputHelper output)
         Assert.All(records, record => Assert.Equal(0, record.Conflicts));
     }
 
+    [Fact]
+    public void FixedVenues_CompareStableBatchedConfirmedFrontiers()
+    {
+        ShowcaseVenue[] venues = ShowcaseVenue.All.ToArray();
+        int[] robotCounts = { 2, 5, 8, 20 };
+        int[] seeds = { 20261201, 20261202, 20261203 };
+        var variants = new (
+            string Name,
+            TaskPathPreparationMode Mode,
+            IExecutionPreparationFrontierPolicy? FrontierPolicy,
+            bool Batched,
+            BatchPathPreparationScope BatchScope)[]
+        {
+            (
+                "direct-goal",
+                TaskPathPreparationMode.None,
+                null,
+                false,
+                BatchPathPreparationScope.AllRobots),
+            (
+                "confirmed-leading",
+                TaskPathPreparationMode.LeadingRobotOnly,
+                null,
+                false,
+                BatchPathPreparationScope.AllRobots),
+            (
+                "dynamic-longest-waiting",
+                TaskPathPreparationMode.LeadingRobotOnly,
+                new LongestWaitingExecutionFrontierPolicy(),
+                false,
+                BatchPathPreparationScope.AllRobots),
+            (
+                "batched-stable-first",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                true,
+                BatchPathPreparationScope.SelectedFrontier),
+            (
+                "batched-stable-longest-waiting",
+                TaskPathPreparationMode.None,
+                new LongestWaitingExecutionFrontierPolicy(),
+                true,
+                BatchPathPreparationScope.SelectedFrontier),
+            (
+                "batched-stable-highest-priority",
+                TaskPathPreparationMode.None,
+                new HighestTaskPriorityExecutionFrontierPolicy(),
+                true,
+                BatchPathPreparationScope.SelectedFrontier),
+            (
+                "batched-all",
+                TaskPathPreparationMode.None,
+                null,
+                true,
+                BatchPathPreparationScope.AllRobots),
+        };
+        var records = new List<PathHandoffRun>();
+
+        foreach (ShowcaseVenue venue in venues)
+        {
+            foreach (int robotCount in robotCounts)
+            {
+                foreach ((int taskCount, string taskFlow) in new[]
+                         {
+                             (Math.Min(8, robotCount * 2), "light"),
+                             (Math.Max(8, robotCount * 2), "dense"),
+                         })
+                {
+                    foreach (int seed in seeds)
+                    {
+                        foreach (var variant in variants)
+                        {
+                            PathHandoffRun record = Run(
+                                venue,
+                                robotCount,
+                                taskCount,
+                                seed,
+                                variant.Mode,
+                                variant.Name,
+                                variant.FrontierPolicy,
+                                useBatchedPathHandoff: variant.Batched,
+                                batchPreparationScope: variant.BatchScope);
+                            records.Add(record with
+                            {
+                                Mode = $"{record.Mode}:{taskFlow}",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        var groups = records
+            .GroupBy(record => (
+                record.VenueId,
+                record.RobotCount,
+                record.TaskCount,
+                record.Seed))
+            .ToArray();
+        foreach (string strategy in new[]
+                 {
+                     "dynamic-longest-waiting",
+                     "batched-stable-first",
+                     "batched-stable-longest-waiting",
+                     "batched-stable-highest-priority",
+                     "batched-all",
+                 })
+        {
+            var comparisons = groups.Select(group => (
+                Leading: group.Single(record =>
+                    record.Mode.StartsWith(
+                        "confirmed-leading:",
+                        StringComparison.Ordinal)),
+                Variant: group.Single(record =>
+                    record.Mode.StartsWith(
+                        $"{strategy}:",
+                        StringComparison.Ordinal))))
+                .ToArray();
+            int improved = comparisons.Count(pair =>
+                pair.Variant.Completed > pair.Leading.Completed);
+            int regressed = comparisons.Count(pair =>
+                pair.Variant.Completed < pair.Leading.Completed);
+            output.WriteLine(
+                $"STABLE-FRONTIER,{strategy},pairs={comparisons.Length}," +
+                $"improved={improved},regressed={regressed}," +
+                $"tied={comparisons.Length - improved - regressed}," +
+                $"leadingCompleted={comparisons.Average(pair => pair.Leading.Completed):0.###}," +
+                $"variantCompleted={comparisons.Average(pair => pair.Variant.Completed):0.###}," +
+                $"leadingPrepared={comparisons.Sum(pair => pair.Leading.Prepared)}," +
+                $"leadingAccepted={comparisons.Sum(pair => pair.Leading.Accepted)}," +
+                $"leadingRejected={comparisons.Sum(pair => pair.Leading.Rejected)}," +
+                $"leadingFrontierPlanning={comparisons.Sum(pair => pair.Leading.FrontierPlanning)}," +
+                $"leadingPlanning={comparisons.Sum(pair => pair.Leading.PlanningCount)}," +
+                $"prepared={comparisons.Sum(pair => pair.Variant.Prepared)}," +
+                $"accepted={comparisons.Sum(pair => pair.Variant.Accepted)}," +
+                $"rejected={comparisons.Sum(pair => pair.Variant.Rejected)}," +
+                $"frontierPlanning={comparisons.Sum(pair => pair.Variant.FrontierPlanning)}," +
+                $"frontierAccepted={comparisons.Sum(pair => pair.Variant.FrontierAccepted)}," +
+                $"planning={comparisons.Sum(pair => pair.Variant.PlanningCount)}");
+            foreach (var regression in comparisons
+                         .Where(pair =>
+                             pair.Variant.Completed < pair.Leading.Completed)
+                         .OrderBy(pair => pair.Leading.VenueId, StringComparer.Ordinal)
+                         .ThenBy(pair => pair.Leading.RobotCount)
+                         .ThenBy(pair => pair.Leading.TaskCount)
+                         .ThenBy(pair => pair.Leading.Seed))
+            {
+                output.WriteLine(
+                    $"STABLE-FRONTIER-REGRESSION,{strategy}," +
+                    $"{regression.Leading.VenueId}," +
+                    $"{regression.Leading.RobotCount}," +
+                    $"{regression.Leading.TaskCount}," +
+                    $"{regression.Leading.Seed}," +
+                    $"{regression.Leading.Completed}," +
+                    $"{regression.Variant.Completed}," +
+                    $"{regression.Leading.Prepared}," +
+                    $"{regression.Variant.Prepared}");
+            }
+        }
+
+        Assert.Equal(
+            venues.Length * robotCounts.Length * 2 * seeds.Length * variants.Length,
+            records.Count);
+        Assert.All(records, record => Assert.Equal(0, record.Conflicts));
+        Assert.All(
+            records.Where(record =>
+                record.Mode.StartsWith(
+                    "batched-stable-",
+                    StringComparison.Ordinal)),
+            record =>
+            {
+                Assert.Equal(0, record.Rejected);
+                Assert.Equal(
+                    record.FrontierPlanning,
+                    record.FrontierAccepted);
+            });
+    }
+
+    [Fact]
+    public void StableFrontierRegressions_TraceFirstDivergence()
+    {
+        var scenarios = new[]
+        {
+            ("generated-20261201", 20, 40, 20261203),
+            ("generated-20261202", 20, 40, 20261202),
+        };
+        foreach (var scenario in scenarios)
+        {
+            ShowcaseVenue venue = ShowcaseVenue.All.Single(candidate =>
+                string.Equals(
+                    candidate.Id,
+                    scenario.Item1,
+                    StringComparison.Ordinal));
+            var leadingTrace = new List<string>();
+            var stableTrace = new List<string>();
+            PathHandoffRun leading = Run(
+                venue,
+                scenario.Item2,
+                scenario.Item3,
+                scenario.Item4,
+                TaskPathPreparationMode.LeadingRobotOnly,
+                "leading-trace",
+                trace: leadingTrace);
+            PathHandoffRun stable = Run(
+                venue,
+                scenario.Item2,
+                scenario.Item3,
+                scenario.Item4,
+                TaskPathPreparationMode.None,
+                "stable-trace",
+                new FirstAwaitingExecutionFrontierPolicy(),
+                useBatchedPathHandoff: true,
+                batchPreparationScope:
+                    BatchPathPreparationScope.SelectedFrontier,
+                trace: stableTrace);
+            int divergenceIndex = Enumerable.Range(
+                    0,
+                    Math.Min(leadingTrace.Count, stableTrace.Count))
+                .FirstOrDefault(index =>
+                    !string.Equals(
+                        leadingTrace[index],
+                        stableTrace[index],
+                        StringComparison.Ordinal),
+                    -1);
+            output.WriteLine(
+                $"STABLE-FRONTIER-FIRST-DIFF,{scenario.Item1}," +
+                $"{scenario.Item2},{scenario.Item3},{scenario.Item4}," +
+                $"{divergenceIndex},{leading.Completed},{stable.Completed}");
+            Assert.True(divergenceIndex >= 0);
+            foreach ((string leadingRobot, string stableRobot) in
+                     DifferingRobotTraces(
+                         leadingTrace[divergenceIndex],
+                         stableTrace[divergenceIndex]))
+            {
+                output.WriteLine(
+                    $"STABLE-FRONTIER-ROBOT-DIFF,{scenario.Item1}," +
+                    $"{scenario.Item2},{scenario.Item3},{scenario.Item4}," +
+                    $"{divergenceIndex},{leadingRobot},{stableRobot}");
+            }
+
+            output.WriteLine(
+                $"STABLE-FRONTIER-WAIT-DIFF,{scenario.Item1}," +
+                $"{scenario.Item2},{scenario.Item3},{scenario.Item4}," +
+                $"{divergenceIndex}," +
+                $"{WaitForTrace(leadingTrace[divergenceIndex])}," +
+                $"{WaitForTrace(stableTrace[divergenceIndex])}");
+        }
+    }
+
+    [Fact]
+    public void FixedVenues_CompareOrderedStableConfirmedFrontier()
+    {
+        ShowcaseVenue[] venues = ShowcaseVenue.All.ToArray();
+        int[] robotCounts = { 2, 5, 8, 20 };
+        int[] seeds = { 20261201, 20261202, 20261203 };
+        var variants = new (
+            string Name,
+            TaskPathPreparationMode Mode,
+            IExecutionPreparationFrontierPolicy? FrontierPolicy,
+            bool Batched,
+            bool OrderedConfirmed,
+            bool RebindOrdered,
+            int PrefixClearCells)[]
+        {
+            (
+                "direct-goal",
+                TaskPathPreparationMode.None,
+                null,
+                false,
+                false,
+                false,
+                0),
+            (
+                "confirmed-leading",
+                TaskPathPreparationMode.LeadingRobotOnly,
+                null,
+                false,
+                false,
+                false,
+                0),
+            (
+                "dynamic-longest-waiting",
+                TaskPathPreparationMode.LeadingRobotOnly,
+                new LongestWaitingExecutionFrontierPolicy(),
+                false,
+                false,
+                false,
+                0),
+            (
+                "ordered-stable-first",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                false,
+                0),
+            (
+                "ordered-stable-first-rebind",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                true,
+                0),
+            (
+                "ordered-stable-first-prefix1",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                false,
+                1),
+            (
+                "ordered-stable-first-prefix4",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                false,
+                4),
+            (
+                "ordered-stable-first-prefix8",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                false,
+                8),
+            (
+                "ordered-stable-longest-waiting",
+                TaskPathPreparationMode.None,
+                new LongestWaitingExecutionFrontierPolicy(),
+                false,
+                true,
+                false,
+                0),
+            (
+                "batched-stable-first",
+                TaskPathPreparationMode.None,
+                new FirstAwaitingExecutionFrontierPolicy(),
+                true,
+                false,
+                false,
+                0),
+        };
+        var records = new List<PathHandoffRun>();
+
+        foreach (ShowcaseVenue venue in venues)
+        {
+            foreach (int robotCount in robotCounts)
+            {
+                foreach ((int taskCount, string taskFlow) in new[]
+                         {
+                             (Math.Min(8, robotCount * 2), "light"),
+                             (Math.Max(8, robotCount * 2), "dense"),
+                         })
+                {
+                    foreach (int seed in seeds)
+                    {
+                        foreach (var variant in variants)
+                        {
+                            PathHandoffRun record = Run(
+                                venue,
+                                robotCount,
+                                taskCount,
+                                seed,
+                                variant.Mode,
+                                variant.Name,
+                                variant.FrontierPolicy,
+                                useBatchedPathHandoff: variant.Batched,
+                                useOrderedConfirmedFrontierHandoff:
+                                    variant.OrderedConfirmed,
+                                rebindOrderedConfirmedHandoffs:
+                                    variant.RebindOrdered,
+                                orderedRebindPrefixCells:
+                                    variant.PrefixClearCells,
+                                batchPreparationScope:
+                                    BatchPathPreparationScope.SelectedFrontier);
+                            records.Add(record with
+                            {
+                                Mode = $"{record.Mode}:{taskFlow}",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        var groups = records
+            .GroupBy(record => (
+                record.VenueId,
+                record.RobotCount,
+                record.TaskCount,
+                record.Seed))
+            .ToArray();
+        foreach (string strategy in new[]
+                 {
+                     "dynamic-longest-waiting",
+                     "ordered-stable-first",
+                     "ordered-stable-first-rebind",
+                     "ordered-stable-first-prefix1",
+                     "ordered-stable-first-prefix4",
+                     "ordered-stable-first-prefix8",
+                     "ordered-stable-longest-waiting",
+                     "batched-stable-first",
+                 })
+        {
+            var comparisons = groups.Select(group => (
+                Leading: group.Single(record =>
+                    record.Mode.StartsWith(
+                        "confirmed-leading:",
+                        StringComparison.Ordinal)),
+                Variant: group.Single(record =>
+                    record.Mode.StartsWith(
+                        $"{strategy}:",
+                        StringComparison.Ordinal))))
+                .ToArray();
+            int improved = comparisons.Count(pair =>
+                pair.Variant.Completed > pair.Leading.Completed);
+            int regressed = comparisons.Count(pair =>
+                pair.Variant.Completed < pair.Leading.Completed);
+            output.WriteLine(
+                $"ORDERED-FRONTIER,{strategy},pairs={comparisons.Length}," +
+                $"improved={improved},regressed={regressed}," +
+                $"tied={comparisons.Length - improved - regressed}," +
+                $"leadingCompleted={comparisons.Average(pair => pair.Leading.Completed):0.###}," +
+                $"variantCompleted={comparisons.Average(pair => pair.Variant.Completed):0.###}," +
+                $"prepared={comparisons.Sum(pair => pair.Variant.Prepared)}," +
+                $"accepted={comparisons.Sum(pair => pair.Variant.Accepted)}," +
+                $"rejected={comparisons.Sum(pair => pair.Variant.Rejected)}," +
+                $"planning={comparisons.Sum(pair => pair.Variant.PlanningCount)}");
+        }
+
+        Assert.Equal(
+            venues.Length * robotCounts.Length * 2 * seeds.Length * variants.Length,
+            records.Count);
+        Assert.All(records, record => Assert.Equal(0, record.Conflicts));
+        Assert.All(groups, group =>
+        {
+            PathHandoffRun leading = group.Single(record =>
+                record.Mode.StartsWith(
+                    "confirmed-leading:",
+                    StringComparison.Ordinal));
+            PathHandoffRun ordered = group.Single(record =>
+                record.Mode.StartsWith(
+                    "ordered-stable-first:",
+                    StringComparison.Ordinal));
+            Assert.Equal(leading.Completed, ordered.Completed);
+            Assert.Equal(leading.Failed, ordered.Failed);
+            Assert.Equal(leading.Cancelled, ordered.Cancelled);
+        });
+    }
+
     private static PathHandoffRun Run(
         ShowcaseVenue venue,
         int robotCount,
@@ -663,6 +1116,11 @@ public sealed class PathHandoffExperimentTests(ITestOutputHelper output)
         IExecutionPreparationFrontierPolicy? frontierPolicy = null,
         bool useConfirmedPathHandoff = false,
         bool useBatchedPathHandoff = false,
+        bool useOrderedConfirmedFrontierHandoff = false,
+        bool rebindOrderedConfirmedHandoffs = false,
+        int orderedRebindPrefixCells = 0,
+        BatchPathPreparationScope batchPreparationScope =
+            BatchPathPreparationScope.AllRobots,
         List<string>? trace = null)
     {
         const double stepSeconds = 0.05;
@@ -697,9 +1155,27 @@ public sealed class PathHandoffExperimentTests(ITestOutputHelper output)
         }
 
         ITaskExecutionCommandPort executionPort;
-        if (useBatchedPathHandoff)
+        if (useOrderedConfirmedFrontierHandoff)
         {
-            executionPort = new BatchedConfirmedPathTaskExecutionPort(fleet);
+            executionPort = new OrderedConfirmedPathTaskExecutionPort(
+                fleet,
+                deferSelectedHandoffToEnd: true,
+                confirmedPathAdmissionMode:
+                    orderedRebindPrefixCells > 0
+                        ? ConfirmedPathAdmissionMode.RebindIfPrefixClear
+                        : rebindOrderedConfirmedHandoffs
+                            ? ConfirmedPathAdmissionMode.RebindIfClear
+                            : ConfirmedPathAdmissionMode.StrictRevision,
+                confirmedPathRebindClearCells:
+                    orderedRebindPrefixCells > 0
+                        ? orderedRebindPrefixCells
+                        : 8);
+        }
+        else if (useBatchedPathHandoff)
+        {
+            executionPort = new BatchedConfirmedPathTaskExecutionPort(
+                fleet,
+                batchPreparationScope);
         }
         else
         {

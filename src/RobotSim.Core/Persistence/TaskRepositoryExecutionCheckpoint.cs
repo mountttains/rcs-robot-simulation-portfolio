@@ -13,7 +13,9 @@ public sealed record TaskRepositoryExecutionOutcome(
     [property: JsonRequired] TaskRepositoryCell? Cell,
     [property: JsonRequired] string? Reason,
     [property: JsonRequired] long Sequence,
-    [property: JsonRequired] string? Code);
+    [property: JsonRequired] string? Code,
+    long? PathRevision = null,
+    long? EventTick = null);
 
 public sealed record TaskRepositoryDeadlockRecoveryCheckpoint(
     [property: JsonRequired] int RecoveryAttempts,
@@ -423,7 +425,9 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                 CaptureOptionalCell(outcome.Cell),
                 outcome.Reason,
                 outcome.Sequence,
-                outcome.Code);
+                outcome.Code,
+                outcome.PathRevision,
+                outcome.EventTick);
 
     private static TaskRepositoryManualDirectCheckpoint?
         CaptureManualDirect(WorldPosition? target) =>
@@ -527,7 +531,9 @@ public sealed record TaskRepositoryExecutionCheckpoint(
             RestoreOptionalCell(outcome.Cell),
             outcome.Reason,
             outcome.Sequence,
-            outcome.Code);
+            outcome.Code,
+            outcome.PathRevision,
+            outcome.EventTick);
     }
 
     private static TaskRepositoryRobotPhysicalCheckpoint CapturePhysical(

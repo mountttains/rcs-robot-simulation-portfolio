@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\RobotSim.Core\RobotSim.Core.csproj" />
+    <ProjectReference Include="..\RobotSim.WesConsole\RobotSim.WesConsole.csproj" />
   </ItemGroup>
 
   <ItemGroup>

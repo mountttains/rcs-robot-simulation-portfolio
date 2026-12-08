@@ -100,9 +100,12 @@ EXEC 接收已确认的格路径，持有活动路径与游标，逐段申请通
 | 交通结果统一验收 | 所有 EXEC 预约调用统一经 `ReserveTraffic`，拒绝畸形结果、地图外/不可通行阻塞格和阻塞方/格主人不一致 | **已开发未验证** |
 | 转向前进 | `PathExecutionController.AdvanceReservedPath` → `PlanNextCommand` / `SubmitCommand` | **单车拍内序列、规划、设备投递和接受后阶段应用均由控制器承担；Fleet 只映射返回状态与失败处置** |
 | 等待归因 | `PathExecutionState.WaitingForRobotId` / `WaitingSinceTick` / `BlockedCell` / `BlockedSinceTick`；阻塞机器人编号必须非空白、最多 128 字符且不含控制字符；`ObserveWaitForBlockedCell` 统一执行“非等待清除、同格保持、换格重置”，`TryGetWaiting` 区分手动无计时归因与自动等待，`TryGetBlockedCell` 提供持续阻塞投影；Fleet 只消费查询结果并判定阈值；`AgvSnapshot` 同时发布等待起始 tick、阻塞格和阻塞计时 | **已独立并接入生产路径；观察与查询结果均有字段级判据；Fleet 对等待字段直接读取为 0；快照扩展、编号边界与等待元数据监督均为已开发未验证** |
-| 执行结果 | `PathExecutionState.LastOutcome` / `PathExecutionOutcome.Sequence`；控制器 `TryGetExecutionOutcome` 提供只读结果；`AgvSnapshot.ExecutionOutcome` 只读暴露；TASK 按消费游标读取到达结果。自动到达、手动直连、失败、取消和拒绝都在交通收缩/执行状态清理之前预检结果序号容量；达到 `long.MaxValue` 时不产生半提交。结果写入继续校验分类、稳定码、原因、结果格和序号；自动/人工执行的位置一致性、路径/转向门禁及监督器规则保持 | **执行结果发布前序号预检为已开发未验证；其余历史执行结果判据沿用验证前证据** |
-| 执行结果值对象契约 | `PathExecutionOutcome` 构造期要求已定义分类、非负序号和格；Arrived 必须有格且不得携带原因/稳定码，Failed/Rejected 必须同时有原因和稳定码，Cancelled 必须有原因且不得携带稳定码；原因和码有界且不含控制字符 | **已开发未验证** |
-| 执行结果持久化边界 | `AgvSnapshotJsonConverter` 读写两端要求执行结果序号为正，并通过 `PathExecutionOutcome` 构造器重新校验分类、格、原因、稳定码与文本，拒绝畸形实验或故障记录 | **已开发未验证** |
+| 执行结果 | `PathExecutionState.LastOutcome` / `PathExecutionOutcome.Sequence`；控制器 `TryGetExecutionOutcome` 提供只读结果；`AgvSnapshot.ExecutionOutcome` 只读暴露；TASK 按消费游标读取到达结果。结果可携带成对可空的 `PathRevision + EventTick`，用于把到达、取消或失败绑定到接受该结果时的活动路径版本；旧记录缺字段时保持 null。自动到达、手动直连、失败、取消和拒绝都在交通收缩/执行状态清理之前预检结果序号容量；达到 `long.MaxValue` 时不产生半提交。结果写入继续校验分类、稳定码、原因、结果格、序号及路径时间身份；自动/人工执行的位置一致性、路径/转向门禁及监督器规则保持 | **执行结果发布前序号预检为已开发未验证；路径时间身份往返与旧字段兼容已由专项测试验证；其余历史执行结果判据沿用验证前证据** |
+| 路径身份与实验到达观测 | `PathExecutionState.PathRevision` 在每次接受新活动路径时单调递增；`FleetSimulation.CaptureArrivalPredictionContexts` 在拍末只读发布路径版本、完整活动路径、游标、当前格、位姿、段阶段、等待/退让状态和运动参数。实验观测器用路径版本 + 完整路径 SHA-256 绑定预测，路径替换时将旧预测终止为 `Replanned`；结果带 `PathRevision + EventTick` 时只在目标与版本可比配的情况下绑定最终到达，无法绑定旧路径的历史到达形态归为 `Cleared` | **已实现并用于 EXP-0008；不改变生产推进、默认规划或交通策略** |
+| 等待/退让感知实验观测 | `WaitingAwareArrivalPredictionExperimentObserver` 只读消费 EXEC 的实际路径游标、进入 tick、等待和退让观察，在实验内比较固定理想时间线、累计延迟结转、有界衰减和不确定性包络；路径版本变化时旧预测独立失效，未完成路径不形成零误差 | **实验专用并用于 EXP-0047；未接入生产 EXEC，不改变执行结果** |
+| 等待前事件预测实验观测 | `PathExecutionController.EventReplanObservation` 只读暴露事件重规划计数和最近记账 tick；Fleet 的 `CaptureEventReplanObservations` 逐车复制该观察。EXP-0048 用事件计数增加 + 实际 `PathRevision` 变化判定成功安装 EventReplan，使用真实记账 tick 建立标签；attempt、无变化和质量拒绝仍分开统计 | **实验专用并验证；不改变事件重规划准入、EXEC 或生产默认** |
+| 执行结果值对象契约 | `PathExecutionOutcome` 构造期要求已定义分类、非负序号和格；Arrived 必须有格且不得携带原因/稳定码，Failed/Rejected 必须同时有原因和稳定码，Cancelled 必须有原因且不得携带稳定码；`PathRevision` 与 `EventTick` 必须同时为空或同时存在且非负；原因和码有界且不含控制字符 | **已实现；值对象边界与旧字段兼容有专项判据** |
+| 执行结果持久化边界 | `AgvSnapshotJsonConverter` 与任务仓库执行检查点双向保留 `PathRevision` / `EventTick`，读写两端要求结果序号为正，并通过 `PathExecutionOutcome` 构造器重新校验分类、格、原因、稳定码、文本与路径时间身份；旧记录缺字段时按 null 兼容，拒绝畸形实验或故障记录 | **已实现；JSON 与检查点往返及旧记录兼容已通过专项测试** |
 | 执行重试与失败分类 | `PathExecutionState.ExecutionRetryCount` / `ExecutionRetryNotBeforeTick` / `LastFailure`；控制器 `TryBeginAutomaticExecutionRetry` 原子校验冷却启用、重试上限和最早重试 tick，通过后清旧结果/阻塞观察并递增计数；`RetryObservation` 只用于只读投影，`RecordFailureReason` 记录分类而不触碰其他字段。Fleet 只提供冷却/上限参数并映射运行状态；死锁冷却使用独立字段 | **已实现并接入生产路径；重置、查询、自动重试转换、分类记录与冷却设置已有历史判据；重试门禁原子迁移未验证** |
 | 重试冷却重置 | 自动换目标、人工接管和取消同时重置重试计数与最早重试 tick，丢弃旧冷却门禁；显式开始自动重试仍保留既有冷却观测值，不改变重试判据 | **已开发未验证** |
 | 人工直连目标 | `PathExecutionState.ManualDirectTarget` + `ManualRunScanner`；控制器 `BeginManualDirect` 写入目标、`TryGetManualDirectTarget` 提供只读目标；开始由 `TryReserveManualDirectMove` 扫描并预约走廊，手动前进由 `TryReserveManualStep` 续约当前格和前方一格，到达由 `CompleteManualDirectArrival` 释放走廊、保留落点格并发布结果 | **已实现并接入生产路径；Fleet 不直接访问执行状态；清理反向实验可证伪；停机、旧计划清理和调用时点仍在 Fleet** |
@@ -369,6 +372,7 @@ Unrequested -> Requesting -> Granted -> Turning -> Moving -> Completed
 | 段与动作规划已通过可注入端口独立 | 已实现并接线 |
 | `AgvSnapshot.Cell` 仍是非空运行期兼容字段；JSON 边界已由 `AgvSnapshotJsonConverter` 改为新记录 `cell:null`、旧记录接受 `(0,0)` 占位 | **部分迁移：`HasValidCell/ValidCell` 已加入；TASK 到达/失败比较、监督业务格检查和 WES 投影已改用 `ValidCell`；JSON 迁移已开发未验证，底层运行期字段契约尚未改为可空** |
 | 执行结果没有独立端口 | 目标设计未实现 |
+| `PathExecutionOutcome` 已有可选路径版本和发生 tick；EXP-0008 中 58 条无法绑定旧路径的历史到达形态独立归为 `Cleared`，不再形成最终样本缺口 | **观测身份契约已补齐；不表示时间窗预约已实现** |
 | 游标同步与段结算已有独立状态方法与 Core 判据 | **已实现（简单状态机）** |
 | 取消时安全停稳点未定义 | 待决策 |
 | 人工接管没有任务级暂停状态 | 与 TASK 共同缺口 |

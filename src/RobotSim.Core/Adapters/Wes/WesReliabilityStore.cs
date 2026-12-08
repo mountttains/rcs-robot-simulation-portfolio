@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -1096,6 +1097,31 @@ public sealed class FileWesReliabilityStore : WesReliabilityStoreBase
             WesPersistentState state;
             try
             {
+                JsonObject root = JsonNode.Parse(
+                        json,
+                        nodeOptions: null,
+                        documentOptions: new JsonDocumentOptions
+                        {
+                            AllowDuplicateProperties = false,
+                        }) as JsonObject
+                    ?? throw new InvalidDataException(
+                        "WES 可靠性状态根对象不是 JSON 对象。");
+                bool isLegacyState = !root.Any(pair =>
+                    string.Equals(
+                        pair.Key,
+                        "schemaVersion",
+                        StringComparison.OrdinalIgnoreCase));
+                if (isLegacyState)
+                {
+                    // 早期文件只有 records/outbox。v1 增加的有界事件窗口
+                    // 在旧文件中等价于空窗口，迁移时补齐后再执行严格反序列化。
+                    root["schemaVersion"] =
+                        WesPersistentState.CurrentSchemaVersion;
+                    root["events"] ??= new JsonArray();
+                    root["eventSequenceHighWater"] ??= 0L;
+                    json = root.ToJsonString();
+                }
+
                 state =
                     JsonSerializer.Deserialize<WesPersistentState>(json, Options)
                     ?? throw new InvalidDataException(

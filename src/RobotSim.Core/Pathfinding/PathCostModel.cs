@@ -187,6 +187,77 @@ public static class PathCostModel
             : (int)total;
     }
 
+    /// <summary>
+    /// 按请求中的地图、起始朝向、权重和动态格惩罚评估一条已存在路径的目标代价。
+    /// </summary>
+    public static int EvaluatePathCost(
+        PathPlanningRequest request,
+        IReadOnlyList<GridPosition> path)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Map);
+        ArgumentNullException.ThrowIfNull(path);
+        ValidateCellPenalties(request.CellPenalties);
+        PathCostWeights weights =
+            request.CostWeights ?? PathCostWeights.Default;
+        weights.Validate();
+
+        PathFailureReason validation =
+            GridNeighbors.ValidateEndpoints(
+                request.Map,
+                request.Start,
+                request.Goal);
+        if (validation != PathFailureReason.None)
+        {
+            throw new ArgumentException(
+                "待评估路径的请求端点无效。",
+                nameof(request));
+        }
+
+        if (path.Count == 0 ||
+            path[0] != request.Start ||
+            path[^1] != request.Goal)
+        {
+            throw new ArgumentException(
+                "待评估路径必须从请求起点开始并在请求终点结束。",
+                nameof(path));
+        }
+
+        int incoming =
+            GridNeighbors.ResolveInitialDirection(
+                request.InitialHeadingRadians);
+        int cost = 0;
+        for (int index = 1; index < path.Count; index++)
+        {
+            GridPosition previous = path[index - 1];
+            GridPosition current = path[index];
+            if (!request.Map.IsWithinBounds(current) ||
+                !request.Map.IsWalkable(current) ||
+                GridNeighbors.ManhattanDistance(previous, current) != 1 ||
+                !GridNeighbors.TryGetDirection(
+                    previous,
+                    current,
+                    out int outgoing))
+            {
+                throw new ArgumentException(
+                    "待评估路径必须位于地图内、可通行并保持四邻接连续。",
+                    nameof(path));
+            }
+
+            cost = AdvanceCost(
+                cost,
+                incoming,
+                outgoing,
+                request.Map,
+                current,
+                request.CellPenalties?.GetValueOrDefault(current) ?? 0,
+                weights);
+            incoming = outgoing;
+        }
+
+        return cost;
+    }
+
     internal static void ValidateCellPenalties(
         IReadOnlyDictionary<GridPosition, int>? penalties)
     {

@@ -5,11 +5,12 @@ internal enum NavigationIcon
     Monitor = 0,
     Tasks = 1,
     Analytics = 2,
-    Settings = 3,
+    Wes = 3,
+    Settings = 4,
 }
 
 /// <summary>
-/// 左侧图标导航栏。承载「当前在看哪一页」，是四个 RCS 视图的唯一入口。
+/// 左侧图标导航栏。承载「当前在看哪一页」，是五个 RCS 视图的唯一入口。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -246,6 +247,34 @@ internal sealed class NavigationRail : Panel
                     g.DrawLine(pen, x, baseline - 2, x, baseline - height);
                 }
 
+                break;
+            }
+
+            case NavigationIcon.Wes:
+            {
+                int nodeSize = Math.Max(size / 4, 4);
+                int leftNodeX = left;
+                int rightNodeX = left + size - nodeSize;
+                int topNodeY = top + (size / 8);
+                int bottomNodeY = top + size - nodeSize;
+                g.DrawRectangle(
+                    pen,
+                    leftNodeX,
+                    topNodeY,
+                    nodeSize,
+                    nodeSize);
+                g.DrawRectangle(
+                    pen,
+                    rightNodeX,
+                    bottomNodeY,
+                    nodeSize,
+                    nodeSize);
+                g.DrawLine(
+                    pen,
+                    leftNodeX + nodeSize,
+                    topNodeY + nodeSize,
+                    rightNodeX,
+                    bottomNodeY);
                 break;
             }
 
