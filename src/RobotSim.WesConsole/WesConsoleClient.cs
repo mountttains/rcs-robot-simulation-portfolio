@@ -66,6 +66,10 @@ internal sealed class WesConsoleClient : IDisposable
         "STAT-PLAN-ELAPSED-WALL-001",
         "STAT-TRAF-DEADLOCK-RECOVERY-001",
         "STAT-TRAF-DEADLOCK-RETRY-001",
+        "STAT-TRAF-RECOVERY-EPISODE-001",
+        "STAT-TRAF-RECOVERY-DURATION-P50-001",
+        "STAT-TRAF-RECOVERY-DURATION-P95-001",
+        "STAT-TRAF-RECOVERY-REENTRY-RATE-001",
         "STAT-EXEC-FAILURE-001",
         "STAT-EXEC-RETRY-001",
         "STAT-EXEC-PATH-PREPARED-001",
@@ -73,6 +77,7 @@ internal sealed class WesConsoleClient : IDisposable
         "STAT-EXEC-PATH-REJECTED-001",
         "STAT-PLAN-FRONTIER-001",
         "STAT-EXEC-FRONTIER-ACCEPTED-001",
+        "STAT-TRAF-RESERVED-MAX-001",
     };
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -1574,7 +1579,7 @@ internal sealed class WesConsoleClient : IDisposable
         value is "Count" or "Simulation" or "WallClock";
 
     private static bool IsKnownMetricAggregation(string value) =>
-        value is "Cumulative" or "Average";
+        value is "Cumulative" or "Average" or "Maximum" or "Percentile";
 
     private static bool IsKnownMetricSource(string value) =>
         value is "Task" or "Fleet" or "Traffic" or "Planning" or "Simulation";

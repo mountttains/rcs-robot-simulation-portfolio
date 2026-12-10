@@ -169,6 +169,43 @@ public sealed class TrafficAwarePlanningTests
     }
 
     [Fact]
+    public void TrafficAwarePlanning_HonorsConfiguredPeerRouteHorizon()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var planner = new RecordingPlanner();
+        var tuning = FleetTuningOptions.Default with
+        {
+            TrafficAwarePlanning = true,
+            PlannedRoutePenaltyHorizonCells = 2,
+            SegmentReservationCells = 1,
+        };
+        FleetSimulation fleet = CreateFleet(
+            map,
+            tuning,
+            planner,
+            ("R01", new GridPosition(10, 2)),
+            ("R02", new GridPosition(5, 2)));
+
+        fleet.SetGoal("R02", new GridPosition(5, 12));
+        fleet.Step();
+        fleet.SetGoal("R01", new GridPosition(10, 4));
+        fleet.Step();
+
+        AgvSnapshot r02 = fleet.GetSnapshot().Robots
+            .Single(robot => robot.RobotId == "R02");
+        Assert.True(r02.RemainingPath.Count > 6);
+        PathPlanningRequest requestForR01 = planner.Requests[^1];
+
+        Assert.NotNull(requestForR01.CellPenalties);
+        Assert.Contains(
+            r02.RemainingPath[1],
+            requestForR01.CellPenalties.Keys);
+        Assert.DoesNotContain(
+            r02.RemainingPath[5],
+            requestForR01.CellPenalties.Keys);
+    }
+
+    [Fact]
     public void TrafficAwarePlanning_FallsBackWhenHardBlockersSealOnlyRoute()
     {
         GridMap map = CreateSingleCellCorridor();

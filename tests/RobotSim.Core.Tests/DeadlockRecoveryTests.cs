@@ -238,6 +238,19 @@ public class DeadlockRecoveryTests
         Assert.True(
             fleet.DeadlockRecoveryCount > 0,
             "全程没有执行过任何退让动作，恢复路径未被覆盖。");
+        DeadlockRecoveryEpisodeMetrics episodes =
+            fleet.GetRuntimeMetrics().DeadlockRecoveryEpisodes;
+        Assert.True(
+            episodes.StartedCount > 0,
+            "未记录死锁恢复 episode 起点。");
+        Assert.True(
+            episodes.CompletedCount > 0,
+            "未记录已完成恢复 episode。");
+        Assert.NotNull(episodes.DurationP50Ticks);
+        Assert.NotNull(episodes.DurationP95Ticks);
+        Assert.True(
+            episodes.DurationP50Ticks!.Value <=
+            episodes.DurationP95Ticks!.Value);
     }
 
     [Fact]

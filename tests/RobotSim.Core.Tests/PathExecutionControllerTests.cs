@@ -201,6 +201,33 @@ public class PathExecutionControllerTests
     }
 
     [Fact]
+    public void TryReserveNextSegment_HonorsMaximumReservationCells()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner());
+        var traffic = new TrafficController(new IntersectionMap(map));
+        GridPosition[] route = Enumerable.Range(5, 8)
+            .Select(column => new GridPosition(5, column))
+            .ToArray();
+        controller.State.Accept(route);
+
+        SegmentReservationAttempt attempt =
+            controller.TryReserveNextSegment(
+                "R01",
+                traffic,
+                reservationWindowCells: 0,
+                tick: 10,
+                maxReservationCells: 3);
+
+        Assert.True(attempt.IsGranted);
+        Assert.Equal(2, attempt.Segment.EndIndex);
+        Assert.Equal(route[..3], attempt.Segment.Cells);
+        Assert.Equal(route[..3], traffic.GetHeldCells("R01"));
+    }
+
+    [Fact]
     public void CompleteManualDirectArrival_ReleasesCorridorReservesLandingCellAndPublishesResult()
     {
         GridMap map = PathfindingTestMaps.CreateEmpty();

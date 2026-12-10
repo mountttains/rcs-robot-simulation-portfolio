@@ -1,5 +1,6 @@
 using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
+using RobotSim.Core.Metrics;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Traffic;
@@ -59,9 +60,17 @@ public class ApplicationDefaultsTests
             snapshot.ExecutionProfile.FleetTuning
                 .MaxEventReplansPerGoal);
         Assert.Equal(
-            2,
+            1,
             snapshot.ExecutionProfile.FleetTuning
                 .SegmentReservationCells);
+        Assert.Equal(
+            FleetTuningOptions.DefaultPlannedRoutePenaltyHorizonCells,
+            snapshot.ExecutionProfile.FleetTuning
+                .PlannedRoutePenaltyHorizonCells);
+        Assert.Equal(
+            2,
+            snapshot.ExecutionProfile.FleetTuning
+                .MaxReservationCells);
         Assert.Equal(20, snapshot.Fleet.Robots.Count);
         Assert.All(
             scenario.Stations.GetByKind(StationKind.Pickup)
@@ -99,5 +108,33 @@ public class ApplicationDefaultsTests
         Assert.True(
             assigned >= 9,
             $"第三个上料口和每站 2 个队列格应至少允许 9 台车首拍获派，实际 {assigned}。");
+    }
+
+    [Fact]
+    public void SortingApplication_ExposesMaximumReservedPathCells()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+
+        for (int tick = 0; tick < 100; tick++)
+        {
+            scenario.Step();
+        }
+
+        SortingRuntimeSnapshot snapshot =
+            scenario.CaptureRuntimeSnapshot(version: 1);
+
+        Assert.True(
+            snapshot.RuntimeMetrics.MaximumReservedPathCells > 1,
+            "运行后应至少观察到超过当前格的预约路径。");
+        Assert.Equal(
+            snapshot.RuntimeMetrics.MaximumReservedPathCells,
+            snapshot.Metrics.GetRequiredValue(
+                MetricRegistry.MaximumReservedPathCellsId));
     }
 }

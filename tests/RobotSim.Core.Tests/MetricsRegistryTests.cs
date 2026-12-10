@@ -51,7 +51,18 @@ public class MetricsRegistryTests
             PreparedPathAcceptedCount: 6,
             PreparedPathRejectedCount: 3,
             FrontierPathPlanningCount: 7,
-            FrontierPathAcceptedCount: 6);
+            FrontierPathAcceptedCount: 6,
+            MaximumReservedPathCells: 11,
+            DeadlockRecoveryEpisodes: new(
+                StartedCount: 5,
+                CompletedCount: 3,
+                AbortedCount: 1,
+                FailedCount: 1,
+                DurationP50Ticks: 10,
+                DurationP95Ticks: 20,
+                DurationMaxTicks: 25,
+                ReentryCount: 1,
+                ReentryRatePercent: 20));
 
         MetricsSnapshot snapshot = MetricRegistry.CreateSnapshot(
             sequence: 7,
@@ -78,6 +89,31 @@ public class MetricsRegistryTests
         Assert.Equal(3, snapshot.GetRequiredValue("STAT-EXEC-PATH-REJECTED-001"));
         Assert.Equal(7, snapshot.GetRequiredValue("STAT-PLAN-FRONTIER-001"));
         Assert.Equal(6, snapshot.GetRequiredValue("STAT-EXEC-FRONTIER-ACCEPTED-001"));
+        Assert.Equal(
+            11,
+            snapshot.GetRequiredValue(
+                MetricRegistry.MaximumReservedPathCellsId));
+        Assert.Equal(
+            MetricAggregation.Maximum,
+            snapshot.GetRequiredSample(
+                MetricRegistry.MaximumReservedPathCellsId)
+                .Definition.Aggregation);
+        Assert.Equal(
+            5,
+            snapshot.GetRequiredValue(MetricRegistry.RecoveryEpisodeId));
+        Assert.Equal(
+            10,
+            snapshot.GetRequiredValue(MetricRegistry.RecoveryDurationP50Id));
+        Assert.Equal(
+            20,
+            snapshot.GetRequiredValue(MetricRegistry.RecoveryDurationP95Id));
+        Assert.Equal(
+            20,
+            snapshot.GetRequiredValue(MetricRegistry.RecoveryReentryRateId));
+        Assert.Equal(
+            MetricAggregation.Percentile,
+            snapshot.GetRequiredSample(MetricRegistry.RecoveryDurationP50Id)
+                .Definition.Aggregation);
         Assert.Equal(5, snapshot.GetRequiredValue("STAT-TASK-PREEMPTION-001"));
         Assert.Equal(
             MetricTimeBasis.WallClock,
@@ -99,6 +135,10 @@ public class MetricsRegistryTests
 
         Assert.Null(cycle.Value);
         Assert.Equal(0, cycle.SampleCount);
+        MetricSample recoveryP50 = snapshot.GetRequiredSample(
+            MetricRegistry.RecoveryDurationP50Id);
+        Assert.Null(recoveryP50.Value);
+        Assert.Equal(0, recoveryP50.SampleCount);
     }
 
     [Fact]

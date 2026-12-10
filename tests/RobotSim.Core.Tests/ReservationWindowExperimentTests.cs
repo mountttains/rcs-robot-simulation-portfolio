@@ -139,6 +139,40 @@ public sealed class ReservationWindowExperimentTests
     }
 
     [Fact]
+    public void OneStepReservation_NeverHoldsMoreThanCurrentAndNextCell()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        FleetTuningOptions tuning =
+            FleetTuningOptions.IntersectionAwareFallback with
+            {
+                SegmentReservationCells = 1,
+                MaxReservationCells = 2,
+            };
+        FleetSimulation fleet = CreateSingleRobot(
+            map,
+            tuning,
+            new GridPosition(20, 2));
+
+        fleet.SetGoal("R01", new GridPosition(20, 28));
+        int maximumHeld = 0;
+        for (int tick = 0; tick < 300; tick++)
+        {
+            fleet.Step();
+            maximumHeld = Math.Max(
+                maximumHeld,
+                fleet.GetSnapshot().Robots
+                    .Select(robot => robot.ReservedPath?.Count ?? 0)
+                    .DefaultIfEmpty(0)
+                    .Max());
+        }
+
+        Assert.Equal(2, maximumHeld);
+        Assert.Equal(
+            2,
+            fleet.GetRuntimeMetrics().MaximumReservedPathCells);
+    }
+
+    [Fact]
     public void SlidingWindow_StillCompletesAllGoals()
     {
         // 差异不能以「跑不完」为代价：两种配置下两台车都必须到达目标。
@@ -210,6 +244,12 @@ public sealed class ReservationWindowExperimentTests
         Assert.Equal(
             FleetTuningOptions.DefaultEventReplanQualityPolicy,
             options.EventReplanQualityPolicy);
+        Assert.Equal(
+            FleetTuningOptions.DefaultPlannedRoutePenaltyHorizonCells,
+            options.PlannedRoutePenaltyHorizonCells);
+        Assert.Equal(
+            FleetTuningOptions.DefaultMaxReservationCells,
+            options.MaxReservationCells);
 
         // 默认必须是整段预约（0 = 不限制）。
         Assert.Equal(0, options.SegmentReservationCells);
@@ -235,6 +275,25 @@ public sealed class ReservationWindowExperimentTests
                 intersections,
                 StepSeconds,
                 new FleetTuningOptions(SegmentReservationCells: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    PlannedRoutePenaltyHorizonCells: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(MaxReservationCells: 1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(MaxReservationCells: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new FleetSimulation(
                 map,

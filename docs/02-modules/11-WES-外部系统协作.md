@@ -9,6 +9,8 @@
 | 主要协议 | HTTP、TCP、UDP、gRPC |
 | 相关 ADR | ADR-0007（Provisional）、ADR-0009（Accepted）、ADR-0010（**Proposed**） |
 
+> 代码级细化见 [MOD-CODE-01 §3.11 WES](12-模块设计与当前代码映射.md#wes)。
+
 WES 是外部任务来源和状态消费者，不是 RCS 内部控制模块。当前仓库已实现本机 HTTP 回环链路、任务 DTO、认证上下文/scope、版本/字段/站点准入、文件幂等与 outbox、稳定错误、容量拒绝和只读查询；状态观测方向固定为 RCS→WES。
 
 2026-12-02 已接入 `DevelopmentLoopback` HTTP：进程启动参数 `--wes-loopback 5199`，只绑定 `127.0.0.1`。匿名身份由服务器侧生成并带全部开发 scope，能力响应明确标注 profile；该模式不得用于共享网络或生产。
@@ -294,7 +296,7 @@ MetricsSnapshot
 └─ throughputBuckets[]
 ```
 
-HTTP 使用 WES 专用 `WesMetricsSummaryView`，不直接序列化 STAT 的内部 `MetricsSnapshot`。当前快照包含 21 个唯一指标。路径准备归因的两个新增 ID 为：
+HTTP 使用 WES 专用 `WesMetricsSummaryView`，不直接序列化 STAT 的内部 `MetricsSnapshot`。当前快照包含 26 个唯一指标。路径准备归因的两个新增 ID 为：
 
 - `STAT-PLAN-FRONTIER-001`：逐车执行阶段尚无活动路径时即时规划的次数。
 - `STAT-EXEC-FRONTIER-ACCEPTED-001`：上述即时规划成功并形成活动路径的次数。
@@ -376,7 +378,7 @@ IdempotencyRecord
 | `GET` | `/api/v1/tasks/{externalTaskId}` | `tasks:read` | 查询任务状态 |
 | `GET` | `/api/v1/robots` | `robots:read` | 查询机器人快照 |
 | `GET` | `/api/v1/observations/snapshot` | `tasks:read` + `robots:read` | 从同一应用快照查询任务、机器人和场景代次；能力名 `observation:atomic` |
-| `GET` | `/api/v1/metrics/summary` | `metrics:read` | 查询 21 个指标的只读 `rcs-metrics-v1` 快照 |
+| `GET` | `/api/v1/metrics/summary` | `metrics:read` | 查询 26 个指标的只读 `rcs-metrics-v1` 快照 |
 
 每个请求至少携带：
 
@@ -615,7 +617,7 @@ sequenceDiagram
 | WES 指标定义协议边界 | 指标摘要 schema 版本及指标 ID、单位、时间基准、聚合、来源、成熟度、可选分子/分母复用有界协议标识规则；显示名和说明复用有界可打印消息规则，防止自定义应用端口输出控制字符或无限长定义 | **已开发未验证** |
 | WES 指标原子值对象 | `WesMetricSampleView` 构造期要求定义非空、值有限、样本数非负；`WesThroughputBucketView` 要求起点非负有限、宽度正有限且终点不溢出、完成数非负；全部字段标记 `JsonRequired`，缺字段不能被默认值静默接受 | **已开发未验证** |
 | WES 指标定义枚举名 | `WesMetricDefinitionView` 的 `timeBasis`、`aggregation`、`source`、`maturity` 必须精确匹配 STAT 已定义枚举名称；未知文本或近似别名在定义构造期拒绝，摘要及其主要字段同时要求 JSON 显式存在 | **已开发未验证** |
-| WES 控制台指标契约 | 指标自检要求 `rcs-metrics-v1`、固定 21 个稳定 metricId 且无缺失/重复；逐项校验定义标识与文本、四个枚举名称、有限 nullable value 和非负 sampleCount；分时桶校验非负有限起点、正有限宽度、非负完成数、严格递增、不重叠且不晚于采样时间 | **已开发未验证** |
+| WES 控制台指标契约 | 指标自检要求 `rcs-metrics-v1`、固定 26 个稳定 metricId 且无缺失/重复；逐项校验定义标识与文本、四个枚举名称、有限 nullable value 和非负 sampleCount；分时桶校验非负有限起点、正有限宽度、非负完成数、严格递增、不重叠且不晚于采样时间 | **定向 HTTP 集成已通过** |
 | WES TCP 请求必填字段 | `WesTcpEventRequest` 的协议版本、schema 和 cursor 必须显式存在，`WesTcpAckRequest.ackCursor` 同样必填；缺失 cursor/ACK 游标不再由值类型零值伪装成合法请求 | **已开发未验证** |
 | WES outbox 批次结果 | `WesDispatchBatchResult` 构造期拒绝负 processed/failed、失败原因数量与 failed 不一致、空值或非规范可打印原因，并冻结失败原因集合 | **已开发未验证** |
 | WES 认证主体快照 | `WesAuthenticatedPrincipal` 保留原始主体 ID 供准入层返回稳定认证错误，并在构造期把 scope 集合复制为 frozen set；认证结果交给准入后不能由调用方继续修改权限 | **已开发未验证** |

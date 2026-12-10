@@ -15,6 +15,8 @@ public enum MetricAggregation
 {
     Cumulative = 0,
     Average = 1,
+    Maximum = 2,
+    Percentile = 3,
 }
 
 public enum MetricSource
@@ -362,6 +364,14 @@ public static class MetricRegistry
     public const string PlanningWallClockId = "STAT-PLAN-ELAPSED-WALL-001";
     public const string DeadlockRecoveryId = "STAT-TRAF-DEADLOCK-RECOVERY-001";
     public const string DeadlockRetryId = "STAT-TRAF-DEADLOCK-RETRY-001";
+    public const string RecoveryEpisodeId =
+        "STAT-TRAF-RECOVERY-EPISODE-001";
+    public const string RecoveryDurationP50Id =
+        "STAT-TRAF-RECOVERY-DURATION-P50-001";
+    public const string RecoveryDurationP95Id =
+        "STAT-TRAF-RECOVERY-DURATION-P95-001";
+    public const string RecoveryReentryRateId =
+        "STAT-TRAF-RECOVERY-REENTRY-RATE-001";
     public const string ExecutionFailureId = "STAT-EXEC-FAILURE-001";
     public const string ExecutionRetryId = "STAT-EXEC-RETRY-001";
     public const string PreparedPathId = "STAT-EXEC-PATH-PREPARED-001";
@@ -369,6 +379,8 @@ public static class MetricRegistry
     public const string PreparedPathRejectedId = "STAT-EXEC-PATH-REJECTED-001";
     public const string FrontierPathPlanningId = "STAT-PLAN-FRONTIER-001";
     public const string FrontierPathAcceptedId = "STAT-EXEC-FRONTIER-ACCEPTED-001";
+    public const string MaximumReservedPathCellsId =
+        "STAT-TRAF-RESERVED-MAX-001";
 
     private static readonly MetricDefinition[] DefinitionsArray =
     {
@@ -527,6 +539,50 @@ public static class MetricRegistry
             null,
             "失败态按冷却策略自动重试的累计次数。"),
         new(
+            RecoveryEpisodeId,
+            "死锁恢复 episode 数",
+            "次",
+            MetricTimeBasis.Count,
+            MetricAggregation.Cumulative,
+            MetricSource.Traffic,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "受害者成功进入退让的恢复 episode 累计数；包含后续完成、放弃和失败。"),
+        new(
+            RecoveryDurationP50Id,
+            "死锁恢复时长 P50",
+            "tick",
+            MetricTimeBasis.Simulation,
+            MetricAggregation.Percentile,
+            MetricSource.Traffic,
+            MetricMaturity.Implemented,
+            null,
+            "已结束恢复 episode 数",
+            "从受害者开始退让到退让完成、放弃或恢复失败的仿真 tick 中位数；无样本时为 null。"),
+        new(
+            RecoveryDurationP95Id,
+            "死锁恢复时长 P95",
+            "tick",
+            MetricTimeBasis.Simulation,
+            MetricAggregation.Percentile,
+            MetricSource.Traffic,
+            MetricMaturity.Implemented,
+            null,
+            "已结束恢复 episode 数",
+            "恢复 episode 时长的 95 分位；无样本时为 null。"),
+        new(
+            RecoveryReentryRateId,
+            "死锁恢复同环重入率",
+            "%",
+            MetricTimeBasis.Count,
+            MetricAggregation.Average,
+            MetricSource.Traffic,
+            MetricMaturity.Implemented,
+            "同恢复上下文重入次数",
+            "恢复 episode 开始次数",
+            "路径取得实质进展前再次成为受害者的比例；用于识别同一未解恢复上下文内的重复退让，不等同于完整等待环字符串相等。"),
+        new(
             ExecutionFailureId,
             "执行失败次数",
             "次",
@@ -603,6 +659,17 @@ public static class MetricRegistry
             null,
             null,
             "机器人在逐车执行阶段即时规划成功并形成活动路径的次数。"),
+        new(
+            MaximumReservedPathCellsId,
+            "最大预约路径格数",
+            "格",
+            MetricTimeBasis.Simulation,
+            MetricAggregation.Maximum,
+            MetricSource.Traffic,
+            MetricMaturity.Implemented,
+            null,
+            null,
+            "运行期间单台机器人实际持有的最大交通预约格数，含当前格；用于识别绕行保护或转弯扩展造成的长预约。"),
     };
 
     private static readonly IReadOnlyDictionary<string, MetricDefinition> ById =
@@ -717,6 +784,22 @@ public static class MetricRegistry
             Sample(PlanningWallClockId, runtime.TotalPathPlanningMilliseconds, 1),
             Sample(DeadlockRecoveryId, runtime.DeadlockRecoveryCount, 1),
             Sample(DeadlockRetryId, runtime.DeadlockAutoRetryCount, 1),
+            Sample(
+                RecoveryEpisodeId,
+                runtime.DeadlockRecoveryEpisodes.StartedCount,
+                1),
+            Sample(
+                RecoveryDurationP50Id,
+                runtime.DeadlockRecoveryEpisodes.DurationP50Ticks,
+                runtime.DeadlockRecoveryEpisodes.TerminalCount),
+            Sample(
+                RecoveryDurationP95Id,
+                runtime.DeadlockRecoveryEpisodes.DurationP95Ticks,
+                runtime.DeadlockRecoveryEpisodes.TerminalCount),
+            Sample(
+                RecoveryReentryRateId,
+                runtime.DeadlockRecoveryEpisodes.ReentryRatePercent,
+                runtime.DeadlockRecoveryEpisodes.StartedCount),
             Sample(ExecutionFailureId, runtime.ExecutionFailureCount, 1),
             Sample(ExecutionRetryId, runtime.ExecutionRetryCount, 1),
             Sample(PreparedPathId, runtime.PreparedPathCount, 1),
@@ -724,6 +807,10 @@ public static class MetricRegistry
             Sample(PreparedPathRejectedId, runtime.PreparedPathRejectedCount, 1),
             Sample(FrontierPathPlanningId, runtime.FrontierPathPlanningCount, 1),
             Sample(FrontierPathAcceptedId, runtime.FrontierPathAcceptedCount, 1),
+            Sample(
+                MaximumReservedPathCellsId,
+                runtime.MaximumReservedPathCells,
+                1),
         };
 
         return new MetricsSnapshot(
@@ -833,6 +920,9 @@ public static class MetricRegistry
                 > runtime.PathPlanningCount
             || runtime.FrontierPathAcceptedCount
                 > runtime.FrontierPathPlanningCount
+            || runtime.MaximumReservedPathCells < 0
+            || !IsValidDeadlockRecoveryEpisodes(
+                runtime.DeadlockRecoveryEpisodes)
             || runtime.EventReplanAttemptCount < 0
             || runtime.EventReplanAttemptCount
                 > runtime.PathPlanningCount
@@ -854,6 +944,58 @@ public static class MetricRegistry
                 nameof(runtime),
                 "运行累计指标包含负值、非有限数值或不可能的包含关系。");
         }
+    }
+
+    private static bool IsValidDeadlockRecoveryEpisodes(
+        DeadlockRecoveryEpisodeMetrics metrics)
+    {
+        int terminalCount = metrics.TerminalCount;
+        if (metrics.StartedCount < 0
+            || metrics.CompletedCount < 0
+            || metrics.AbortedCount < 0
+            || metrics.FailedCount < 0
+            || terminalCount < 0
+            || terminalCount > metrics.StartedCount
+            || metrics.ReentryCount < 0
+            || metrics.ReentryCount > metrics.StartedCount
+            || metrics.DurationMaxTicks < 0)
+        {
+            return false;
+        }
+
+        if ((metrics.StartedCount == 0)
+            != (metrics.ReentryRatePercent is null))
+        {
+            return false;
+        }
+
+        if (metrics.ReentryRatePercent is { } reentryRate
+            && (!double.IsFinite(reentryRate)
+                || reentryRate < 0.0
+                || reentryRate > 100.0))
+        {
+            return false;
+        }
+
+        if (terminalCount == 0)
+        {
+            return metrics.DurationP50Ticks is null
+                && metrics.DurationP95Ticks is null;
+        }
+
+        if (metrics.DurationP50Ticks is not { } p50
+            || metrics.DurationP95Ticks is not { } p95
+            || !double.IsFinite(p50)
+            || !double.IsFinite(p95)
+            || p50 < 0.0
+            || p95 < 0.0
+            || p50 > p95
+            || p95 > metrics.DurationMaxTicks)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private static IReadOnlyList<ThroughputBucketSnapshot> BuildThroughputBuckets(

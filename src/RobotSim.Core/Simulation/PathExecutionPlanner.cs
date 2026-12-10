@@ -44,7 +44,8 @@ public interface IPathExecutionPlanner
         IReadOnlyList<GridPosition> route,
         int startIndex,
         int reservationWindowCells = 0,
-        IReadOnlySet<GridPosition>? protectedCells = null);
+        IReadOnlySet<GridPosition>? protectedCells = null,
+        int maxReservationCells = 0);
 
     ExecutionCommandPlan PlanNextCommand(
         GridMap map,
@@ -75,13 +76,22 @@ public sealed class DefaultPathExecutionPlanner
         IReadOnlyList<GridPosition> route,
         int startIndex,
         int reservationWindowCells = 0,
-        IReadOnlySet<GridPosition>? protectedCells = null)
+        IReadOnlySet<GridPosition>? protectedCells = null,
+        int maxReservationCells = 0)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (reservationWindowCells < 0)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(reservationWindowCells));
+        }
+
+        if (maxReservationCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxReservationCells),
+                maxReservationCells,
+                "单次预约格数上限不能为负；0 表示不限制。");
         }
 
         if (route.Count == 0)
@@ -103,9 +113,16 @@ public sealed class DefaultPathExecutionPlanner
                 ? fullEnd
                 : startIndex + reservationWindowCells
             : fullEnd;
+        if (maxReservationCells > 0)
+        {
+            requestedEnd = Math.Min(
+                requestedEnd,
+                startIndex + maxReservationCells - 1);
+        }
+
         int reservationEnd = requestedEnd;
 
-        // 保护区不能只拿一半：申请跨入保护区时，把入口、控制点和出口一次锁全。
+        // 未设置硬上限时，保护区不能只拿一半：申请跨入保护区时，把入口、控制点和出口一次锁全。
         // 执行终点仍停在不跨转角的完整直段末尾，避免把一条 Move 指令穿过转角。
         if (reservationWindowCells > 0)
         {
@@ -117,6 +134,16 @@ public sealed class DefaultPathExecutionPlanner
                     reservationEnd = Math.Max(reservationEnd, zoneEnd);
                 }
             }
+        }
+
+        // 上限是实验用硬边界：连续保护区超过上限时在本拍申请处截断，
+        // 下一段仍须重新申请。逐格独占预约继续保证同格安全，但截断段
+        // 不再承诺“整个连续保护区一次原子锁定”。
+        if (maxReservationCells > 0)
+        {
+            reservationEnd = Math.Min(
+                reservationEnd,
+                startIndex + maxReservationCells - 1);
         }
 
         int end = Math.Min(fullEnd, reservationEnd);

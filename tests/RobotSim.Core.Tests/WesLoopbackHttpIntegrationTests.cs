@@ -105,7 +105,7 @@ public class WesLoopbackHttpIntegrationTests
             .GetProperty("metrics")
             .EnumerateArray()
             .ToArray();
-        Assert.Equal(21, samples.Length);
+        Assert.Equal(26, samples.Length);
         Assert.Equal(
             samples.Length,
             samples.Select(sample =>

@@ -119,6 +119,10 @@ public enum EventReplanQualityPolicy
 /// 规划路径每经过一个“其他车辆当前持有或计划经过”的格时增加的软代价。
 /// 只在 <paramref name="TrafficAwarePlanning"/> 为 true 时生效。该值是暂定调参值，尚无实验标定。
 /// </param>
+/// <param name="PlannedRoutePenaltyHorizonCells">
+/// 读取其他车辆既定路线作为软拥堵信号的最大前视格数。0 表示不读取未来路线，
+/// 但其他车辆当前持有格仍会形成软代价。
+/// </param>
 /// <param name="UseHardTrafficBlockers">
 /// 交通感知首次规划是否把其他车辆当前持有格作为硬障碍。false 表示只使用路线软代价。
 /// </param>
@@ -168,6 +172,10 @@ public enum EventReplanQualityPolicy
 /// <param name="ResetRecoveryBudgetAfterFailure">
 /// 冷却到期后的自动重试是否开启新的死锁恢复周期。默认关闭；启用后单周期仍受
 /// <paramref name="MaxRecoveryAttempts"/> 限制。
+/// </param>
+/// <param name="MaxReservationCells">
+/// 单次交通申请允许持有的最大格数，含脚下格。0 表示不限制，保留历史行为；
+/// 正值是实验用硬边界；超过上限的连续保护区会在边界处截断，下一段重新申请。
 /// </param>
 /// <remarks>
 /// <para>
@@ -219,7 +227,11 @@ public sealed record FleetTuningOptions(
     bool CooperativeEvacuation =
         FleetTuningOptions.DefaultCooperativeEvacuation,
     bool ResetRecoveryBudgetAfterFailure =
-        FleetTuningOptions.DefaultResetRecoveryBudgetAfterFailure)
+        FleetTuningOptions.DefaultResetRecoveryBudgetAfterFailure,
+    int PlannedRoutePenaltyHorizonCells =
+        FleetTuningOptions.DefaultPlannedRoutePenaltyHorizonCells,
+    int MaxReservationCells =
+        FleetTuningOptions.DefaultMaxReservationCells)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -274,6 +286,15 @@ public sealed record FleetTuningOptions(
     /// </remarks>
     public const int DefaultPlannedRouteCellPenalty = PathCostModel.StepWeight / 10;
 
+    /// <summary>
+    /// 其他车辆既定路线进入软拥堵代价的默认前视格数。
+    /// </summary>
+    /// <remarks>
+    /// 8 格是既有暂定参数，尚无跨场地多种子实验标定。这里只把常量参数化，
+    /// 不改变默认路线选择行为。
+    /// </remarks>
+    public const int DefaultPlannedRoutePenaltyHorizonCells = 8;
+
     /// <summary>交通感知规划默认保留硬占用格屏障。</summary>
     public const bool DefaultUseHardTrafficBlockers = true;
 
@@ -314,6 +335,9 @@ public sealed record FleetTuningOptions(
 
     /// <summary>默认保留历史语义：恢复次数用尽后不自动开启新恢复周期。</summary>
     public const bool DefaultResetRecoveryBudgetAfterFailure = false;
+
+    /// <summary>默认不限制单次预约宽度，保持既有整段/保护区行为。</summary>
+    public const int DefaultMaxReservationCells = 0;
 
     /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
     public const int DefaultMaxExecutionRetryAttempts = 3;
@@ -375,6 +399,8 @@ public sealed record FleetTuningOptions(
         FailedRetryCooldownTicks: 60,
         TrafficAwarePlanning: true,
         PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty,
+        PlannedRoutePenaltyHorizonCells:
+            DefaultPlannedRoutePenaltyHorizonCells,
         MaxExecutionRetryAttempts: DefaultMaxExecutionRetryAttempts,
         PostRetreatBarrierTicks: DefaultPostRetreatBarrierTicks,
         AvoidDeadlockReentry: DefaultAvoidDeadlockReentry,
@@ -389,19 +415,21 @@ public sealed record FleetTuningOptions(
         EventReplanBlockedTicks: DefaultEventReplanBlockedTicks,
         EventReplanQualityPolicy: DefaultEventReplanQualityPolicy,
         AllowBoundedEventReplanDetour:
-            DefaultAllowBoundedEventReplanDetour);
+            DefaultAllowBoundedEventReplanDetour,
+        MaxReservationCells: DefaultMaxReservationCells);
 
     /// <summary>
-    /// 路口保护区下的受阻回退候选：首选整段预约；
-    /// 整段被阻且阻塞格不在下一格时，改申请到阻塞格前一格。
+    /// 排序应用暂定配置：单步预约、路口受阻回退和主动分流；
+    /// 每次申请脚下格与下一格，硬上限 2 格。
+    /// 申请被阻且阻塞格不在下一格时，改申请到阻塞格前一格。
     /// 真正贴近阻塞后立即尝试一次质量更优的换路，否则等待。
-    /// 转弯和路口始终一次锁入口、控制点与出口。
+    /// 转弯和路口计算保护区，但总申请不能超过 2 格上限。
     /// </summary>
     /// <remarks>
     /// 该组合用于修正「远处车辆仍在同一长直段内就使本车停车」的队头阻塞。
     /// 它保留历史 <see cref="EfficiencyFirst"/> 作为对照，状态为暂定候选；
-    /// 2026-12-09 单场景 20 车对照中，2 格窗口完成后 18、等待 20,591 tick、
-    /// 死锁恢复 9 次，优于整段预约和 4 格窗口；仍需多场地实验才能升级。
+    /// 2026-12-10 EXP-0054 在四场地、20 车、3 种子中，单步预约完成 245→455、
+    /// 每完成单等待 1,510→364，但死锁恢复 183→372，因此只暂定接入。
     /// 2026-12-10 起，退让目标先寻找完全避开环内同伴路径的格；只有无安全格时
     /// 才使用 <see cref="RetreatIntoPeersPath"/> 的放宽语义。退让后启用 60 tick
     /// 阻塞关系屏障并记录重入避让格，失败恢复预算不再无限清零。上述仍是暂定行为。
@@ -409,7 +437,8 @@ public sealed record FleetTuningOptions(
     public static FleetTuningOptions IntersectionAwareFallback { get; } =
         EfficiencyFirst with
         {
-            SegmentReservationCells = 2,
+            SegmentReservationCells = 1,
+            MaxReservationCells = 2,
             BlockedSegmentFallbackCells =
                 BlockedSegmentFallbackToBlocker,
             BlockedSegmentFallbackMinDistanceCells = 2,
@@ -469,6 +498,22 @@ public sealed record FleetTuningOptions(
         {
             throw new ArgumentOutOfRangeException(
                 nameof(PlannedRouteCellPenalty), PlannedRouteCellPenalty, "规划拥堵代价不能为负。");
+        }
+
+        if (PlannedRoutePenaltyHorizonCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PlannedRoutePenaltyHorizonCells),
+                PlannedRoutePenaltyHorizonCells,
+                "规划拥堵前视格数不能为负。");
+        }
+
+        if (MaxReservationCells is < 0 or 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxReservationCells),
+                MaxReservationCells,
+                "单次预约格数上限不能为负或 1；0 表示不限制，正数至少为 2。");
         }
 
         if (MaxExecutionRetryAttempts < 0)

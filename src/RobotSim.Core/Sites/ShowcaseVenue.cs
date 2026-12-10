@@ -187,6 +187,90 @@ public sealed class ShowcaseVenue
             requireChargingStation: false);
     }
 
+    /// <summary>
+    /// 复制现有场地并增加实验上料站，不改变场地原始定义。
+    /// </summary>
+    /// <remarks>
+    /// 固定内建场地保存的是工作区掩码后的地图，不能直接追加外侧站点。
+    /// 本方法从工作区内的结构障碍重建未掩码底图，再复用正式 <see cref="Build"/>
+    /// 完成站点、区域、队列和可达性校验。仅供有明确实验目的的布局比较使用。
+    /// </remarks>
+    internal static ShowcaseVenue CreatePickupLayoutVariant(
+        ShowcaseVenue source,
+        string id,
+        string name,
+        string description,
+        IReadOnlyList<Station> additionalPickups,
+        IReadOnlyDictionary<string, IReadOnlyList<GridPosition>> queueCells)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(description);
+        ArgumentNullException.ThrowIfNull(additionalPickups);
+        ArgumentNullException.ThrowIfNull(queueCells);
+
+        var stations = new List<Station>(
+            source.Stations.Count + additionalPickups.Count);
+        stations.AddRange(source.Stations.Stations);
+        stations.AddRange(additionalPickups);
+
+        var mergedQueues = new Dictionary<
+            string,
+            IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
+        foreach (Station station in source.Stations.Stations)
+        {
+            mergedQueues[station.Id] =
+                source.Stations.GetQueueCells(station.Id);
+        }
+
+        foreach ((string stationId, IReadOnlyList<GridPosition> cells) in
+                 queueCells)
+        {
+            if (!mergedQueues.TryAdd(stationId, cells))
+            {
+                throw new ArgumentException(
+                    $"实验布局重复定义站点 {stationId} 的队列格。",
+                    nameof(queueCells));
+            }
+        }
+
+        HashSet<GridPosition> allowed = source.Lanes
+            .SelectMany(lane => lane.Expand())
+            .ToHashSet();
+        var structuralObstacles = new List<GridPosition>();
+        for (int row = 0; row < source.Map.Rows; row++)
+        {
+            for (int column = 0;
+                 column < source.Map.Columns;
+                 column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (allowed.Contains(cell) &&
+                    source.Map.IsObstacle(cell))
+                {
+                    structuralObstacles.Add(cell);
+                }
+            }
+        }
+
+        var rawMap = new GridMap(
+            source.Map.Rows,
+            source.Map.Columns,
+            source.Map.CellSizeMeters,
+            structuralObstacles);
+        return Build(
+            id,
+            name,
+            description,
+            rawMap,
+            stations,
+            source.Zones,
+            source.Lanes,
+            source.GenerationSeed,
+            queueCells: mergedQueues);
+    }
+
     // ------------------------------------------------------------------ 场地 A：分拣中心
 
     /// <summary>

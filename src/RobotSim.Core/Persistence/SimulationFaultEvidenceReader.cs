@@ -880,6 +880,8 @@ public static class SimulationFaultEvidenceReader
             "allowBoundedEventReplanDetour",
             "cooperativeEvacuation",
             "resetRecoveryBudgetAfterFailure",
+            "plannedRoutePenaltyHorizonCells",
+            "maxReservationCells",
         };
 
         var errors = new List<string>();

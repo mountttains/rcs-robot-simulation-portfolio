@@ -211,13 +211,22 @@ public sealed class PathExecutionController
         IReadOnlyList<GridPosition> route,
         int startIndex,
         int reservationWindowCells,
-        IReadOnlySet<GridPosition>? protectedCells = null)
+        IReadOnlySet<GridPosition>? protectedCells = null,
+        int maxReservationCells = 0)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (reservationWindowCells < 0)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(reservationWindowCells));
+        }
+
+        if (maxReservationCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxReservationCells),
+                maxReservationCells,
+                "单次预约格数上限不能为负；0 表示不限制。");
         }
 
         if (route.Count == 0)
@@ -237,7 +246,8 @@ public sealed class PathExecutionController
             route,
             startIndex,
             reservationWindowCells,
-            protectedCells)
+            protectedCells,
+            maxReservationCells)
             ?? throw new InvalidOperationException(
                 "执行规划器返回了 null 路径段。");
         if (segment.Cells is null)
@@ -268,7 +278,8 @@ public sealed class PathExecutionController
         long tick,
         IReadOnlySet<GridPosition>? protectedCells = null,
         int blockedSegmentFallbackCells = 0,
-        int blockedSegmentFallbackMinDistanceCells = 0)
+        int blockedSegmentFallbackMinDistanceCells = 0,
+        int maxReservationCells = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -303,7 +314,8 @@ public sealed class PathExecutionController
             route,
             State.PathIndex,
             reservationWindowCells,
-            protectedCells);
+            protectedCells,
+            maxReservationCells);
         ValidateSegmentPlan(segment, route, State.PathIndex);
         ReservationResult reservation = ReserveTraffic(
             traffic,
@@ -335,7 +347,8 @@ public sealed class PathExecutionController
                 route,
                 State.PathIndex,
                 fallbackWindowCells,
-                protectedCells);
+                protectedCells,
+                maxReservationCells);
             ValidateSegmentPlan(fallback, route, State.PathIndex);
             if (fallback.EffectiveReservationEndIndex <
                 segment.EffectiveReservationEndIndex)
@@ -381,6 +394,29 @@ public sealed class PathExecutionController
         double triggerRemainingMeters,
         out double additionalDistanceMeters)
     {
+        return TryExtendMovingSegment(
+            pose,
+            robotId,
+            traffic,
+            reservationWindowCells,
+            tick,
+            protectedCells,
+            triggerRemainingMeters,
+            maxReservationCells: 0,
+            out additionalDistanceMeters);
+    }
+
+    public bool TryExtendMovingSegment(
+        Pose2D pose,
+        string robotId,
+        ITrafficPolicy traffic,
+        int reservationWindowCells,
+        long tick,
+        IReadOnlySet<GridPosition>? protectedCells,
+        double triggerRemainingMeters,
+        int maxReservationCells,
+        out double additionalDistanceMeters)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
         ValidatePose(pose, nameof(pose));
@@ -400,6 +436,14 @@ public sealed class PathExecutionController
         {
             throw new ArgumentOutOfRangeException(
                 nameof(triggerRemainingMeters));
+        }
+
+        if (maxReservationCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxReservationCells),
+                maxReservationCells,
+                "单次预约格数上限不能为负；0 表示不限制。");
         }
 
         additionalDistanceMeters = 0.0;
@@ -442,7 +486,8 @@ public sealed class PathExecutionController
             route,
             currentIndex,
             reservationWindowCells,
-            protectedCells);
+            protectedCells,
+            maxReservationCells);
         ExecutionSegmentPlan currentStraight = PlanSegment(
             route,
             State.PathIndex,
@@ -880,7 +925,8 @@ public sealed class PathExecutionController
         IReadOnlySet<GridPosition>? protectedCells = null,
         int blockedSegmentFallbackCells = 0,
         int blockedSegmentFallbackMinDistanceCells = 0,
-        bool allowTrafficRequest = true)
+        bool allowTrafficRequest = true,
+        int maxReservationCells = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -906,6 +952,14 @@ public sealed class PathExecutionController
         {
             throw new ArgumentOutOfRangeException(
                 nameof(blockedSegmentFallbackMinDistanceCells));
+        }
+
+        if (maxReservationCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxReservationCells),
+                maxReservationCells,
+                "单次预约格数上限不能为负；0 表示不限制。");
         }
 
         if (State.ActivePath is not { Count: > 0 } route)
@@ -1015,7 +1069,8 @@ public sealed class PathExecutionController
                     tick,
                     protectedCells,
                     blockedSegmentFallbackCells,
-                    blockedSegmentFallbackMinDistanceCells);
+                    blockedSegmentFallbackMinDistanceCells,
+                    maxReservationCells);
             if (!reservation.IsGranted)
             {
                 return new ExecutionPathStepResult(

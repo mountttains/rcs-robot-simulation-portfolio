@@ -25,7 +25,8 @@
 | ADR-0025 | 全局交通调度决策 | **Provisional** | TRAF、EXEC、SIM、STAT、ADPT | ADR-0003、ADR-0004、ADR-0005；A1、A2、A6、A9、A10 | EXP-0051：阻塞后动态选路最佳 24 对改善/回退/持平 4/4/16，完成持平、等待 +9,593；未准入，生产保持逐车顺序 |
 | ADR-0026 | 运动时间转向代价与无碰撞路径平滑 | **Provisional** | PLAN、EXEC、SIM、TRAF、STAT | ADR-0002、ADR-0005、ADR-0008；Q6、Q7；A1、A2、A9、A10 | 转向按角速度与直行时间折算；拥堵只取前方 8 格；平滑受地图、硬阻塞和完整目标代价门禁 |
 | ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用卸货后立即完成任务；通用回流策略保留，空车不再为回待命格穿过拥堵区 |
-| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025；A1、A2、A9、A10 | EXP-0052 单场景 20 车：2 格窗口完成 18、等待 20,591、恢复 9；时空准入保留候选，不设默认 |
+| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025、ADR-0029；A1、A2、A9、A10 | 预约窗口和局部时空准入的上位决策；具体单步预约由 ADR-0029 承载，时空租约仍未准入 |
+| ADR-0029 | 单步移动预约 | **Provisional** | TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0028；A1、A2、A6、A9、A10 | EXP-0054 四场地 20 车 3 种子：完成 245→455、每完成单等待 1,510→364，但恢复 183→372；最大持有固定 2 格 |
 
 ## 编号规则
 
@@ -77,7 +78,8 @@
 | ADR-0025 | 全局交通调度决策 | **Provisional** | TRAF、EXEC、SIM、STAT、ADPT | ADR-0003、ADR-0004、ADR-0005；A1、A2、A6、A9、A10 | 生产保持逐车顺序；阻塞后全局选路保留为可切换候选 |
 | ADR-0026 | 运动时间转向代价与无碰撞路径平滑 | **Provisional** | PLAN、EXEC、SIM、TRAF、STAT | ADR-0002、ADR-0005、ADR-0008、ADR-0025；Q6、Q7；A1、A2、A9、A10 | 当前默认按运动时间折算转向；平滑目标代价不得变差；跨场地效率标定仍待执行 |
 | ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用采用无回流策略；通用回流与历史实验保留 |
-| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025；A1、A2、A9、A10 | 应用采用 2 格移动窗口；局部时空准入为实验候选 |
+| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025、ADR-0029；A1、A2、A9、A10 | 预约窗口与局部时空准入上位决策；局部时空准入仍为候选 |
+| ADR-0029 | 单步移动预约 | **Provisional** | TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0028；A1、A2、A6、A9、A10 | 应用暂定每次申请脚下格 + 下一格，最大持有 2 格；保护区超限时拆分 |
 
 > **现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0011 的 Provisional 只表示排序应用暂用取货前改派，通用默认仍保持等待。
 >

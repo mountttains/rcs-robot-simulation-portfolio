@@ -220,7 +220,9 @@ public readonly record struct FleetRuntimeMetrics(
     long TrafficSchedulingDeferredRobotTicks = 0,
     int TrafficRouteCandidatePlanningCount = 0,
     int TrafficRouteAllocatedCount = 0,
-    int TrafficRouteLoadBalancedCount = 0)
+    int TrafficRouteLoadBalancedCount = 0,
+    int MaximumReservedPathCells = 0,
+    DeadlockRecoveryEpisodeMetrics DeadlockRecoveryEpisodes = default)
 {
     public double AveragePathPlanningMilliseconds =>
         PathPlanningCount > 0
@@ -349,6 +351,8 @@ public sealed class FleetSimulation : IDisposable
     private readonly RobotTaskPresenceLookup _robotTaskPresence;
     private readonly IExecutionPreparationFrontierPolicy?
         _executionPreparationFrontierPolicy;
+    private readonly DeadlockRecoveryEpisodeTracker
+        _deadlockRecoveryEpisodes = new();
     private readonly FleetTuningOptions _tuning;
     private readonly IPathPlanner _pathPlanner;
     private readonly string _pathPlannerAlgorithmId;
@@ -408,6 +412,7 @@ public sealed class FleetSimulation : IDisposable
     private int _trafficRouteCandidatePlanningCount;
     private int _trafficRouteAllocatedCount;
     private int _trafficRouteLoadBalancedCount;
+    private int _maximumReservedPathCells;
     private DeadlockVictimRule _victimRule =
         DeadlockVictimRule.LongestWaiting;
 
@@ -1010,7 +1015,9 @@ public sealed class FleetSimulation : IDisposable
             _trafficSchedulingDeferredRobotTicks,
             _trafficRouteCandidatePlanningCount,
             _trafficRouteAllocatedCount,
-            _trafficRouteLoadBalancedCount);
+            _trafficRouteLoadBalancedCount,
+            _maximumReservedPathCells,
+            _deadlockRecoveryEpisodes.Capture());
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -1232,6 +1239,9 @@ public sealed class FleetSimulation : IDisposable
         foreach (AgvRobot robot in _robots)
         {
             RobotPlan plan = _plans[robot.RobotId];
+            _deadlockRecoveryEpisodes.Abort(
+                robot.RobotId,
+                _tickCount);
             plan.Execution.CancelForFleetStop(
                 robot.RobotId,
                 _traffic,
@@ -1326,7 +1336,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         // 手动接管：放弃原目标与路径，避免调度器与手动操作各下发一半。
-        ClearPlanForManualTakeover(plan);
+        ClearPlanForManualTakeover(robot.RobotId, plan);
 
         if (command is RobotCommand.Move move)
         {
@@ -1411,9 +1421,12 @@ public sealed class FleetSimulation : IDisposable
     ///（手动转向要保留脚下格、手动前进要重新扫格、切换自动要释放旧路线）。
     /// </para>
     /// </remarks>
-    private static void ClearPlanForManualTakeover(RobotPlan plan)
+    private void ClearPlanForManualTakeover(
+        string robotId,
+        RobotPlan plan)
     {
         plan.Execution.ResetForManualTakeover();
+        _deadlockRecoveryEpisodes.Abort(robotId, _tickCount);
         plan.Deadlock.ResetForNewContext();
     }
 
@@ -1598,7 +1611,7 @@ public sealed class FleetSimulation : IDisposable
 
         // 放弃自动调度与人工计划的一切：目标、路径、等待关系、退让状态、旧的直连目标。
         // 不清的话调度器会拿旧路径继续下发，与直连指令互相覆盖。
-        ClearPlanForManualTakeover(plan);
+        ClearPlanForManualTakeover(robot.RobotId, plan);
 
         plan.SetDispatchState(DispatchState.ManualDirect);
         plan.Execution.BeginManualDirect(target);
@@ -1782,6 +1795,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         robot.Stop();
+        _deadlockRecoveryEpisodes.Abort(robotId, _tickCount);
         ReleaseTraffic(robotId, "移除机器人");
 
         IRobotDevicePort? devicePort = _plans[robotId].Execution.DevicePort;
@@ -2043,7 +2057,7 @@ public sealed class FleetSimulation : IDisposable
                 $"机器人 {robotId} 当前位姿不在有效地图格内。");
         }
 
-        ClearPlanForManualTakeover(plan);
+        ClearPlanForManualTakeover(robot.RobotId, plan);
 
         (double dirX, double dirY) = trackedPose.Direction;
         double lookaheadMeters = ManualForwardSafetyWindow(robot);
@@ -2181,7 +2195,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         // 手动接管：放弃原目标与路径。与 PutManualCommand 同口径。
-        ClearPlanForManualTakeover(plan);
+        ClearPlanForManualTakeover(robot.RobotId, plan);
 
         // 沿**当前真实朝向**扫一段：不要求朝向落在 0°/45°/90° 上。
         // 机器人是连续位姿，能停在任意角度；禁止非八方向前进等于给能力加了一条
@@ -2689,6 +2703,7 @@ public sealed class FleetSimulation : IDisposable
                 _tickCount,
                 _intersections.ProtectedIntersectionCells,
                 triggerDistance,
+                _tuning.MaxReservationCells,
                 out double additionalDistanceMeters))
         {
             return false;
@@ -2890,6 +2905,7 @@ public sealed class FleetSimulation : IDisposable
 
         RobotPlan plan = _plans[robotId];
 
+        _deadlockRecoveryEpisodes.Abort(robotId, _tickCount);
         plan.Execution.CancelForRobotStop(
             robot.RobotId,
             _traffic,
@@ -3012,6 +3028,9 @@ public sealed class FleetSimulation : IDisposable
                 currentRobot.Stop();
             }
 
+            _deadlockRecoveryEpisodes.Abort(
+                currentRobot.RobotId,
+                _tickCount);
         }
 
         plan.Execution.ResetForAutomaticGoal(goal);
@@ -3551,7 +3570,8 @@ public sealed class FleetSimulation : IDisposable
                     immutablePath,
                     0,
                     _tuning.SegmentReservationCells,
-                    _intersections.ProtectedIntersectionCells);
+                    _intersections.ProtectedIntersectionCells,
+                    _tuning.MaxReservationCells);
                 execution.StagePath(prepared);
                 _batchPlanningShadow[goal.RobotId] = immutablePath;
                 bool canReserveFirstSegment = firstSegment.Cells.All(cell =>
@@ -3926,7 +3946,7 @@ public sealed class FleetSimulation : IDisposable
 
         bool hadManualTurnStart =
             plan.Execution.TryGetManualTurnStart(out double manualTurnStart);
-        ClearPlanForManualTakeover(plan);
+        ClearPlanForManualTakeover(robot.RobotId, plan);
         if (hadManualTurnStart)
         {
             plan.Execution.TrackManualTurnStart(manualTurnStart);
@@ -4079,8 +4099,27 @@ public sealed class FleetSimulation : IDisposable
                 180.0 / Math.PI);
         }
 
+        ObserveReservationWidth();
         _tickCount++;
         _simulatedSeconds += StepSeconds;
+    }
+
+    private void ObserveReservationWidth()
+    {
+        foreach (AgvRobot robot in _robots)
+        {
+            IReadOnlyList<GridPosition>? held =
+                _traffic.GetHeldCells(robot.RobotId);
+            if (held is null)
+            {
+                throw new InvalidOperationException(
+                    $"交通策略为机器人 {robot.RobotId} 返回了 null 持有格视图。");
+            }
+
+            _maximumReservedPathCells = Math.Max(
+                _maximumReservedPathCells,
+                held.Count);
+        }
     }
 
     private void PrepareTrafficRouteCandidates()
@@ -4402,7 +4441,8 @@ public sealed class FleetSimulation : IDisposable
                     activePath,
                     pathIndex,
                     _tuning.SegmentReservationCells,
-                    _intersections.ProtectedIntersectionCells).Cells;
+                    _intersections.ProtectedIntersectionCells,
+                    _tuning.MaxReservationCells).Cells;
             }
 
             long schedulingWaitSinceTick = -1;
@@ -4617,6 +4657,11 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
+        _deadlockRecoveryEpisodes.Begin(
+            victim.RobotId,
+            _tickCount,
+            isRecoveryContextRetry:
+                victimPlan.Deadlock.RecoveryAttempts > 0);
         BeginPostRetreatBarrier(victim.RobotId, victimPlan);
         if (_tuning.AvoidDeadlockReentry &&
             victimPlan.Deadlock.RecoveryAttempts > 0)
@@ -5290,7 +5335,10 @@ public sealed class FleetSimulation : IDisposable
                 out DeadlockRetreatState retreat,
                 out GridPosition step))
         {
-            AbortRetreat(plan, currentCell);
+            AbortRetreat(
+                robot.RobotId,
+                plan,
+                currentCell);
             return false;
         }
 
@@ -5314,7 +5362,10 @@ public sealed class FleetSimulation : IDisposable
                 robot.RobotId,
                 currentCell,
                 "退让放弃收尾");
-            AbortRetreat(plan, currentCell);
+            AbortRetreat(
+                robot.RobotId,
+                plan,
+                currentCell);
             return false;
         }
 
@@ -5382,15 +5433,20 @@ public sealed class FleetSimulation : IDisposable
             _tickCount,
             _tuning.RetreatCooldownTicks);
         plan.SetDispatchState(DispatchState.Recovering);
+        _deadlockRecoveryEpisodes.Complete(
+            robot.RobotId,
+            _tickCount);
     }
 
     /// <summary>退让放弃：收回标志，让这台车下一 tick 还能被重新选中。</summary>
-    private static void AbortRetreat(
+    private void AbortRetreat(
+        string robotId,
         RobotPlan plan,
         GridPosition currentCell)
     {
         plan.Execution.AbortDeadlockRetreat(currentCell);
         plan.Deadlock.ClearPostRetreatBarrier();
+        _deadlockRecoveryEpisodes.Abort(robotId, _tickCount);
         plan.SetDispatchState(
             plan.Execution.HasGoal
                 ? DispatchState.AwaitingReservation
@@ -5443,6 +5499,7 @@ public sealed class FleetSimulation : IDisposable
     /// </remarks>
     private void FailRobot(string robotId, RobotPlan plan)
     {
+        _deadlockRecoveryEpisodes.Fail(robotId, _tickCount);
         AgvRobot? robot = FindRobot(robotId);
         GridPosition? cell =
             robot is null ? null : CellOf(TrackedPoseOf(robot));
@@ -6123,7 +6180,8 @@ public sealed class FleetSimulation : IDisposable
                 _intersections.ProtectedIntersectionCells,
                 _tuning.BlockedSegmentFallbackCells,
                 _tuning.BlockedSegmentFallbackMinDistanceCells,
-                allowTrafficRequest);
+                allowTrafficRequest,
+                _tuning.MaxReservationCells);
         plan.Deadlock.ObservePathProgress(
             plan.Execution.State.PathIndex);
         switch (executionStep.Status)
@@ -7196,7 +7254,8 @@ public sealed class FleetSimulation : IDisposable
     /// </remarks>
     private TrafficPlanningContext CollectTrafficPlanningContext(string selfId)
     {
-        const int softPenaltyHorizonCells = 8;
+        int softPenaltyHorizonCells =
+            _tuning.PlannedRoutePenaltyHorizonCells;
         var blockedCells = new HashSet<GridPosition>();
         var cellPenalties = new Dictionary<GridPosition, int>();
         if (_batchPlanningSegmentOwners is { Count: > 0 })

@@ -8383,6 +8383,19 @@ public sealed class MainForm : Form
             RequireNonNegativeIntMetric(
                 metrics,
                 MetricRegistry.FrontierPathAcceptedId);
+        int maximumReservedPathCells =
+            RequireNonNegativeIntMetric(
+                metrics,
+                MetricRegistry.MaximumReservedPathCellsId);
+        MetricSample recoveryP50 =
+            metrics.GetRequiredSample(
+                MetricRegistry.RecoveryDurationP50Id);
+        MetricSample recoveryP95 =
+            metrics.GetRequiredSample(
+                MetricRegistry.RecoveryDurationP95Id);
+        MetricSample recoveryReentryRate =
+            metrics.GetRequiredSample(
+                MetricRegistry.RecoveryReentryRateId);
 
         _statOverview.Update(
             completed,
@@ -8395,10 +8408,19 @@ public sealed class MainForm : Form
         string attribution =
             $"handoff 路径：准备 {preparedPaths} · 采用 {acceptedPreparedPaths} · " +
             $"回退 {rejectedPreparedPaths}    执行前沿：规划 {frontierPlans} · " +
-            $"采用 {acceptedFrontierPlans}";
-        _pathPlanningAttribution.Text = attribution;
+            $"采用 {acceptedFrontierPlans}    最大预约：{maximumReservedPathCells} 格";
+        string recoveryAttribution =
+            $"死锁恢复：P50 " +
+            $"{(recoveryP50.Value is { } p50 ? $"{p50:0} tick" : "—")} · " +
+            $"P95 " +
+            $"{(recoveryP95.Value is { } p95 ? $"{p95:0} tick" : "—")} · " +
+            $"重入 " +
+            $"{(recoveryReentryRate.Value is { } reentry ? $"{reentry:0.0}%" : "—")}";
+        string statsText =
+            attribution + Environment.NewLine + recoveryAttribution;
+        _pathPlanningAttribution.Text = statsText;
         _pathPlanningAttribution.AccessibleName =
-            $"执行与规划归因：{attribution}";
+            $"执行与规划归因：{attribution}；{recoveryAttribution}";
 
         RefreshThroughputChart(runtimeSnapshot);
         RefreshChuteFlow(runtimeSnapshot);

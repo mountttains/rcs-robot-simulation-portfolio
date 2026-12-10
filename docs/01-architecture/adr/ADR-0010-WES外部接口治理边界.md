@@ -196,7 +196,7 @@ immutable internal snapshot/event
 - 已实现 `tasks:write` scope、protocol 1.0、schema 1、字段/截止时间/站点和 metadata 上限校验。
 - 准入失败返回稳定 code 与空命令，不产生任务或运行状态副作用。
 - 已实现 DevelopmentLoopback HTTP：仅绑定 `127.0.0.1` / `::1`，能力响应明确匿名开发 profile；停止令牌取消与 listener 关闭并发导致 disposed accept 时，只在已取消语义下按正常停机退出，目标 Release 测试连续 30/30。
-- 已实现 HTTP 任务创建/重放/冲突、取消、任务查询、机器人查询和 `rcs-metrics-v1` 指标查询；HTTP 集成判据已验证摘要包含 21 个唯一指标、前端规划/采用非零值，并通过 WES 专用 DTO 输出字符串枚举。
+- 已实现 HTTP 任务创建/重放/冲突、取消、任务查询、机器人查询和 `rcs-metrics-v1` 指标查询；HTTP 集成判据已定向验证摘要包含 26 个唯一指标、前端规划/采用非零值，并通过 WES 专用 DTO 输出字符串枚举。
 - HTTP、TCP、UDP、文件可靠性状态和独立控制台 JSON 入口统一设置 `AllowDuplicateProperties=false`；服务端和持久状态同时拒绝未知字段，重复或 schema 1 未知属性在解析阶段失败。独立控制台仍兼容服务端加法字段。该加固尚未执行重复/未知字段反例，状态为已开发未验证。
 - 已实现文件/内存可注入幂等存储、同事务 outbox、outbox 重启恢复、稳定 HTTP 错误包络和持久 outbox 容量上限。
 - WES 可靠性状态根对象包含 `schemaVersion=1`；新写入固定携带版本，旧无版本文件按 v1 兼容，未知版本拒绝。`records/outbox/events/eventSequenceHighWater` 为必填字段，空对象或截断文件不得被默认初始化成全新空状态。该格式边界为已开发未验证。

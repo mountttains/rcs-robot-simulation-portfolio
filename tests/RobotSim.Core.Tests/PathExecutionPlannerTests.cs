@@ -114,6 +114,65 @@ public class PathExecutionPlannerTests
     }
 
     [Fact]
+    public void PlanSegment_MaxReservationCellsLimitsStraightCorridor()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route = Enumerable.Range(0, 10)
+            .Select(column => new GridPosition(5, column))
+            .ToArray();
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 8,
+            maxReservationCells: 3);
+
+        Assert.Equal(2, segment.EndIndex);
+        Assert.Equal(2, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[..3], segment.Cells);
+    }
+
+    [Fact]
+    public void PlanSegment_MaxReservationCellsStopsBeforeAtomicProtection()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route = Enumerable.Range(0, 10)
+            .Select(column => new GridPosition(5, column))
+            .ToArray();
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 8,
+            protectedCells: new HashSet<GridPosition> { route[4] },
+            maxReservationCells: 3);
+
+        Assert.Equal(2, segment.EndIndex);
+        Assert.Equal(2, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[..3], segment.Cells);
+    }
+
+    [Fact]
+    public void PlanSegment_LimitOverridesOversizedAtomicProtectionAtHardBoundary()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route = Enumerable.Range(0, 10)
+            .Select(column => new GridPosition(5, column))
+            .ToArray();
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 3,
+            reservationWindowCells: 8,
+            protectedCells: new HashSet<GridPosition> { route[4] },
+            maxReservationCells: 2);
+
+        Assert.Equal(4, segment.EndIndex);
+        Assert.Equal(4, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[3..5], segment.Cells);
+    }
+
+    [Fact]
     public void PlanNextCommand_AlignedHeadingProducesAxialMove()
     {
         GridMap map = PathfindingTestMaps.CreateEmpty();
@@ -198,14 +257,16 @@ public class PathExecutionPlannerTests
             IReadOnlyList<GridPosition> route,
             int startIndex,
             int reservationWindowCells = 0,
-            IReadOnlySet<GridPosition>? protectedCells = null)
+            IReadOnlySet<GridPosition>? protectedCells = null,
+            int maxReservationCells = 0)
         {
             SegmentPlans++;
             return _inner.PlanSegment(
                 route,
                 startIndex,
                 reservationWindowCells,
-                protectedCells);
+                protectedCells,
+                maxReservationCells);
         }
 
         public ExecutionCommandPlan PlanNextCommand(

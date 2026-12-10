@@ -39,6 +39,10 @@ public sealed class TemporalWindowTrafficExperimentTests(
         Result fullSegment = Run(
             "window-whole-segment",
             reservationWindowCells: 0);
+        Result oneStep = Run(
+            "window-one-step",
+            reservationWindowCells: 1,
+            maxReservationCells: 2);
         Result window2 = Run(
             "window-2",
             reservationWindowCells: 2);
@@ -50,20 +54,76 @@ public sealed class TemporalWindowTrafficExperimentTests(
             "window,completed,failed,cancelled,waiting,deadlocks,deferred," +
             "assignedTicks,robotTicks");
         Write(fullSegment);
+        Write(oneStep);
         Write(window2);
         Write(window4);
 
         Assert.True(fullSegment.Completed > 0);
+        Assert.True(oneStep.Completed > 0);
         Assert.True(window2.Completed > 0);
         Assert.True(window4.Completed > 0);
         Assert.Equal(0, fullSegment.SameCellConflicts);
+        Assert.Equal(0, oneStep.SameCellConflicts);
         Assert.Equal(0, window2.SameCellConflicts);
         Assert.Equal(0, window4.SameCellConflicts);
     }
 
+    [Fact]
+    public void NamedVenues_TwentyRobots_CompareOneStepAndTwoCellReservations()
+    {
+        output.WriteLine(
+            "venue,seed,variant,completed,failed,waiting,distance," +
+            "maxReserved,deadlocks,deferred,recoveryP50,recoveryP95,reentryRate");
+        foreach (string venueId in new[]
+                 {
+                     "sorting-center",
+                     "gateway",
+                     "rack-aisle",
+                     "loop",
+                 })
+        {
+            ShowcaseVenue venue =
+                ShowcaseVenue.FindByIdOrFirst(venueId);
+            foreach (int seed in new[] { 20261209, 20261210, 20261211 })
+            {
+                var placement = new InitialRobotPlacementOptions(
+                    InitialRobotPlacementMode.StratifiedByWorkArea,
+                    seed);
+                (string Name, int Window, int Max)[] variants =
+                {
+                    ("one-step", 1, 2),
+                    ("two-step", 2, 0),
+                };
+                foreach ((string name, int window, int max) in variants)
+                {
+                    Result result = Run(
+                        name,
+                        window,
+                        max,
+                        venue,
+                        placement);
+                    output.WriteLine(
+                        $"{venueId},{seed},{name},{result.Completed}," +
+                        $"{result.Failed},{result.WaitingTicks}," +
+                        $"{result.DistanceMeters:0.0}," +
+                        $"{result.MaximumReservedPathCells}," +
+                        $"{result.Deadlocks},{result.Deferred}," +
+                        $"{result.RecoveryP50Ticks:0.#}," +
+                        $"{result.RecoveryP95Ticks:0.#}," +
+                        $"{result.RecoveryReentryRatePercent:0.###}");
+                    Assert.True(result.Completed > 0);
+                    Assert.Equal(0, result.SameCellConflicts);
+                }
+            }
+        }
+    }
+
     private static Result Run(
         string schedulerPolicyId,
-        int reservationWindowCells)
+        int reservationWindowCells,
+        int maxReservationCells = 0,
+        ShowcaseVenue? venue = null,
+        InitialRobotPlacementOptions? placement = null)
     {
         const int ticks = 4000;
         AlgorithmProfile profile =
@@ -77,15 +137,17 @@ public sealed class TemporalWindowTrafficExperimentTests(
             FleetTuningOptions.IntersectionAwareFallback with
             {
                 SegmentReservationCells = reservationWindowCells,
+                MaxReservationCells = maxReservationCells,
             };
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
-                ShowcaseVenue.Default,
+                venue ?? ShowcaseVenue.Default,
                 SortingScenario.DefaultRobotCount,
                 SortingScenario.DefaultAccelerationMps2,
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 profile,
                 initialPlacementOptions:
+                    placement ??
                     InitialRobotPlacementOptions.StratifiedByWorkArea,
                 fleetTuning: tuning);
 
@@ -136,14 +198,22 @@ public sealed class TemporalWindowTrafficExperimentTests(
             runtime.TrafficSchedulingDeferredCount,
             assignedTaskTicks,
             robotTicks,
-            sameCellConflicts);
+            sameCellConflicts,
+            runtime.TotalDrivingDistanceMeters,
+            runtime.MaximumReservedPathCells,
+            runtime.DeadlockRecoveryEpisodes.DurationP50Ticks ?? 0.0,
+            runtime.DeadlockRecoveryEpisodes.DurationP95Ticks ?? 0.0,
+            runtime.DeadlockRecoveryEpisodes.ReentryRatePercent ?? 0.0);
     }
 
     private void Write(Result result) =>
         output.WriteLine(
             $"{result.Scheduler},{result.Completed},{result.Failed}," +
             $"{result.Cancelled},{result.WaitingTicks},{result.Deadlocks}," +
-            $"{result.Deferred},{result.AssignedTaskTicks},{result.RobotTicks}");
+            $"{result.Deferred},{result.AssignedTaskTicks},{result.RobotTicks}," +
+            $"{result.DistanceMeters:0.0},{result.MaximumReservedPathCells}," +
+            $"{result.RecoveryP50Ticks:0.#},{result.RecoveryP95Ticks:0.#}," +
+            $"{result.RecoveryReentryRatePercent:0.###}");
 
     private readonly record struct Result(
         string Scheduler,
@@ -155,5 +225,10 @@ public sealed class TemporalWindowTrafficExperimentTests(
         int Deferred,
         long AssignedTaskTicks,
         long RobotTicks,
-        int SameCellConflicts);
+        int SameCellConflicts,
+        double DistanceMeters,
+        int MaximumReservedPathCells,
+        double RecoveryP50Ticks,
+        double RecoveryP95Ticks,
+        double RecoveryReentryRatePercent);
 }
