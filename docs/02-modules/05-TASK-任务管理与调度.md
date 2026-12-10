@@ -4,9 +4,9 @@
 |---|---|
 | 文档编号 | MOD-05 |
 | 上级设计 | ARCH-01 §3.6、§4.4–§4.5、§5.3、§5.6、§7.2 |
-| 相关 ADR | ADR-0005（**Provisional**）、ADR-0007（**Provisional**）、ADR-0011（**Proposed**）；任务分配 ADR 尚未建立 |
+| 相关 ADR | ADR-0005（**Provisional**）、ADR-0007（**Provisional**）、ADR-0023（**Provisional**）；ADR-0011（**Proposed**） |
 | 所属层 | L2 |
-| 成熟度 | 目标职责已确认；任务分配、回流选址、优先级选择、抢占准入与执行失败处置已有可注入端口；取货前改派与抢占仅为有限候选，具体默认策略仍待实验和决策 |
+| 成熟度 | 目标职责已确认；任务分配、回流选址、优先级选择、抢占准入与执行失败处置已有可注入端口；公平派发与分层初始投放已按 EXP-0050 暂定接入应用 |
 
 TASK 的目标是把业务意图转换为可执行目标，并独立管理任务生命周期。它决定“任务要做什么、何时结束、终态原因是什么”，不决定机器人怎样走、怎样占用道路或怎样执行动作。
 
@@ -70,9 +70,9 @@ TASK 的目标是把业务意图转换为可执行目标，并独立管理任务
 |---|---|---|
 | `TaskRepository` | 保存任务记录、索引和外部任务映射 | 目标设计 |
 | `TaskStateMachine` | 纯函数迁移白名单与终态保护 | 当前已有实现 |
-| `TaskAssignmentPolicy` | 从候选任务和机器人中选择绑定 | **已实现最小端口**：默认最近空闲车；请求要求候选机器人为 Idle 或 Arrived、非负有限速度、有效格与有限曼哈顿距离；策略最终选型未决策 |
+| `TaskAssignmentPolicy` | 从候选任务和机器人中选择绑定 | **已实现可替换端口**：通用工厂默认最近空闲车作为历史基线；排序应用 2026-12-10 起使用 `LeastAssignedTrafficAwareIdleRobotAssignmentPolicy`，先比较累计派单次数，再比较只读交通感知预计行程时间，无估算时回退距离；严格编号轮转仍不用于应用默认 |
 | `TaskReturnPolicy` | 从固定待命格和站点候选中选择回流目标 | **已实现最小端口**：默认保持待命格优先、充电站优先的历史行为 |
-| `TaskExecutionFailurePolicy` | 把已分配机器人的 EXEC 失败映射为保持等待、失败或取货前改派 | **已实现最小端口**：默认保持等待；取货前改派为 Proposed 候选 |
+| `TaskExecutionFailurePolicy` | 把已分配机器人的 EXEC 失败映射为保持等待、失败或取货前改派 | **已实现最小端口**：通用默认保持等待；排序应用暂用取货前改派（ADR-0011 Provisional） |
 | 改派目标释放 | C3 改派前通过 `ITaskExecutionGoalReleasePort` 清除旧机器人的任务目标；执行层保留失败状态和最近失败结果，TASK 仅在释放成功后进入 `AwaitingReassignment`。释放结果复用 handoff 稳定码/详情/受理状态验收，异常结果不得先消费失败；不支持释放时先安全驻车，驻车成功才显式失败任务，驻车失败则保留执行失败待下拍重试。批量路径收集期间拒绝直接目标释放，避免 Fleet 侧变化脱离 TASK 批次回滚 | **已开发未验证** |
 | 批量驻车唯一性 | 失败兜底、抢占和任务取消可通过 Park handoff 让车辆离开旧目标；批量收集期要求 Park 格不得与同批任何其它机器人目标重合，Fleet 应用前再次检查。Park 成功后才清除旧等待/阻塞观察和任务绑定 | **已开发未验证** |
 | 批量上下文一致性 | TASK 在批量推进开始时快照全部任务字段和绑定；批量 handoff 另冻结每台机器人的当前格、原目标、调度状态、交通版本和路径上下文。Commit 前 Dispatcher 再次核对 pending handoff 的 TaskId、RobotId、阶段与当前任务绑定；机器人上下文或任务绑定变化都会整批拒绝，随后由 Step 异常边界 Abort 并恢复 TASK 快照。端口开始新批次前要求上一批 pending 已提交或 Abort，提交前校验 pending 与机器人唯一集合一致 | **已开发未验证** |
@@ -284,7 +284,8 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 
 ### 6.3 完成、回流与下一单
 
-1. 卸货停留结束后，根据回流策略决定 `Returning` 或直接 `Completed`。
+1. 卸货停留结束后，根据回流策略决定 `Returning` 或直接 `Completed`。排序应用当前使用
+   `NoReturnTaskReturnPolicy`，因此直接完成；通用默认仍可选择待命格或充电位回流。
 2. `Returning` 的完成判据是机器人实际到达目标待命点；没有可用待命点时可显式就地完成。
 3. 终态写入后释放机器人绑定。
 4. 任务终态事实只发布一次。
@@ -296,7 +297,9 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 2. 允许取消时，TASK 记录取消意图并通知执行层受控停止。
 3. 收到执行层停止结果后，TASK 进入 `Cancelled` 并释放绑定。
 4. 无进展超时依据仿真时间与 `progressAt`，不依据墙钟。
-5. 失败处置候选包括重派、隔离、人工处理；策略由 `ITaskExecutionFailurePolicy` 注入。默认保持等待；取货前改派为 ADR-0011 Proposed 候选。
+5. 失败处置候选包括重派、隔离、人工处理；策略由 `ITaskExecutionFailurePolicy` 注入。
+   通用默认保持等待；排序应用暂用取货前改派（ADR-0011 Provisional）。取货后任务不转车，
+   仍绑定原机器人并由 Fleet 自动恢复。
 6. 不存在无限重试：重试次数、冷却和最终失败条件必须显式配置。
 
 ## 7. 关键机制与判定顺序
@@ -308,10 +311,13 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 - 创建、分配、目标移交、执行结果读取和终态发布均发生在 SIM 驱动阶段。
 - 所有队列和任务列表按稳定任务序号遍历，不依赖字典偶然顺序。
 - `SortingDispatcher.Tasks` 返回缓存的只读包装，保持实时任务视图且禁止调用方向下转型为可变列表；新增/移除和状态写回仍由 Dispatcher 独占。该边界已开发未验证。
-- 任务分配策略通过端口注入；默认 `NearestIdleRobotAssignmentPolicy` 保持 FIFO 任务顺序 + 曼哈顿距离最近候选，属历史兼容候选实现。
+- 任务分配策略通过端口注入。通用工厂默认 `NearestIdleRobotAssignmentPolicy` 保持历史兼容；排序应用当前使用 `LeastAssignedTrafficAwareIdleRobotAssignmentPolicy`。Dispatcher 仅对声明 `ITrafficAwareTaskAssignmentPolicy` 的策略计算各空闲车到上货格的只读预计行驶时间，不改变路径、预约或指标；派单计数和最近获派游标继续进入 TASK 批次快照与任务仓库恢复。
 - 上料站活动数只统计已绑定机器人且状态为 `ToPickup` 或 `Picking` 的任务；任务进入 `ToDrop` 后释放站点容量。容量准入不写交通预约，TRAF 仍是格通行权的唯一授权者。
 - 卸货后直接接力的候选路径遵守同一上料站容量约束；满站任务不会被当作“无其他任务”的兜底目标。
 - 上料站有队列格时，活动 `ToPickup/Picking` 任务按开始时刻、任务号稳定排序；首位目标为服务格，后续按地图 `queueCells` 近端到远端排列。车辆已在队列格停稳后，前序任务释放会使其逐格前移；任务状态仍保持 `ToPickup`。
+- 排序应用的全部内置场地当前至少提供 3 个上料口；每个上料口配置 1 个服务位、
+  2 个队列格和容量 3。`ShowcaseVenue.Default` 首拍可至少分配 9 台车，
+  其余任务保持待分配，等待服务位或队列位释放。
 
 ## 8. 不变量与失败语义
 
@@ -351,7 +357,7 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 | 上料站服务容量 | 当前取地图站点的 `ServiceCapacity`，缺省 1；EXP-0027 仅支持暂定采用，最终容量待多场地实验 |
 | 上料站队列格 | 可选地图字段 `queueCells`，顺序为服务格近端到远端；容量不得超过“1 个服务格 + 队列格数”。EXP-0028 未证明当前临时布局优于单槽，默认不配置 |
 | 无进展超时 | 当前 120 s，**假设值，未标定** |
-| 分配公平性窗口 | 未实现；等待老化候选已由 EXP-0022 比较并被否定用于默认 |
+| 分配公平性 | 当前应用使用“累计派单次数最少，再选交通感知预计时间”；严格轮转与最近车均作为对照，等待老化仍不默认启用。该交通压力组合尚无 EXP-0050 等价矩阵，仍属应用暂定候选 |
 | 失败重试次数与冷却 | 目标参数，规则待 Q5 |
 | 回流策略与待命点集合 | 当前固定待命格优先；策略未决策 |
 
@@ -389,7 +395,7 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 | 任务优先级 | `SortingTask.Priority` 保留业务值；`ITaskPriorityPolicy` 选择下一待分配任务；默认 FIFO，高优先级与老化候选未启用。抢占由 `ITaskPreemptionPolicy` 独立承担，默认 `NeverPreempt` | **已实现优先级、老化与抢占端口及候选实验；生产默认 FIFO + NeverPreempt；策略未选型** |
 | 任务抢占 | `ITaskPreemptionPolicy` 默认 `NeverPreempt`；候选只允许 `ToPickup` 任务被更高优先级待分配任务抢占；请求拒绝活动任务与待分配任务使用同一任务号的自抢占；Dispatcher 先要求策略返回稳定决策码，再通过安全释放目标 handoff 让车辆离开站点格。待命格必须未被其他机器人当前格或已设置目标占用，且未被非终态回流任务认领；无可用格或 handoff 拒绝时保留原绑定 | **端口、交接与实验已实现；新增自抢占拒绝、返回码、实时待命格占用和站点安全驻车门禁已开发未验证；EXP-0023 否定默认启用** |
 | EXEC 结果游标 | `SortingTask.LastConsumedExecutionOutcomeSequence` 记录已消费的到达结果序号；相同/旧序号不重复推进 | **已实现（站点到达与回流完成）** |
-| 执行失败处置 | `ITaskExecutionFailurePolicy` 默认保持等待；候选仅在 `ToPickup` 改派，任务进入 `AwaitingReassignment`。EXP-0012 的 48 对中改善 39 / 回退 5 / 持平 4；无替代车按仿真时间超时失败 | **端口与候选已实现；默认不变，ADR-0011 Proposed** |
+| 执行失败处置 | `ITaskExecutionFailurePolicy` 通用默认保持等待；排序应用使用取货前改派，仅在 `ToPickup` 释放旧车并进入 `AwaitingReassignment`。EXP-0012 的 48 对中改善 39 / 回退 5 / 持平 4；无替代车按仿真时间超时失败 | **端口与候选已实现；应用暂用改派，通用默认不变；ADR-0011 Provisional** |
 | 执行失败处置默认值门禁 | `TaskExecutionFailureDisposition` 从 1 开始编号，使外部策略遗漏返回值时的 `default` 零值成为未定义处置；Dispatcher 原有 `Enum.IsDefined` 门禁会显式拒绝，不再静默落入等待超时 | **已开发未验证** |
 | 任务事件轨迹 | `TaskEventTrace` 以容量 512 的有界队列记录创建、分配、状态迁移和执行失败，并记录淘汰总数；事件含单调序号、tick、仿真时刻、任务/机器人引用、源/目标状态、稳定码和可选卸货完成时刻，`SortingDispatcher.GetTaskEvents()` 返回快照，进入故障重放摘要和 `rcs-task-flow-v1` 单次持久化快照 | **已实现；新增卸货事实、淘汰计数与任务流快照未验证；不是可追索全部历史的日志，事件轨迹本身不执行重放** |
 | 策略实例与统计写入口 | `SortingDispatcher` 的五类策略和 `ThroughputMetrics` 仅 Core internal；外部生产代码通过 `TaskPolicies` 读取稳定身份，通过 `CaptureThroughputSnapshot` 读取吞吐摘要，不能直接调用策略或注入完成事件 | **已开发未验证** |
@@ -463,11 +469,21 @@ TASK 对执行端口结果统一要求非空稳定码、非负交通版本、`Is
 `TaskPriorityPolicyFactory`、`TaskPreemptionPolicyFactory` 和
 `TaskExecutionFailurePolicyFactory` 创建；Factory 同时调用
 `TaskPolicyIdentity.Describe` 验证注入实现的身份，未提供有效 `PolicyId` 的外部策略在
-装配期拒绝。默认仍分别为最近空闲车、待命格优先、FIFO、不抢占和失败后等待超时，
+装配期拒绝。通用默认仍分别为最近空闲车、待命格优先、FIFO、不抢占和失败后等待超时；
+排序应用的任务分配自 2026-12-10 起改为公平 + 交通行程估算，
 未新增任务业务规则。五个身份通过 `TaskPolicyProfile` 完整进入运行时快照和实验导出；
 任务仓库与故障重放继续按五类身份执行恢复兼容门禁。实验比较保留稳定的
 `taskPolicies` 聚合差异，并显式列出发生变化的 TASK 维度；两个及以上 TASK 策略同时变化时，
 报告增加“不能归因于单一策略”的限制。
+
+2026-12-09 公平派发接入（已定向验证）：新增
+`RoundRobinIdleRobotAssignmentPolicy` 和
+`LeastAssignedNearestIdleRobotAssignmentPolicy`。当时排序应用选择后者；分配请求携带
+累计派单次数，Dispatcher 只在实际 handoff 和状态迁移成功后累加。派单计数与最近获派游标
+进入 TASK 批次快照和任务仓库可选字段；缺少字段的早期 v5 仓库按全零/无游标读取。
+EXP-0050 中最近车三个种子仅 12/20 车获派，公平 + 分层均 20/20；严格轮转旧投放
+出现 0 完成、12 失败，因此不作为应用默认。ADR-0023/0024 保持 Provisional。
+2026-12-10 后应用分配策略在此基础上加入交通感知预计行程时间，历史公平策略保留为回滚对照。
 
 ## 12. 待决策与代码索引
 
@@ -475,7 +491,7 @@ TASK 对执行端口结果统一要求非空稳定码、非负交通版本、`Is
 
 - Q5：失败后的重派、隔离或人工处理。ADR-0011 已提供取货前改派候选，但默认策略与多车证据仍未定。
 - Q5 验证记录：EXEC `Failed` 立即终止任务的候选实现造成 20 车失败态 12 台、接力完成 13 少于关闭版 14，已回退。
-- 任务分配端口的最终形式（ADR-0007 P-03）。
+- 任务分配公平口径的跨场地验证（ADR-0023 仍为 Provisional）；端口形式已固定，具体默认仍需扩展证据。
 - 上料站容量 1/2/3、显式站外队列与多场地最终选型（ADR-0017 仍为 Provisional）。
 - 上料站队列格的真实布局、距离、方向与跨场地收益（ADR-0018 仍为 Proposed）。
 - 业务优先级范围、正式公平性窗口和抢占预算；老化与取货前抢占均已完成有限实验并被否定用于默认。

@@ -4,7 +4,7 @@
 |---|---|
 | ADR 编号 | ADR-0011 |
 | 标题 | TASK 执行失败处置策略 |
-| 状态 | **Proposed（提出中）** |
+| 状态 | **Provisional（暂定）** |
 | 日期 | 2026-12-02 |
 | 影响模块 | TASK、EXEC、TRAF、SIM、VIEW、STAT、ADPT/WES |
 | 关联决策 | ADR-0004（Provisional）、ADR-0005（Provisional）、ADR-0006（Provisional）、ADR-0007（Provisional） |
@@ -35,6 +35,11 @@
 | C3 | 取货前改派 | 仅在 `ToPickup` 时释放失败机器人，任务进入 `AwaitingReassignment`；取货后保持等待 | **候选**；双机故障场景完成 1 单，默认策略超时失败 |
 
 ## 4. 当前决策
+
+> **2026-12-09 应用范围**：排序仿真应用当前选择 C3 `ReassignBeforePickupExecutionFailurePolicy`，
+> 作为应用暂定默认；通用 `SortingDispatcher` 工厂默认仍为 C1，历史实验与回放保持兼容。
+> 取货后任务不会自动转给另一台空车，因为货物仍在原机器人上；排序应用同时启用失败后
+> 自动恢复新周期，机器人冷却后从当前目标重新规划。
 
 - 默认继续采用 C1 `PreserveTaskExecutionFailurePolicy`。
 - 提供 C3 `ReassignBeforePickupExecutionFailurePolicy` 作为显式注入候选。

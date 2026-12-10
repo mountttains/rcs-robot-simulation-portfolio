@@ -62,7 +62,7 @@
 | `FleetSimulation.PlanDeadlockRecovery` | 检出环 → 筛候选 → 选受害者 → 置退让意图 → 超限转失败；恢复尝试计数耗尽时在任何新退让意图前转局部失败态 | `Simulation/FleetSimulation.cs` | **越界实现；新增计数耗尽边界未验证** |
 | `TryFindRetreatTarget` / `IsRetreatCellBlocked` / `IsRetreatCellFree` / `CollectCycleRemainingCells` / `IsOnRouteAhead` / `IsAdjacent`；`TryAdvanceRetreat` / `AbortRetreat` / `FindPreviousCellOnRoute` | 安全格判定（两档优先级）；逐格退让、朝向处理、放弃 | 同上 | 越界实现（目标属 EXEC + VEH） |
 | `CompleteRetreat`；`PathExecutionController.TryShrinkReservationToCurrentCell`；`EnforceBlockedStallWatchdog` / `EnforceCycleStallWatchdog` / `FailRobot` | 游标回退；到达/收尾请求收缩单格并维护幂等状态；非环阻塞判停 / 环内淤积判停 / 停机转失败态 | 同上 / `Simulation/PathExecutionController.cs` | 收缩请求已属 EXEC；退让与看门狗仍越界 |
-| `DeadlockRecoveryState.PostRetreatBarrier` / `FleetSimulation.TryHoldForPostRetreatBarrier` | 退让时记录原阻塞格与阻塞方；退让完成后等待阻塞关系解除，达到可选上限后恢复；超时/阻塞方离开即清除 | `Simulation/DeadlockRecoveryState.cs`、`FleetSimulation.PlanDeadlockRecovery/TryAdvanceDispatch` | ADR-0019 Proposed；300 tick 候选有回退，默认关闭 |
+| `DeadlockRecoveryState.PostRetreatBarrier` / `RetreatReentryAvoidance` / `FleetSimulation.TryHoldForPostRetreatBarrier` | 退让时记录原阻塞格与阻塞方，并把环内同伴当前持有格/剩余路径记录为有界重入强代价；退让完成后等待阻塞关系解除，达到上限或阻塞方离开后恢复 | `Simulation/DeadlockRecoveryState.cs`、`FleetSimulation.PlanDeadlockRecovery/PlanPath/TryAdvanceDispatch` | 排序应用暂定启用 60 tick；历史 300 tick 候选有回退，完整组合尚待跨场地实验 |
 | `FleetSimulation.TryAdvanceDispatch` → `PathExecutionController.TryReserveNextSegment` | Fleet 决定本拍推进时点并映射运行状态；EXEC 控制器完成段规划、TRAF 申请、等待归因和授予后的段登记 | 同上 / `Simulation/PathExecutionController.cs` | D-01 的申请链已部分迁入 EXEC；设备下发仍由 Fleet 编排 |
 | `FleetSimulation.RobotPlan` | 当前只组合 `DispatchState`、`PathExecutionController` 和 `DeadlockRecoveryState`；原执行、等待、人工与恢复字段已迁入各自状态对象 | 同上 | D-02 已显著收敛；Fleet 编排职责仍待继续拆分 |
 | `FleetSimulation.Step` | 拍内顺序：非环看门狗 → 恢复决策 → 全部调度（含退让后屏障）→ 续约 → 全部 `Advance` | 同上 | 编排 |
@@ -116,6 +116,8 @@ TRAF 是交通状态域的唯一写者（A11/A12）：格归属、持有集合�
 |---|---|---|---|---|
 | ① | 申请方（当前 `FleetSimulation.TryAdvanceDispatch`） | `FindStraightSegmentEnd(route, plan.PathIndex)` 求直线段末端 | 无 | 无 |
 | ② | 申请方 | 按 `FleetTuningOptions.SegmentReservationCells` 裁剪：0 取整段，正值取 `PathIndex + N` | 无 | 无 |
+| ③ | 申请方 | 首选整段失败后，若阻塞格不在下一格且 `BlockedSegmentFallbackCells > 0`，改为申请到阻塞格前一格 | 无 | 无 |
+| ④ | 执行规划 | 回退窗口遇到转弯或 `ProtectedIntersectionCells` 时，扩展为入口、控制点、出口的原子保护区 | 无 | 无 |
 | ③ | 申请方 | 生成 `segmentCells`（含当前格） | 无 | 无 |
 | ④ | 申请方 → TRAF | `TrafficController.TryReserve(robotId, segmentCells)`（两参重载，内部转 `recordWaitRelation: true`） | 无 | 无 |
 | ⑤ | TRAF | `segment.Count == 0` 判定 | 无 | **授予**，零状态变更 |
@@ -159,6 +161,10 @@ TRAF 是交通状态域的唯一写者（A11/A12）：格归属、持有集合�
 换约的三个隐含性质：**P-a** 使「持有并等待」成为常规状态而非异常，直接削弱「整段独占破坏部分持有并等待」的论证（ADR-0004 P-2）；**P-b** 只改变占用分布，不改变总量上限；**P-c** 幂等可重试，同一格序列重复申请不产生额外副作用。
 
 组合后的真实持有效应：长直线段一次锁满整段，后车等待与实际距离线性相关（ADR-0003 R1）；折线路径每段换约，段末格是冲突热点；到达目标收缩为仅占当前格，否则最后一段永久占住整条走廊；退让中保留「当前格 + 落点」（§7.3）；失败态释放全部、仅重占当前格。
+
+> **2026-12-10 滚动续约修正**：`SegmentReservationCells > 0` 只限制交通持有窗口，不再把每个窗口末端当作必须刹停的运动终点。车辆在进入当前窗口末端的刹车触发距离前，从实际当前格重新申请前 N 格；成功则调用 `AgvRobot.ExtendCurrentMove` 延长当前 `Move`，失败则沿现有目标自然减速。转弯和路口保护区仍需正常停车、转向和重新申请，因此不会被跨段延长绕过。
+
+> **2026-12-10 全局准入与提前分流**：排序应用暂用 `BottleneckAwareTrafficScheduler`，同一拍内按累计等待、任务优先级、剩余路径和编号裁决新增预约冲突，重叠的后续申请暂缓。车辆处于 `AwaitingReservation` 时还会检查前方 5 格是否出现其它车辆持有格：若阻塞车有任务、任务优先级不高于请求车、已停稳、保留活动路径且相邻格可安全侧移，则优先安排阻塞车一格协同侧让；否则由当前车使用 2/4 格分级预算提前重规划；仍无替代路径时才进入正常预约等待。侧让车在请求车开始移动前保持 `Recovering`，随后从新位置重新规划原目标。通用 `AlgorithmProfile.Default` 仍保留顺序调度基线。
 
 整段独占的收益与代价**全部没有量化**（ADR-0003 §7.2 定量表无任何有效数据，C1–C8 候选比较全空）。「整段独占 → 同格安全」是结构性推论，可以接受；「整段独占 → 可证明无死锁」是**未验证断言**，与「系统同时具备检测与恢复」这一事实矛盾（ADR-0004 §9）。
 
@@ -284,10 +290,17 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | `DeadlockStallTicks` | 600 | 300 | 环内淤积判定阈值 | **经验值、无标定** |
 | `BlockedStallTicks` | 1200 | 300 | 非环阻塞阈值；默认取环判定的两倍（这条路径没有退让，一触发就是停车退出服务） | **经验值、无标定** |
 | `SegmentReservationCells` | 0（整段） | 0 | > 0 时改为滑动视窗，只预约前方 N 格 | 见 §9.3 |
+| `BlockedSegmentFallbackCells` | 0（关闭） | 0 | 整段被阻后改预约前方 N 格或到阻塞前一格；0 关闭，正值最小 1，`int.MaxValue` 表示到阻塞前；ADR-0022 候选取后者 | ADR-0022、EXP-0049 |
+| `BlockedSegmentFallbackMinDistanceCells` | 0 | 0 | 阻塞格距当前游标至少 N 格才允许回退；ADR-0022 候选取 2，即下一格阻塞时不回退 | ADR-0022、EXP-0049 |
 | `RetreatIntoPeersPath` | `false`（严格档） | `true` | 退让落点是否允许落在「对方还没走到」的格 | 见 §9.3 |
-| `PostRetreatBarrierTicks` | 0（关闭） | 0（关闭） | 退让后等待原阻塞方离开原阻塞格的最长 tick；超时恢复普通调度 | ADR-0019、EXP-0029；300 tick 候选出现回退，不设默认 |
+| `PostRetreatBarrierTicks` | 0（通用默认关闭） | 0（保持关闭） | 退让后等待原阻塞方离开原阻塞格的最长 tick；超时恢复普通调度。排序应用候选暂定为 60 tick | ADR-0019、EXP-0029；300 tick 候选出现回退，60 tick 组合尚待实验 |
 | `FailedRetryCooldownTicks` | 0（不自动重试） | 60 | 失败态停放多久后重新投入调度；0 或负 = 永久生效 | 经验值、无标定 |
+| `CooperativeEvacuation` | false | true | 等待链中的无任务静态车先移到相邻低冲突格 | 当前应用暂定；默认保留历史判据 |
+| `ResetRecoveryBudgetAfterFailure` | false | true | 冷却重试时开启新恢复周期；排序应用候选现改为 false，避免同一目标上下文无限清零恢复预算 | 2026-12-10 应用暂定调整 |
+| `SegmentReservationCells` | 0（整段） | 2 | 普通走廊只预约前方 2 格；转弯和路口保护区仍原子扩展 | EXP-0052 单场景完成 12→18、等待 −7,074、恢复 26→9 |
 | `MaxExecutionRetryAttempts` | 3 | 3 | 连续执行失败最多自动重试次数；仅冷却为正时生效 | 安全边界，无实验标定 |
+
+> **2026-12-10 排序应用暂定调整**：新增 `AvoidDeadlockReentry`（通用默认关闭、排序应用启用）。启用后退让目标先执行“完全避开环内其它车辆当前持有格和剩余路径”的安全搜索；只有找不到时才进入 `RetreatIntoPeersPath` 放宽分支。首次退让不加入强重入惩罚；重复退让才把原环相关格作为每格 2 格等效的强代价，降低立即重返同一环的概率。阻塞事件重规划第一次最多绕 2 格、第二次最多绕 4 格、上限 6 格，超过后停止事件换路。应用候选同时启用 60 tick 退让后屏障，并关闭失败后的恢复预算自动清零。该组合尚未完成跨场地、多随机种子实验，不能作为稳定算法结论。
 
 交通控制器额外暴露单调 `Revision`，在成功预约、释放和重置时递增。EXEC 以该版本判断 handoff 阶段准备的完整路径是否仍与当前占用上下文一致；等待图变化本身不改变该版本。
 
@@ -370,7 +383,7 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | INV-T14 | 静态检查：交通状态不出现在其他域枚举中 | 合并枚举 | **不存在**（当前违反） |
 | INV-T15 | 逐拍扫描，未失败车持有格数 ≥ 1 | 拒绝后不重占 | **不存在** |
 
-现有测试另覆盖：`TrafficControllerTests` 空段、释放、未知机器人释放无害、`Reset`、路口边界格非路口、障碍永非路口；`TrafficPolicyContractTests` 通过 `ITrafficPolicy` 验证原子预约、显式阻塞归因、版本推进和只读副本隔离；`DeadlockRecoveryPolicyTests` 三条规则选择结果、平手处理、无随机源退化、同种子序列一致、不同种子确实不同；`TrafficPolicyContractTests` 通过 `IDeadlockVictimPolicy` 验证候选归属、确定性和请求不变性；`BlockedStallTests` 单向阻塞判停、判停释放格、**正常排队不误判**、停放不占站点格；`DeadlockRecoveryTests` 真实环检出、全部到达、无瞬移、真实位移、至多两格、同种子轨迹一致、无解进失败态；`ReservationWindowExperimentTests` 视窗持有格数、全部到达、默认值与历史常量一致、非法值拒绝；`FleetSimulationTests` 起始格立即预约、重复编号拒绝、多车无同格、可复现、等待必有阻塞者。
+现有测试另覆盖：`TrafficControllerTests` 空段、释放、未知机器人释放无害、`Reset`、路口边界格非路口、障碍永非路口；`TrafficPolicyContractTests` 通过 `ITrafficPolicy` 验证原子预约、显式阻塞归因、版本推进和只读副本隔离；`DeadlockRecoveryPolicyTests` 三条规则选择结果、平手处理、无随机源退化、同种子序列一致、不同种子确实不同；`TrafficPolicyContractTests` 通过 `IDeadlockVictimPolicy` 验证候选归属、确定性和请求不变性；`BlockedStallTests` 单向阻塞判停、判停释放格、**正常排队不误判**、停放不占站点格；`DeadlockRecoveryTests` 真实环检出、全部到达、无瞬移、真实位移、至多两格、同种子轨迹一致、无解进失败态；`ReservationWindowExperimentTests` 视窗持有格数、全部到达、默认值与历史常量一致、非法值拒绝；`IntersectionAwareReservationTests` 十格外受阻前缀、下一格门限、保护区原子范围和空旷场保护区排除；`EventReplanTriggerPolicyTests` 新增首次阻塞立即触发、关系解除不触发；`IntersectionAwareFallbackExperimentTests` EXP-0049 长场景与全场地矩阵；`FleetSimulationTests` 起始格立即预约、重复编号拒绝、多车无同格、可复现、等待必有阻塞者。
 
 最该补的四条：INV-T13a/b/c（REQ-010 的全部内容，当前零判据，T13c 还会直接暴露「先到先得」这一未决策事实）；INV-T3 换约中间态；INV-T10 至多一台退让；INV-T7 静态检查（成本极低，可永久防边界腐化）。判据必须同时断言「场景确实产生了冲突压力」（拒绝次数 > 0、退让次数 > 0），否则车没动起来时判据会毫无意义地通过；「反向实验仍通过」应首先怀疑判据缺陷。
 
@@ -382,7 +395,7 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 |---|---|---|---|
 | Q3 | 通行仲裁策略（整段 / 逐格 / 时间窗 / 分区管制） | 整段独占（暂定），无比较数据 | ADR-0003（**Provisional**） |
 | Q4 | 死锁应对（预防 / 检测后恢复 / 超时降级） | 检测 + 恢复（暂定） | ADR-0004（**Provisional**） |
-| Q5 | 恢复失败后的降级（人工 / 转派 / 隔离） | **空缺**，失败态是死胡同 | 待立 ADR |
+| Q5 | 恢复失败后的降级（人工 / 转派 / 隔离） | 排序应用取货前改派、取货后原车恢复；通用默认仍保持等待 | ADR-0011 Provisional，跨场地实验仍缺 |
 | Q9 | 路口 / 保护区是否独立概念 | 有识别无消费者 | 待立 ADR |
 | Q13 | 是否要求确定性为强约束 | 未决 | 待立 ADR |
 | Q15 | 重规划准入（何时允许换路、限频、是否串行化） | 默认关闭，有实测负优化 | 待立 ADR |
@@ -435,4 +448,48 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 稳定 ID、成熟度及工厂；`ScenarioCompositionRoot` 从统一 Profile 创建并注入。
 当前目录只有默认 `TrafficController` 和 `ConfiguredDeadlockVictimPolicy`，
 整段空间预约、等待关系和死者选择规则均未改变。Profile 与策略身份已进入
-快照、实验、故障证据和 `rcs-task-repository-v5` 恢复校验；不兼容身份恢复拒绝。
+快照、实验、故障证据和 `rcs-task-repository-v6` 恢复校验；不兼容身份恢复拒绝。
+
+## 13. 全局交通调度层（2026-12-09）
+
+TRAF 新增 `ITrafficScheduler`，在每拍交通仲裁前读取全车队上下文并返回：
+
+- 本拍车辆处理顺序；
+- 单台机器人是否允许新增预约；
+- 确定性暂缓原因。
+
+调度器只做跨车决策，不拥有格子、不修改位姿。`TrafficController` 仍是原子预约和
+等待关系的唯一真值；`PathExecutionController` 负责消费“允许/暂缓”结果并保持单车
+段状态；VEH 继续执行真实转向和位移。
+
+| 实现 | 状态 | 行为 |
+|---|---|---|
+| `SequentialTrafficScheduler` | 通用历史默认 | 按编号逐车处理，保留历史行为 |
+| `BottleneckAwareTrafficScheduler` | 排序应用暂定默认 | 冲突组按累计等待、任务优先级、剩余路径和编号裁决，重叠新增申请暂缓 |
+| `PriorityOrderTrafficScheduler` | 实验候选 | 只改变全局申请顺序，不额外暂缓 |
+| `TemporalWindowTrafficScheduler` | 实验候选 | 对运行中/待申请车辆最近 2 格建立局部预计时间区间，重叠时暂缓较低优先级新增申请 |
+
+暂缓时，已有转向/移动和到达收尾仍可完成；仅新增预约被阻止。若机器人原本处于
+`Waiting`，暂缓后保留原等待归因和计时，防止状态与证据分叉。调度器连续暂缓起点
+由 `PathExecutionState` 保存，用于公平性和饥饿分析。
+
+EXP-0051 对 4 场地、8/20 车、3 个固定种子共 24 对场景进行比较。初版在任务开始
+时统一分配路线，完成数少 15，被否定。将路线分配移动到车辆真实阻塞后的重规划，
+并按短视窗未来重叠、预计时间和额外绕行门限选择。初版数据混入了调度阶段
+额外一 tick 的延迟；移除该差异后，最佳配置为
+改善/回退/持平 4/4/16、完成数持平、等待 +9,593 车·tick，因此不设为生产默认。
+ADR-0025 保持 Provisional；全局调度策略 ID 已进入 Algorithm Profile、
+故障重放上下文和 `rcs-task-repository-v6` 恢复门禁。
+
+### 13.1 局部移动窗口与短时窗准入
+
+排序应用当前把普通走廊预约缩短为 2 格，转弯和保护区仍整块锁定。
+EXP-0052 在同一 20 车、4000 tick 场景中观察到：
+
+- 整段预约完成 12、等待 27,665 tick、死锁恢复 26；
+- 2 格窗口完成 18、等待 20,591 tick、死锁恢复 9；
+- 4 格窗口完成 17、等待 25,649 tick、死锁恢复 22。
+
+局部时空准入在 2 格窗口上使完成数由 18 降到 16、等待由 20,591 增到 23,483，
+并出现 1 个失败和 912 次暂缓，因此只保留为实验候选且当前不支持默认化。该实现不是持久 `(cell, time)` 所有权，不能宣称已实现
+完整的时空 A* 或可提前授权未来格子。

@@ -5,7 +5,7 @@
 | 目录 | `docs/01-architecture/adr/` |
 | 模板 | `ADR-0001-决策记录模板.md` |
 | 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` |
-| 最近更新 | 2026-12-08 |
+| 最近更新 | 2026-12-09 |
 
 ## 最近登记
 
@@ -14,11 +14,18 @@
 | ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 项目负责人确认真实底盘只接受前进/转向；按下发送长行程或长转角，松开发送零值停止，命令统一经设备端口 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 已建立候选与 EXP-0026 未执行矩阵；场景生命周期与全局幂等边界待人工评审 |
-| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | EXP-0027 有限场景 3/3 改善；容量 1 已接入，最终容量与站外队列仍待实验 |
-| ADR-0018 | 上料站显式队列前移策略 | **Proposed** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 显式队列与前移机制已实现；EXP-0028 容量 2/3 未超过单槽准入，默认不启用 |
+| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 排序应用当前每站容量 3；EXP-0027/0028 的旧容量结果保留，新增队列场景由 EXP-0052 继续验证 |
+| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 排序应用为每个上料站配置 2 个队列格并启用前移；跨场地效率仍待扩展实验 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | EXP-0029 改善 2 / 回退 1，已否定用于默认 |
 | ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | EXP-0036～0044：冷却、预算、事件类型、组合、目标代价/同伴压力质量门禁及预算均未形成默认替换 |
 | ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | 项目负责人确认日常入口合并；嵌入式视图仍只通过 HTTP/TCP/UDP 协议访问 RCS |
+| ADR-0022 | 路口保护区受阻回退预约 | **Provisional** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004、ADR-0019；A9、A10；P1、P2；M4、M6 | EXP-0049 分拣中心 10 种子 113→166、失败 8→5；四场地 48 对 349→401，改善/回退/持平 20/5/23；跨场地仍有反例 |
+| ADR-0023 | TASK 公平派发策略 | **Provisional** | TASK、SIM、VIEW、STAT | ADR-0007、ADR-0017；A1、A3、A9、A10；M4、M6 | EXP-0050：公平 + 分层三个种子均 20/20 车获派；完成 40，接近仅分层的 41；等待由 87,819 增至 108,863 |
+| ADR-0024 | 机器人初始分层投放 | **Provisional** | SIM、TASK、STAT、VIEW | ADR-0023；A3、A9、A10；M6 | EXP-0050：分层固定种子消除局部扎堆并避开服务格；与公平派发组合后全部车辆获派，但只覆盖分拣中心 |
+| ADR-0025 | 全局交通调度决策 | **Provisional** | TRAF、EXEC、SIM、STAT、ADPT | ADR-0003、ADR-0004、ADR-0005；A1、A2、A6、A9、A10 | EXP-0051：阻塞后动态选路最佳 24 对改善/回退/持平 4/4/16，完成持平、等待 +9,593；未准入，生产保持逐车顺序 |
+| ADR-0026 | 运动时间转向代价与无碰撞路径平滑 | **Provisional** | PLAN、EXEC、SIM、TRAF、STAT | ADR-0002、ADR-0005、ADR-0008；Q6、Q7；A1、A2、A9、A10 | 转向按角速度与直行时间折算；拥堵只取前方 8 格；平滑受地图、硬阻塞和完整目标代价门禁 |
+| ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用卸货后立即完成任务；通用回流策略保留，空车不再为回待命格穿过拥堵区 |
+| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025；A1、A2、A9、A10 | EXP-0052 单场景 20 车：2 格窗口完成 18、等待 20,591、恢复 9；时空准入保留候选，不设默认 |
 
 ## 编号规则
 
@@ -53,19 +60,26 @@
 | ADR-0008 | 交通感知首次规划接入 | **Proposed** | PLAN、EXEC、TRAF、SIM | A1、A2、A6、A9、A10；Q3/Q6/Q15 | EXP-0034 的 soft vs hard 为 158/84/238，当前 hard+soft 保留；全局 soft-only 未通过替换门禁 |
 | ADR-0009 | 机器人身份与推算位姿所有权 | **Accepted** | SIM、EXEC、VEH、TRAF、PLAN、VIEW、ADPT | A3、A7、A8、A13 | 项目负责人确认真实机器人不具备地图定位能力 |
 | ADR-0010 | WES 外部接口治理边界 | **Proposed** | ADPT、TASK、SIM、STAT、VIEW | A1、A7、A8、A9、A10、A13；REQ-035～REQ-040 | DevelopmentLoopback 的崩溃恢复、幂等/outbox、TCP ACK 背压与进程 smoke 有有限证据；生产认证、共享网络压力与生产介质无决策证据 |
-| ADR-0011 | TASK 执行失败处置策略 | **Proposed** | TASK、EXEC、TRAF、SIM、VIEW、STAT、ADPT/WES | A9、A10；Q5 | 默认保持等待；取货前改派在 EXP-0012 的 48 对中改善 39 / 回退 5 / 持平 4，仍不足以改变默认 |
+| ADR-0011 | TASK 执行失败处置策略 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT、ADPT/WES | A9、A10；Q5 | 排序应用暂用取货前改派；取货后保持原车并自动恢复。EXP-0012 仍有 5 个完成回退，通用工厂默认保持等待 |
 | ADR-0012 | TASK 任务抢占准入策略 | **Proposed** | TASK、EXEC、TRAF、PLAN | A1、A2、A8、A9、A10；P2、M4、M6 | 默认 `NeverPreempt`；EXP-0023 无界候选回退 50/144，最严格有界候选仍回退 15/144 |
 | ADR-0013 | TASK 路径准备前沿策略 | **Provisional** | TASK、EXEC、PLAN、TRAF | A1、A6、A10；P2、M4、M6 | EXP-0045 稳定批量前沿完成 5/2、拒绝 0；EXP-0046 prefix1 改善/回退 3/1、拒绝 106；fixed-first 保持默认 |
 | ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 手动控制只使用前进/转向两条执行命令；设备端口验证按下与零值停止序列 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 当前持久键无场景身份；跨场景返回旧结果、场景键隔离、场景不一致拒绝与重置清理均待 EXP-0026 比较 |
-| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 当前默认上料站容量 1；EXP-0027 仅覆盖 sorting-center、20 车、40 单和三个种子 |
-| ADR-0018 | 上料站显式队列前移策略 | **Proposed** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 默认无队列；可选 `queueCells` 已实现并验证前移，EXP-0028 未证明吞吐更优 |
+| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 排序应用每站容量 3；旧实验不支持外推为普遍最优 |
+| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 排序应用每站 2 个队列格；容量与前移机制已验证，跨场地效率待实验 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | 可配置机制已实现；Default 与 EfficiencyFirst 均关闭 |
 | ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | 目标代价门禁 combined-120 回退 5；budget-4 回退 7；同伴压力门禁回退 26，不能替代目标代价 |
 | ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | RCS 默认启动本机回环端点，主窗口复用协议客户端视图；独立控制台保留为自检与跨进程诊断入口 |
+| ADR-0022 | 路口保护区受阻回退预约 | **Provisional** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004、ADR-0019；A9、A10；P1、P2；M4、M6 | 首选整段，被阻后预约到阻塞前；下一格冲突时立即尝试一次更优换路，否则等待。转弯/真实路口原子保护 |
+| ADR-0023 | TASK 公平派发策略 | **Provisional** | TASK、SIM、VIEW、STAT | ADR-0007、ADR-0017；A1、A3、A9、A10；M4、M6 | 应用默认最少派单 + 最近车；通用工厂默认仍保留最近车历史基线 |
+| ADR-0024 | 机器人初始分层投放 | **Provisional** | SIM、TASK、STAT、VIEW | ADR-0023；A3、A9、A10；M6 | 应用默认按工作带分层随机；场景装配缺省保持旧投放 |
+| ADR-0025 | 全局交通调度决策 | **Provisional** | TRAF、EXEC、SIM、STAT、ADPT | ADR-0003、ADR-0004、ADR-0005；A1、A2、A6、A9、A10 | 生产保持逐车顺序；阻塞后全局选路保留为可切换候选 |
+| ADR-0026 | 运动时间转向代价与无碰撞路径平滑 | **Provisional** | PLAN、EXEC、SIM、TRAF、STAT | ADR-0002、ADR-0005、ADR-0008、ADR-0025；Q6、Q7；A1、A2、A9、A10 | 当前默认按运动时间折算转向；平滑目标代价不得变差；跨场地效率标定仍待执行 |
+| ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用采用无回流策略；通用回流与历史实验保留 |
+| ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025；A1、A2、A9、A10 | 应用采用 2 格移动窗口；局部时空准入为实验候选 |
 
-> **现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。
+> **现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0011 的 Provisional 只表示排序应用暂用取货前改派，通用默认仍保持等待。
 >
 > **0005 / 0006 / 0007 的状态含义**：Provisional 表示当前按该决策实现，但决策依据仍不足以升级为 Accepted。实现事实应写入实现基线与测试报告，并同时标注 ADR 状态；不得把“代码已实现”写成“算法或机制已验证更优”。ADR-0005 已接通可注入执行规划端口，ADR-0006 已接通六态与只读监督器；两者仍需补齐各自实验。
 
@@ -79,6 +93,14 @@
 
 > **ADR-0020 的 Proposed 含义**：事件驱动重规划不是默认策略。EXP-0036～0041 已否定冷却、预算、当前等待事件和组合的稳定默认化。EXP-0042 的目标代价门禁把 all-wait 完成回退从 29 降到 6、combined-120 降到 5，但平均规划增加 86.194；EXP-0043 budget-4 降低成本却使回退回升到 7；EXP-0044 同伴路径压力仍有 26 个回退，且 OR 组合相对目标代价门禁回退 35。当前关闭并停止默认化研究，重新开启需要新的业务事件或更强的全局质量模型。
 
+> **ADR-0022 的 Provisional 含义**：排序演示当前暂用受阻回退预约，但该配置不是普遍已验证最优。EXP-0049 的分拣中心长场景 10/10 种子改善，四场地矩阵仍出现 5 个完成回退；任何跨场地结论必须同时写明反例。`EfficiencyFirst` 是明确回滚基线。
+
+> **ADR-0023 / ADR-0024 的 Provisional 含义**：排序应用当前采用最少派单 + 最近车和分层初始投放。严格编号轮转已被 EXP-0050 否定为应用默认；公平组合增加了等待，且目前只验证分拣中心、20 车、Debug 300 秒窗口。
+
+> **ADR-0026 的 Provisional 含义**：代码已经按机器人角速度计算转向权重，并启用无碰撞、
+> 不变差门禁的阶梯路径平滑；这只代表当前采用，不代表 8 格拥堵视窗、L 形平滑或运动权重
+> 已在跨场地效率上优于其他候选。A*/Dijkstra 最终选型仍由 ADR-0002 约束。
+
 ## 待立 ADR
 
 以下决策点已在总体设计第 11 章登记为待决策，但尚未建立 ADR。建立时按顺序分配编号。
@@ -87,9 +109,9 @@
 |---|---|---|---|
 | ~~高~~ | ~~算法可替换的覆盖范围~~ | Q1 | **已由 ADR-0007 给出暂定结论（C3）**；仍缺「比较需求」判定标准与试点实验 |
 | ~~高~~ | ~~契约的表达形式~~ | Q2 | **已由 ADR-0007 给出暂定结论（F1+F2 混合）**；仍缺试点验证 |
-| 高 | 路径代价是否计入转向 | Q6 | 阻塞 ADR-0002 的折角维度与现有判据有效性 |
-| 中 | 死锁恢复失败后的降级（失败态业务处置） | Q5 | ADR-0004 的升级前置条件。ADR-0011 已提供可注入候选，但默认仍为保持等待，尚未完成多车实验 |
-| 中 | 路径平滑是否独立环节 | Q7 | 与 ADR-0002 的任意角候选相关 |
+| ~~高~~ | ~~路径代价是否计入转向~~ | Q6 | **已由 ADR-0026 给出暂定实现**；仍需跨场地运动权重对照实验 |
+| 中 | 死锁恢复失败后的降级（失败态业务处置） | Q5 | ADR-0004 的升级前置条件。排序应用已暂用取货前改派，通用默认仍保持等待，跨场地多车实验仍缺 |
+| ~~中~~ | ~~路径平滑是否独立环节~~ | Q7 | **已由 ADR-0026 给出搜索后独立后处理**；最终端口化与任意角候选仍待评估 |
 | 中 | 是否要求确定性 | Q13 | ADR-0003 / ADR-0004 / ADR-0006 的比较基准前提 |
 | 中 | 路口/保护区是否需要独立概念 | Q9 | 影响 ADR-0003 的候选 C5 |
 | 中 | 区域语义 | Q8 | 影响代价模型与统计归属 |
@@ -117,6 +139,7 @@ flowchart TD
     A5["ADR-0005<br/>路径执行<br/>**Provisional**"]
     A6["ADR-0006<br/>运行状态<br/>**Provisional**"]
     A7["ADR-0007<br/>端口契约<br/>**Provisional**"]
+    A26["ADR-0026<br/>运动时间转向与平滑<br/>Provisional"]
     Q6["Q6 转向代价"]
     Q13["Q13 确定性"]
     Q5["Q5 失败降级"]
@@ -125,6 +148,8 @@ flowchart TD
     A7 -->|"契约形式"| A3
     A7 -->|"端口清单"| A5
     Q6 --> A2
+    A26 --> Q6
+    A26 -->|"限制为搜索后<br/>无碰撞后处理"| A2
     A2 <-->|"协同规划边界<br/>互相牵制"| A3
     A3 <-->|"仲裁粒度决定<br/>死锁形态"| A4
     A5 -->|"停稳点语义"| A6

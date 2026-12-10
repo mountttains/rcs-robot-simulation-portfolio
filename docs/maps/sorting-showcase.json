@@ -40,16 +40,16 @@
     { "id": "C2", "kind": "Charging", "row": 27, "column": 4 },
     { "id": "C3", "kind": "Charging", "row": 27, "column": 15 },
     { "id": "C4", "kind": "Charging", "row": 27, "column": 27 },
-    { "id": "D1", "kind": "Drop", "row": 24, "column": 9, "dwellSeconds": 2.0 },
-    { "id": "D2", "kind": "Drop", "row": 24, "column": 15, "dwellSeconds": 2.0 },
-    { "id": "D3", "kind": "Drop", "row": 24, "column": 21, "dwellSeconds": 2.0 },
-    { "id": "D4", "kind": "Drop", "row": 24, "column": 27, "dwellSeconds": 2.0 },
+    { "id": "D1", "kind": "Drop", "row": 24, "column": 9, "dwellSeconds": 1.0 },
+    { "id": "D2", "kind": "Drop", "row": 24, "column": 15, "dwellSeconds": 1.0 },
+    { "id": "D3", "kind": "Drop", "row": 24, "column": 21, "dwellSeconds": 1.0 },
+    { "id": "D4", "kind": "Drop", "row": 24, "column": 27, "dwellSeconds": 1.0 },
     // serviceCapacity 表示同时在站或前往该站的上限；省略时默认 1。
     // queueCells 为可选的站外队列格，按靠近服务格的顺序排列；容量大于 1 时必须提供足够的队列格。
-    { "id": "P1", "kind": "Pickup", "row": 6, "column": 6, "dwellSeconds": 2.0 },
-    { "id": "P2", "kind": "Pickup", "row": 6, "column": 12, "dwellSeconds": 2.0 },
-    { "id": "P3", "kind": "Pickup", "row": 6, "column": 18, "dwellSeconds": 2.0 },
-    { "id": "P4", "kind": "Pickup", "row": 6, "column": 24, "dwellSeconds": 2.0 }
+    { "id": "P1", "kind": "Pickup", "row": 6, "column": 6, "dwellSeconds": 1.0 },
+    { "id": "P2", "kind": "Pickup", "row": 6, "column": 12, "dwellSeconds": 1.0 },
+    { "id": "P3", "kind": "Pickup", "row": 6, "column": 18, "dwellSeconds": 1.0 },
+    { "id": "P4", "kind": "Pickup", "row": 6, "column": 24, "dwellSeconds": 1.0 }
   ],
   // 区域只描述几何范围，当前不含任何调度语义（限速/禁入/寻路代价均未定义）。
   "zones": [
