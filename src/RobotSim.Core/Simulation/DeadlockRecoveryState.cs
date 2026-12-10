@@ -17,7 +17,9 @@ public readonly record struct DeadlockRecoveryCheckpoint(
     GridPosition? PostRetreatBarrierCell = null,
     string? PostRetreatBarrierRobotId = null,
     long PostRetreatBarrierUntilTick = 0,
-    int FurthestPathIndex = -1);
+    int FurthestPathIndex = -1,
+    GridPosition[]? RetreatReentryCells = null,
+    long RetreatReentryUntilTick = 0);
 
 /// <summary>
 /// 单车死锁恢复策略状态。
@@ -49,6 +51,8 @@ public sealed class DeadlockRecoveryState
     private GridPosition? _postRetreatBarrierCell;
     private string? _postRetreatBarrierRobotId;
     private long _postRetreatBarrierUntilTick;
+    private GridPosition[] _retreatReentryCells = Array.Empty<GridPosition>();
+    private long _retreatReentryUntilTick;
 
     public void ResetAttemptsAndCooldown()
     {
@@ -64,6 +68,7 @@ public sealed class DeadlockRecoveryState
         ClearPostRetreatBarrier();
         RetryNotBeforeTick = 0;
         FurthestPathIndex = -1;
+        ClearRetreatReentryAvoidance();
     }
 
     public void ResetAttempts()
@@ -83,6 +88,7 @@ public sealed class DeadlockRecoveryState
         RetryNotBeforeTick = 0;
         ClearPostRetreatBarrier();
         FurthestPathIndex = pathIndex;
+        ClearRetreatReentryAvoidance();
     }
 
     /// <summary>
@@ -255,6 +261,80 @@ public sealed class DeadlockRecoveryState
         _postRetreatBarrierUntilTick = 0;
     }
 
+    /// <summary>
+    /// 退让后临时避开原环内其它车辆当前占用的格和剩余路径。
+    /// </summary>
+    /// <remarks>
+    /// 该集合只作为规划软代价，不是交通占用真值。它用于阻止受害者退让后
+    /// 立刻沿同一冲突路径重新进入原死锁环；没有替代路线时仍允许规划器穿越，
+    /// 最终安全仍由交通仲裁保证。
+    /// </remarks>
+    public void BeginRetreatReentryAvoidance(
+        IEnumerable<GridPosition> cells,
+        long nowTick,
+        int durationTicks)
+    {
+        ArgumentNullException.ThrowIfNull(cells);
+        ValidateTick(nowTick, nameof(nowTick));
+        if (durationTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(durationTicks),
+                durationTicks,
+                "退让后防重入时长不能为负。");
+        }
+
+        GridPosition[] snapshot = cells
+            .Distinct()
+            .OrderBy(cell => cell.Row)
+            .ThenBy(cell => cell.Column)
+            .ToArray();
+        if (snapshot.Any(cell =>
+                cell.Row < 0 ||
+                cell.Column < 0) ||
+            snapshot.Length > 4_096)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(cells),
+                "退让后防重入格必须非负且不超过 4096 个。");
+        }
+
+        if (durationTicks == 0 || snapshot.Length == 0)
+        {
+            ClearRetreatReentryAvoidance();
+            return;
+        }
+
+        _retreatReentryCells = snapshot;
+        _retreatReentryUntilTick =
+            durationTicks > long.MaxValue - nowTick
+                ? long.MaxValue
+                : nowTick + durationTicks;
+    }
+
+    public bool TryGetRetreatReentryCells(
+        long nowTick,
+        out IReadOnlyList<GridPosition> cells)
+    {
+        ValidateTick(nowTick, nameof(nowTick));
+        if (_retreatReentryCells.Length == 0 ||
+            nowTick >= _retreatReentryUntilTick)
+        {
+            ClearRetreatReentryAvoidance();
+            cells = Array.Empty<GridPosition>();
+            return false;
+        }
+
+        cells = Array.AsReadOnly(_retreatReentryCells);
+        return true;
+    }
+
+    public void ClearRetreatReentryAvoidance()
+    {
+        _retreatReentryCells = Array.Empty<GridPosition>();
+        _retreatReentryUntilTick = 0;
+    }
+
     internal DeadlockRecoveryCheckpoint CaptureCheckpoint() =>
         new(
             RecoveryAttempts,
@@ -264,7 +344,11 @@ public sealed class DeadlockRecoveryState
             _postRetreatBarrierCell,
             _postRetreatBarrierRobotId,
             _postRetreatBarrierUntilTick,
-            FurthestPathIndex);
+            FurthestPathIndex,
+            _retreatReentryCells.Length == 0
+                ? null
+                : _retreatReentryCells.ToArray(),
+            _retreatReentryUntilTick);
 
     internal void RestoreCheckpoint(
         DeadlockRecoveryCheckpoint checkpoint)
@@ -283,6 +367,11 @@ public sealed class DeadlockRecoveryState
         _postRetreatBarrierUntilTick =
             checkpoint.PostRetreatBarrierUntilTick;
         FurthestPathIndex = checkpoint.FurthestPathIndex;
+        _retreatReentryCells =
+            checkpoint.RetreatReentryCells?.ToArray() ??
+            Array.Empty<GridPosition>();
+        _retreatReentryUntilTick =
+            checkpoint.RetreatReentryUntilTick;
     }
 
     internal static void ValidateCheckpoint(
@@ -294,6 +383,15 @@ public sealed class DeadlockRecoveryState
             || checkpoint.RetryNotBeforeTick < 0
             || checkpoint.FurthestPathIndex < -1
             || checkpoint.PostRetreatBarrierUntilTick < 0
+            || checkpoint.RetreatReentryUntilTick < 0
+            || checkpoint.RetreatReentryCells is { Length: > 4_096 }
+            || checkpoint.RetreatReentryCells is { } reentryCells &&
+                reentryCells.Any(cell =>
+                    cell.Row < 0 ||
+                    cell.Column < 0)
+            || (checkpoint.RetreatReentryCells is null ||
+                checkpoint.RetreatReentryCells.Length == 0) &&
+                checkpoint.RetreatReentryUntilTick != 0
             || checkpoint.PostRetreatBarrierCell is { } barrierCell &&
                 (barrierCell.Row < 0 ||
                  barrierCell.Column < 0)
@@ -323,7 +421,25 @@ public sealed class DeadlockRecoveryState
     public bool TryBeginAutomaticRetry(
         long nowTick,
         long cooldownTicks,
-        int maxRecoveryAttempts)
+        int maxRecoveryAttempts) =>
+        TryBeginAutomaticRetry(
+            nowTick,
+            cooldownTicks,
+            maxRecoveryAttempts,
+            resetRecoveryBudget: false);
+
+    /// <summary>
+    /// 开始一次新的恢复周期；可把上一周期的尝试次数清零。
+    /// </summary>
+    /// <remarks>
+    /// 自动恢复开启时，最大尝试次数约束的是“一个恢复周期”，不是车辆整个生命期。
+    /// 否则第 8 次失败后即使配置了冷却也无法再次恢复，车辆会永久停机。
+    /// </remarks>
+    public bool TryBeginAutomaticRetry(
+        long nowTick,
+        long cooldownTicks,
+        int maxRecoveryAttempts,
+        bool resetRecoveryBudget)
     {
         ValidateTick(nowTick, nameof(nowTick));
         ValidateTick(cooldownTicks, nameof(cooldownTicks));
@@ -335,7 +451,8 @@ public sealed class DeadlockRecoveryState
                 "最大恢复尝试次数不能为负。");
         }
 
-        if (RecoveryAttempts >= maxRecoveryAttempts ||
+        if (!resetRecoveryBudget &&
+                RecoveryAttempts >= maxRecoveryAttempts ||
             cooldownTicks <= 0 ||
             nowTick < RetryNotBeforeTick)
         {
@@ -343,6 +460,14 @@ public sealed class DeadlockRecoveryState
         }
 
         ClearCycle();
+        if (resetRecoveryBudget)
+        {
+            ResetAttemptsAndCooldown();
+            ClearPostRetreatBarrier();
+            ClearRetreatReentryAvoidance();
+            RetryNotBeforeTick = 0;
+        }
+
         return true;
     }
 

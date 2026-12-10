@@ -13,14 +13,29 @@ namespace RobotSim.Core.Algorithms;
 public sealed record TrafficAlgorithmProfile
 {
     public static TrafficAlgorithmProfile Default { get; } = new(
-        nameof(TrafficController));
+        nameof(TrafficController),
+        nameof(SequentialTrafficScheduler));
 
     public TrafficAlgorithmProfile(string policyId)
+        : this(
+            policyId,
+            nameof(SequentialTrafficScheduler))
+    {
+    }
+
+    public TrafficAlgorithmProfile(
+        string policyId,
+        string schedulerPolicyId)
     {
         PolicyId = AlgorithmIdentity.Normalize(policyId, nameof(policyId));
+        SchedulerPolicyId = AlgorithmIdentity.Normalize(
+            schedulerPolicyId,
+            nameof(schedulerPolicyId));
     }
 
     public string PolicyId { get; }
+
+    public string SchedulerPolicyId { get; }
 }
 
 /// <summary>
@@ -73,7 +88,8 @@ public sealed record DeadlockAlgorithmProfile
 }
 
 /// <summary>
-/// TASK 五类策略的稳定身份结构。当前阶段只用于完整描述配置，不参与选择。
+/// TASK 五类策略的稳定身份结构。
+/// 分配策略身份已用于场景装配创建实际策略；其余身份当前用于完整描述和恢复门禁。
 /// </summary>
 public sealed record TaskAlgorithmProfile
 {
@@ -159,6 +175,7 @@ public sealed record AlgorithmProfile
         ProfileId = CreateProfileId(
             PathPlannerId,
             Traffic.PolicyId,
+            Traffic.SchedulerPolicyId,
             Execution.PlannerId,
             Execution.FrontierPolicyId,
             Deadlock.VictimPolicyId,
@@ -174,6 +191,18 @@ public sealed record AlgorithmProfile
     /// </summary>
     public static AlgorithmProfile Default { get; } = new(
         AlgorithmCatalog.AStarPathPlannerId);
+
+    /// <summary>排序仿真应用当前采用的 TASK 策略组合。</summary>
+    public static AlgorithmProfile SortingApplicationDefault { get; } =
+        Default
+            .WithTrafficSchedulerPolicyId(
+                nameof(BottleneckAwareTrafficScheduler))
+            .WithTaskAssignmentPolicyId(
+                nameof(LeastAssignedTrafficAwareIdleRobotAssignmentPolicy))
+            .WithTaskReturnPolicyId(
+                nameof(NoReturnTaskReturnPolicy))
+            .WithTaskExecutionFailurePolicyId(
+                nameof(ReassignBeforePickupExecutionFailurePolicy));
 
     public string PathPlannerId { get; }
 
@@ -198,7 +227,20 @@ public sealed record AlgorithmProfile
     public AlgorithmProfile WithTrafficPolicyId(string policyId) =>
         new(
             PathPlannerId,
-            new TrafficAlgorithmProfile(policyId),
+            new TrafficAlgorithmProfile(
+                policyId,
+                Traffic.SchedulerPolicyId),
+            Execution,
+            Deadlock,
+            Task);
+
+    public AlgorithmProfile WithTrafficSchedulerPolicyId(
+        string schedulerPolicyId) =>
+        new(
+            PathPlannerId,
+            new TrafficAlgorithmProfile(
+                Traffic.PolicyId,
+                schedulerPolicyId),
             Execution,
             Deadlock,
             Task);
@@ -231,6 +273,47 @@ public sealed record AlgorithmProfile
             Execution,
             new DeadlockAlgorithmProfile(victimPolicyId),
             Task);
+
+    public AlgorithmProfile WithTaskAssignmentPolicyId(
+        string assignmentPolicyId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            Execution,
+            Deadlock,
+            new TaskAlgorithmProfile(
+                assignmentPolicyId,
+                Task.ReturnPolicyId,
+                Task.PriorityPolicyId,
+                Task.PreemptionPolicyId,
+                Task.ExecutionFailurePolicyId));
+
+    public AlgorithmProfile WithTaskReturnPolicyId(string returnPolicyId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            Execution,
+            Deadlock,
+            new TaskAlgorithmProfile(
+                Task.AssignmentPolicyId,
+                returnPolicyId,
+                Task.PriorityPolicyId,
+                Task.PreemptionPolicyId,
+                Task.ExecutionFailurePolicyId));
+
+    public AlgorithmProfile WithTaskExecutionFailurePolicyId(
+        string executionFailurePolicyId) =>
+        new(
+            PathPlannerId,
+            Traffic,
+            Execution,
+            Deadlock,
+            new TaskAlgorithmProfile(
+                Task.AssignmentPolicyId,
+                Task.ReturnPolicyId,
+                Task.PriorityPolicyId,
+                Task.PreemptionPolicyId,
+                executionFailurePolicyId));
 
     private static string CreateProfileId(
         params string[] componentIds)
@@ -325,7 +408,8 @@ public sealed class AlgorithmCatalog
             TrafficAlgorithmFactory.Default,
             DeadlockAlgorithmFactory.Default,
             ExecutionAlgorithmFactory.Default,
-            ExecutionPreparationFrontierAlgorithmFactory.Default)
+            ExecutionPreparationFrontierAlgorithmFactory.Default,
+            TrafficSchedulerAlgorithmFactory.Default)
     {
     }
 
@@ -334,7 +418,8 @@ public sealed class AlgorithmCatalog
         TrafficAlgorithmFactory trafficPolicies,
         DeadlockAlgorithmFactory deadlockPolicies,
         ExecutionAlgorithmFactory executionPlanners,
-        ExecutionPreparationFrontierAlgorithmFactory preparationFrontiers)
+        ExecutionPreparationFrontierAlgorithmFactory preparationFrontiers,
+        TrafficSchedulerAlgorithmFactory? trafficSchedulers = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanners);
         ArgumentNullException.ThrowIfNull(trafficPolicies);
@@ -399,6 +484,8 @@ public sealed class AlgorithmCatalog
         DeadlockPolicies = deadlockPolicies;
         ExecutionPlanners = executionPlanners;
         PreparationFrontiers = preparationFrontiers;
+        TrafficSchedulers =
+            trafficSchedulers ?? TrafficSchedulerAlgorithmFactory.Default;
     }
 
     public IReadOnlyList<PathPlannerRegistration> PathPlanners { get; }
@@ -406,6 +493,8 @@ public sealed class AlgorithmCatalog
     public string DefaultPathPlannerId { get; }
 
     public TrafficAlgorithmFactory TrafficPolicies { get; }
+
+    public TrafficSchedulerAlgorithmFactory TrafficSchedulers { get; }
 
     public DeadlockAlgorithmFactory DeadlockPolicies { get; }
 
@@ -462,6 +551,10 @@ public sealed class AlgorithmCatalog
         TrafficAlgorithmProfile? profile,
         IntersectionMap intersections) =>
         TrafficPolicies.Create(profile, intersections);
+
+    public ITrafficScheduler CreateTrafficScheduler(
+        TrafficAlgorithmProfile? profile) =>
+        TrafficSchedulers.Create(profile);
 
     public IDeadlockVictimPolicy CreateDeadlockVictimPolicy(
         DeadlockAlgorithmProfile? profile) =>

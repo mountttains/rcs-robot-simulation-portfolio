@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using RobotSim.Core.Map;
 
 namespace RobotSim.Core.Traffic;
@@ -11,8 +12,8 @@ namespace RobotSim.Core.Traffic;
 /// **多方共享的资源**，不能靠各自谦让，必须有一处统一裁决。
 /// </para>
 /// <para>
-/// **当前成熟度：仅识别，未参与放行裁决。** 当前 <see cref="TrafficController"/>
-/// 对整段内每个格都做独占预约，因此本类不会额外改变通行结果。
+/// **当前成熟度：作为滚动预约的保护区输入。** 启用滚动预约时，
+/// 执行规划器把路口及其入口、出口格合并为一个原子申请；整段预约仍不读取本类。
 /// 判定标准为可通行邻格数 ≥ 3（丁字路口及十字路口）。
 /// </para>
 /// <para>
@@ -26,7 +27,10 @@ public sealed class IntersectionMap
     private const int IntersectionNeighborThreshold = 3;
 
     private readonly HashSet<GridPosition> _intersections = new();
+    private readonly HashSet<GridPosition> _protectedIntersections = new();
     private readonly IReadOnlyCollection<GridPosition> _intersectionsView;
+    private readonly IReadOnlySet<GridPosition>
+        _protectedIntersectionCells;
     private readonly GridMap _map;
 
     public IntersectionMap(GridMap map)
@@ -36,6 +40,8 @@ public sealed class IntersectionMap
         _map = map;
         Analyze();
         _intersectionsView = Array.AsReadOnly(_intersections.ToArray());
+        _protectedIntersectionCells =
+            _protectedIntersections.ToFrozenSet();
     }
 
     /// <summary>路口总数。</summary>
@@ -44,6 +50,21 @@ public sealed class IntersectionMap
     /// <summary>全部路口格。</summary>
     public IReadOnlyCollection<GridPosition> Intersections =>
         _intersectionsView;
+
+    /// <summary>
+    /// 真实通行冲突保护区：满足路口邻格条件，且周围存在不可通行格。
+    /// </summary>
+    /// <remarks>
+    /// 空旷场地的内部格在四邻图上也具有十字形度数，但它没有固定分支或障碍边界，
+    /// 不应因此把每个格都升级成需要整块预约的保护区。该集合供滚动预约使用，
+    /// 不改变 <see cref="IsIntersection"/> 的历史查询语义。
+    /// </remarks>
+    public IReadOnlySet<GridPosition> ProtectedIntersectionCells =>
+        _protectedIntersectionCells;
+
+    /// <summary>该格是否应由滚动预约扩展为原子保护区。</summary>
+    public bool IsProtectedIntersection(GridPosition cell) =>
+        _protectedIntersections.Contains(cell);
 
     /// <summary>某格是否为路口候选资源。</summary>
     public bool IsIntersection(GridPosition cell) => _intersections.Contains(cell);
@@ -78,9 +99,39 @@ public sealed class IntersectionMap
                 if (CountWalkableNeighbors(cell) >= IntersectionNeighborThreshold)
                 {
                     _intersections.Add(cell);
+                    if (HasBlockedAdjacentCell(cell))
+                    {
+                        _protectedIntersections.Add(cell);
+                    }
                 }
             }
         }
+    }
+
+    private bool HasBlockedAdjacentCell(GridPosition cell)
+    {
+        for (int rowOffset = -1; rowOffset <= 1; rowOffset++)
+        {
+            for (int columnOffset = -1;
+                 columnOffset <= 1;
+                 columnOffset++)
+            {
+                if (rowOffset == 0 && columnOffset == 0)
+                {
+                    continue;
+                }
+
+                var adjacent = new GridPosition(
+                    cell.Row + rowOffset,
+                    cell.Column + columnOffset);
+                if (!_map.IsWalkable(adjacent))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>四邻格（含越界项，调用方用 <see cref="GridMap.IsWalkable"/> 过滤）。</summary>

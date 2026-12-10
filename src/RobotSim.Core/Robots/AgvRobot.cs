@@ -337,6 +337,12 @@ public sealed class AgvRobot
         return true;
     }
 
+    /// <summary>当前是否可以在不新增排队指令的前提下延长直线位移。</summary>
+    public bool CanExtendCurrentMove =>
+        !_hasPendingCommand &&
+        ActiveMotion == ActiveMotion.Moving &&
+        !LinearMotion.IsComplete;
+
     /// <summary>
     /// 把当前直线指令的目标缩短到「以当前速度按设定减速度能够停车」的位置。
     /// </summary>

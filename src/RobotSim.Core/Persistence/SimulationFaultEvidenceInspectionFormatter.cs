@@ -527,6 +527,8 @@ public static class SimulationFaultEvidenceInspectionFormatter
             detail.AppendLine(
                 $"交通策略：{replay.TrafficPolicy}");
             detail.AppendLine(
+                $"全局交通调度：{DescribeOptionalPolicy(replay.TrafficSchedulerPolicy)}");
+            detail.AppendLine(
                 $"执行规划：{DescribeOptionalPolicy(replay.ExecutionPlanner)}");
             detail.AppendLine(
                 $"死锁受害者：{DescribeOptionalPolicy(replay.DeadlockVictimPolicy)}");

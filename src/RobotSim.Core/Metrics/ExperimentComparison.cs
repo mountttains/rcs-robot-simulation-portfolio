@@ -575,6 +575,13 @@ public static class ExperimentComparisonEvaluator
                 baselineExecution.Task),
             DescribePickupQueueCells(
                 variantExecution.Task));
+        AddIfDifferent(
+            configuration,
+            "initialRobotPlacement",
+            DescribeInitialRobotPlacement(
+                baselineExecution.Task),
+            DescribeInitialRobotPlacement(
+                variantExecution.Task));
         string[] changedTaskPolicyDimensions =
             GetChangedTaskPolicyDimensions(
                 baselineExecution.TaskPolicies,
@@ -963,6 +970,13 @@ public static class ExperimentComparisonEvaluator
         profile.MinimumPickupQueueCellCount is { } minimum &&
         profile.MaximumPickupQueueCellCount is { } maximum
             ? $"{minimum}..{maximum}"
+            : "unspecified";
+
+    private static string DescribeInitialRobotPlacement(
+        ExperimentTaskProfile profile) =>
+        profile.InitialRobotPlacementPolicy is { } policy
+            ? $"{policy}@{profile.InitialRobotPlacementSeed?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ?? "none"}"
             : "unspecified";
 
     private static string DescribeTaskInputs(IEnumerable<SortingTaskSnapshot> tasks) =>

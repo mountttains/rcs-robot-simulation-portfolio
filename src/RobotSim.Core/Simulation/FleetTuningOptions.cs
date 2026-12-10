@@ -23,6 +23,11 @@ public enum EventReplanTrigger
     /// 等待关系解除时触发；若关系仍未解除，则在持续阻塞达到阈值时也触发。
     /// </summary>
     WaitClearedOrPersistentBlock = 3,
+
+    /// <summary>
+    /// 进入等待后立即允许重规划；冷却与每目标预算防止持续重算。
+    /// </summary>
+    Blocked = 4,
 }
 
 /// <summary>事件重规划成功后如何处置活动路径。</summary>
@@ -71,7 +76,8 @@ public enum EventReplanQualityPolicy
 /// </remarks>
 /// <param name="MaxRecoveryAttempts">
 /// 单台车允许的连续死锁退让次数。超过即判定恢复无解，转入失败态。
-/// 计数在「重新下发前进位移指令」时归零，因此量的是**连续无效**次数。
+/// 计数只在路径游标取得实质前进或进入新目标/新成功路径上下文时归零，
+/// 因此量的是当前上下文中的**连续无进展**恢复次数。
 /// </param>
 /// <param name="RetreatCooldownTicks">
 /// 退让后的冷却 tick 数。退让刚完成时不要立刻抢回原位，先给阻塞方几个 tick 开过去，
@@ -84,8 +90,18 @@ public enum EventReplanQualityPolicy
 /// 非环阻塞判定阈值（tick）。同一个阻塞方格不动超过这么久，判定永久受阻。
 /// </param>
 /// <param name="SegmentReservationCells">
-/// 自动调度一次预约多少格。「整段」= 0 或负数，表示按顺时针直线段全额预约（历史行为）。
-/// 取正值 N 时改为**滑动视窗**：只预约前方 N 格，走完再续。
+/// 自动调度一次向前预约多少格。「整段」= 0，表示按同向连续段全额预约（历史行为）。
+/// 取正值 N 时改为**滑动视窗**：最小有效值为 1；车辆在进入刹车距离前续约并延长
+/// 当前同一条 Move，窗口只限制交通持有范围，不要求每 N 格停车。
+/// 路口和转弯使用保护区原子扩展，仍需停车转向。
+/// </param>
+/// <param name="BlockedSegmentFallbackCells">
+/// 整段申请被阻后，是否允许改为预约前方 N 格。0 表示关闭；正数最小为 1。
+/// 默认整段成功时不使用该窗口，避免无冲突场景也频繁换约。
+/// <see cref="BlockedSegmentFallbackToBlocker"/> 表示改为预约到阻塞格前一格。
+/// </param>
+/// <param name="BlockedSegmentFallbackMinDistanceCells">
+/// 阻塞格距当前游标至少多少格时才允许局部回退。0 表示任意距离均可回退。
 /// </param>
 /// <param name="RetreatIntoPeersPath">
 /// 退让落点是否允许落在「环内其它车剩余路径上、但它还没走到」的格。**默认 true**。
@@ -110,7 +126,7 @@ public enum EventReplanQualityPolicy
 /// 使用硬障碍时的最大阻塞格数量。超过该值时本次规划退化为纯软代价。
 /// </param>
 /// <param name="EventDrivenReplanning">
-/// 上一次等待关系解除时，是否允许从当前格重新规划剩余路线。默认关闭。
+/// 命中配置的等待事件时，是否允许从当前格重新规划剩余路线。默认关闭。
 /// </param>
 /// <param name="EventReplanCooldownTicks">两次事件驱动重规划之间的最小 tick 间隔。</param>
 /// <param name="MaxEventReplansPerGoal">
@@ -118,7 +134,8 @@ public enum EventReplanQualityPolicy
 /// 新目标会重新获得完整预算，路径替换本身不重置次数。
 /// </param>
 /// <param name="EventReplanTrigger">
-/// 哪类等待阻塞关系解除才允许触发事件重规划。默认保持历史候选的任意等待解除语义。
+/// 哪类等待事件允许触发重规划。`Blocked` 在关系未解除时即可首次触发；
+/// 默认保持历史候选的任意等待解除语义。
 /// </param>
 /// <param name="EventReplanReplacementPolicy">
 /// 成功重规划后始终替换路径，或跳过与当前剩余路径完全相同的无变化结果。
@@ -129,12 +146,28 @@ public enum EventReplanQualityPolicy
 /// <param name="EventReplanQualityPolicy">
 /// 成功重规划后是否要求候选路径具有更低目标代价。
 /// </param>
+/// <param name="AllowBoundedEventReplanDetour">
+/// 是否允许事件重规划安装额外格数受控的绕行；首次允许 2 格，后续逐级放宽。
+/// 默认关闭以保持历史实验语义。
+/// </param>
 /// <param name="MaxExecutionRetryAttempts">
 /// 自动目标出现连续执行失败时，冷却恢复最多允许重试的次数。成功受理动作后计数归零。
 /// 默认 3；仅在 <paramref name="FailedRetryCooldownTicks"/> 为正时生效。
 /// </param>
 /// <param name="PostRetreatBarrierTicks">
 /// 退让完成后等待原阻塞方离开原阻塞格的最长 tick 数。0 表示关闭；超时后恢复普通调度。
+/// </param>
+/// <param name="AvoidDeadlockReentry">
+/// 是否优先选择完全避开环内同伴路径的退让落点，并在退让后把原环内相关格作为
+/// 有界重新规划强代价。默认关闭以保留历史实验基线；排序应用候选启用。
+/// </param>
+/// <param name="CooperativeEvacuation">
+/// 等待链中的无任务静态阻塞车是否先移到相邻低冲突空闲格。默认关闭以保留历史失败判据；
+/// 排序应用通过路口回退配置启用。
+/// </param>
+/// <param name="ResetRecoveryBudgetAfterFailure">
+/// 冷却到期后的自动重试是否开启新的死锁恢复周期。默认关闭；启用后单周期仍受
+/// <paramref name="MaxRecoveryAttempts"/> 限制。
 /// </param>
 /// <remarks>
 /// <para>
@@ -156,12 +189,17 @@ public sealed record FleetTuningOptions(
     int DeadlockStallTicks = FleetTuningOptions.DefaultDeadlockStallTicks,
     int BlockedStallTicks = FleetTuningOptions.DefaultBlockedStallTicks,
     int SegmentReservationCells = 0,
+    int BlockedSegmentFallbackCells =
+        FleetTuningOptions.DefaultBlockedSegmentFallbackCells,
+    int BlockedSegmentFallbackMinDistanceCells =
+        FleetTuningOptions.DefaultBlockedSegmentFallbackMinDistanceCells,
     bool RetreatIntoPeersPath = FleetTuningOptions.DefaultRetreatIntoPeersPath,
     int FailedRetryCooldownTicks = FleetTuningOptions.DefaultFailedRetryCooldownTicks,
     bool TrafficAwarePlanning = FleetTuningOptions.DefaultTrafficAwarePlanning,
     int PlannedRouteCellPenalty = FleetTuningOptions.DefaultPlannedRouteCellPenalty,
     int MaxExecutionRetryAttempts = FleetTuningOptions.DefaultMaxExecutionRetryAttempts,
     int PostRetreatBarrierTicks = FleetTuningOptions.DefaultPostRetreatBarrierTicks,
+    bool AvoidDeadlockReentry = FleetTuningOptions.DefaultAvoidDeadlockReentry,
     bool UseHardTrafficBlockers = FleetTuningOptions.DefaultUseHardTrafficBlockers,
     int MaxHardTrafficBlockerCells = FleetTuningOptions.DefaultMaxHardTrafficBlockerCells,
     bool EventDrivenReplanning = FleetTuningOptions.DefaultEventDrivenReplanning,
@@ -175,7 +213,13 @@ public sealed record FleetTuningOptions(
     int EventReplanBlockedTicks =
         FleetTuningOptions.DefaultEventReplanBlockedTicks,
     EventReplanQualityPolicy EventReplanQualityPolicy =
-        FleetTuningOptions.DefaultEventReplanQualityPolicy)
+        FleetTuningOptions.DefaultEventReplanQualityPolicy,
+    bool AllowBoundedEventReplanDetour =
+        FleetTuningOptions.DefaultAllowBoundedEventReplanDetour,
+    bool CooperativeEvacuation =
+        FleetTuningOptions.DefaultCooperativeEvacuation,
+    bool ResetRecoveryBudgetAfterFailure =
+        FleetTuningOptions.DefaultResetRecoveryBudgetAfterFailure)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -188,6 +232,15 @@ public sealed record FleetTuningOptions(
 
     /// <summary>历史常量值：非环阻塞 1200 tick（60 秒 @20Hz）。</summary>
     public const int DefaultBlockedStallTicks = 1200;
+
+    /// <summary>默认不为被阻整段启用局部预约回退。</summary>
+    public const int DefaultBlockedSegmentFallbackCells = 0;
+
+    /// <summary>回退到阻塞格前一格；用于“只在实际碰到前车时才停止”。</summary>
+    public const int BlockedSegmentFallbackToBlocker = int.MaxValue;
+
+    /// <summary>默认不对局部预约回退增加距离门限。</summary>
+    public const int DefaultBlockedSegmentFallbackMinDistanceCells = 0;
 
     /// <summary>
     /// 默认**保持历史严格判据**：退让落点不得落在对方剩余路径上。
@@ -253,11 +306,23 @@ public sealed record FleetTuningOptions(
         DefaultEventReplanQualityPolicy =
             EventReplanQualityPolicy.AcceptAny;
 
+    /// <summary>默认不接受额外格数更多的绕行，保持历史质量门禁。</summary>
+    public const bool DefaultAllowBoundedEventReplanDetour = false;
+
+    /// <summary>默认关闭无任务静态阻塞车主动让位，保留历史失败判据。</summary>
+    public const bool DefaultCooperativeEvacuation = false;
+
+    /// <summary>默认保留历史语义：恢复次数用尽后不自动开启新恢复周期。</summary>
+    public const bool DefaultResetRecoveryBudgetAfterFailure = false;
+
     /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
     public const int DefaultMaxExecutionRetryAttempts = 3;
 
     /// <summary>默认关闭退让后活锁屏障，保持历史行为。</summary>
     public const int DefaultPostRetreatBarrierTicks = 0;
+
+    /// <summary>默认关闭防同环重入候选，保持历史退让选择。</summary>
+    public const bool DefaultAvoidDeadlockReentry = false;
 
     /// <summary>默认配置：与历史常量完全一致，整段预约。</summary>
     public static FleetTuningOptions Default { get; } = new();
@@ -312,6 +377,7 @@ public sealed record FleetTuningOptions(
         PlannedRouteCellPenalty: DefaultPlannedRouteCellPenalty,
         MaxExecutionRetryAttempts: DefaultMaxExecutionRetryAttempts,
         PostRetreatBarrierTicks: DefaultPostRetreatBarrierTicks,
+        AvoidDeadlockReentry: DefaultAvoidDeadlockReentry,
         UseHardTrafficBlockers: DefaultUseHardTrafficBlockers,
         MaxHardTrafficBlockerCells: DefaultMaxHardTrafficBlockerCells,
         EventDrivenReplanning: DefaultEventDrivenReplanning,
@@ -321,7 +387,47 @@ public sealed record FleetTuningOptions(
         EventReplanReplacementPolicy:
             DefaultEventReplanReplacementPolicy,
         EventReplanBlockedTicks: DefaultEventReplanBlockedTicks,
-        EventReplanQualityPolicy: DefaultEventReplanQualityPolicy);
+        EventReplanQualityPolicy: DefaultEventReplanQualityPolicy,
+        AllowBoundedEventReplanDetour:
+            DefaultAllowBoundedEventReplanDetour);
+
+    /// <summary>
+    /// 路口保护区下的受阻回退候选：首选整段预约；
+    /// 整段被阻且阻塞格不在下一格时，改申请到阻塞格前一格。
+    /// 真正贴近阻塞后立即尝试一次质量更优的换路，否则等待。
+    /// 转弯和路口始终一次锁入口、控制点与出口。
+    /// </summary>
+    /// <remarks>
+    /// 该组合用于修正「远处车辆仍在同一长直段内就使本车停车」的队头阻塞。
+    /// 它保留历史 <see cref="EfficiencyFirst"/> 作为对照，状态为暂定候选；
+    /// 2026-12-09 单场景 20 车对照中，2 格窗口完成后 18、等待 20,591 tick、
+    /// 死锁恢复 9 次，优于整段预约和 4 格窗口；仍需多场地实验才能升级。
+    /// 2026-12-10 起，退让目标先寻找完全避开环内同伴路径的格；只有无安全格时
+    /// 才使用 <see cref="RetreatIntoPeersPath"/> 的放宽语义。退让后启用 60 tick
+    /// 阻塞关系屏障并记录重入避让格，失败恢复预算不再无限清零。上述仍是暂定行为。
+    /// </remarks>
+    public static FleetTuningOptions IntersectionAwareFallback { get; } =
+        EfficiencyFirst with
+        {
+            SegmentReservationCells = 2,
+            BlockedSegmentFallbackCells =
+                BlockedSegmentFallbackToBlocker,
+            BlockedSegmentFallbackMinDistanceCells = 2,
+            PostRetreatBarrierTicks = 60,
+            AvoidDeadlockReentry = true,
+            FailedRetryCooldownTicks = 20,
+            EventDrivenReplanning = true,
+            EventReplanCooldownTicks = 5,
+            MaxEventReplansPerGoal = 2,
+            EventReplanTrigger = EventReplanTrigger.Blocked,
+            EventReplanReplacementPolicy =
+                EventReplanReplacementPolicy.SkipUnchanged,
+            EventReplanQualityPolicy =
+                EventReplanQualityPolicy.RequireLowerObjectiveCost,
+            AllowBoundedEventReplanDetour = true,
+            CooperativeEvacuation = true,
+            ResetRecoveryBudgetAfterFailure = false,
+        };
 
     /// <summary>
     /// 滑动视窗配置：每次只预约前方 <paramref name="cells"/> 格。
@@ -387,6 +493,30 @@ public sealed record FleetTuningOptions(
                 nameof(MaxHardTrafficBlockerCells),
                 MaxHardTrafficBlockerCells,
                 "硬障碍格数量上限不能为负。");
+        }
+
+        if (SegmentReservationCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(SegmentReservationCells),
+                SegmentReservationCells,
+                "预约窗口不能为负；0 表示整段预约，正数最小为 1。");
+        }
+
+        if (BlockedSegmentFallbackCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(BlockedSegmentFallbackCells),
+                BlockedSegmentFallbackCells,
+                "被阻整段的局部预约窗口不能为负；0 表示关闭，正数最小为 1。");
+        }
+
+        if (BlockedSegmentFallbackMinDistanceCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(BlockedSegmentFallbackMinDistanceCells),
+                BlockedSegmentFallbackMinDistanceCells,
+                "局部预约回退距离门限不能为负。");
         }
 
         if (EventReplanCooldownTicks < 0)

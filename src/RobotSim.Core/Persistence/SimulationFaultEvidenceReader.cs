@@ -856,6 +856,8 @@ public static class SimulationFaultEvidenceReader
             "deadlockStallTicks",
             "blockedStallTicks",
             "segmentReservationCells",
+            "blockedSegmentFallbackCells",
+            "blockedSegmentFallbackMinDistanceCells",
             "retreatIntoPeersPath",
             "failedRetryCooldownTicks",
             "trafficAwarePlanning",
@@ -865,6 +867,7 @@ public static class SimulationFaultEvidenceReader
         string[] optionalProperties =
         {
             "postRetreatBarrierTicks",
+            "avoidDeadlockReentry",
             "useHardTrafficBlockers",
             "maxHardTrafficBlockerCells",
             "eventDrivenReplanning",
@@ -874,6 +877,9 @@ public static class SimulationFaultEvidenceReader
             "eventReplanReplacementPolicy",
             "eventReplanBlockedTicks",
             "eventReplanQualityPolicy",
+            "allowBoundedEventReplanDetour",
+            "cooperativeEvacuation",
+            "resetRecoveryBudgetAfterFailure",
         };
 
         var errors = new List<string>();
@@ -1817,6 +1823,10 @@ public static class SimulationFaultEvidenceReader
             errors,
             context.TrafficPolicy,
             "replayContext.trafficPolicy");
+        RequireOptionalPolicyIdentity(
+            errors,
+            context.TrafficSchedulerPolicy,
+            "replayContext.trafficSchedulerPolicy");
         RequirePolicyIdentity(
             errors,
             context.AlgorithmProfileId,

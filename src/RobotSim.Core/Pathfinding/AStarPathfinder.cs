@@ -20,8 +20,8 @@ namespace RobotSim.Core.Pathfinding;
 /// （真机不能边走边转），所以折角多 = 吞吐低，不只是观感问题。
 /// </para>
 /// <para>
-/// 代价编码见 <see cref="PathCostModel"/>：步数、转向与贴边按量级分离，
-/// 等价于「先比步数、再比贴边与转向」的字典序。对外
+/// 代价编码见 <see cref="PathCostModel"/>：步数、按真实角速度折算的转向时间与贴边
+/// 进入同一目标函数。对外
 /// <see cref="PathResult.Cost"/> 仍保留最短步数口径，同时通过
 /// <see cref="PathResult.ObjectiveCost"/> 暴露搜索实际使用的目标代价。
 /// </para>
@@ -61,12 +61,15 @@ public static class AStarPathfinder
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Map);
+        GridMap map = request.Map;
         PathCostModel.ValidateCellPenalties(request.CellPenalties);
         PathCostModel.PathCostWeights costWeights =
-            request.CostWeights ?? PathCostModel.PathCostWeights.Default;
+            request.CostWeights ??
+            PathCostModel.CreateMotionAlignedWeights(
+                map,
+                request.Motion);
         costWeights.Validate();
 
-        GridMap map = request.Map;
         GridPosition start = request.Start;
         GridPosition goal = request.Goal;
         IReadOnlySet<GridPosition>? blocked = request.BlockedCells;

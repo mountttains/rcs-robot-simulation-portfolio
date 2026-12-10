@@ -32,7 +32,7 @@ public static class DijkstraPathfinder
     /// 在 <paramref name="map"/> 上规划 <paramref name="start"/> 到 <paramref name="goal"/> 的最短路径。
     /// </summary>
     /// <remarks>
-    /// 代价编码见 <see cref="PathCostModel"/>：步数、转向与贴边按量级分离。
+    /// 代价编码见 <see cref="PathCostModel"/>：步数、按真实角速度折算的转向时间与贴边。
     /// 排序键是完整 g 本身（不含启发），因此转向和贴边也会参与比较——这与 A* 的口径一致。
     /// </remarks>
     public static PathResult FindPath(GridMap map, GridPosition start, GridPosition goal) =>
@@ -59,12 +59,15 @@ public static class DijkstraPathfinder
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Map);
+        GridMap map = request.Map;
         PathCostModel.ValidateCellPenalties(request.CellPenalties);
         PathCostModel.PathCostWeights costWeights =
-            request.CostWeights ?? PathCostModel.PathCostWeights.Default;
+            request.CostWeights ??
+            PathCostModel.CreateMotionAlignedWeights(
+                map,
+                request.Motion);
         costWeights.Validate();
 
-        GridMap map = request.Map;
         GridPosition start = request.Start;
         GridPosition goal = request.Goal;
         IReadOnlySet<GridPosition>? blocked = request.BlockedCells;

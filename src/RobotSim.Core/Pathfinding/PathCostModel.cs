@@ -32,21 +32,20 @@ public readonly record struct PathState(GridPosition Cell, int Incoming)
 }
 
 /// <summary>
-/// 搜索代价模型：把「转向代价」与「贴边代价」编码进主代价，同时保持外部可见的代价口径不变。
+/// 搜索代价模型：把步数、真实运动时间的转向代价与贴边代价编码进同一目标函数。
 /// </summary>
 /// <remarks>
 /// <para>
-/// **编码方式**：$g = 步数 \times W_{step} + 转向数 \times W_{turn} + 贴边数 \times W_{edge}$。
-/// 因为任何路径的转向数与贴边数都不超过步数、而步数不超过地图格数，
-/// 在不提供动态格惩罚时，只要 $W_{step}$ 大于 $W_{turn}$ 与 $W_{edge}$ 的最大总贡献，
-/// 这个编码就等价于 **先比步数、再比贴边与转向**的字典序。
-/// 提供 `PathPlanningRequest.CellPenalties` 时，动态代价直接加到同一目标函数中，
-/// 权重足够大时允许用多走格数换取更低拥堵代价；调用方必须显式承担这一语义变化。
+/// **编码方式**：
+/// $g = 步数 \times W_{step} + 转角单位数 \times W_{turn} + 贴边数 \times W_{edge} + 动态格惩罚$。
+/// 有运动参数时，<see cref="CreateMotionAlignedWeights"/> 按
+/// 「90° 转向时间 ÷ 单格直行时间」换算 $W_{turn}$，使目标函数表达真实时间代价，
+/// 而不是固定地让少走一格无条件压过所有转向。
 /// </para>
 /// <para>
-/// **为什么必须这样编码而不是加一个小数**：整数比较没有浮点误差；
-/// 而且它让「最短步数」成为第一优先级——转向再少也不能为了少拐一个弯而多走两格，
-/// 那是给操作者制造「路线莫名其妙绕远」的观感。
+/// **为什么仍使用整数编码**：整数比较没有浮点误差，便于确定性和可重复测试。
+/// 运动权重向上取整会引入不足一个编码单位的时间误差，但它只影响极接近的候选；
+/// 是否绕行仍由完整目标函数决定，不会单独以格数或转向数作硬优先。
 /// </para>
 /// <para>
 /// **为什么还需要贴边代价**（2026-11-27 实测补充）：只有「步数 → 转向数」两级时，
@@ -63,31 +62,33 @@ public readonly record struct PathState(GridPosition Cell, int Incoming)
 /// </remarks>
 public static class PathCostModel
 {
-    /// <summary>
-    /// 步长的权重。取值只需大于「任何可能路径的转向总贡献 + 贴边总贡献」。
-    /// </summary>
+    /// <summary>一个直行格的代价单位，也是运动时间转向权重的换算基准。</summary>
     /// <remarks>
-    /// 取 1_000_000：远大于 30×30 地图上任何路径的（转向数 + 贴边数）× 各自权重之和
-    /// （理论上限约 900 × 200 = 180_000），又远小于 <see cref="int"/> 上限，做加法不会溢出。
+    /// 取 1_000_000 是为了让“秒”可被折算成足够细的整数刻度，同时地图规模下
+    /// 仍可远离 <see cref="int"/> 上限；饱和加法会兜住极端参数组合。
     /// </remarks>
     public const int StepWeight = 1_000_000;
 
-    /// <summary>一次转向的代价增量。与 <see cref="StepWeight"/> 配合形成字典序。</summary>
-    public const int TurnWeight = 100;
+    /// <summary>
+    /// 无运动参数时一次 90° 转向的默认代价；180° 按两个 90° 计。
+    /// </summary>
+    /// <remarks>
+    /// 仿真运行会提供运动参数，并通过 <see cref="CreateMotionAlignedWeights"/>
+    /// 使用真实角速度换算权重；该常量只作为缺少运动上下文时的确定性默认值。
+    /// </remarks>
+    public const int TurnWeight = StepWeight;
 
     /// <summary>
     /// 一格「贴边」的代价增量。贴边 = 四邻中至少一个是障碍或地图边界。
     /// </summary>
     /// <remarks>
     /// <para>
-    /// 取 200，**大于 <see cref="TurnWeight"/>**：优先把车流从边线挪开，
-    /// 而不是优先少拐弯。依据是实测——贴边导致的拥堵（完成 4 单 / 6000 tick）
-    /// 比多拐两个弯（每次停车转向约 1 秒）严重得多。
+    /// 取 200，作为把车流从边线挪开的软偏好。它不压过真实运动时间折算后的转向代价，
+    /// 依据是贴边导致的拥堵曾使场景完成数降到 4 单 / 6000 tick；具体交通效果仍须由
+    /// 多机实验验证。
     /// </para>
     /// <para>
-    /// 但必须远小于 <see cref="StepWeight"/>：绕远一格的代价
-    /// （1_000_000）远大于全线贴边的代价（约 50 × 200 = 10_000），
-    /// 所以**不会**为了走中间而多走一格。
+    /// 但必须远小于 <see cref="StepWeight"/>：单格贴边偏好不应单独压过绕行的直行时间。
     /// </para>
     /// </remarks>
     public const int EdgeWeight = 200;
@@ -199,7 +200,10 @@ public static class PathCostModel
         ArgumentNullException.ThrowIfNull(path);
         ValidateCellPenalties(request.CellPenalties);
         PathCostWeights weights =
-            request.CostWeights ?? PathCostWeights.Default;
+            request.CostWeights ??
+            CreateMotionAlignedWeights(
+                request.Map,
+                request.Motion);
         weights.Validate();
 
         PathFailureReason validation =
@@ -281,12 +285,59 @@ public static class PathCostModel
     public static int TurnCost(
         int incoming,
         int outgoing,
-        int turnWeight) =>
-        incoming == GridNeighbors.NoDirection
-            ? 0
-            : incoming == GridNeighbors.ObliqueHeading || incoming != outgoing
-                ? turnWeight
-                : 0;
+        int turnWeight)
+    {
+        if (incoming == GridNeighbors.NoDirection)
+        {
+            return 0;
+        }
+
+        if (incoming == GridNeighbors.ObliqueHeading)
+        {
+            return turnWeight;
+        }
+
+        int difference = Math.Abs(incoming - outgoing) % 4;
+        int quarterTurns = Math.Min(difference, 4 - difference);
+        return quarterTurns * turnWeight;
+    }
+
+    /// <summary>
+    /// 将格步时间与 90° 转向时间折算到同一代价单位。
+    /// </summary>
+    public static PathCostWeights CreateMotionAlignedWeights(
+        GridMap map,
+        PathMotionParameters? motion)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        if (motion is not { } parameters
+            || !(parameters.MaxSpeedMps > 0.0)
+            || !double.IsFinite(parameters.MaxSpeedMps)
+            || !(parameters.AngularSpeedDegPerSec > 0.0)
+            || !double.IsFinite(parameters.AngularSpeedDegPerSec))
+        {
+            return PathCostWeights.Default;
+        }
+
+        double moveSeconds =
+            map.CellSizeMeters / parameters.MaxSpeedMps;
+        double quarterTurnRadians = Math.PI / 2.0;
+        double turnSeconds = quarterTurnRadians /
+            (parameters.AngularSpeedDegPerSec * Math.PI / 180.0);
+        if (!(moveSeconds > 0.0)
+            || !double.IsFinite(moveSeconds)
+            || !double.IsFinite(turnSeconds))
+        {
+            return PathCostWeights.Default;
+        }
+
+        double weightedTurn = StepWeight *
+            turnSeconds / moveSeconds;
+        int turnWeight = weightedTurn >= int.MaxValue
+            ? int.MaxValue
+            : Math.Max(1, (int)Math.Ceiling(weightedTurn));
+        return new PathCostWeights(turnWeight, EdgeWeight);
+    }
 
     /// <summary>
     /// 进入某格的贴边代价。格的四邻中若存在障碍或越界，就算贴边。

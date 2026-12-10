@@ -1,4 +1,5 @@
 using RobotSim.Core.Dispatch;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Persistence;
 
@@ -104,6 +105,10 @@ public static class SimulationFaultReplayTaskRepositoryFactory
             RequirePolicy(
                 context.TrafficPolicy,
                 "replayContext.trafficPolicy"),
+            RequirePolicy(
+                context.TrafficSchedulerPolicy ??
+                    nameof(SequentialTrafficScheduler),
+                "replayContext.trafficSchedulerPolicy"),
             RequirePolicy(
                 context.ExecutionPlanner,
                 "replayContext.executionPlanner"),

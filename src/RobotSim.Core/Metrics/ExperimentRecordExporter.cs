@@ -127,7 +127,11 @@ public sealed record ExperimentTaskProfile(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? MinimumPickupQueueCellCount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    int? MaximumPickupQueueCellCount = null);
+    int? MaximumPickupQueueCellCount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? InitialRobotPlacementPolicy = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? InitialRobotPlacementSeed = null);
 
 /// <summary>
 /// 一次运行实际生效的配置。由场景所有者在拍末或命令完成后采集，不在 UI 侧拼接。
@@ -201,6 +205,11 @@ public sealed record ExperimentExecutionProfile
                  Task.MaximumPickupQueueCellCount is not { } maximumQueueCount ||
                  maximumQueueCount < minimumQueueCount ||
                  maximumQueueCount > 10_000)
+            || Task.InitialRobotPlacementPolicy is { } placementPolicy &&
+                !IsIdentifier(placementPolicy)
+            || Task.InitialRobotPlacementSeed is { } placementSeed &&
+                (Task.InitialRobotPlacementPolicy is null
+                 || placementSeed < 0)
             || !IsPositiveFinite(MaxSpeedMps)
             || !IsPositiveFinite(AccelerationMps2)
             || !IsPositiveFinite(AngularSpeedDegPerSec))

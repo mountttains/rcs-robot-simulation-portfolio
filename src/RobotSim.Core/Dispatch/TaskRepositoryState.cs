@@ -109,6 +109,10 @@ public readonly record struct TaskRepositoryRobotPreemptionTime(
     string RobotId,
     double SimulatedSeconds);
 
+public readonly record struct TaskRepositoryRobotAssignmentCount(
+    string RobotId,
+    int Count);
+
 public sealed record TaskRepositoryState
 {
     [JsonConstructor]
@@ -123,7 +127,10 @@ public sealed record TaskRepositoryState
             RobotLastPreemptionTimes,
         int PreemptionCount,
         long NextTaskSequence,
-        IReadOnlyList<string>? EmergencyHeldRobotIds = null)
+        IReadOnlyList<string>? EmergencyHeldRobotIds = null,
+        string? LastAssignedRobotId = null,
+        IReadOnlyList<TaskRepositoryRobotAssignmentCount>?
+            RobotAssignmentCounts = null)
     {
         ArgumentNullException.ThrowIfNull(Tasks);
         ArgumentNullException.ThrowIfNull(TaskEvents);
@@ -144,6 +151,10 @@ public sealed record TaskRepositoryState
         this.NextTaskSequence = NextTaskSequence;
         this.EmergencyHeldRobotIds = Array.AsReadOnly(
             EmergencyHeldRobotIds?.ToArray() ?? Array.Empty<string>());
+        this.LastAssignedRobotId = LastAssignedRobotId;
+        this.RobotAssignmentCounts = Array.AsReadOnly(
+            RobotAssignmentCounts?.ToArray()
+            ?? Array.Empty<TaskRepositoryRobotAssignmentCount>());
     }
 
     [JsonRequired]
@@ -176,5 +187,16 @@ public sealed record TaskRepositoryState
     /// 因单机急停而暂停任务推进的机器人。缺少该字段的早期任务仓库按空集合读取。
     /// </summary>
     public IReadOnlyList<string> EmergencyHeldRobotIds { get; }
+
+    /// <summary>
+    /// 最近一次成功建立任务绑定的机器人。缺少该字段的早期仓库按 null 读取。
+    /// </summary>
+    public string? LastAssignedRobotId { get; }
+
+    /// <summary>
+    /// 每台机器人累计成功获派任务数。缺少该字段的早期仓库按全零读取。
+    /// </summary>
+    public IReadOnlyList<TaskRepositoryRobotAssignmentCount>
+        RobotAssignmentCounts { get; }
 }
 

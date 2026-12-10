@@ -8,8 +8,13 @@ namespace RobotSim.Core.Pathfinding;
 /// </param>
 /// <param name="BlockedCells">硬冲突格，例如被其他机器人当前独占的资源。</param>
 /// <param name="CellPenalties">软代价增量，例如拥堵、等待倾向或区域权重。</param>
-/// <param name="Motion">用于估计执行时间的运动参数；null 时不做时间估计。</param>
-/// <param name="CostWeights">转向与贴边代价权重；null 使用当前默认代价模型。</param>
+/// <param name="Motion">
+/// 用于估计执行时间并按角速度折算转向权重的运动参数；null 时不做时间估计，
+/// 转向权重退回确定性默认值。
+/// </param>
+/// <param name="CostWeights">
+/// 转向与贴边代价权重；null 时有运动参数则按运动时间折算，否则使用默认代价模型。
+/// </param>
 public sealed record PathPlanningRequest(
     GridMap Map,
     GridPosition Start,

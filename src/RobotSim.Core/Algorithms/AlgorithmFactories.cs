@@ -156,6 +156,116 @@ public sealed class TrafficAlgorithmFactory
     }
 }
 
+/// <summary>全局交通调度策略类别工厂。</summary>
+public sealed class TrafficSchedulerAlgorithmFactory
+{
+    public const string BottleneckAwarePolicyId =
+        nameof(BottleneckAwareTrafficScheduler);
+    public const string SequentialPolicyId =
+        nameof(SequentialTrafficScheduler);
+    public const string PriorityOrderPolicyId =
+        nameof(PriorityOrderTrafficScheduler);
+    public const string LoadBalancedPolicyId =
+        nameof(LoadBalancedTrafficScheduler);
+    public const string TemporalWindowPolicyId =
+        nameof(TemporalWindowTrafficScheduler);
+
+    private readonly IReadOnlyDictionary<
+        string,
+        AlgorithmRegistration<ITrafficScheduler>> _byId;
+
+    public static TrafficSchedulerAlgorithmFactory Default { get; } = new(new[]
+    {
+        new AlgorithmRegistration<ITrafficScheduler>(
+            SequentialPolicyId,
+            "逐车顺序全局调度（当前默认）",
+            AlgorithmMaturity.CurrentDefault,
+            () => new SequentialTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            LoadBalancedPolicyId,
+            "阻塞后全局负载均衡选路（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new LoadBalancedTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            BottleneckAwarePolicyId,
+            "冲突组全局调度（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new BottleneckAwareTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            PriorityOrderPolicyId,
+            "全局优先级排序（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new PriorityOrderTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            TemporalWindowPolicyId,
+            "局部短时窗交通准入（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new TemporalWindowTrafficScheduler()),
+    });
+
+    public TrafficSchedulerAlgorithmFactory(
+        IEnumerable<AlgorithmRegistration<ITrafficScheduler>>
+            registrations)
+    {
+        ArgumentNullException.ThrowIfNull(registrations);
+        AlgorithmRegistration<ITrafficScheduler>[] ordered =
+            AlgorithmFactoryValidation.OrderAndValidate(
+                registrations,
+                nameof(registrations),
+                registration => registration.Id,
+                registration => registration.Maturity);
+        Registrations = Array.AsReadOnly(ordered);
+        _byId = ordered.ToDictionary(
+            registration => registration.Id,
+            StringComparer.Ordinal);
+        DefaultPolicyId = AlgorithmFactoryValidation
+            .GetSingleDefault(
+                ordered,
+                registration => registration.Maturity,
+                nameof(registrations))
+            .Id;
+    }
+
+    public IReadOnlyList<AlgorithmRegistration<ITrafficScheduler>>
+        Registrations
+    {
+        get;
+    }
+
+    public string DefaultPolicyId { get; }
+
+    public AlgorithmRegistration<ITrafficScheduler> Get(string? id)
+    {
+        string stableId = AlgorithmIdentity.Normalize(id, nameof(id));
+        return _byId.TryGetValue(
+            stableId,
+            out AlgorithmRegistration<ITrafficScheduler>? registration)
+            ? registration
+            : throw new ArgumentException(
+                $"未知的全局交通调度策略 ID：{stableId}。",
+                nameof(id));
+    }
+
+    public ITrafficScheduler Create(string? id)
+    {
+        AlgorithmRegistration<ITrafficScheduler> registration = Get(id);
+        ITrafficScheduler scheduler = registration.Create()
+            ?? throw new InvalidOperationException(
+                $"全局交通调度策略 {registration.Id} 的工厂返回 null。");
+        AlgorithmFactoryValidation.ValidateCreatedIdentity(
+            registration.Id,
+            PolicyIdentityText.Describe(scheduler),
+            "全局交通调度策略");
+        return scheduler;
+    }
+
+    public ITrafficScheduler Create(TrafficAlgorithmProfile? profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return Create(profile.SchedulerPolicyId);
+    }
+}
+
 /// <summary>死锁受害者策略类别工厂。</summary>
 public sealed class DeadlockAlgorithmFactory
 {

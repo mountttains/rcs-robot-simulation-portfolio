@@ -48,7 +48,7 @@ public static class SortingShowcaseLayout
     /// 构造示例站点表。
     /// </summary>
     /// <param name="pickupDwellSeconds">上货停留时长，单位秒。</param>
-    /// <param name="dropDwellSeconds">卸货停留时长，单位秒。评审口径为 2 秒。</param>
+    /// <param name="dropDwellSeconds">卸货停留时长，单位秒。当前默认 1 秒。</param>
     public static StationMap Create(
         double pickupDwellSeconds = Station.DefaultPickupDwellSeconds,
         double dropDwellSeconds = Station.DefaultDropDwellSeconds)

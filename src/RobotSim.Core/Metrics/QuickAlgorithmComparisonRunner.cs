@@ -245,7 +245,7 @@ public static class QuickAlgorithmComparisonRunner
                 new Pose2D(center.XMeters, center.YMeters, 0.0),
                 RobotDefaults.MaxSpeedMps,
                 2.0,
-                90.0));
+                SortingScenario.DefaultAngularSpeedDegPerSec));
         }
     }
 
@@ -299,7 +299,7 @@ public static class QuickAlgorithmComparisonRunner
             dispatcher.TaskPolicies,
             RobotDefaults.MaxSpeedMps,
             2.0,
-            90.0,
+            SortingScenario.DefaultAngularSpeedDegPerSec,
             fleet.ExecutionPlannerPolicyId,
             fleet.DeadlockVictimPolicyId,
             fleet.ExecutionPreparationFrontierPolicyId);

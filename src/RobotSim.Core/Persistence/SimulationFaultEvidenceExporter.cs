@@ -150,7 +150,8 @@ public sealed record SimulationFaultReplayContextDocument(
     int MaxTasksPerRobot = 1,
     IReadOnlyList<SimulationFaultCellDocument>? StandbyCells = null,
     TaskRepositoryState? TaskRepositoryState = null,
-    string? TaskRepositoryStateError = null);
+    string? TaskRepositoryStateError = null,
+    string? TrafficSchedulerPolicy = null);
 
 public sealed record SimulationFaultTaskPolicyProfileDocument(
     string AssignmentPolicy,
@@ -545,7 +546,9 @@ public static class SimulationFaultEvidenceExporter
                     .ToArray()),
             TaskRepositoryState: context.TaskRepositoryState,
             TaskRepositoryStateError:
-                context.TaskRepositoryStateError);
+                context.TaskRepositoryStateError,
+            TrafficSchedulerPolicy:
+                context.TrafficSchedulerPolicy);
         if (document.TaskRepositoryState is not null)
         {
             if (evidence.SnapshotCapturedLive is not true
@@ -612,6 +615,13 @@ public static class SimulationFaultEvidenceExporter
         PolicyIdentityText.Normalize(
             context.TrafficPolicy,
             nameof(context.TrafficPolicy));
+        if (context.TrafficSchedulerPolicy is { } schedulerPolicy)
+        {
+            PolicyIdentityText.Normalize(
+                schedulerPolicy,
+                nameof(context.TrafficSchedulerPolicy));
+        }
+
         PolicyIdentityText.Normalize(
             context.AlgorithmProfileId,
             nameof(context.AlgorithmProfileId));

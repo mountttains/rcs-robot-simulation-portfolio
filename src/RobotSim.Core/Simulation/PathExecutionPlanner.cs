@@ -4,13 +4,24 @@ using RobotSim.Core.Robots;
 
 namespace RobotSim.Core.Simulation;
 
-/// <summary>一段同向连续路径及其预约范围。</summary>
+/// <summary>一段同向连续执行路径及其预约范围。</summary>
+/// <param name="StartIndex">本段在当前活动路径中的起始索引。</param>
+/// <param name="EndIndex">本条移动指令的终点索引。</param>
+/// <param name="Cells">本次原子申请的路径格，可越过执行终点以覆盖保护区。</param>
+/// <param name="ReservationEndIndex">本次预约的终点索引；-1 表示与执行终点相同。</param>
 public sealed record ExecutionSegmentPlan(
     int StartIndex,
     int EndIndex,
-    IReadOnlyList<GridPosition> Cells)
+    IReadOnlyList<GridPosition> Cells,
+    int ReservationEndIndex = -1)
 {
-    public GridPosition DestinationCell => Cells[^1];
+    public int EffectiveReservationEndIndex =>
+        ReservationEndIndex >= 0 ? ReservationEndIndex : EndIndex;
+
+    public GridPosition DestinationCell =>
+        Cells[EndIndex - StartIndex];
+
+    public GridPosition ReservationDestinationCell => Cells[^1];
 }
 
 /// <summary>
@@ -32,7 +43,8 @@ public interface IPathExecutionPlanner
     ExecutionSegmentPlan PlanSegment(
         IReadOnlyList<GridPosition> route,
         int startIndex,
-        int reservationWindowCells = 0);
+        int reservationWindowCells = 0,
+        IReadOnlySet<GridPosition>? protectedCells = null);
 
     ExecutionCommandPlan PlanNextCommand(
         GridMap map,
@@ -49,6 +61,7 @@ public interface IPathExecutionPlannerIdentity : IPolicyIdentity
 
 /// <summary>
 /// 当前默认执行规划：同向连续格合段，先转向、后整段位移。
+/// 启用滚动预约时，普通走廊按窗口续约，转弯和路口保护区一次整块预约。
 /// </summary>
 public sealed class DefaultPathExecutionPlanner
     : IPathExecutionPlanner,
@@ -61,7 +74,8 @@ public sealed class DefaultPathExecutionPlanner
     public ExecutionSegmentPlan PlanSegment(
         IReadOnlyList<GridPosition> route,
         int startIndex,
-        int reservationWindowCells = 0)
+        int reservationWindowCells = 0,
+        IReadOnlySet<GridPosition>? protectedCells = null)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (reservationWindowCells < 0)
@@ -84,12 +98,31 @@ public sealed class DefaultPathExecutionPlanner
         }
 
         int fullEnd = FindStraightSegmentEnd(route, startIndex);
-        int end = reservationWindowCells > 0
-            ? Math.Min(fullEnd, startIndex + reservationWindowCells)
+        int requestedEnd = reservationWindowCells > 0
+            ? reservationWindowCells >= fullEnd - startIndex
+                ? fullEnd
+                : startIndex + reservationWindowCells
             : fullEnd;
+        int reservationEnd = requestedEnd;
 
-        var cells = new GridPosition[end - startIndex + 1];
-        for (int i = startIndex; i <= end; i++)
+        // 保护区不能只拿一半：申请跨入保护区时，把入口、控制点和出口一次锁全。
+        // 执行终点仍停在不跨转角的完整直段末尾，避免把一条 Move 指令穿过转角。
+        if (reservationWindowCells > 0)
+        {
+            foreach ((int zoneStart, int zoneEnd) in
+                     FindProtectedIntervals(route, protectedCells))
+            {
+                if (reservationEnd >= zoneStart && startIndex <= zoneEnd)
+                {
+                    reservationEnd = Math.Max(reservationEnd, zoneEnd);
+                }
+            }
+        }
+
+        int end = Math.Min(fullEnd, reservationEnd);
+
+        var cells = new GridPosition[reservationEnd - startIndex + 1];
+        for (int i = startIndex; i <= reservationEnd; i++)
         {
             cells[i - startIndex] = route[i];
         }
@@ -97,7 +130,8 @@ public sealed class DefaultPathExecutionPlanner
         return new ExecutionSegmentPlan(
             startIndex,
             end,
-            Array.AsReadOnly(cells));
+            Array.AsReadOnly(cells),
+            reservationEnd);
     }
 
     public ExecutionCommandPlan PlanNextCommand(
@@ -177,5 +211,62 @@ public sealed class DefaultPathExecutionPlanner
         }
 
         return end;
+    }
+
+    /// <summary>
+    /// 将转弯控制点及路口控制点扩展为“入口 + 控制点 + 出口”的连续保护区。
+    /// </summary>
+    private static IReadOnlyList<(int Start, int End)> FindProtectedIntervals(
+        IReadOnlyList<GridPosition> route,
+        IReadOnlySet<GridPosition>? protectedCells)
+    {
+        var centers = new HashSet<int>();
+        for (int index = 1; index < route.Count - 1; index++)
+        {
+            int incomingRow =
+                Math.Sign(route[index].Row - route[index - 1].Row);
+            int incomingColumn =
+                Math.Sign(route[index].Column - route[index - 1].Column);
+            int outgoingRow =
+                Math.Sign(route[index + 1].Row - route[index].Row);
+            int outgoingColumn =
+                Math.Sign(route[index + 1].Column - route[index].Column);
+            if (incomingRow != outgoingRow ||
+                incomingColumn != outgoingColumn)
+            {
+                centers.Add(index);
+            }
+        }
+
+        if (protectedCells is not null)
+        {
+            for (int index = 0; index < route.Count; index++)
+            {
+                if (protectedCells.Contains(route[index]))
+                {
+                    centers.Add(index);
+                }
+            }
+        }
+
+        var intervals = new List<(int Start, int End)>();
+        foreach (int center in centers.Order())
+        {
+            int start = Math.Max(0, center - 1);
+            int end = Math.Min(route.Count - 1, center + 1);
+            if (intervals.Count > 0 &&
+                start <= intervals[^1].End + 1)
+            {
+                intervals[^1] = (
+                    intervals[^1].Start,
+                    Math.Max(intervals[^1].End, end));
+            }
+            else
+            {
+                intervals.Add((start, end));
+            }
+        }
+
+        return intervals;
     }
 }

@@ -39,6 +39,7 @@ public sealed record TaskRepositoryDispatchOptions(
 public sealed record TaskRepositoryFleetPolicyProfile(
     [property: JsonRequired] string PathPlanner,
     [property: JsonRequired] string TrafficPolicy,
+    [property: JsonRequired] string TrafficSchedulerPolicy,
     [property: JsonRequired] string ExecutionPlanner,
     [property: JsonRequired] string DeadlockVictimPolicy,
     [property: JsonRequired]
@@ -47,7 +48,7 @@ public sealed record TaskRepositoryFleetPolicyProfile(
 
 public sealed record TaskRepositoryDocument
 {
-    public const string CurrentSchemaVersion = "rcs-task-repository-v5";
+    public const string CurrentSchemaVersion = "rcs-task-repository-v6";
     public const int MaxTasks = 200_000;
     public const int MaxRobots = 10_000;
 
@@ -86,6 +87,7 @@ public sealed record TaskRepositoryDocument
             || !IsSha256Hex(MapFingerprint)
             || !IsPolicyText(FleetPolicies.PathPlanner)
             || !IsPolicyText(FleetPolicies.TrafficPolicy)
+            || !IsPolicyText(FleetPolicies.TrafficSchedulerPolicy)
             || !IsPolicyText(FleetPolicies.ExecutionPlanner)
             || !IsPolicyText(FleetPolicies.DeadlockVictimPolicy)
             || !IsPolicyText(
@@ -795,6 +797,29 @@ public static class TaskRepositoryDocumentReader
             {
                 throw new InvalidDataException(
                     "任务仓库急停保持机器人包含非法或重复编号。");
+            }
+        }
+
+        if (state.LastAssignedRobotId is { } lastAssignedRobotId
+            && (!IsIdentifier(lastAssignedRobotId)
+                || !configuredRobotIds.Contains(lastAssignedRobotId)))
+        {
+            throw new InvalidDataException(
+                "任务仓库公平派发游标引用了非法或未知机器人。");
+        }
+
+        var assignmentCountRobotIds = new HashSet<string>(
+            StringComparer.Ordinal);
+        foreach (TaskRepositoryRobotAssignmentCount count in
+                 state.RobotAssignmentCounts)
+        {
+            if (!IsIdentifier(count.RobotId)
+                || !configuredRobotIds.Contains(count.RobotId)
+                || count.Count < 0
+                || !assignmentCountRobotIds.Add(count.RobotId))
+            {
+                throw new InvalidDataException(
+                    "任务仓库公平派单计数包含非法、未知或重复机器人。");
             }
         }
 

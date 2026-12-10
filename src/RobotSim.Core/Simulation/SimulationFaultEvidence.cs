@@ -84,7 +84,8 @@ public sealed record SimulationFaultReplayContext(
     int MaxTasksPerRobot = 1,
     IReadOnlyList<GridPosition>? StandbyCells = null,
     TaskRepositoryState? TaskRepositoryState = null,
-    string? TaskRepositoryStateError = null);
+    string? TaskRepositoryStateError = null,
+    string? TrafficSchedulerPolicy = null);
 
 /// <summary>
 /// 一次系统级故障及人工复位过程的不可变审计证据。

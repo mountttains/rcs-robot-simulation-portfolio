@@ -36,6 +36,10 @@ public static class TaskRepositoryInspectionFormatter
             $"急停保持：{document.State.EmergencyHeldRobotIds.Count} 台");
         Add(
             lines,
+            $"公平派发：游标 {document.State.LastAssignedRobotId ?? "无"} · " +
+            $"已记录机器人 {document.State.RobotAssignmentCounts.Count} 台");
+        Add(
+            lines,
             $"TASK 策略：分配 {document.TaskPolicies.AssignmentPolicy} · " +
             $"回流 {document.TaskPolicies.ReturnPolicy} · " +
             $"优先级 {document.TaskPolicies.PriorityPolicy} · " +
@@ -45,6 +49,7 @@ public static class TaskRepositoryInspectionFormatter
             lines,
             $"PLAN/TRAF/EXEC：{document.FleetPolicies.PathPlanner} / " +
             $"{document.FleetPolicies.TrafficPolicy} / " +
+            $"调度 {document.FleetPolicies.TrafficSchedulerPolicy} / " +
             $"{document.FleetPolicies.ExecutionPlanner}");
         Add(
             lines,

@@ -44,7 +44,7 @@ public sealed class SortingScenario : IDisposable
     public const double DefaultAccelerationMps2 = 2.0;
 
     /// <summary>默认角速度，单位 度/秒。转向按匀速处理，不设角加速度。</summary>
-    public const double DefaultAngularSpeedDegPerSec = 90.0;
+    public const double DefaultAngularSpeedDegPerSec = 180.0;
 
     /// <summary>
     /// 自动补单的最小间隔，单位秒（仿真时间）。
@@ -96,6 +96,7 @@ public sealed class SortingScenario : IDisposable
     private readonly SortingDispatcher _dispatcher;
     private readonly ManualControlCommandService _manualControl;
     private readonly SortingCommandService _commands;
+    private readonly InitialRobotPlacementOptions _initialPlacementOptions;
     private readonly GridPosition[] _standbyCells;
     private readonly IReadOnlyList<GridPosition> _standbyCellsView;
     private readonly DispatchOptions _dispatchOptions;
@@ -118,7 +119,13 @@ public sealed class SortingScenario : IDisposable
         IExecutionPreparationFrontierPolicy executionPreparationFrontierPolicy,
         string algorithmProfileId,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
-        IReadOnlyList<RobotPlacement>? robotPlacements = null)
+        IReadOnlyList<RobotPlacement>? robotPlacements = null,
+        InitialRobotPlacementOptions? initialPlacementOptions = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null,
+        ITrafficScheduler? trafficScheduler = null,
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskExecutionFailurePolicy? executionFailurePolicy = null,
+        FleetTuningOptions? fleetTuning = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanner);
         ArgumentNullException.ThrowIfNull(trafficPolicy);
@@ -138,43 +145,54 @@ public sealed class SortingScenario : IDisposable
 
         _standbyCells = Venue.StandbyCells.ToArray();
         _standbyCellsView = Array.AsReadOnly(_standbyCells);
+        _initialPlacementOptions =
+            robotPlacements is not null
+                ? InitialRobotPlacementOptions.Explicit
+                : initialPlacementOptions
+                    ?? InitialRobotPlacementOptions.NearStandby;
         _maxSpeedMps = RobotDefaults.MaxSpeedMps;
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
         _algorithmProfileId = PolicyIdentityText.Normalize(
             algorithmProfileId,
             nameof(algorithmProfileId));
 
-        // 交通层用「效率优先」参数组，不用历史默认值。
+        // 交通层用「路口保护区下的受阻回退预约」候选，不用历史默认值。
         //
         // 历史默认（整段独占 + 80 tick 退让冷却 + 严格退让判据）在 20 台车的场地上
         // 表现为「一冲突就双方静止，几十秒后才判停」。效率优先组做三件事：
         // ① 退让冷却从 80 tick 降到 20 tick（1 秒），互锁能在几 tick 内解开；
         // ② 退让允许落到对方还没走到的格；
         // ③ 失败态 3 秒后自动重试，而不是永久报废。
-        // **预约粒度仍是整段**（`SegmentReservationCells = 0`）：视窗 3/5/8 格实测为
-        // 负优化，数据与根因见 `FleetTuningOptions.EfficiencyFirst` 注释。
-        // 以上都是**方向性调整，未做 A/B 标定**，参数值取自 FleetTuningOptions 的注释说明。
+        // 旧视窗 3/5/8 格在分拣中心实测为负优化，因为它会在转弯和路口形成半段持有。
+        // 新候选首选整段预约；整段被阻后先推进到阻塞格前一格，只有下一格真的被占时
+        // 才停止，并立即尝试一次质量更优的换路；无更优路径时原地等待。
+        // 转弯/路口仍扩展为入口、控制点、出口的原子保护区。
+        // 以上仍是暂定候选，数据与限制见 FleetTuningOptions 和 ADR-0022。
         SortingDispatcher? dispatcher = null;
         Fleet = new FleetSimulation(
             Map,
             new IntersectionMap(Map),
             RobotDefaults.SimulationStepSeconds,
-            FleetTuningOptions.EfficiencyFirst,
+            fleetTuning ?? FleetTuningOptions.IntersectionAwareFallback,
             pathPlanner,
             trafficPolicy,
             executionPlanner,
             robotTaskPriority: robotId =>
                 dispatcher?.GetAssignedTaskPriority(robotId) ?? 0,
+            robotTaskPresence: robotId =>
+                dispatcher?.HasAssignedTask(robotId) ?? false,
             deadlockVictimPolicy: deadlockVictimPolicy,
             devicePortFactory: devicePortFactory,
             executionPreparationFrontierPolicy:
-                executionPreparationFrontierPolicy);
+                executionPreparationFrontierPolicy,
+            trafficScheduler: trafficScheduler);
 
         AdmitRobots(
             robotCount,
             accelerationMps2,
             angularSpeedDegPerSec,
-            robotPlacements);
+            robotPlacements,
+            _initialPlacementOptions);
 
         _dispatchOptions = new DispatchOptions(
             MaxTasksPerRobot: 1,
@@ -187,7 +205,14 @@ public sealed class SortingScenario : IDisposable
             // 因此先回到关闭（每单完成后经回流再到下一单），代码能力保留为候选。
             RelayAfterDrop: false);
 
-        dispatcher = new SortingDispatcher(Fleet, Map, Stations, _dispatchOptions);
+        dispatcher = new SortingDispatcher(
+            Fleet,
+            Map,
+            Stations,
+            _dispatchOptions,
+            assignmentPolicy,
+            returnPolicy: returnPolicy,
+            executionFailurePolicy: executionFailurePolicy);
         _dispatcher = dispatcher;
         _manualControl = new ManualControlCommandService(Fleet, () => _dispatcher.Tasks);
         _commands = new SortingCommandService(Fleet, Stations, _dispatcher);
@@ -338,6 +363,7 @@ public sealed class SortingScenario : IDisposable
             DeadlockVictimPolicy: Fleet.DeadlockVictimPolicyId,
             ExecutionPreparationFrontierPolicy:
                 Fleet.ExecutionPreparationFrontierPolicyId,
+            TrafficSchedulerPolicy: Fleet.TrafficSchedulerPolicyId,
             FleetTuning: Fleet.Tuning,
             ExecutionCheckpoint: executionCheckpoint,
             ExecutionCheckpointError: executionCheckpointError,
@@ -432,6 +458,7 @@ public sealed class SortingScenario : IDisposable
             new TaskRepositoryFleetPolicyProfile(
                 Fleet.PathPlannerId,
                 Fleet.TrafficPolicyId,
+                Fleet.TrafficSchedulerPolicyId,
                 Fleet.ExecutionPlannerPolicyId,
                 Fleet.DeadlockVictimPolicyId,
                 Fleet.ExecutionPreparationFrontierPolicyId,
@@ -508,6 +535,7 @@ public sealed class SortingScenario : IDisposable
             new TaskRepositoryFleetPolicyProfile(
                 Fleet.PathPlannerId,
                 Fleet.TrafficPolicyId,
+                Fleet.TrafficSchedulerPolicyId,
                 Fleet.ExecutionPlannerPolicyId,
                 Fleet.DeadlockVictimPolicyId,
                 Fleet.ExecutionPreparationFrontierPolicyId,
@@ -921,6 +949,171 @@ public sealed class SortingScenario : IDisposable
     }
 
     /// <summary>
+    /// 按工作带分层抽取初始格，避免所有机器人围绕少数待命格聚集。
+    /// </summary>
+    /// <remarks>
+    /// 站点服务格和站点队列格不参与投放，防止开局车辆占住业务服务位置。
+    /// 同一工作带内使用固定种子洗牌；机器人再在多组之间轮转选取，
+    /// 因此纯随机偶然形成的局部扎堆不会决定整批初始布局。
+    /// </remarks>
+    private GridPosition[] CreateStratifiedInitialCells(
+        int robotCount,
+        int seed)
+    {
+        var reserved = new HashSet<GridPosition>();
+        foreach (Station station in Stations.Stations)
+        {
+            reserved.Add(StationServiceCell.Resolve(Map, station));
+            foreach (GridPosition queueCell in
+                     Stations.GetQueueCells(station.Id))
+            {
+                reserved.Add(queueCell);
+            }
+        }
+
+        GridPosition reachableOrigin = Stations.Stations
+            .Select(station =>
+                StationServiceCell.Resolve(Map, station))
+            .First();
+        HashSet<GridPosition> reachable =
+            CaptureReachableCells(reachableOrigin);
+        var remaining = new HashSet<GridPosition>();
+        for (int row = 0; row < Map.Rows; row++)
+        {
+            for (int column = 0; column < Map.Columns; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (reachable.Contains(cell)
+                    && !reserved.Contains(cell))
+                {
+                    remaining.Add(cell);
+                }
+            }
+        }
+
+        if (remaining.Count < robotCount)
+        {
+            throw new InvalidOperationException(
+                $"场地只有 {remaining.Count} 个非站点可通行格，"
+                + $"无法按分层方式安置 {robotCount} 台车。");
+        }
+
+        var groups = new List<List<GridPosition>>();
+        foreach (ZoneRect workArea in Venue.Lanes)
+        {
+            List<GridPosition> group = workArea
+                .Expand()
+                .Where(remaining.Contains)
+                .Distinct()
+                .OrderBy(cell => cell.Row)
+                .ThenBy(cell => cell.Column)
+                .ToList();
+            if (group.Count == 0)
+            {
+                continue;
+            }
+
+            groups.Add(group);
+            remaining.ExceptWith(group);
+        }
+
+        if (remaining.Count > 0)
+        {
+            groups.Add(remaining
+                .OrderBy(cell => cell.Row)
+                .ThenBy(cell => cell.Column)
+                .ToList());
+        }
+
+        if (groups.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "场地没有可用的机器人初始投放工作区。");
+        }
+
+        var random = new Random(seed);
+        foreach (List<GridPosition> group in groups)
+        {
+            for (int index = group.Count - 1; index > 0; index--)
+            {
+                int swapIndex = random.Next(index + 1);
+                (group[index], group[swapIndex]) =
+                    (group[swapIndex], group[index]);
+            }
+        }
+
+        var result = new List<GridPosition>(robotCount);
+        while (result.Count < robotCount)
+        {
+            bool added = false;
+            foreach (List<GridPosition> group in groups)
+            {
+                if (group.Count == 0)
+                {
+                    continue;
+                }
+
+                result.Add(group[^1]);
+                group.RemoveAt(group.Count - 1);
+                added = true;
+                if (result.Count == robotCount)
+                {
+                    break;
+                }
+            }
+
+            if (!added)
+            {
+                break;
+            }
+        }
+
+        if (result.Count != robotCount)
+        {
+            throw new InvalidOperationException(
+                $"分层初始投放只生成 {result.Count} 个位置，"
+                + $"少于所需 {robotCount} 个。");
+        }
+
+        return result.ToArray();
+    }
+
+    private HashSet<GridPosition> CaptureReachableCells(
+        GridPosition origin)
+    {
+        var visited = new HashSet<GridPosition> { origin };
+        var pending = new Queue<GridPosition>();
+        pending.Enqueue(origin);
+        while (pending.Count > 0)
+        {
+            GridPosition current = pending.Dequeue();
+            foreach (GridPosition next in new[]
+                     {
+                         new GridPosition(
+                             current.Row - 1,
+                             current.Column),
+                         new GridPosition(
+                             current.Row,
+                             current.Column + 1),
+                         new GridPosition(
+                             current.Row + 1,
+                             current.Column),
+                         new GridPosition(
+                             current.Row,
+                             current.Column - 1),
+                     })
+            {
+                if (Map.IsWalkable(next) && visited.Add(next))
+                {
+                    pending.Enqueue(next);
+                }
+            }
+        }
+
+        return visited;
+    }
+
+    /// <summary>
     /// 车间初始位置：取各待命格。多台车各占一格，不会开局就叠在一起。
     /// </summary>
     /// <remarks>
@@ -942,7 +1135,8 @@ public sealed class SortingScenario : IDisposable
         int robotCount,
         double accelerationMps2,
         double angularSpeedDegPerSec,
-        IReadOnlyList<RobotPlacement>? robotPlacements)
+        IReadOnlyList<RobotPlacement>? robotPlacements,
+        InitialRobotPlacementOptions initialPlacementOptions)
     {
         if (robotPlacements is not null)
         {
@@ -985,10 +1179,18 @@ public sealed class SortingScenario : IDisposable
         }
 
         AccelerationMps2 = accelerationMps2;
+        IReadOnlyList<GridPosition>? stratifiedCells =
+            initialPlacementOptions.Mode
+                == InitialRobotPlacementMode.StratifiedByWorkArea
+            ? CreateStratifiedInitialCells(
+                robotCount,
+                initialPlacementOptions.Seed!.Value)
+            : null;
 
         for (int i = 0; i < robotCount; i++)
         {
-            GridPosition startCell = StartCellFor(i);
+            GridPosition startCell = stratifiedCells?[i]
+                ?? StartCellFor(i);
             WorldPosition center = Map.GetCellCenter(startCell);
 
             // 朝向取正东（θ=0），与地图 +X 一致，开局不需要先转 90°。
@@ -1014,24 +1216,49 @@ public sealed class SortingScenario : IDisposable
     public void Step()
     {
         Fleet.Step();
-        AdvanceBusiness(Fleet.GetSnapshot());
+        AdvanceBusiness(
+            Fleet.GetSnapshot(),
+            RobotDefaults.SimulationStepSeconds);
     }
 
     /// <summary>
     /// 在车队已经推进后推进自动补单与任务调度。仅供场景宿主或直接测试调用。
     /// </summary>
-    public void AdvanceBusiness(FleetSnapshot snapshot)
+    public void AdvanceBusiness(FleetSnapshot snapshot) =>
+        AdvanceBusiness(
+            snapshot,
+            RobotDefaults.SimulationStepSeconds);
+
+    /// <summary>
+    /// 按本批实际推进的仿真时长推进自动补单与任务调度。
+    /// </summary>
+    public void AdvanceBusiness(
+        FleetSnapshot snapshot,
+        double deltaSeconds)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        if (!double.IsFinite(deltaSeconds) ||
+            deltaSeconds < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(deltaSeconds),
+                deltaSeconds,
+                "业务推进时长必须是有限非负数。");
+        }
 
         if (AutoIssueEnabled)
         {
             TryIssueTask(snapshot, snapshot.SimulatedSeconds);
         }
 
+        if (deltaSeconds == 0.0)
+        {
+            return;
+        }
+
         _dispatcher.Step(
             snapshot.Robots,
-            RobotDefaults.SimulationStepSeconds,
+            deltaSeconds,
             snapshot.SimulatedSeconds);
     }
 
@@ -1077,7 +1304,11 @@ public sealed class SortingScenario : IDisposable
                 : pickupQueueCellCounts.Min(),
             pickupQueueCellCounts.Length == 0
                 ? null
-                : pickupQueueCellCounts.Max());
+                : pickupQueueCellCounts.Max(),
+            InitialRobotPlacementPolicy:
+                _initialPlacementOptions.PolicyId,
+            InitialRobotPlacementSeed:
+                _initialPlacementOptions.Seed);
         TaskPolicyProfile taskPolicies = CaptureTaskPolicyProfile();
 
         return new ExperimentExecutionProfile(

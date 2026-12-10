@@ -39,6 +39,7 @@ public enum ExecutionPathStepStatus
 {
     NoActivePath,
     Waiting,
+    Deferred,
     Executing,
     Arrived,
     DeviceRejected,
@@ -209,7 +210,8 @@ public sealed class PathExecutionController
     public ExecutionSegmentPlan PlanSegment(
         IReadOnlyList<GridPosition> route,
         int startIndex,
-        int reservationWindowCells)
+        int reservationWindowCells,
+        IReadOnlySet<GridPosition>? protectedCells = null)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (reservationWindowCells < 0)
@@ -234,7 +236,8 @@ public sealed class PathExecutionController
         ExecutionSegmentPlan segment = _planner.PlanSegment(
             route,
             startIndex,
-            reservationWindowCells)
+            reservationWindowCells,
+            protectedCells)
             ?? throw new InvalidOperationException(
                 "执行规划器返回了 null 路径段。");
         if (segment.Cells is null)
@@ -262,13 +265,28 @@ public sealed class PathExecutionController
         string robotId,
         ITrafficPolicy traffic,
         int reservationWindowCells,
-        long tick)
+        long tick,
+        IReadOnlySet<GridPosition>? protectedCells = null,
+        int blockedSegmentFallbackCells = 0,
+        int blockedSegmentFallbackMinDistanceCells = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
         if (tick < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+
+        if (blockedSegmentFallbackCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockedSegmentFallbackCells));
+        }
+
+        if (blockedSegmentFallbackMinDistanceCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockedSegmentFallbackMinDistanceCells));
         }
 
         IReadOnlyList<GridPosition> route =
@@ -284,12 +302,52 @@ public sealed class PathExecutionController
         ExecutionSegmentPlan segment = PlanSegment(
             route,
             State.PathIndex,
-            reservationWindowCells);
+            reservationWindowCells,
+            protectedCells);
         ValidateSegmentPlan(segment, route, State.PathIndex);
         ReservationResult reservation = ReserveTraffic(
             traffic,
             robotId,
             segment.Cells);
+
+        // 整段成功时保持原有一次性锁段；只有确实被阻时才尝试较小窗口。
+        // 这样无冲突车流不承担持续换约成本，远距阻塞仍可先推进到保护区之前。
+        int initialBlockingOffset =
+            reservation.BlockingCell is { } initialBlockingCell
+                ? FindCellOffset(segment.Cells, initialBlockingCell)
+                : -1;
+        bool blockingCellIsDistantEnough =
+            initialBlockingOffset < 0 ||
+            blockedSegmentFallbackMinDistanceCells == 0 ||
+            initialBlockingOffset >=
+                blockedSegmentFallbackMinDistanceCells;
+        if (!reservation.IsGranted &&
+            blockedSegmentFallbackCells > 0 &&
+            blockingCellIsDistantEnough &&
+            reservation.BlockingCell is not null)
+        {
+            int fallbackWindowCells =
+                blockedSegmentFallbackCells ==
+                    FleetTuningOptions.BlockedSegmentFallbackToBlocker
+                    ? Math.Max(0, initialBlockingOffset - 1)
+                    : blockedSegmentFallbackCells;
+            ExecutionSegmentPlan fallback = PlanSegment(
+                route,
+                State.PathIndex,
+                fallbackWindowCells,
+                protectedCells);
+            ValidateSegmentPlan(fallback, route, State.PathIndex);
+            if (fallback.EffectiveReservationEndIndex <
+                segment.EffectiveReservationEndIndex)
+            {
+                ReservationResult fallbackReservation = ReserveTraffic(
+                    traffic,
+                    robotId,
+                    fallback.Cells);
+                segment = fallback;
+                reservation = fallbackReservation;
+            }
+        }
 
         if (!reservation.IsGranted)
         {
@@ -303,6 +361,124 @@ public sealed class PathExecutionController
         State.ClearBlockedCell();
         State.BeginSegment(segment.EndIndex);
         return new SegmentReservationAttempt(segment, reservation);
+    }
+
+    /// <summary>
+    /// 在车辆仍连续移动时延长当前段预约与运动目标，避免在滚动预约窗口末端无谓刹停。
+    /// </summary>
+    /// <remarks>
+    /// 只有当前预约终点已经进入刹车触发距离时才尝试续约。续约从实际当前格开始，
+    /// 因此替换后的持有集合仍包含脚下格；被拒时不建立等待边，车辆继续沿现有目标
+    /// 自然减速并在停稳后走正常等待流程。
+    /// </remarks>
+    public bool TryExtendMovingSegment(
+        Pose2D pose,
+        string robotId,
+        ITrafficPolicy traffic,
+        int reservationWindowCells,
+        long tick,
+        IReadOnlySet<GridPosition>? protectedCells,
+        double triggerRemainingMeters,
+        out double additionalDistanceMeters)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(traffic);
+        ValidatePose(pose, nameof(pose));
+        if (reservationWindowCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(reservationWindowCells));
+        }
+
+        if (tick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+
+        if (!double.IsFinite(triggerRemainingMeters) ||
+            triggerRemainingMeters < 0.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(triggerRemainingMeters));
+        }
+
+        additionalDistanceMeters = 0.0;
+        if (State.SegmentPhase != PathExecutionSegmentPhase.Moving ||
+            State.ActivePath is not { Count: > 0 } route ||
+            State.SegmentEndIndex >= route.Count - 1 ||
+            !_map.TryGetCell(
+                new WorldPosition(pose.XMeters, pose.YMeters),
+                out GridPosition currentCell))
+        {
+            return false;
+        }
+
+        int currentIndex = FindCellIndexAtOrAfter(
+            route,
+            currentCell,
+            State.PathIndex);
+        if (currentIndex < 0)
+        {
+            return false;
+        }
+
+        int previousEndIndex = State.SegmentEndIndex;
+        if (currentIndex > previousEndIndex)
+        {
+            return false;
+        }
+
+        WorldPosition previousEndCenter =
+            _map.GetCellCenter(route[previousEndIndex]);
+        double remainingMeters = Math.Sqrt(
+            Square(previousEndCenter.XMeters - pose.XMeters) +
+            Square(previousEndCenter.YMeters - pose.YMeters));
+        if (remainingMeters > triggerRemainingMeters)
+        {
+            return false;
+        }
+
+        ExecutionSegmentPlan continuation = PlanSegment(
+            route,
+            currentIndex,
+            reservationWindowCells,
+            protectedCells);
+        ExecutionSegmentPlan currentStraight = PlanSegment(
+            route,
+            State.PathIndex,
+            reservationWindowCells: 0);
+        if (continuation.EndIndex <= previousEndIndex ||
+            continuation.EndIndex > currentStraight.EndIndex)
+        {
+            return false;
+        }
+
+        ReservationResult reservation = ReserveTraffic(
+            traffic,
+            robotId,
+            continuation.Cells,
+            recordWaitRelation: false);
+        if (!reservation.IsGranted ||
+            !State.TryExtendMovingSegment(
+                continuation.EndIndex))
+        {
+            return false;
+        }
+
+        WorldPosition previous = previousEndCenter;
+        for (int index = previousEndIndex + 1;
+             index <= continuation.EndIndex;
+             index++)
+        {
+            WorldPosition next =
+                _map.GetCellCenter(route[index]);
+            additionalDistanceMeters += Math.Sqrt(
+                Square(next.XMeters - previous.XMeters) +
+                Square(next.YMeters - previous.YMeters));
+            previous = next;
+        }
+
+        return additionalDistanceMeters > 0.0;
     }
 
     /// <summary>
@@ -700,7 +876,11 @@ public sealed class PathExecutionController
         string robotId,
         ITrafficPolicy traffic,
         int reservationWindowCells,
-        long tick)
+        long tick,
+        IReadOnlySet<GridPosition>? protectedCells = null,
+        int blockedSegmentFallbackCells = 0,
+        int blockedSegmentFallbackMinDistanceCells = 0,
+        bool allowTrafficRequest = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         ArgumentNullException.ThrowIfNull(traffic);
@@ -714,6 +894,18 @@ public sealed class PathExecutionController
         if (tick < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+
+        if (blockedSegmentFallbackCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockedSegmentFallbackCells));
+        }
+
+        if (blockedSegmentFallbackMinDistanceCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockedSegmentFallbackMinDistanceCells));
         }
 
         if (State.ActivePath is not { Count: > 0 } route)
@@ -809,12 +1001,21 @@ public sealed class PathExecutionController
 
         if (!turnJustFinished)
         {
+            if (!allowTrafficRequest)
+            {
+                return new ExecutionPathStepResult(
+                    ExecutionPathStepStatus.Deferred);
+            }
+
             SegmentReservationAttempt reservation =
                 TryReserveNextSegment(
                     robotId,
                     traffic,
                     reservationWindowCells,
-                    tick);
+                    tick,
+                    protectedCells,
+                    blockedSegmentFallbackCells,
+                    blockedSegmentFallbackMinDistanceCells);
             if (!reservation.IsGranted)
             {
                 return new ExecutionPathStepResult(
@@ -932,6 +1133,20 @@ public sealed class PathExecutionController
         State.ClearOutcome();
         State.ClearBlockedCell();
         State.IncrementExecutionRetryCount();
+    }
+
+    /// <summary>
+    /// 开始一次死锁恢复失败后的新重试周期。
+    /// </summary>
+    /// <remarks>
+    /// 调度状态会从失败态回到申请预约，旧 <c>Failed</c> 结果不再描述当前执行意图。
+    /// 若只改调度状态而保留旧结果，不变量监督器会正确报告
+    /// <c>INV-SIM-DISPATCH-EXEC-CONSISTENCY</c>。
+    /// </remarks>
+    public void BeginAutomaticDeadlockRetry()
+    {
+        State.ClearOutcome();
+        State.ClearBlockedCell();
     }
 
     /// <summary>
@@ -1174,6 +1389,18 @@ public sealed class PathExecutionController
                 "执行检查点的机器人当前格不在正在执行的位移段内。");
         }
     }
+
+    /// <summary>记录全局交通调度开始暂缓新增预约的 tick。</summary>
+    public void MarkTrafficSchedulingDeferred(long tick) =>
+        State.MarkTrafficSchedulingDeferred(tick);
+
+    /// <summary>清除全局交通调度暂缓计时。</summary>
+    public void ClearTrafficSchedulingDefer() =>
+        State.ClearTrafficSchedulingDefer();
+
+    /// <summary>全局交通调度连续暂缓新增预约的起始 tick；−1 表示未被暂缓。</summary>
+    public long TrafficSchedulingDeferSinceTick =>
+        State.TrafficSchedulingDeferSinceTick;
 
     /// <summary>记录手动前进已经发出零值停止命令。</summary>
     public bool MarkManualForwardStopRequested()
@@ -2195,14 +2422,17 @@ public sealed class PathExecutionController
         if (segment.Cells is null
             || segment.StartIndex != expectedStartIndex
             || segment.EndIndex < segment.StartIndex
-            || segment.EndIndex >= route.Count)
+            || segment.EndIndex >= route.Count
+            || segment.EffectiveReservationEndIndex < segment.EndIndex
+            || segment.EffectiveReservationEndIndex >= route.Count)
         {
             throw new InvalidOperationException(
                 "执行规划器返回了与当前游标不匹配的路径段。");
         }
 
         int expectedCellCount =
-            segment.EndIndex - segment.StartIndex + 1;
+            segment.EffectiveReservationEndIndex -
+            segment.StartIndex + 1;
         if (segment.Cells.Count != expectedCellCount)
         {
             throw new InvalidOperationException(
@@ -2219,6 +2449,42 @@ public sealed class PathExecutionController
             }
         }
     }
+
+    private static int FindCellOffset(
+        IReadOnlyList<GridPosition> cells,
+        GridPosition target)
+    {
+        for (int offset = 0; offset < cells.Count; offset++)
+        {
+            if (cells[offset] == target)
+            {
+                return offset;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int FindCellIndexAtOrAfter(
+        IReadOnlyList<GridPosition> cells,
+        GridPosition target,
+        int startIndex)
+    {
+        for (int index = Math.Max(0, startIndex);
+             index < cells.Count;
+             index++)
+        {
+            if (cells[index] == target)
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static double Square(double value) =>
+        value * value;
 
     private ReservationResult ReserveTraffic(
         ITrafficPolicy traffic,

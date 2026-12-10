@@ -440,6 +440,11 @@ public sealed class PathExecutionState
     /// <summary>当前自动目标已消费的事件重规划次数。</summary>
     public int EventReplanCount { get; private set; }
 
+    /// <summary>
+    /// 全局交通调度连续暂缓新增预约的起始 tick；−1 表示当前未被暂缓。
+    /// </summary>
+    public long TrafficSchedulingDeferSinceTick { get; private set; } = -1;
+
     /// <summary>接收或替换单台机器人的自动执行目标。</summary>
     public void AssignGoal(GridPosition goal)
     {
@@ -459,6 +464,7 @@ public sealed class PathExecutionState
         GoalCell = null;
         EventReplanCount = 0;
         LastEventReplanTick = -1;
+        ClearTrafficSchedulingDefer();
     }
 
     public void SetManualDirectTarget(WorldPosition target)
@@ -583,6 +589,7 @@ public sealed class PathExecutionState
         ResetSegment();
         LastOutcome = null;
         LastEventReplanTick = -1;
+        ClearTrafficSchedulingDefer();
     }
 
     /// <summary>取消、到达或重新规划前整体作废旧路径。</summary>
@@ -592,6 +599,32 @@ public sealed class PathExecutionState
         PathIndex = 0;
         ResetSegment();
         LastEventReplanTick = -1;
+        ClearTrafficSchedulingDefer();
+    }
+
+    /// <summary>记录全局交通调度开始暂缓新增预约的 tick。</summary>
+    public void MarkTrafficSchedulingDeferred(long tick)
+    {
+        ValidateTick(tick, nameof(tick));
+        if (TrafficSchedulingDeferSinceTick < 0)
+        {
+            TrafficSchedulingDeferSinceTick = tick;
+            return;
+        }
+
+        if (tick < TrafficSchedulingDeferSinceTick)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(tick),
+                tick,
+                "当前 tick 不得早于全局交通调度暂缓起点。");
+        }
+    }
+
+    /// <summary>本拍已允许新增预约，清除连续暂缓计时。</summary>
+    public void ClearTrafficSchedulingDefer()
+    {
+        TrafficSchedulingDeferSinceTick = -1;
     }
 
     /// <summary>事件驱动重规划是否已过冷却且允许从当前路径切换。</summary>
@@ -705,6 +738,22 @@ public sealed class PathExecutionState
 
         SegmentEndIndex = endIndex;
         SegmentPhase = PathExecutionSegmentPhase.Granted;
+    }
+
+    /// <summary>
+    /// 在位移尚未结束时延长当前段终点，保持同一运动指令与当前速度。
+    /// </summary>
+    public bool TryExtendMovingSegment(int endIndex)
+    {
+        ValidateCursorIndex(endIndex);
+        if (SegmentPhase != PathExecutionSegmentPhase.Moving ||
+            endIndex <= SegmentEndIndex)
+        {
+            return false;
+        }
+
+        SegmentEndIndex = endIndex;
+        return true;
     }
 
     public void MarkTurning()

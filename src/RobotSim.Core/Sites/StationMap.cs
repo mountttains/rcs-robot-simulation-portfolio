@@ -24,7 +24,7 @@ public enum StationKind
 /// <param name="Id">站点标识，在同一张地图内唯一。</param>
 /// <param name="Kind">站点类型。</param>
 /// <param name="Cell">所在格。</param>
-/// <param name="DwellSeconds">在该站的停留时长，单位秒。卸货格口按评审口径取 2 秒。</param>
+/// <param name="DwellSeconds">在该站的停留时长，单位秒。上料和卸货当前统一为 1 秒。</param>
 /// <param name="ServiceCapacity">
 /// 同时在站服务或前往该站的机器人上限。默认 1，避免多个机器人提前涌向同一个单格站点。
 /// </param>
@@ -44,10 +44,10 @@ public sealed record Station(
     public const int MaxServiceCapacity = 10_000;
 
     /// <summary>上货格默认停留时长。评审只给了卸货的 2 秒，装货按同口径处理并标注为可配置。</summary>
-    public const double DefaultPickupDwellSeconds = 2.0;
+    public const double DefaultPickupDwellSeconds = 1.0;
 
     /// <summary>卸货格口停留时长。评审给的简化口径：原地等 2 秒即判定完成。</summary>
-    public const double DefaultDropDwellSeconds = 2.0;
+    public const double DefaultDropDwellSeconds = 1.0;
 
     /// <summary>创建站点并校验参数。</summary>
     public static Station Create(

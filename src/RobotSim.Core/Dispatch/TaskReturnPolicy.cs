@@ -91,6 +91,26 @@ public interface ITaskReturnPolicy
 }
 
 /// <summary>
+/// 暂不执行回流：卸货完成后立即完成任务并释放机器人。
+/// </summary>
+/// <remarks>
+/// 用于当前演示阶段，避免空车为回到待命格再次穿过已经拥堵的窄口。
+/// 机器人仍停在卸货服务格，下一次任务会从该实际位置直接重新规划。
+/// </remarks>
+public sealed class NoReturnTaskReturnPolicy
+    : ITaskReturnPolicy,
+      ITaskPolicyIdentity
+{
+    public string PolicyId => nameof(NoReturnTaskReturnPolicy);
+
+    public TaskReturnTarget? SelectReturnTarget(TaskReturnRequest request)
+    {
+        TaskReturnRequestValidation.Validate(request);
+        return null;
+    }
+}
+
+/// <summary>
 /// 默认回流策略：优先固定待命格，其次充电站，最后停车位。
 /// </summary>
 /// <remarks>

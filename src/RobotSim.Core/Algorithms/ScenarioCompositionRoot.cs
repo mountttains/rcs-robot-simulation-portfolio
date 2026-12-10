@@ -1,4 +1,5 @@
 using RobotSim.Core.Adapters.Devices;
+using RobotSim.Core.Dispatch;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
@@ -42,7 +43,12 @@ public static class ScenarioCompositionRoot
         AlgorithmProfile? profile,
         AlgorithmCatalog? catalog,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
-        IReadOnlyList<RobotPlacement>? robotPlacements = null)
+        IReadOnlyList<RobotPlacement>? robotPlacements = null,
+        InitialRobotPlacementOptions? initialPlacementOptions = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null,
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskExecutionFailurePolicy? executionFailurePolicy = null,
+        FleetTuningOptions? fleetTuning = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -52,6 +58,8 @@ public static class ScenarioCompositionRoot
         ITrafficPolicy trafficPolicy = catalog.CreateTrafficPolicy(
             profile.Traffic,
             intersections);
+        ITrafficScheduler trafficScheduler =
+            catalog.CreateTrafficScheduler(profile.Traffic);
         IDeadlockVictimPolicy deadlockVictimPolicy =
             catalog.CreateDeadlockVictimPolicy(profile.Deadlock);
         IPathExecutionPlanner executionPlanner =
@@ -59,6 +67,18 @@ public static class ScenarioCompositionRoot
         IExecutionPreparationFrontierPolicy preparationFrontierPolicy =
             catalog.CreateExecutionPreparationFrontierPolicy(
                 profile.Execution);
+        ITaskAssignmentPolicy resolvedAssignmentPolicy =
+            assignmentPolicy
+            ?? TaskAssignmentPolicyFactory.CreateById(
+                profile.Task.AssignmentPolicyId);
+        ITaskReturnPolicy resolvedReturnPolicy =
+            returnPolicy
+            ?? TaskReturnPolicyFactory.CreateById(
+                profile.Task.ReturnPolicyId);
+        ITaskExecutionFailurePolicy resolvedExecutionFailurePolicy =
+            executionFailurePolicy
+            ?? TaskExecutionFailurePolicyFactory.CreateById(
+                profile.Task.ExecutionFailurePolicyId);
         return new SortingScenario(
             resolvedVenue,
             robotCount,
@@ -66,12 +86,20 @@ public static class ScenarioCompositionRoot
             angularSpeedDegPerSec,
             pathPlanner: pathPlanner,
             trafficPolicy: trafficPolicy,
+            trafficScheduler: trafficScheduler,
             executionPlanner: executionPlanner,
             deadlockVictimPolicy: deadlockVictimPolicy,
             executionPreparationFrontierPolicy: preparationFrontierPolicy,
             algorithmProfileId: profile.ProfileId,
             devicePortFactory: devicePortFactory,
-            robotPlacements: robotPlacements);
+            robotPlacements: robotPlacements,
+            initialPlacementOptions:
+                initialPlacementOptions
+                ?? InitialRobotPlacementOptions.NearStandby,
+            assignmentPolicy: resolvedAssignmentPolicy,
+            returnPolicy: resolvedReturnPolicy,
+            executionFailurePolicy: resolvedExecutionFailurePolicy,
+            fleetTuning: fleetTuning);
     }
 
     public static SortingScenario CreateSortingScenario(
@@ -81,7 +109,12 @@ public static class ScenarioCompositionRoot
         double angularSpeedDegPerSec,
         AlgorithmProfile? profile,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
-        IReadOnlyList<RobotPlacement>? robotPlacements = null) =>
+        IReadOnlyList<RobotPlacement>? robotPlacements = null,
+        InitialRobotPlacementOptions? initialPlacementOptions = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null,
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskExecutionFailurePolicy? executionFailurePolicy = null,
+        FleetTuningOptions? fleetTuning = null) =>
         CreateSortingScenario(
             venue,
             robotCount,
@@ -90,7 +123,12 @@ public static class ScenarioCompositionRoot
             profile,
             AlgorithmCatalog.Default,
             devicePortFactory,
-            robotPlacements);
+            robotPlacements,
+            initialPlacementOptions,
+            assignmentPolicy,
+            returnPolicy,
+            executionFailurePolicy,
+            fleetTuning);
 
     /// <summary>
     /// 只允许在 Stopped 状态按 Profile 重建场景。运行、暂停、单步、停止中或故障
@@ -105,7 +143,12 @@ public static class ScenarioCompositionRoot
         AlgorithmProfile? profile,
         AlgorithmCatalog? catalog = null,
         Func<AgvRobot, IRobotDevicePort>? devicePortFactory = null,
-        IReadOnlyList<RobotPlacement>? robotPlacements = null)
+        IReadOnlyList<RobotPlacement>? robotPlacements = null,
+        InitialRobotPlacementOptions? initialPlacementOptions = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null,
+        ITaskReturnPolicy? returnPolicy = null,
+        ITaskExecutionFailurePolicy? executionFailurePolicy = null,
+        FleetTuningOptions? fleetTuning = null)
     {
         if (ValidateAlgorithmSelectionState(runState) is { } rejection)
         {
@@ -125,7 +168,12 @@ public static class ScenarioCompositionRoot
                 profile,
                 catalog,
                 devicePortFactory,
-                robotPlacements),
+                robotPlacements,
+                initialPlacementOptions,
+                assignmentPolicy,
+                returnPolicy,
+                executionFailurePolicy,
+                fleetTuning),
             RejectionReason: null);
     }
 

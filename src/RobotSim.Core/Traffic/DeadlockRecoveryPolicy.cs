@@ -55,6 +55,9 @@ public readonly record struct RecoveryCandidate(
 /// <summary>只读查询机器人当前非终态任务的业务优先级；0 表示无优先级上下文。</summary>
 public delegate int RobotTaskPriorityLookup(string robotId);
 
+/// <summary>只读查询机器人当前是否仍绑定活动任务。</summary>
+public delegate bool RobotTaskPresenceLookup(string robotId);
+
 /// <summary>一次死锁受害者选择请求。</summary>
 /// <remarks>
 /// 候选为空表示本拍没有可退让对象，策略应返回 <see langword="null"/>。

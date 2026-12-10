@@ -100,7 +100,9 @@ public sealed class SortingDispatcher
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _robotPreemptionCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> _robotLastPreemptionSeconds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _robotAssignmentCounts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _emergencyHeldRobotIds = new(StringComparer.Ordinal);
+    private string? _lastAssignedRobotId;
 
     // 待命格拷贝一份：调用方传入的列表可能被原地修改，
     // 而「跑了一半待命区悄悄变了」这类问题在现场极难定位。
@@ -293,6 +295,14 @@ public sealed class SortingDispatcher
             _nextTaskSequence,
             Array.AsReadOnly(_emergencyHeldRobotIds
                 .Order(StringComparer.Ordinal)
+                .ToArray()),
+            _lastAssignedRobotId,
+            Array.AsReadOnly(_robotAssignmentCounts
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair =>
+                    new TaskRepositoryRobotAssignmentCount(
+                        pair.Key,
+                        pair.Value))
                 .ToArray()));
     }
 
@@ -582,6 +592,32 @@ public sealed class SortingDispatcher
             }
         }
 
+        if (state.LastAssignedRobotId is { } lastAssignedRobotId
+            && (!IsValidDispatchIdentifier(lastAssignedRobotId)
+                || !fleetRobots.Contains(lastAssignedRobotId)))
+        {
+            throw new ArgumentException(
+                "任务仓库包含未知或非法公平派发游标。",
+                nameof(state));
+        }
+
+        var assignmentCounts = new Dictionary<string, int>(
+            StringComparer.Ordinal);
+        foreach (TaskRepositoryRobotAssignmentCount count in
+                 state.RobotAssignmentCounts)
+        {
+            if (!fleetRobots.Contains(count.RobotId)
+                || count.Count < 0
+                || !assignmentCounts.TryAdd(
+                    count.RobotId,
+                    count.Count))
+            {
+                throw new ArgumentException(
+                    "任务仓库包含未知、重复或非法公平派单计数。",
+                    nameof(state));
+            }
+        }
+
         TaskRepositoryEventWindow eventWindow = state.TaskEvents;
         var traceState = new TaskEventTraceState(
             eventWindow.Events
@@ -671,6 +707,10 @@ public sealed class SortingDispatcher
             preemptionTimes);
         _emergencyHeldRobotIds.Clear();
         _emergencyHeldRobotIds.UnionWith(emergencyHeldRobotIds);
+        _lastAssignedRobotId = state.LastAssignedRobotId;
+        ReplaceDictionary(
+            _robotAssignmentCounts,
+            assignmentCounts);
         PreemptionCount = state.PreemptionCount;
         _nextTaskSequence = state.NextTaskSequence;
         _taskEvents.RestoreState(traceState);
@@ -1031,6 +1071,10 @@ public sealed class SortingDispatcher
             new Dictionary<string, double>(
                 _robotLastPreemptionSeconds,
                 StringComparer.Ordinal),
+            new Dictionary<string, int>(
+                _robotAssignmentCounts,
+                StringComparer.Ordinal),
+            _lastAssignedRobotId,
             PreemptionCount,
             _nextTaskSequence,
             _taskEvents.CaptureState(),
@@ -1066,6 +1110,10 @@ public sealed class SortingDispatcher
         ReplaceDictionary(
             _robotLastPreemptionSeconds,
             snapshot.RobotLastPreemptionSeconds);
+        ReplaceDictionary(
+            _robotAssignmentCounts,
+            snapshot.RobotAssignmentCounts);
+        _lastAssignedRobotId = snapshot.LastAssignedRobotId;
         PreemptionCount = snapshot.PreemptionCount;
         _nextTaskSequence = snapshot.NextTaskSequence;
         _taskEvents.RestoreState(snapshot.TaskEvents);
@@ -1249,6 +1297,9 @@ public sealed class SortingDispatcher
         if (snapshot.RobotToTask is null
             || snapshot.RobotPreemptionCounts is null
             || snapshot.RobotLastPreemptionSeconds is null
+            || snapshot.RobotAssignmentCounts is null
+            || snapshot.LastAssignedRobotId is { } lastAssignedRobotId
+                && !IsValidDispatchIdentifier(lastAssignedRobotId)
             || snapshot.PreemptionCount < 0
             || snapshot.NextTaskSequence < 0
             || snapshot.RobotToTask.Any(pair =>
@@ -1260,7 +1311,10 @@ public sealed class SortingDispatcher
             || snapshot.RobotLastPreemptionSeconds.Any(pair =>
                 !IsValidDispatchIdentifier(pair.Key) ||
                 !double.IsFinite(pair.Value) ||
-                pair.Value < 0.0))
+                pair.Value < 0.0)
+            || snapshot.RobotAssignmentCounts.Any(pair =>
+                !IsValidDispatchIdentifier(pair.Key) ||
+                pair.Value < 0))
         {
             throw new ArgumentException(
                 "TASK 批次回滚快照包含无效映射或计数。",
@@ -1793,10 +1847,9 @@ public sealed class SortingDispatcher
 
     /// <summary>把空闲机器人与待分配任务配对。</summary>
     /// <remarks>
-    /// 由注入的优先级策略逐项选出任务，再为每个任务挑**直线距离最近**的空闲机器人。
+    /// 由注入的优先级策略逐项选出任务，再为每个任务挑空闲机器人。
     /// 默认优先级策略保持创建顺序（FIFO）的历史行为。
-    /// 不按曼哈顿距离或路径代价挑，是为了保持这一层不依赖路径层——
-    /// 精确最近在交通层介入后本来就不等于最快到达，为它引入寻路依赖不值得。
+    /// 几何最近策略保留为通用默认；排序应用通过只读交通行程估算选择预计更早到达的车。
     /// </remarks>
     private void AssignIdleRobots(IReadOnlyList<AgvSnapshot> snapshots, double nowSeconds)
     {
@@ -1871,6 +1924,21 @@ public sealed class SortingDispatcher
             Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
             GridPosition pickupTarget = GetPickupTarget(task);
             WorldPosition target = _map.GetCellCenter(pickupTarget);
+            var estimatedTravelSeconds =
+                new Dictionary<string, double>(
+                    idle.Count,
+                    StringComparer.Ordinal);
+            if (_assignmentPolicy is
+                ITrafficAwareTaskAssignmentPolicy)
+            {
+                foreach (AgvSnapshot robot in idle)
+                {
+                    estimatedTravelSeconds[robot.RobotId] =
+                        _fleet.EstimateTrafficAwareTravelSeconds(
+                            robot.RobotId,
+                            pickupTarget);
+                }
+            }
 
             string? selectedId = InvokeGuardedTaskPolicy(
                 new[] { task },
@@ -1878,7 +1946,15 @@ public sealed class SortingDispatcher
                     new TaskAssignmentRequest(
                         task,
                         target,
-                        Array.AsReadOnly(idle.ToArray()))));
+                        Array.AsReadOnly(idle.ToArray()))
+                    {
+                        LastAssignedRobotId = _lastAssignedRobotId,
+                        AssignmentCounts = new Dictionary<string, int>(
+                            _robotAssignmentCounts,
+                            StringComparer.Ordinal),
+                        EstimatedTravelSecondsByRobot =
+                            estimatedTravelSeconds,
+                    }));
             if (selectedId is null)
             {
                 throw new InvalidOperationException(
@@ -1922,6 +1998,11 @@ public sealed class SortingDispatcher
             RequireTransition(task, TaskState.ToPickup, nowSeconds);
             activePickups[task.PickupStationId] =
                 activePickups.GetValueOrDefault(task.PickupStationId) + 1;
+            _lastAssignedRobotId = best.RobotId;
+            _robotAssignmentCounts[best.RobotId] =
+                SaturatingIncrement(
+                    _robotAssignmentCounts.GetValueOrDefault(
+                        best.RobotId));
         }
     }
 
@@ -3155,7 +3236,16 @@ public sealed class SortingDispatcher
 
         _robotPreemptionCounts.Remove(robotId);
         _robotLastPreemptionSeconds.Remove(robotId);
+        _robotAssignmentCounts.Remove(robotId);
         _emergencyHeldRobotIds.Remove(robotId);
+        if (string.Equals(
+                _lastAssignedRobotId,
+                robotId,
+                StringComparison.Ordinal))
+        {
+            _lastAssignedRobotId = null;
+        }
+
         return true;
     }
 
@@ -3193,6 +3283,8 @@ public sealed class SortingDispatcher
         IReadOnlyDictionary<string, string> RobotToTask,
         IReadOnlyDictionary<string, int> RobotPreemptionCounts,
         IReadOnlyDictionary<string, double> RobotLastPreemptionSeconds,
+        IReadOnlyDictionary<string, int> RobotAssignmentCounts,
+        string? LastAssignedRobotId,
         int PreemptionCount,
         long NextTaskSequence,
         TaskEventTraceState TaskEvents,
