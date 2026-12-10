@@ -221,7 +221,9 @@ public sealed class SortingScenarioHost : IDisposable
         }
 
         long version = NextVersion();
-        _scenario.AdvanceBusiness(report.Snapshot);
+        _scenario.AdvanceBusiness(
+            report.Snapshot,
+            report.DeltaSeconds);
         _snapshot = _scenario.CaptureRuntimeSnapshot(version);
     }
 

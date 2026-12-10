@@ -73,8 +73,9 @@ public sealed class MainForm : Form
     private const string ThroughputEmptyHintText =
         "暂无完成记录\r\n完成任务后，这里会按 30 秒仿真时间为区间显示产能";
 
-    /// <summary>手动演示默认车辆数。自动分拣演示仍可从设置页调整到场景允许的数量。</summary>
-    private const int ManualDemoRobotCount = 4;
+    /// <summary>默认车辆数。自动分拣演示仍可从设置页调整到场景允许的数量。</summary>
+    private const int ManualDemoRobotCount =
+        SortingScenario.DefaultRobotCount;
 
     /// <summary>
     /// 运行记录区展示的行数。
@@ -269,7 +270,7 @@ public sealed class MainForm : Form
     private readonly AlgorithmCatalog _algorithmCatalog =
         AlgorithmCatalog.Default;
     private AlgorithmProfile _algorithmProfile =
-        AlgorithmProfile.Default;
+        AlgorithmProfile.SortingApplicationDefault;
     private string? _currentMapPath;
     private bool _mapFileOperationInFlight;
 
@@ -524,9 +525,8 @@ public sealed class MainForm : Form
                 "P1",
                 "D1"));
 
-        // 场景装载完成不等于开始运行。默认进入手动演示：车辆已就位，但既不推进时钟，
-        // 也不自动补单，操作者必须先点击「开始仿真」。
-        _host.Post(new ConfigureAutoIssueCommand(false));
+        // 场景装载完成不等于开始运行；自动补单默认开启，点击「开始仿真」后自动派单。
+        _host.Post(new ConfigureAutoIssueCommand(true));
 
         Text = "RCS 分拣调度仿真";
         StartPosition = FormStartPosition.CenterScreen;
@@ -1059,20 +1059,24 @@ public sealed class MainForm : Form
         _topBar.Controls.Add(_speedSegment);
 
         // 位置在 Resize 里算：DPI 与窗口宽度都会变，写死会错位。
-        _topBar.Resize += (_, _) => LayoutTopBar();
+        _topBar.Resize += (_, _) =>
+            LayoutTopBar(closeOverflowMenu: true);
     }
 
     /// <summary>
     /// 按实际宽度重排顶栏。左侧为运行指标，右侧为运行控制。
     /// </summary>
-    private void LayoutTopBar()
+    private void LayoutTopBar(bool closeOverflowMenu = false)
     {
         if (_topBar.Width <= 0)
         {
             return;
         }
 
-        _topBarOverflowMenu.Close();
+        if (closeOverflowMenu)
+        {
+            _topBarOverflowMenu.Close();
+        }
         int padding = UiTheme.Scale(20);
         int gap = UiTheme.Scale(10);
 
@@ -2761,7 +2765,7 @@ public sealed class MainForm : Form
             host = SortingScenarioHost.Create(
                 scenario,
                 _deferredSceneCleanupResources);
-            host.Post(new ConfigureAutoIssueCommand(false));
+            host.Post(new ConfigureAutoIssueCommand(true));
             if (applyMotionControls)
             {
                 double initialSpeed = _speedTrackBar.Value / 10.0;
@@ -2824,7 +2828,9 @@ public sealed class MainForm : Form
                         robot,
                         failureAcceptance,
                         failureCount: _testDeviceFailureCount),
-                robotPlacements: robotPlacements);
+                robotPlacements: robotPlacements,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea);
         }
 #endif
         return ScenarioCompositionRoot.CreateSortingScenario(
@@ -2834,7 +2840,9 @@ public sealed class MainForm : Form
             angularSpeedDegPerSec,
             profile,
             _algorithmCatalog,
-            robotPlacements: robotPlacements);
+            robotPlacements: robotPlacements,
+            initialPlacementOptions:
+                InitialRobotPlacementOptions.StratifiedByWorkArea);
     }
 
     private void UpdateMapFileNote(string? failure = null)
@@ -3070,7 +3078,7 @@ public sealed class MainForm : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(42)));
 
-        ConfigureCheckBox(_autoIssueCheck, "自动补单（自动分拣演示）", isChecked: false);
+        ConfigureCheckBox(_autoIssueCheck, "自动补单（自动分拣演示）", isChecked: true);
         ConfigureCheckBox(_showLabelCheck, "显示上料站与格口", _showStations);
         ConfigureCheckBox(
             _autoArchiveTaskFlowCheck,

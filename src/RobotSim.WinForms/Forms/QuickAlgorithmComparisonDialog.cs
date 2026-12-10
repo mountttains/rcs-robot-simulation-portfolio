@@ -1,4 +1,5 @@
 using RobotSim.Core.Metrics;
+using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 
 namespace RobotSim.WinForms.Forms;
@@ -77,7 +78,7 @@ internal sealed class QuickAlgorithmComparisonDialog : Form
             _robotCount,
             minimum: 1,
             maximum: 1_000,
-            value: 4,
+            value: SortingScenario.DefaultRobotCount,
             "车辆数");
         AddField(layout, 2, "车辆数", _robotCount);
 

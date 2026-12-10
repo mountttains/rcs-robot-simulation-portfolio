@@ -57,6 +57,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     private readonly SKPaint _obstacleEdgePaint;
     private readonly SKPaint _obstacleHighlightPaint;
     private readonly SKPaint _obstacleShadowPaint;
+    private readonly SKPathEffect _pathDashEffect;
     private readonly SKPaint _pathPaint;
     private readonly SKPaint _pathNodePaint;
     private readonly SKPaint _goalFillPaint;
@@ -112,6 +113,9 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             IsAntialias = false,
         };
 
+        _pathDashEffect = SKPathEffect.CreateDash(
+            new[] { 6f, 4f },
+            0f);
         _pathPaint = new SKPaint
         {
             Color = PathColor,
@@ -120,6 +124,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             IsAntialias = true,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
+            PathEffect = _pathDashEffect,
         };
 
         _pathNodePaint = new SKPaint
@@ -232,6 +237,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         _obstacleEdgePaint.Dispose();
         _obstacleHighlightPaint.Dispose();
         _obstacleShadowPaint.Dispose();
+        _pathDashEffect.Dispose();
         _pathPaint.Dispose();
         _pathNodePaint.Dispose();
         _goalFillPaint.Dispose();
