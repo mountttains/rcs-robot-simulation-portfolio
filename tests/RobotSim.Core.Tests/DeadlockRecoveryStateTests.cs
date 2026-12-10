@@ -95,6 +95,27 @@ public class DeadlockRecoveryStateTests
     }
 
     [Fact]
+    public void AutomaticRetryWithResetStartsNewRecoveryBudget()
+    {
+        var state = new DeadlockRecoveryState();
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            state.RecordAttempt(pathIndex: 6);
+        }
+
+        state.DeferRetryUntil(80);
+
+        Assert.True(state.TryBeginAutomaticRetry(
+            nowTick: 80,
+            cooldownTicks: 60,
+            maxRecoveryAttempts: 8,
+            resetRecoveryBudget: true));
+        Assert.Equal(0, state.RecoveryAttempts);
+        Assert.Equal(0, state.RetryNotBeforeTick);
+        Assert.Equal(0, state.RetreatCooldownUntilTick);
+    }
+
+    [Fact]
     public void PathProgressBeyondFurthest_ResetsAttempts()
     {
         var state = new DeadlockRecoveryState();
@@ -226,5 +247,61 @@ public class DeadlockRecoveryStateTests
                 " ",
                 nowTick: 1,
                 durationTicks: 5));
+    }
+
+    [Fact]
+    public void RetreatReentryAvoidance_IsBoundedAndCheckpointed()
+    {
+        var state = new DeadlockRecoveryState();
+        state.BeginRetreatReentryAvoidance(
+            new[]
+            {
+                new GridPosition(5, 4),
+                new GridPosition(3, 4),
+                new GridPosition(5, 4),
+            },
+            nowTick: 20,
+            durationTicks: 30);
+
+        Assert.True(state.TryGetRetreatReentryCells(
+            nowTick: 49,
+            out IReadOnlyList<GridPosition> cells));
+        Assert.Equal(
+            new[]
+            {
+                new GridPosition(3, 4),
+                new GridPosition(5, 4),
+            },
+            cells);
+
+        DeadlockRecoveryCheckpoint checkpoint =
+            state.CaptureCheckpoint();
+        var restored = new DeadlockRecoveryState();
+        restored.RestoreCheckpoint(checkpoint);
+        Assert.True(restored.TryGetRetreatReentryCells(
+            nowTick: 30,
+            out IReadOnlyList<GridPosition> restoredCells));
+        Assert.Equal(cells, restoredCells);
+
+        Assert.False(restored.TryGetRetreatReentryCells(
+            nowTick: 50,
+            out IReadOnlyList<GridPosition> expiredCells));
+        Assert.Empty(expiredCells);
+    }
+
+    [Fact]
+    public void RetreatReentryAvoidance_ClearsForNewPathContext()
+    {
+        var state = new DeadlockRecoveryState();
+        state.BeginRetreatReentryAvoidance(
+            new[] { new GridPosition(2, 2) },
+            nowTick: 10,
+            durationTicks: 20);
+
+        state.ResetForNewPathContext(pathIndex: 0);
+
+        Assert.False(state.TryGetRetreatReentryCells(
+            nowTick: 10,
+            out _));
     }
 }

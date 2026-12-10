@@ -6,6 +6,7 @@ using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Persistence;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Tests;
 
@@ -41,6 +42,46 @@ public class AlgorithmProfileTests
         Assert.Equal("Dijkstra", scenario.CaptureRuntimeSnapshot(1).PathPlannerId);
         Assert.IsType<DijkstraPathPlanner>(
             ScenarioCompositionRoot.CreatePathPlanner(profile));
+    }
+
+    [Fact]
+    public void TrafficSchedulerProfile_ChangesIdentityAndAssemblesCandidate()
+    {
+        AlgorithmProfile baseline = AlgorithmProfile.Default;
+        AlgorithmProfile candidate =
+            baseline.WithTrafficSchedulerPolicyId(
+                TrafficSchedulerAlgorithmFactory.LoadBalancedPolicyId);
+
+        Assert.NotEqual(baseline.ProfileId, candidate.ProfileId);
+        Assert.Equal(
+            TrafficSchedulerAlgorithmFactory.SequentialPolicyId,
+            baseline.Traffic.SchedulerPolicyId);
+        Assert.IsType<SequentialTrafficScheduler>(
+            Catalog.CreateTrafficScheduler(baseline.Traffic));
+        Assert.IsType<LoadBalancedTrafficScheduler>(
+            Catalog.CreateTrafficScheduler(candidate.Traffic));
+
+        using SortingScenario scenario = CreateScenario(candidate);
+        Assert.Equal(
+            nameof(LoadBalancedTrafficScheduler),
+            scenario.Fleet.TrafficSchedulerPolicyId);
+    }
+
+    [Fact]
+    public void FairTaskProfile_AssemblesFairAssignmentPolicy()
+    {
+        AlgorithmProfile profile =
+            AlgorithmProfile.Default.WithTaskAssignmentPolicyId(
+                nameof(
+                    LeastAssignedNearestIdleRobotAssignmentPolicy));
+
+        using SortingScenario scenario = CreateScenario(profile);
+        SortingRuntimeSnapshot snapshot =
+            scenario.CaptureRuntimeSnapshot(1);
+
+        Assert.Equal(
+            nameof(LeastAssignedNearestIdleRobotAssignmentPolicy),
+            snapshot.ExecutionProfile.TaskPolicies.AssignmentPolicy);
     }
 
     [Fact]

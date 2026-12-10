@@ -22,7 +22,7 @@ public class SortingCenterVenueLayoutTests
         double height = venue.FocusBounds.BottomMeters - venue.FocusBounds.TopMeters;
 
         Assert.True(width / height > 1.3);
-        Assert.Equal(2, venue.Stations.GetByKind(StationKind.Pickup).Count);
+        Assert.Equal(3, venue.Stations.GetByKind(StationKind.Pickup).Count);
         Assert.Equal(10, venue.Stations.GetByKind(StationKind.Drop).Count);
     }
 
@@ -78,7 +78,7 @@ public class SortingCenterVenueLayoutTests
     }
 
     [Fact]
-    public void SortingCenterVenue_HasFewerPickupsAndMoreDropsOutsideWorkAreas()
+    public void SortingCenterVenue_HasThreePickupsAndMoreDropsOutsideWorkAreas()
     {
         ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst("sorting-center");
         HashSet<RobotSim.Core.Map.GridPosition> workCells = venue.Lanes
@@ -90,7 +90,7 @@ public class SortingCenterVenueLayoutTests
         IReadOnlyList<Station> drops =
             venue.Stations.GetByKind(StationKind.Drop);
 
-        Assert.Equal(2, pickups.Count);
+        Assert.Equal(3, pickups.Count);
         Assert.True(drops.Count >= 10);
         Assert.All(pickups, station => Assert.DoesNotContain(station.Cell, workCells));
         Assert.All(drops, station => Assert.DoesNotContain(station.Cell, workCells));

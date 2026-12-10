@@ -79,6 +79,43 @@ public class SortingScenarioHostBoundaryTests
                 "await _host.CreateFaultReplayContextAsync()"));
     }
 
+    [Fact]
+    public void StepObserver_PassesActualBatchDeltaToBusinessDispatch()
+    {
+        string hostSource = File.ReadAllText(
+            SourcePath("Simulation", "SortingScenarioHost.cs"));
+        string scenarioSource = File.ReadAllText(Path.GetFullPath(
+            Path.Combine(
+                Path.GetDirectoryName(ThisFile())!,
+                "..",
+                "..",
+                "src",
+                "RobotSim.Core",
+                "Simulation",
+                "SortingScenario.cs")));
+
+        Assert.Contains(
+            "_scenario.AdvanceBusiness(",
+            hostSource,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "report.DeltaSeconds",
+            hostSource,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "_scenario.AdvanceBusiness(report.Snapshot);",
+            hostSource,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "_dispatcher.Step(",
+            scenarioSource,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "deltaSeconds,",
+            scenarioSource,
+            StringComparison.Ordinal);
+    }
+
     private static string SourcePath(params string[] relativeSegments)
     {
         string testDirectory = Path.GetDirectoryName(ThisFile())!;

@@ -152,7 +152,7 @@ public sealed class RelayThroughputProbe
                 station.Id,
                 station.Kind,
                 station.Cell,
-                station.DwellSeconds,
+                2.0,
                 isPickup ? 3 : station.ServiceCapacity));
             if (!isPickup)
             {

@@ -161,6 +161,32 @@ public class EventReplanTriggerPolicyTests
     }
 
     [Fact]
+    public void Blocked_AcceptsUnresolvedRelationWithoutWaitingForThreshold()
+    {
+        Assert.True(FleetSimulation.IsEventReplanTriggered(
+            EventReplanTrigger.Blocked,
+            originalRelationStillExists: true,
+            new GridPosition(4, 6),
+            new GridPosition(4, 7),
+            blockedSinceTick: 10,
+            tick: 10,
+            persistentBlockTicks: 120));
+    }
+
+    [Fact]
+    public void Blocked_RejectsClearedRelation()
+    {
+        Assert.False(FleetSimulation.IsEventReplanTriggered(
+            EventReplanTrigger.Blocked,
+            originalRelationStillExists: false,
+            new GridPosition(4, 6),
+            new GridPosition(4, 7),
+            blockedSinceTick: 10,
+            tick: 10,
+            persistentBlockTicks: 120));
+    }
+
+    [Fact]
     public void UndefinedTrigger_IsRejected()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
@@ -265,6 +291,27 @@ public class EventReplanTriggerPolicyTests
             EventReplanQualityPolicy.RequireLowerObjectiveCost,
             currentObjectiveCost: 100,
             replannedObjectiveCost: 99));
+    }
+
+    [Fact]
+    public void BoundedDetourBudget_ExpandsByAttempt()
+    {
+        Assert.Equal(
+            2,
+            FleetSimulation.BoundedDetourExtraCells(
+                completedAttempts: 0));
+        Assert.Equal(
+            4,
+            FleetSimulation.BoundedDetourExtraCells(
+                completedAttempts: 1));
+        Assert.Equal(
+            6,
+            FleetSimulation.BoundedDetourExtraCells(
+                completedAttempts: 2));
+        Assert.Equal(
+            6,
+            FleetSimulation.BoundedDetourExtraCells(
+                completedAttempts: 20));
     }
 
     [Fact]

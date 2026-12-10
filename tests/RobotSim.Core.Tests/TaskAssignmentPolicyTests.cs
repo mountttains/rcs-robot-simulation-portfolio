@@ -31,6 +31,153 @@ public class TaskAssignmentPolicyTests
     }
 
     [Fact]
+    public void RoundRobinPolicy_SelectsNextRobotAndWrapsStably()
+    {
+        var policy = new RoundRobinIdleRobotAssignmentPolicy();
+        var task = new SortingTask("T0001", "P1", "D1", 0.0);
+        var request = new TaskAssignmentRequest(
+            task,
+            new WorldPosition(5.0, 5.0),
+            new[]
+            {
+                CreateRobot("R03", 9.0, 9.0),
+                CreateRobot("R01", 1.0, 1.0),
+                CreateRobot("R02", 5.0, 5.0),
+            });
+
+        Assert.Equal(
+            "R01",
+            policy.SelectRobot(request));
+        Assert.Equal(
+            "R02",
+            policy.SelectRobot(request with
+            {
+                LastAssignedRobotId = "R01",
+            }));
+        Assert.Equal(
+            "R03",
+            policy.SelectRobot(request with
+            {
+                LastAssignedRobotId = "R02",
+            }));
+        Assert.Equal(
+            "R01",
+            policy.SelectRobot(request with
+            {
+                LastAssignedRobotId = "R03",
+            }));
+    }
+
+    [Fact]
+    public void RoundRobinPolicy_SkipsBusyIdsAndUsesNextIdAfterWrappedCursor()
+    {
+        var policy = new RoundRobinIdleRobotAssignmentPolicy();
+        var task = new SortingTask("T0001", "P1", "D1", 0.0);
+        var request = new TaskAssignmentRequest(
+            task,
+            new WorldPosition(5.0, 5.0),
+            new[]
+            {
+                CreateRobot("R01", 1.0, 1.0),
+                CreateRobot("R04", 9.0, 9.0),
+            })
+        {
+            LastAssignedRobotId = "R03",
+        };
+
+        Assert.Equal("R04", policy.SelectRobot(request));
+        Assert.Equal(
+            "R01",
+            policy.SelectRobot(request with
+            {
+                LastAssignedRobotId = "R04",
+            }));
+    }
+
+    [Fact]
+    public void LeastAssignedPolicy_PrioritizesFairnessThenDistance()
+    {
+        var policy =
+            new LeastAssignedNearestIdleRobotAssignmentPolicy();
+        var task = new SortingTask("T0001", "P1", "D1", 0.0);
+        var request = new TaskAssignmentRequest(
+            task,
+            new WorldPosition(5.0, 5.0),
+            new[]
+            {
+                CreateRobot("R01", 5.0, 6.0),
+                CreateRobot("R02", 30.0, 30.0),
+                CreateRobot("R03", 20.0, 20.0),
+            })
+        {
+            AssignmentCounts = new Dictionary<string, int>
+            {
+                ["R01"] = 2,
+                ["R02"] = 1,
+                ["R03"] = 1,
+            },
+        };
+
+        Assert.Equal("R03", policy.SelectRobot(request));
+        Assert.Equal(
+            "R01",
+            policy.SelectRobot(request with
+            {
+                AssignmentCounts = new Dictionary<string, int>
+                {
+                    ["R01"] = 1,
+                    ["R02"] = 1,
+                    ["R03"] = 1,
+                },
+            }));
+    }
+
+    [Fact]
+    public void TrafficAwarePolicy_PrioritizesFairnessThenEstimatedTime()
+    {
+        var policy =
+            new LeastAssignedTrafficAwareIdleRobotAssignmentPolicy();
+        var task = new SortingTask("T0001", "P1", "D1", 0.0);
+        var request = new TaskAssignmentRequest(
+            task,
+            new WorldPosition(5.0, 5.0),
+            new[]
+            {
+                CreateRobot("R01", 5.0, 6.0),
+                CreateRobot("R02", 10.0, 10.0),
+                CreateRobot("R03", 20.0, 20.0),
+            })
+        {
+            AssignmentCounts = new Dictionary<string, int>
+            {
+                ["R01"] = 1,
+                ["R02"] = 1,
+                ["R03"] = 2,
+            },
+            EstimatedTravelSecondsByRobot =
+                new Dictionary<string, double>
+                {
+                    ["R01"] = 12.0,
+                    ["R02"] = 4.0,
+                    ["R03"] = 1.0,
+                },
+        };
+
+        Assert.Equal("R02", policy.SelectRobot(request));
+        Assert.Equal(
+            "R03",
+            policy.SelectRobot(request with
+            {
+                AssignmentCounts = new Dictionary<string, int>
+                {
+                    ["R01"] = 2,
+                    ["R02"] = 2,
+                    ["R03"] = 2,
+                },
+            }));
+    }
+
+    [Fact]
     public void SortingDispatcher_UsesInjectedAssignmentPolicy()
     {
         var map = new GridMap(20, 20, 0.5);
@@ -56,6 +203,93 @@ public class TaskAssignmentPolicyTests
         Assert.NotNull(policy.LastRequest);
         Assert.Equal(task.TaskId, policy.LastRequest!.Task.TaskId);
         Assert.Same(policy, dispatcher.AssignmentPolicy);
+    }
+
+    [Fact]
+    public void RoundRobinPolicy_ReachesLeftAndRightIdleRobots()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create(
+                "P1",
+                StationKind.Pickup,
+                new GridPosition(5, 5),
+                2.0,
+                1),
+            Station.Create(
+                "P2",
+                StationKind.Pickup,
+                new GridPosition(5, 20),
+                2.0,
+                1),
+            Station.Create(
+                "D1",
+                StationKind.Drop,
+                new GridPosition(24, 5)),
+            Station.Create(
+                "D2",
+                StationKind.Drop,
+                new GridPosition(24, 20)),
+        });
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            0.05);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 5));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 8));
+        AddRobot(fleet, map, "R03", new GridPosition(10, 12));
+        AddRobot(fleet, map, "R04", new GridPosition(18, 20));
+        AddRobot(fleet, map, "R05", new GridPosition(18, 23));
+        AddRobot(fleet, map, "R06", new GridPosition(18, 26));
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            assignmentPolicy:
+                new RoundRobinIdleRobotAssignmentPolicy());
+        SortingTask[] tasks =
+        [
+            dispatcher.CreateTask("P1", "D1", 0.0),
+            dispatcher.CreateTask("P2", "D2", 0.0),
+            dispatcher.CreateTask("P1", "D2", 0.0),
+            dispatcher.CreateTask("P2", "D1", 0.0),
+            dispatcher.CreateTask("P1", "D1", 0.0),
+            dispatcher.CreateTask("P2", "D2", 0.0),
+        ];
+
+        var assigned = new HashSet<string>(StringComparer.Ordinal);
+        for (int tick = 0; tick < 2_000 && assigned.Count < 6; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+            dispatcher.Step(
+                snapshot.Robots,
+                0.05,
+                snapshot.SimulatedSeconds);
+            foreach (SortingTask task in tasks)
+            {
+                if (task.AssignedRobotId is { } robotId)
+                {
+                    assigned.Add(robotId);
+                }
+            }
+        }
+
+        Assert.Equal(
+            new[] { "R01", "R02", "R03", "R04", "R05", "R06" },
+            assigned.Order(StringComparer.Ordinal));
+        TaskRepositoryState state =
+            dispatcher.CaptureTaskRepositoryState();
+        Assert.NotNull(state.LastAssignedRobotId);
+        Assert.Equal(
+            new[] { "R01", "R02", "R03", "R04", "R05", "R06" },
+            state.RobotAssignmentCounts
+                .OrderBy(count => count.RobotId, StringComparer.Ordinal)
+                .Select(count => count.RobotId));
+        Assert.All(
+            state.RobotAssignmentCounts,
+            count => Assert.Equal(1, count.Count));
     }
 
     [Fact]

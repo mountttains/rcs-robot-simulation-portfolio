@@ -112,15 +112,77 @@ public sealed class TurnAwarePathingTests
     }
 
     [Fact]
-    public void TurnCostModel_EncodesLexicographicOrder()
+    public void TurnCostModel_ChargesHalfTurnAsTwoQuarterTurns()
     {
-        // 编码必须保证「先比步数、再比转向数」：
-        // 多走一格的代价必须大于任何可能的转向数增量，否则会为了少拐弯而绕远。
-        const int maxPossibleTurns = 900;
+        const int turnWeight = 17;
+
+        int quarterTurn = PathCostModel.TurnCost(
+            incoming: 1,
+            outgoing: 2,
+            turnWeight);
+        int halfTurn = PathCostModel.TurnCost(
+            incoming: 1,
+            outgoing: 3,
+            turnWeight);
+
+        Assert.Equal(turnWeight, quarterTurn);
+        Assert.Equal(2 * quarterTurn, halfTurn);
+    }
+
+    [Fact]
+    public void MotionAlignedWeights_MakeSlowerRotationMoreExpensive()
+    {
+        var map = new GridMap(10, 10, 0.55);
+        var fastMotion = new PathMotionParameters(
+            MaxSpeedMps: 1.5,
+            AccelerationMps2: 2.0,
+            AngularSpeedDegPerSec: 180.0);
+        var slowMotion = fastMotion with
+        {
+            AngularSpeedDegPerSec = 90.0,
+        };
+
+        PathCostModel.PathCostWeights fast =
+            PathCostModel.CreateMotionAlignedWeights(map, fastMotion);
+        PathCostModel.PathCostWeights slow =
+            PathCostModel.CreateMotionAlignedWeights(map, slowMotion);
 
         Assert.True(
-            PathCostModel.StepCost > maxPossibleTurns * PathCostModel.TurnWeight,
-            $"一步的编码代价必须大于任何路径的最大转向总代价，否则字典序不成立。");
+            fast.TurnWeight > PathCostModel.StepWeight,
+            "1.5 m/s、180 °/s 时，一次 90° 转向已经比走一格更慢。");
+        Assert.True(
+            slow.TurnWeight > fast.TurnWeight,
+            $"慢速旋转必须更贵：180 °/s={fast.TurnWeight}，90 °/s={slow.TurnWeight}。");
+    }
+
+    [Fact]
+    public void Planner_UsesMotionAlignedWeightsByDefault()
+    {
+        var map = new GridMap(10, 10, 0.55);
+        var motion = new PathMotionParameters(
+            MaxSpeedMps: 1.5,
+            AccelerationMps2: 2.0,
+            AngularSpeedDegPerSec: 180.0);
+        var request = new PathPlanningRequest(
+            map,
+            new GridPosition(2, 2),
+            new GridPosition(6, 7),
+            InitialHeadingRadians: Math.PI / 2.0,
+            Motion: motion);
+
+        PathResult result = AStarPathfinder.FindPath(request);
+        PathCostModel.PathCostWeights weights =
+            PathCostModel.CreateMotionAlignedWeights(map, motion);
+
+        Assert.True(result.Success);
+        Assert.Equal(
+            PathCostModel.EvaluatePathCost(request, result.Cells),
+            result.ObjectiveCost);
+        Assert.Equal(
+            (result.Cells.Count - 1) * PathCostModel.StepWeight +
+            result.TurnCount * weights.TurnWeight +
+            result.EdgeCellCount * weights.EdgeWeight,
+            result.ObjectiveCost);
     }
 
     [Fact]

@@ -17,16 +17,100 @@ public class PathExecutionPlannerTests
             new(5, 5),
             new(5, 6),
             new(5, 7),
-            new(6, 7),
+            new(5, 8),
+            new(5, 9),
+            new(6, 9),
         };
 
         ExecutionSegmentPlan full = planner.PlanSegment(route, 0);
         ExecutionSegmentPlan window = planner.PlanSegment(route, 0, reservationWindowCells: 1);
 
-        Assert.Equal(2, full.EndIndex);
-        Assert.Equal(new GridPosition(5, 7), full.DestinationCell);
+        Assert.Equal(4, full.EndIndex);
+        Assert.Equal(new GridPosition(5, 9), full.DestinationCell);
         Assert.Equal(1, window.EndIndex);
         Assert.Equal(new[] { new GridPosition(5, 5), new GridPosition(5, 6) }, window.Cells);
+    }
+
+    [Fact]
+    public void PlanSegment_WindowOneStopsBeforeDistantProtectedZone()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route =
+        {
+            new(5, 0),
+            new(5, 1),
+            new(5, 2),
+            new(5, 3),
+            new(5, 4),
+            new(5, 5),
+            new(5, 6),
+        };
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 1,
+            protectedCells: new HashSet<GridPosition> { route[4] });
+
+        Assert.Equal(1, segment.EndIndex);
+        Assert.Equal(1, segment.EffectiveReservationEndIndex);
+        Assert.Equal(new[] { route[0], route[1] }, segment.Cells);
+    }
+
+    [Fact]
+    public void PlanSegment_IntersectionZoneIsReservedAtomically()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route =
+        {
+            new(5, 0),
+            new(5, 1),
+            new(5, 2),
+            new(5, 3),
+            new(5, 4),
+            new(5, 5),
+            new(5, 6),
+        };
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 4,
+            protectedCells: new HashSet<GridPosition> { route[4] });
+
+        Assert.Equal(5, segment.EndIndex);
+        Assert.Equal(5, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[5], segment.DestinationCell);
+        Assert.Equal(route[5], segment.ReservationDestinationCell);
+        Assert.Equal(route[..6], segment.Cells);
+    }
+
+    [Fact]
+    public void PlanSegment_TurnZoneReservesExitButMoveStopsAtCorner()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route =
+        {
+            new(5, 0),
+            new(5, 1),
+            new(5, 2),
+            new(5, 3),
+            new(5, 4),
+            new(5, 5),
+            new(5, 6),
+            new(6, 6),
+        };
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 5);
+
+        Assert.Equal(6, segment.EndIndex);
+        Assert.Equal(7, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[6], segment.DestinationCell);
+        Assert.Equal(route[7], segment.ReservationDestinationCell);
+        Assert.Equal(route, segment.Cells);
     }
 
     [Fact]
@@ -113,10 +197,15 @@ public class PathExecutionPlannerTests
         public ExecutionSegmentPlan PlanSegment(
             IReadOnlyList<GridPosition> route,
             int startIndex,
-            int reservationWindowCells = 0)
+            int reservationWindowCells = 0,
+            IReadOnlySet<GridPosition>? protectedCells = null)
         {
             SegmentPlans++;
-            return _inner.PlanSegment(route, startIndex, reservationWindowCells);
+            return _inner.PlanSegment(
+                route,
+                startIndex,
+                reservationWindowCells,
+                protectedCells);
         }
 
         public ExecutionCommandPlan PlanNextCommand(

@@ -34,9 +34,11 @@ public class SimulationFaultExperimentsTests
 
         Assert.True(
             SpinWait.SpinUntil(
-                () => host.RunState == SimulationRunState.Faulted,
+                () => host.InvariantViolation is not null ||
+                      host.Fault is not null,
                 TimeSpan.FromSeconds(2)),
             "测试注入的同格冲突未使宿主进入 Faulted。");
+        Assert.Equal(SimulationRunState.Faulted, host.RunState);
         Assert.Null(host.Fault);
         InvariantViolation violation = Assert.IsType<InvariantViolation>(
             host.InvariantViolation);
@@ -90,9 +92,11 @@ public class SimulationFaultExperimentsTests
 
         Assert.True(
             SpinWait.SpinUntil(
-                () => host.RunState == SimulationRunState.Faulted,
+                () => host.InvariantViolation is not null ||
+                      host.Fault is not null,
                 TimeSpan.FromSeconds(2)),
             "实际所在格未自持时，宿主未进入 Faulted。");
+        Assert.Equal(SimulationRunState.Faulted, host.RunState);
         InvariantViolation violation = Assert.IsType<InvariantViolation>(
             host.InvariantViolation);
         Assert.Equal(InvariantSupervisor.CurrentCellReservationCode, violation.Code);

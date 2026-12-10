@@ -28,6 +28,33 @@ public class FleetSimulationTests
         return fleet;
     }
 
+    private static FleetSimulation CreateFleetWithTuning(
+        GridMap map,
+        FleetTuningOptions tuning,
+        params (string Id, GridPosition Start)[] robots)
+    {
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            stepSeconds: 0.05,
+            tuning: tuning);
+        foreach ((string id, GridPosition start) in robots)
+        {
+            WorldPosition center = map.GetCellCenter(start);
+            fleet.AddRobot(new AgvRobot(
+                id,
+                new Pose2D(
+                    center.XMeters,
+                    center.YMeters,
+                    0.0),
+                3.0,
+                6.0,
+                360.0));
+        }
+
+        return fleet;
+    }
+
     /// <summary>跑指定 tick，返回每 tick 是否出现同格冲突。</summary>
     private static IReadOnlyList<(long Tick, GridPosition Cell, string First, string Second)> RunAndDetectConflicts(
         FleetSimulation fleet,
@@ -430,6 +457,147 @@ public class FleetSimulationTests
         Assert.True(
             peakSpeed > 2.5,
             $"峰值速度只有 {peakSpeed:0.###} m/s，说明速度仍被逐格清零限制。");
+    }
+
+    [Fact]
+    public void StraightRun_WithTwoCellReservation_ExtendsMovingSegment()
+    {
+        GridMap map = CreateMap();
+        var start = new GridPosition(15, 5);
+        var goal = new GridPosition(15, 13);
+        FleetTuningOptions tuning =
+            FleetTuningOptions.Default with
+            {
+                SegmentReservationCells = 2,
+            };
+        FleetSimulation fleet = CreateFleetWithTuning(
+            map,
+            tuning,
+            ("R01", start));
+        fleet.SetGoal("R01", goal);
+
+        int interiorStops = 0;
+        bool hasMoved = false;
+        double peakSpeed = 0.0;
+        for (int tick = 0; tick < 4000; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+            AgvSnapshot robot = snapshot.Robots[0];
+            peakSpeed = Math.Max(peakSpeed, robot.SpeedMps);
+
+            if (robot.SpeedMps > 0.05)
+            {
+                hasMoved = true;
+            }
+            else if (hasMoved &&
+                     robot.State != DispatchState.Arrived)
+            {
+                interiorStops++;
+            }
+
+            if (robot.State == DispatchState.Arrived)
+            {
+                break;
+            }
+        }
+
+        FleetSnapshot final = fleet.GetSnapshot();
+        Assert.Equal(DispatchState.Arrived, final.Robots[0].State);
+        Assert.Equal(goal, final.Robots[0].Cell);
+        Assert.True(
+            interiorStops <= 1,
+            $"2 格预约窗口下 8 格直线中途停车 {interiorStops} 次；" +
+            "预约窗口仍被错误地当成运动终点。");
+        Assert.True(
+            peakSpeed > 2.5,
+            $"2 格预约窗口下峰值速度仅 {peakSpeed:0.###} m/s。");
+    }
+
+    [Fact]
+    public void HeadOnConflict_TaskBlockerSidestepsBeforeRequesterDetours()
+    {
+        var open = new HashSet<GridPosition>
+        {
+            new(1, 2),
+            new(2, 2),
+            new(3, 2),
+            new(4, 2),
+            new(3, 3),
+        };
+        var blocked = new List<GridPosition>();
+        for (int row = 0; row < 7; row++)
+        {
+            for (int column = 0; column < 7; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (!open.Contains(cell))
+                {
+                    blocked.Add(cell);
+                }
+            }
+        }
+
+        var map = new GridMap(7, 7, 0.55, blocked);
+        FleetTuningOptions tuning =
+            FleetTuningOptions.IntersectionAwareFallback with
+            {
+                CooperativeEvacuation = false,
+                BlockedSegmentFallbackCells = 0,
+            };
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            stepSeconds: 0.05,
+            tuning: tuning,
+            robotTaskPresence: _ => true);
+        foreach ((string id, GridPosition start) in new[]
+                 {
+                     ("R01", new GridPosition(1, 2)),
+                     ("R02", new GridPosition(3, 2)),
+                 })
+        {
+            WorldPosition center = map.GetCellCenter(start);
+            fleet.AddRobot(new AgvRobot(
+                id,
+                new Pose2D(
+                    center.XMeters,
+                    center.YMeters,
+                    0.0),
+                3.0,
+                6.0,
+                360.0));
+        }
+
+        fleet.SetGoal("R02", new GridPosition(1, 2));
+        fleet.Step();
+        fleet.SetGoal("R01", new GridPosition(4, 2));
+
+        bool blockerSidestepped = false;
+        for (int tick = 0; tick < 1200; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+            blockerSidestepped |=
+                snapshot.Robots.Single(robot =>
+                    robot.RobotId == "R02").Cell ==
+                new GridPosition(3, 3);
+            if (snapshot.Robots.All(robot =>
+                    robot.State == DispatchState.Arrived))
+            {
+                break;
+            }
+        }
+
+        FleetSnapshot final = fleet.GetSnapshot();
+        Assert.True(
+            blockerSidestepped,
+            "任务阻塞车 R02 未执行一格协同侧让。");
+        Assert.All(
+            final.Robots,
+            robot => Assert.Equal(
+                DispatchState.Arrived,
+                robot.State));
     }
 
     [Fact]

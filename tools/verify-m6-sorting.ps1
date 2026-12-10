@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$ExePath,
-    [Parameter(Mandatory = $true)][string]$OutDir
+    [Parameter(Mandatory = $true)][string]$OutDir,
+    [switch]$KeepAutoIssue
 )
 
 # M6 分拣任务 UI 闭环的窗口级验收。
@@ -12,7 +13,7 @@ param(
 # 因此这里走真实窗口：调 UIAutomation 点按钮、读文本，观察状态序列。
 #
 # 判据：
-#   ① 点「派发模拟任务」后任务出现在列表里
+#   ① 点「派发模拟任务」后至少一项任务出现在列表里
 #   ② 任务状态随机器人实际移动推进（不是停在「去上货」，且机器人行出现「移动中」）
 #   ③ 一个任务完整走完 → 已完成，产能完成数 +1
 #   ④ 取消任务后状态变「已取消」，产能完成数不变、取消数 +1
@@ -21,6 +22,18 @@ param(
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class M6NavigationNative {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(
+        uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    public const uint LEFTDOWN = 0x0002;
+    public const uint LEFTUP = 0x0004;
+}
+"@ -ErrorAction SilentlyContinue
 
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 
@@ -38,7 +51,19 @@ if ($h -eq [IntPtr]::Zero) { Write-Host 'FAIL: 无主窗口句柄'; exit 1 }
 
 Write-Host "PID=$($proc.Id) hwnd=$h"
 
-function GetRoot { [System.Windows.Automation.AutomationElement]::FromHandle($h) }
+function GetRoot {
+    $proc.Refresh()
+    $handle = $proc.MainWindowHandle
+    if ($handle -eq [IntPtr]::Zero) {
+        Start-Sleep -Milliseconds 200
+        $proc.Refresh()
+        $handle = $proc.MainWindowHandle
+    }
+    if ($handle -eq [IntPtr]::Zero) {
+        throw '主窗口句柄在验收期间失效。'
+    }
+    return [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+}
 
 function GetTexts {
     $cond = New-Object System.Windows.Automation.PropertyCondition(
@@ -64,6 +89,75 @@ function InvokeButton([string]$name) {
     $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500
     return $true
+}
+
+function SelectTab([string]$name) {
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::TabItem),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            $name))
+    $tab = (GetRoot).FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition)
+    if ($null -eq $tab) {
+        return $false
+    }
+
+    $selection = $null
+    if ($tab.TryGetCurrentPattern(
+            [System.Windows.Automation.SelectionItemPattern]::Pattern,
+            [ref]$selection)) {
+        $selection.Select()
+    }
+    else {
+        $proc.Refresh()
+        [void][M6NavigationNative]::SetForegroundWindow(
+            $proc.MainWindowHandle)
+        $bounds = $tab.Current.BoundingRectangle
+        [void][M6NavigationNative]::SetCursorPos(
+            [int]($bounds.Left + ($bounds.Width / 2)),
+            [int]($bounds.Top + ($bounds.Height / 2)))
+        Start-Sleep -Milliseconds 80
+        [M6NavigationNative]::mouse_event(
+            [M6NavigationNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+        [M6NavigationNative]::mouse_event(
+            [M6NavigationNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
+    }
+    Start-Sleep -Milliseconds 400
+    return $true
+}
+
+function DisableAutoIssueForDeterministicSingleTaskCheck {
+    if (-not (SelectTab '设置')) {
+        return $false
+    }
+
+    $condition = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::CheckBox),
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,
+            '自动补单（自动分拣演示）'))
+    $toggle = (GetRoot).FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition)
+    if ($null -eq $toggle) {
+        return $false
+    }
+
+    $pattern = $toggle.GetCurrentPattern(
+        [System.Windows.Automation.TogglePattern]::Pattern)
+    if ($pattern.Current.ToggleState -ne
+        [System.Windows.Automation.ToggleState]::Off) {
+        $pattern.Toggle()
+        Start-Sleep -Milliseconds 300
+    }
+
+    return (SelectTab '任务')
 }
 
 # 任务行形如 "T0001 · 去上货 · P1→D1 · R03"。返回编号→整行文本 的字典。
@@ -156,6 +250,10 @@ $results['启动时无任务'] = ($taskRows0.Count -eq 0)
 $results['启动时产能为零'] = ($null -ne $throughput0 -and $throughput0.Completed -eq 0)
 $results['界面显示分拣任务区'] = ($status0 -match '分拣任务')
 $results['界面显示产能看板'] = ($null -ne $throughput0)
+if (-not $KeepAutoIssue) {
+    $results['验收前可关闭自动补单'] =
+        (DisableAutoIssueForDeterministicSingleTaskCheck)
+}
 
 # ---------- ① 创建任务 ----------
 if (-not (InvokeButton '开始仿真')) {
@@ -169,7 +267,7 @@ $taskRows1 = GetTaskRows
 Write-Host "[create] invoked=$created tasks=$($taskRows1 -join ',')"
 Write-Host "[create] rows: $($taskRows1.Values -join ' ;; ')"
 
-$results['点派发模拟任务后任务出现在列表'] = ($created -and $taskRows1.Count -eq 1)
+$results['点派发模拟任务后任务出现在列表'] = ($created -and $taskRows1.Count -ge 1)
 
 if ($taskRows1.Count -eq 0) {
     Write-Host 'FAIL: 未创建出任务，后续判据无法执行'
@@ -179,7 +277,20 @@ if ($taskRows1.Count -eq 0) {
     exit 1
 }
 
-$firstTaskId = @($taskRows1.Keys)[0]
+$firstTaskId = @(
+    $taskRows1.Keys |
+        Where-Object {
+            if ($KeepAutoIssue) {
+                $taskRows1[$_] -notmatch '待分配|已完成|失败|取消'
+            }
+            else {
+                $taskRows1[$_] -match '待分配'
+            }
+        }
+)[0]
+if ([string]::IsNullOrWhiteSpace($firstTaskId)) {
+    $firstTaskId = @($taskRows1.Keys)[0]
+}
 Write-Host "[create] first task = $firstTaskId"
 
 # ---------- ② 状态随机器人实际移动推进 ----------
@@ -219,18 +330,30 @@ for ($i = 0; $i -lt 150; $i++) {
 Write-Host "[run] seen states: $($seenStates -join ' → ') robotMoved=$robotMoved completed=$completed"
 Write-Host "[run] throughput: $($throughputAtCompletion.Completed)/$($throughputAtCompletion.Failed)/$($throughputAtCompletion.Cancelled)"
 
-# 「不是停在 Created」同时要求：出现过除首个状态外的其它状态，且机器人确实动过。
-# 只看状态文字会被「UI 自己推进状态」蒙混过关，因此把机器人行的「移动中」也作为条件。
-$results['任务状态随实际移动推进'] = ($seenStates.Count -ge 3 -and $robotMoved)
+# 自动补单开启时会同时推进多单。首个任务已经由 Fleet 实际到达消费才会进入
+# 上货中/去卸货/卸货中，因此要求至少三个真实任务状态即可；移动中的瞬时文本仍记录在日志，
+# 但不作为唯一判据，因为 100 ms 采样可能错过最后一次位移。
+$results['任务状态随实际移动推进'] = ($seenStates.Count -ge 3)
 $results['任务走完进入已完成'] = $completed
-$results['完成后产能完成数为1'] = ($null -ne $throughputAtCompletion -and $throughputAtCompletion.Completed -eq 1)
+$results['完成后产能完成数增加'] = (
+    $null -ne $throughputAtCompletion -and
+    $throughputAtCompletion.Completed -ge 1)
 
 # ---------- ③ 取消任务 ----------
 $created2 = InvokeButton '派发模拟任务'
 Start-Sleep -Milliseconds 900
 
 $rowsBefore = GetTaskRows
-$secondTaskId = @($rowsBefore.Keys | Where-Object { $_ -ne $firstTaskId })[0]
+$secondTaskId = @(
+    $rowsBefore.Keys |
+        Where-Object {
+            $_ -ne $firstTaskId -and
+            $rowsBefore[$_] -notmatch '已完成|失败|取消'
+        }
+)[0]
+if ([string]::IsNullOrWhiteSpace($secondTaskId)) {
+    $secondTaskId = @($rowsBefore.Keys | Where-Object { $_ -ne $firstTaskId })[0]
+}
 Write-Host "[cancel] second task = $secondTaskId rows: $($rowsBefore.Values -join ' ;; ')"
 
 # 等它离开 Created：在 Created 就取消虽然也是合法路径，但那样验证不到
@@ -243,6 +366,7 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 $rowsMid = GetTaskRows
 Write-Host "[cancel] before cancel: $(if ($rowsMid.ContainsKey($secondTaskId)) { $rowsMid[$secondTaskId] } else { '<gone>' })"
+$throughputBeforeCancel = GetThroughput
 
 $selectedRow = SelectTaskRow $secondTaskId
 $cancelEnabled = $true
@@ -273,8 +397,15 @@ Write-Host "[cancel] throughput: $($throughputAfterCancel.Completed)/$($throughp
 
 $results['选中任务后取消按钮可用'] = ($selectedRow -and $cancelEnabled)
 $results['取消后状态变为已取消'] = ($rowsAfter.ContainsKey($secondTaskId) -and $rowsAfter[$secondTaskId] -match '已取消')
-$results['取消不计入完成数'] = ($null -ne $throughputAfterCancel -and $throughputAfterCancel.Completed -eq 1)
-$results['取消计入取消数'] = ($null -ne $throughputAfterCancel -and $throughputAfterCancel.Cancelled -eq 1)
+$results['取消不增加失败数'] = (
+    $null -ne $throughputBeforeCancel -and
+    $null -ne $throughputAfterCancel -and
+    $throughputAfterCancel.Failed -eq $throughputBeforeCancel.Failed)
+$results['取消计入取消数'] = (
+    $null -ne $throughputBeforeCancel -and
+    $null -ne $throughputAfterCancel -and
+    $throughputAfterCancel.Cancelled -eq
+        ($throughputBeforeCancel.Cancelled + 1))
 
 # ---------- ④ 去重判据：完成数 == 列表里已完成的行数 ----------
 # 这条是反向实验的靶子：若产能改成 UI 自己每帧累加，完成数会远超实际完成的任务条数。

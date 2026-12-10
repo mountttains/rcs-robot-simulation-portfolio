@@ -514,6 +514,27 @@ public class PathExecutionControllerTests
     }
 
     [Fact]
+    public void BeginAutomaticDeadlockRetry_ClearsFailureWithoutConsumingExecutionRetry()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner());
+        controller.State.PublishFailure(
+            "DEADLOCK_RECOVERY_FAILED",
+            "死锁恢复失败",
+            new GridPosition(5, 5));
+        controller.State.ObserveBlockedCell(new GridPosition(5, 6), 10);
+
+        controller.BeginAutomaticDeadlockRetry();
+
+        Assert.Null(controller.State.LastOutcome);
+        Assert.Null(controller.State.BlockedCell);
+        Assert.Equal(-1, controller.State.BlockedSinceTick);
+        Assert.Equal(0, controller.State.ExecutionRetryCount);
+    }
+
+    [Fact]
     public void RecordFailureReason_ChangesOnlyFailureClassification()
     {
         GridMap map = PathfindingTestMaps.CreateEmpty();

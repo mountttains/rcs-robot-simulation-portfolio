@@ -22,7 +22,9 @@ public class TaskReturningTests
 {
     private const double StepSeconds = 0.05;
 
-    private static (SortingDispatcher Dispatcher, FleetSimulation Fleet) CreateScenario(Station[] standbys)
+    private static (SortingDispatcher Dispatcher, FleetSimulation Fleet) CreateScenario(
+        Station[] standbys,
+        ITaskReturnPolicy? returnPolicy = null)
     {
         var map = new GridMap(30, 30, 0.55);
 
@@ -37,7 +39,11 @@ public class TaskReturningTests
         WorldPosition start = map.GetCellCenter(new GridPosition(10, 10));
         fleet.AddRobot(new AgvRobot("R01", new Pose2D(start.XMeters, start.YMeters, 0.0), 3.0, 6.0, 360.0));
 
-        var dispatcher = new SortingDispatcher(fleet, map, new StationMap(all));
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            new StationMap(all),
+            returnPolicy: returnPolicy);
         return (dispatcher, fleet);
     }
 
@@ -58,6 +64,24 @@ public class TaskReturningTests
                 return;
             }
         }
+    }
+
+    [Fact]
+    public void NoReturnPolicy_CompletesAtDropAndReleasesRobot()
+    {
+        (SortingDispatcher dispatcher, FleetSimulation fleet) =
+            CreateScenario(
+                new[] { Station.Create("C1", StationKind.Charging, new GridPosition(5, 25)) },
+                new NoReturnTaskReturnPolicy());
+
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+        Run(dispatcher, fleet, maxTicks: 4000, stopWhen: _ => task.IsTerminal);
+
+        Assert.Equal(TaskState.Completed, task.State);
+        Assert.Null(task.ReturnCell);
+        Assert.Equal(
+            new GridPosition(5, 15),
+            Assert.Single(fleet.GetSnapshot().Robots).Cell);
     }
 
     [Fact]
@@ -450,7 +474,14 @@ public class StandbyCellReturnTests
             all.AddRange(extraStations);
         }
 
-        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        // Automatic sorting uses traffic-aware planning. In this two-robot case the farther
+        // standby cell lies behind the nearer occupied standby cell; planning without peer
+        // occupancy can create a permanent blocked tail even though both targets are distinct.
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            StepSeconds,
+            FleetTuningOptions.IntersectionAwareFallback);
 
         GridPosition[] starts = robotCount == 1
             ? new[] { new GridPosition(10, 10) }

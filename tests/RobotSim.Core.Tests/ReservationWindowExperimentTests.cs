@@ -44,6 +44,26 @@ public sealed class ReservationWindowExperimentTests
         return fleet;
     }
 
+    private static FleetSimulation CreateSingleRobot(
+        GridMap map,
+        FleetTuningOptions tuning,
+        GridPosition start)
+    {
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            StepSeconds,
+            tuning);
+        WorldPosition center = map.GetCellCenter(start);
+        fleet.AddRobot(new AgvRobot(
+            "R01",
+            new Pose2D(center.XMeters, center.YMeters, 0.0),
+            1.5,
+            2.0,
+            90.0));
+        return fleet;
+    }
+
     /// <summary>跑固定 tick 数，返回（格占用次数、等待 tick 总数、是否出现同格）。</summary>
     private static (int ReservedCellTicks, int WaitingTicks, bool SharedCell) Run(
         FleetSimulation fleet,
@@ -84,23 +104,27 @@ public sealed class ReservationWindowExperimentTests
     [Fact]
     public void SlidingWindow_ReducesHeldCellsPerTick()
     {
-        GridMap map = PathfindingTestMaps.CreateWallWithGap();
+        GridMap map = PathfindingTestMaps.CreateEmpty();
 
         // 整段独占（历史行为）。
-        FleetSimulation full = CreateOpposingCorridor(map, FleetTuningOptions.Default);
+        FleetSimulation full = CreateSingleRobot(
+            map,
+            FleetTuningOptions.Default,
+            new GridPosition(20, 2));
         (int fullReserved, _, bool fullShared) = Run(full, 600, f =>
         {
-            f.SetGoal("R01", new GridPosition(20, 20));
-            f.SetGoal("R02", new GridPosition(20, 2));
+            f.SetGoal("R01", new GridPosition(20, 28));
             return true;
         });
 
         // 视窗 3 格。
-        FleetSimulation windowed = CreateOpposingCorridor(map, FleetTuningOptions.WithSlidingWindow(3));
+        FleetSimulation windowed = CreateSingleRobot(
+            map,
+            FleetTuningOptions.WithSlidingWindow(3),
+            new GridPosition(20, 2));
         (int windowReserved, _, bool windowShared) = Run(windowed, 600, f =>
         {
-            f.SetGoal("R01", new GridPosition(20, 20));
-            f.SetGoal("R02", new GridPosition(20, 2));
+            f.SetGoal("R01", new GridPosition(20, 28));
             return true;
         });
 
@@ -205,6 +229,26 @@ public sealed class ReservationWindowExperimentTests
 
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new FleetSimulation(map, intersections, StepSeconds, new FleetTuningOptions(MaxRecoveryAttempts: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(SegmentReservationCells: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    BlockedSegmentFallbackCells: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new FleetSimulation(
+                map,
+                intersections,
+                StepSeconds,
+                new FleetTuningOptions(
+                    BlockedSegmentFallbackMinDistanceCells: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new FleetSimulation(
                 map,

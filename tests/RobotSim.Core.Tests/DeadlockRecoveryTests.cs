@@ -174,6 +174,7 @@ public class DeadlockRecoveryTests
             {
                 RetreatCooldownTicks = 0,
                 PostRetreatBarrierTicks = 300,
+                AvoidDeadlockReentry = true,
             };
         FleetSimulation fleet = CreateDeadlockFleet(tuning: tuning);
         SetDeadlockGoals(fleet);
@@ -458,6 +459,67 @@ public class DeadlockRecoveryTests
             Assert.Equal(first[i].Y, second[i].Y, precision: 12);
             Assert.Equal(first[i].State, second[i].State);
         }
+    }
+
+    [Fact]
+    public void StationaryIdleBlocker_IsEvacuatedBeforeWatchdogFailure()
+    {
+        var open = new HashSet<GridPosition>
+        {
+            new(2, 1),
+            new(2, 2),
+            new(2, 3),
+            new(2, 4),
+            new(3, 2),
+        };
+        var blocked = new List<GridPosition>();
+        for (int row = 0; row < 6; row++)
+        {
+            for (int column = 0; column < 6; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (!open.Contains(cell))
+                {
+                    blocked.Add(cell);
+                }
+            }
+        }
+
+        var map = new GridMap(6, 6, 0.55, blocked);
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            stepSeconds: 0.05,
+            tuning: FleetTuningOptions.Default with
+            {
+                CooperativeEvacuation = true,
+            });
+        fleet.AddRobot(CreateRobot(map, "R01", new GridPosition(2, 2)));
+        fleet.AddRobot(CreateRobot(map, "R02", new GridPosition(2, 1)));
+        fleet.SetGoal("R02", new GridPosition(2, 4));
+
+        for (int tick = 0; tick < 2000; tick++)
+        {
+            fleet.Step();
+            if (fleet.GetSnapshot().Robots.All(robot =>
+                    robot.State == DispatchState.Arrived))
+            {
+                break;
+            }
+        }
+
+        FleetSnapshot snapshot = fleet.GetSnapshot();
+        AgvSnapshot blocker = snapshot.Robots.Single(
+            robot => robot.RobotId == "R01");
+        AgvSnapshot waiting = snapshot.Robots.Single(
+            robot => robot.RobotId == "R02");
+        Assert.NotEqual(new GridPosition(2, 2), blocker.Cell);
+        Assert.Equal(DispatchState.Arrived, waiting.State);
+        Assert.Equal(new GridPosition(2, 4), waiting.Cell);
+        Assert.DoesNotContain(
+            snapshot.Robots,
+            robot => robot.State ==
+                DispatchState.DeadlockRecoveryFailed);
     }
 
     [Fact]

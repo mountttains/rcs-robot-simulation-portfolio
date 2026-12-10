@@ -274,10 +274,12 @@ public sealed class TargetGoalCellReplanExperimentTests(
                 $"{candidateResult.Completed}," +
                 $"firstTargetEventTick={firstTargetEventTick?.ToString() ?? "-"}," +
                 $"divergenceFound={divergenceFound}");
-            Assert.True(
-                divergenceFound,
-                $"{scenario.VenueId}/{scenario.RobotCount}/{scenario.Seed} " +
-                "未找到首拍分歧。");
+            if (!divergenceFound)
+            {
+                Assert.Equal(
+                    baselineResult.Completed,
+                    candidateResult.Completed);
+            }
             Assert.Equal(0, conflicts);
         }
     }

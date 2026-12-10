@@ -406,6 +406,63 @@ public class PathExecutionStateTests
     }
 
     [Fact]
+    public void TaskRepositoryExecutionCheckpoint_PreservesRetreatReentryAvoidance()
+    {
+        var cell = new GridPosition(3, 4);
+        var executionState = new PathExecutionState();
+        executionState.AssignGoal(cell);
+        executionState.Accept(new[] { cell });
+        PathExecutionCheckpoint execution =
+            executionState.CaptureCheckpoint();
+        var deadlock = new DeadlockRecoveryState();
+        deadlock.BeginRetreatReentryAvoidance(
+            new[]
+            {
+                new GridPosition(4, 4),
+                new GridPosition(5, 4),
+            },
+            nowTick: 10,
+            durationTicks: 60);
+        var traffic = new TrafficCheckpoint(
+            Revision: 0,
+            Holds: [new TrafficReservationHold("R01", [cell])],
+            WaitFor: []);
+        var checkpoint = new FleetExecutionCheckpoint(
+            TickCount: 10,
+            SimulatedSeconds: 0.5,
+            traffic,
+            [
+                new RobotExecutionCheckpoint(
+                    "R01",
+                    cell,
+                    DispatchState.AwaitingReservation,
+                    deadlock.CaptureCheckpoint(),
+                    execution,
+                    Physical: null,
+                    DevicePort: null),
+            ]);
+
+        TaskRepositoryExecutionCheckpoint document =
+            TaskRepositoryExecutionCheckpoint.Capture(checkpoint);
+        FleetExecutionCheckpoint restored = document.RestoreRuntime();
+
+        RobotExecutionCheckpoint restoredRobot =
+            Assert.Single(restored.Robots);
+        var restoredDeadlock = new DeadlockRecoveryState();
+        restoredDeadlock.RestoreCheckpoint(restoredRobot.DeadlockRecovery);
+        Assert.True(restoredDeadlock.TryGetRetreatReentryCells(
+            nowTick: 10,
+            out IReadOnlyList<GridPosition> cells));
+        Assert.Equal(
+            new[]
+            {
+                new GridPosition(4, 4),
+                new GridPosition(5, 4),
+            },
+            cells);
+    }
+
+    [Fact]
     public void EventDrivenReplanCooldown_IsOwnedAndCheckpointed()
     {
         var state = new PathExecutionState();

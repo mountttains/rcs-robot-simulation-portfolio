@@ -49,6 +49,14 @@ public class TaskPolicyIdentityTests
             nameof(NearestIdleRobotAssignmentPolicy),
             TaskPolicyIdentity.Describe(new NearestIdleRobotAssignmentPolicy()));
         Assert.Equal(
+            nameof(RoundRobinIdleRobotAssignmentPolicy),
+            TaskPolicyIdentity.Describe(
+                new RoundRobinIdleRobotAssignmentPolicy()));
+        Assert.Equal(
+            nameof(LeastAssignedNearestIdleRobotAssignmentPolicy),
+            TaskPolicyIdentity.Describe(
+                new LeastAssignedNearestIdleRobotAssignmentPolicy()));
+        Assert.Equal(
             nameof(DefaultTaskReturnPolicy),
             TaskPolicyIdentity.Describe(new DefaultTaskReturnPolicy()));
         Assert.Equal(
@@ -60,6 +68,19 @@ public class TaskPolicyIdentityTests
         Assert.Equal(
             nameof(PreserveTaskExecutionFailurePolicy),
             TaskPolicyIdentity.Describe(new PreserveTaskExecutionFailurePolicy()));
+    }
+
+    [Fact]
+    public void AssignmentFactory_CreatesNamedFairCandidates()
+    {
+        Assert.IsType<RoundRobinIdleRobotAssignmentPolicy>(
+            TaskAssignmentPolicyFactory.CreateById(
+                nameof(RoundRobinIdleRobotAssignmentPolicy)));
+        Assert.IsType<LeastAssignedNearestIdleRobotAssignmentPolicy>(
+            TaskAssignmentPolicyFactory.CreateById(
+                nameof(LeastAssignedNearestIdleRobotAssignmentPolicy)));
+        Assert.Throws<ArgumentException>(() =>
+            TaskAssignmentPolicyFactory.CreateById("Unknown"));
     }
 
     [Fact]
