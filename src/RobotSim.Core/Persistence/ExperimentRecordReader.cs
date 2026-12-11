@@ -332,6 +332,49 @@ public static class ExperimentRecordReader
         RequireMessage(
             profile.ScenarioName,
             "execution.scenarioName");
+        bool hasMapFamilyId = profile.MapFamilyId is not null;
+        bool hasMapFamilyName = profile.MapFamilyName is not null;
+        bool hasMapVariantLabel = profile.MapVariantLabel is not null;
+        bool hasMapVariantNumber = profile.MapVariantNumber is not null;
+        if (hasMapFamilyId
+            != hasMapFamilyName
+            || hasMapFamilyId != hasMapVariantLabel
+            || hasMapFamilyId != hasMapVariantNumber)
+        {
+            throw new InvalidDataException(
+                "实验执行配置的地图族与版本元数据不完整。");
+        }
+
+        if (profile.MapFamilyId is { } mapFamilyId)
+        {
+            RequireIdentifier(
+                mapFamilyId,
+                "execution.mapFamilyId");
+            RequireMessage(
+                profile.MapFamilyName,
+                "execution.mapFamilyName");
+            RequireIdentifier(
+                profile.MapVariantLabel,
+                "execution.mapVariantLabel");
+            if (profile.MapVariantNumber is not >= 0)
+            {
+                throw new InvalidDataException(
+                    "实验执行配置的 mapVariantNumber 必须是非负整数。");
+            }
+
+            if (profile.SourceMapVariantId is { } sourceMapVariantId)
+            {
+                RequireIdentifier(
+                    sourceMapVariantId,
+                    "execution.sourceMapVariantId");
+            }
+        }
+        else if (profile.SourceMapVariantId is not null)
+        {
+            throw new InvalidDataException(
+                "实验执行配置缺少地图族元数据但仍声明了来源版本。");
+        }
+
         if (!string.Equals(
                 profile.MapFingerprintAlgorithm,
                 "SHA-256",

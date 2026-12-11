@@ -36,6 +36,15 @@ public static class ExperimentComparisonInspectionFormatter
             $"seed {report.GenerationSeed?.ToString(CultureInfo.InvariantCulture) ?? "缺失"} · " +
             $"{report.RobotCount} 车 · {report.TaskCount} 个输入任务");
         text.AppendLine(
+            $"地图族/版本：{FormatMapVariant(
+                report.BaselineMapFamilyName,
+                report.BaselineMapVariantLabel,
+                report.ScenarioName)} → " +
+            $"{FormatMapVariant(
+                report.VariantMapFamilyName,
+                report.VariantMapVariantLabel,
+                report.VariantScenarioName ?? report.ScenarioName)}");
+        text.AppendLine(
             $"地图：{report.Map.Rows}×{report.Map.Columns} · " +
             $"障碍 {report.Map.ObstacleCount} · " +
             $"可通行 {report.Map.WalkableCellCount} · " +
@@ -131,7 +140,16 @@ public static class ExperimentComparisonInspectionFormatter
                 {
                     ExperimentComparisonReport item = batchReports[index];
                     text.AppendLine(
-                        $"[{index + 1}] {item.ScenarioId} · " +
+                        $"[{index + 1}] " +
+                        $"{FormatMapVariant(
+                            item.BaselineMapFamilyName,
+                            item.BaselineMapVariantLabel,
+                            item.ScenarioName)} → " +
+                        $"{FormatMapVariant(
+                            item.VariantMapFamilyName,
+                            item.VariantMapVariantLabel,
+                            item.VariantScenarioName ?? item.ScenarioName)} · " +
+                        $"{item.VariantScenarioId ?? item.ScenarioId} · " +
                         $"seed {item.GenerationSeed?.ToString(CultureInfo.InvariantCulture) ?? "缺失"} · " +
                         $"{FormatShortComparison(item.BaselineComparison)} → " +
                         $"{FormatShortComparison(item.VariantComparison)} · " +
@@ -244,6 +262,15 @@ public static class ExperimentComparisonInspectionFormatter
 
     private static string FormatExperimentFormatVersion(string? version) =>
         version ?? "未知（旧报告）";
+
+    private static string FormatMapVariant(
+        string? familyName,
+        string? variantLabel,
+        string fallback) =>
+        string.IsNullOrWhiteSpace(familyName)
+            || string.IsNullOrWhiteSpace(variantLabel)
+                ? fallback
+                : $"{familyName} / {variantLabel}";
 
     private static string FormatDelta(int? delta) =>
         delta switch

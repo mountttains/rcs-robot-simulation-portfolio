@@ -408,7 +408,15 @@ public static class MapFileService
     /// <summary>
     /// 从 JSON 文本解析地图。任何格式或语义问题都返回失败结果，不抛异常。
     /// </summary>
-    public static MapLoadResult Parse(string json)
+    public static MapLoadResult Parse(string json) =>
+        Parse(json, allowStationCellOnObstacle: false);
+
+    internal static MapLoadResult ParseForMapVariant(string json) =>
+        Parse(json, allowStationCellOnObstacle: true);
+
+    private static MapLoadResult Parse(
+        string json,
+        bool allowStationCellOnObstacle)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -737,7 +745,9 @@ public static class MapFileService
         // 区域不得重叠 —— 前提：区域语义未定义时共享格没有唯一归属，按区域分支的规则会随遍历顺序变化。
         // 语义若改为禁入区／分层区域，这两条校验需重新评估，不得默认沿用。
         var compatibility = new List<string>();
-        compatibility.AddRange(stations.Validate(map));
+        compatibility.AddRange(stations.Validate(
+            map,
+            allowStationCellOnObstacle));
         compatibility.AddRange(zones.Validate(map));
         if (compatibility.Count > 0)
         {

@@ -302,7 +302,12 @@ public static class QuickAlgorithmComparisonRunner
             SortingScenario.DefaultAngularSpeedDegPerSec,
             fleet.ExecutionPlannerPolicyId,
             fleet.DeadlockVictimPolicyId,
-            fleet.ExecutionPreparationFrontierPolicyId);
+            fleet.ExecutionPreparationFrontierPolicyId,
+            MapFamilyId: options.Venue.MapFamilyId,
+            MapFamilyName: options.Venue.MapFamilyName,
+            MapVariantLabel: options.Venue.MapVariantLabel,
+            MapVariantNumber: options.Venue.MapVariantNumber,
+            SourceMapVariantId: options.Venue.SourceVariantId);
     }
 
     private static CandidateDefinition[] CreateCandidates(

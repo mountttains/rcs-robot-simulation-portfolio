@@ -14,7 +14,8 @@ internal sealed class QuickAlgorithmComparisonDialog : Form
     private readonly NumericUpDown _seed = new();
     private readonly NumericUpDown _tickLimit = new();
 
-    private QuickAlgorithmComparisonDialog()
+    private QuickAlgorithmComparisonDialog(
+        IReadOnlyList<ShowcaseVenue>? venues)
     {
         Text = "快速算法候选对比";
         StartPosition = FormStartPosition.CenterParent;
@@ -60,14 +61,18 @@ internal sealed class QuickAlgorithmComparisonDialog : Form
 
         _venue.DropDownStyle = ComboBoxStyle.DropDownList;
         _venue.AccessibleName = "实验场地";
-        foreach (ShowcaseVenue item in ShowcaseVenue.All)
+        IReadOnlyList<ShowcaseVenue> venueOptions =
+            venues is { Count: > 0 }
+                ? venues
+                : ShowcaseVenue.Selectable;
+        foreach (ShowcaseVenue item in venueOptions)
         {
             _venue.Items.Add(new VenueOption(item, item.Name));
         }
 
         _venue.SelectedIndex = Math.Max(
             0,
-            ShowcaseVenue.All
+            venueOptions
                 .Select((item, index) => (item, index))
                 .FirstOrDefault(pair =>
                     ReferenceEquals(pair.item, ShowcaseVenue.Default))
@@ -159,9 +164,10 @@ internal sealed class QuickAlgorithmComparisonDialog : Form
     public QuickAlgorithmComparisonOptions? Options { get; private set; }
 
     public static QuickAlgorithmComparisonOptions? Prompt(
-        IWin32Window owner)
+        IWin32Window owner,
+        IReadOnlyList<ShowcaseVenue>? venues = null)
     {
-        using var dialog = new QuickAlgorithmComparisonDialog();
+        using var dialog = new QuickAlgorithmComparisonDialog(venues);
         return dialog.ShowDialog(owner) == DialogResult.OK
             ? dialog.Options
             : null;

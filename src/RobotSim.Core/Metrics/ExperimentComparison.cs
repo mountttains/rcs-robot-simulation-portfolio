@@ -103,7 +103,20 @@ public sealed record ExperimentComparisonReport(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? BaselineExperimentFormatVersion = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? VariantExperimentFormatVersion = null);
+    string? VariantExperimentFormatVersion = null,
+    string? BaselineScenarioId = null,
+    string? BaselineScenarioName = null,
+    string? BaselineMapFamilyId = null,
+    string? BaselineMapFamilyName = null,
+    string? BaselineMapVariantLabel = null,
+    int? BaselineMapVariantNumber = null,
+    string? VariantScenarioId = null,
+    string? VariantScenarioName = null,
+    string? VariantMapFamilyId = null,
+    string? VariantMapFamilyName = null,
+    string? VariantMapVariantLabel = null,
+    int? VariantMapVariantNumber = null,
+    bool IsMapVariantComparison = false);
 
 /// <summary>一批固定场景/种子成对比较的汇总口径。</summary>
 public enum ExperimentComparisonScope
@@ -258,7 +271,17 @@ internal static class ExperimentComparisonIdentity
                 128) ||
             !IsOptionalIdentityText(
                 report.VariantExperimentFormatVersion,
-                128))
+                128) ||
+            !IsOptionalIdentityText(report.BaselineScenarioId, 128) ||
+            !IsOptionalIdentityText(report.BaselineScenarioName, 4096) ||
+            !IsOptionalIdentityText(report.BaselineMapFamilyId, 128) ||
+            !IsOptionalIdentityText(report.BaselineMapFamilyName, 4096) ||
+            !IsOptionalIdentityText(report.BaselineMapVariantLabel, 128) ||
+            !IsOptionalIdentityText(report.VariantScenarioId, 128) ||
+            !IsOptionalIdentityText(report.VariantScenarioName, 4096) ||
+            !IsOptionalIdentityText(report.VariantMapFamilyId, 128) ||
+            !IsOptionalIdentityText(report.VariantMapFamilyName, 4096) ||
+            !IsOptionalIdentityText(report.VariantMapVariantLabel, 128))
         {
             identity = string.Empty;
             return false;
@@ -290,6 +313,21 @@ internal static class ExperimentComparisonIdentity
             report.TaskCount.ToString(CultureInfo.InvariantCulture),
             report.BaselineExperimentFormatVersion,
             report.VariantExperimentFormatVersion,
+            report.BaselineScenarioId,
+            report.BaselineScenarioName,
+            report.BaselineMapFamilyId,
+            report.BaselineMapFamilyName,
+            report.BaselineMapVariantLabel,
+            report.BaselineMapVariantNumber?.ToString(
+                CultureInfo.InvariantCulture),
+            report.VariantScenarioId,
+            report.VariantScenarioName,
+            report.VariantMapFamilyId,
+            report.VariantMapFamilyName,
+            report.VariantMapVariantLabel,
+            report.VariantMapVariantNumber?.ToString(
+                CultureInfo.InvariantCulture),
+            report.IsMapVariantComparison.ToString(),
         });
         return true;
     }
@@ -348,6 +386,10 @@ public static class ExperimentComparisonEvaluator
         ExperimentExecutionProfile baselineExecution = baseline.Manifest.Execution;
         ExperimentExecutionProfile variantExecution = variant.Manifest.Execution;
         var blocking = new List<ExperimentComparisonDifference>();
+        var configuration = new List<ExperimentComparisonDifference>();
+        bool isMapVariantComparison = IsMapVariantComparison(
+            baselineExecution,
+            variantExecution);
 
         AddUnsupportedExperimentFormatVersion(
             blocking,
@@ -403,21 +445,45 @@ public static class ExperimentComparisonEvaluator
             "linkedAdrIds",
             baseline.Manifest.LinkedAdrIds,
             variant.Manifest.LinkedAdrIds);
+        if (!isMapVariantComparison)
+        {
+            AddIfDifferent(
+                blocking,
+                "scenarioId",
+                baselineExecution.ScenarioId,
+                variantExecution.ScenarioId);
+            AddIfDifferent(
+                blocking,
+                "scenarioName",
+                baselineExecution.ScenarioName,
+                variantExecution.ScenarioName);
+        }
         AddIfDifferent(
             blocking,
-            "scenarioId",
-            baselineExecution.ScenarioId,
-            variantExecution.ScenarioId);
-        AddIfDifferent(
-            blocking,
-            "scenarioName",
-            baselineExecution.ScenarioName,
-            variantExecution.ScenarioName);
-        AddIfDifferent(
-            blocking,
-            "map",
-            baselineExecution.Map.ToString(),
-            variantExecution.Map.ToString());
+            "mapGeometry",
+            DescribeMapGeometry(baselineExecution.Map),
+            DescribeMapGeometry(variantExecution.Map));
+        if (!isMapVariantComparison)
+        {
+            AddIfDifferent(
+                blocking,
+                "map",
+                baselineExecution.Map.ToString(),
+                variantExecution.Map.ToString());
+        }
+        if (isMapVariantComparison)
+        {
+            AddIfDifferent(
+                configuration,
+                "mapVariant",
+                DescribeMapVariant(baselineExecution),
+                DescribeMapVariant(variantExecution));
+            AddIfDifferent(
+                configuration,
+                "stationCount",
+                baselineExecution.Map.StationCount.ToString(),
+                variantExecution.Map.StationCount.ToString());
+        }
         AddIfDifferent(
             blocking,
             "mapFingerprintAlgorithm",
@@ -453,10 +519,20 @@ public static class ExperimentComparisonEvaluator
             "taskProfile",
             DescribeFixedTaskProfile(baselineExecution.Task),
             DescribeFixedTaskProfile(variantExecution.Task));
-        AddTaskInputsIfDifferent(
-            blocking,
-            baseline.Snapshot.Tasks,
-            variant.Snapshot.Tasks);
+        if (isMapVariantComparison)
+        {
+            AddTaskInputsIfDifferent(
+                configuration,
+                baseline.Snapshot.Tasks,
+                variant.Snapshot.Tasks);
+        }
+        else
+        {
+            AddTaskInputsIfDifferent(
+                blocking,
+                baseline.Snapshot.Tasks,
+                variant.Snapshot.Tasks);
+        }
         AddIfDifferent(
             blocking,
             "maxSpeedMps",
@@ -474,7 +550,8 @@ public static class ExperimentComparisonEvaluator
             variantExecution.AngularSpeedDegPerSec.ToString("R"));
 
         if (baselineExecution.GenerationSeed is null
-            && variantExecution.GenerationSeed is null)
+            && variantExecution.GenerationSeed is null
+            && !isMapVariantComparison)
         {
             blocking.Add(new ExperimentComparisonDifference(
                 "generationSeed",
@@ -530,7 +607,6 @@ public static class ExperimentComparisonEvaluator
                 "missingOrInconsistent"));
         }
 
-        var configuration = new List<ExperimentComparisonDifference>();
         AddIfDifferent(
             configuration,
             "pathPlanner",
@@ -693,7 +769,20 @@ public static class ExperimentComparisonEvaluator
                 BaselineExperimentFormatVersion:
                     baseline.Manifest.FormatVersion,
                 VariantExperimentFormatVersion:
-                    variant.Manifest.FormatVersion));
+                    variant.Manifest.FormatVersion,
+                BaselineScenarioId: baselineExecution.ScenarioId,
+                BaselineScenarioName: baselineExecution.ScenarioName,
+                BaselineMapFamilyId: baselineExecution.MapFamilyId,
+                BaselineMapFamilyName: baselineExecution.MapFamilyName,
+                BaselineMapVariantLabel: baselineExecution.MapVariantLabel,
+                BaselineMapVariantNumber: baselineExecution.MapVariantNumber,
+                VariantScenarioId: variantExecution.ScenarioId,
+                VariantScenarioName: variantExecution.ScenarioName,
+                VariantMapFamilyId: variantExecution.MapFamilyId,
+                VariantMapFamilyName: variantExecution.MapFamilyName,
+                VariantMapVariantLabel: variantExecution.MapVariantLabel,
+                VariantMapVariantNumber: variantExecution.MapVariantNumber,
+                IsMapVariantComparison: isMapVariantComparison));
     }
 
     private static bool TryReadCompletedTasks(
@@ -957,6 +1046,36 @@ public static class ExperimentComparisonEvaluator
             profile.StandbyCellCount,
             profile.RelayAfterDrop,
             profile.AutoIssueEnabled);
+
+    private static bool IsMapVariantComparison(
+        ExperimentExecutionProfile baseline,
+        ExperimentExecutionProfile variant) =>
+        baseline.MapFamilyId is { Length: > 0 } baselineFamilyId
+        && variant.MapFamilyId is { Length: > 0 } variantFamilyId
+        && string.Equals(
+            baselineFamilyId,
+            variantFamilyId,
+            StringComparison.Ordinal)
+        && !string.Equals(
+            baseline.ScenarioId,
+            variant.ScenarioId,
+            StringComparison.Ordinal);
+
+    private static string DescribeMapGeometry(
+        ExperimentMapSummary map) =>
+        string.Join(
+            "|",
+            map.Rows,
+            map.Columns,
+            map.CellSizeMeters.ToString("R", CultureInfo.InvariantCulture),
+            map.ObstacleCount,
+            map.WalkableCellCount,
+            map.ZoneCount);
+
+    private static string DescribeMapVariant(
+        ExperimentExecutionProfile profile) =>
+        $"{profile.MapFamilyName ?? profile.ScenarioName} / " +
+        $"{profile.MapVariantLabel ?? profile.ScenarioName}";
 
     private static string DescribePickupCapacity(
         ExperimentTaskProfile profile) =>

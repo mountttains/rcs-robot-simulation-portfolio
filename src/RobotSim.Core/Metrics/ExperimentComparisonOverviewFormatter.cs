@@ -33,7 +33,10 @@ public static class ExperimentComparisonOverviewFormatter
         CandidateGroup[] groups = reports
             .GroupBy(CreateGroupKey)
             .Select(group => Summarize(group.Key, group.ToArray()))
-            .OrderBy(group => group.ExperimentId, StringComparer.Ordinal)
+            .OrderBy(group => group.MapFamilyName, StringComparer.Ordinal)
+            .ThenBy(group => group.BaselineMapVariantNumber)
+            .ThenBy(group => group.VariantMapVariantNumber)
+            .ThenBy(group => group.ExperimentId, StringComparer.Ordinal)
             .ThenBy(group => group.ComparisonGroupId, StringComparer.Ordinal)
             .ThenBy(group => group.BaselineCandidateId, StringComparer.Ordinal)
             .ThenBy(group => group.VariantCandidateId, StringComparer.Ordinal)
@@ -49,18 +52,28 @@ public static class ExperimentComparisonOverviewFormatter
         text.AppendLine(
             "分组口径：实验编号、关联 ADR 和比较组至少一项不同即分开，不跨实验合并。");
         text.AppendLine();
-        text.AppendLine(
-            "实验 | 比较组 | 候选对 | ADR | 覆盖 | 改善/回退/持平 | " +
-            "Δ完成 | Δ等待 | Δ里程(m) | Δ规划 | Δ规划耗时(ms) | " +
-            "候选证据边界");
-        foreach (CandidateGroup group in groups)
+        foreach (IGrouping<string, CandidateGroup> mapGroup in
+                 groups.GroupBy(
+                     group => group.MapFamilyName,
+                     StringComparer.Ordinal))
         {
-            text.AppendLine(FormatGroup(group));
+            text.AppendLine(
+                $"地图族：{mapGroup.Key} · {mapGroup.Count()} 个候选组");
+            text.AppendLine(
+                "  基线版本 | 候选版本 | 实验 | 比较组 | 候选对 | ADR | " +
+                "覆盖 | 改善/回退/持平 | Δ完成 | Δ等待 | Δ里程(m) | " +
+                "Δ规划 | Δ规划耗时(ms) | 候选证据边界");
+            foreach (CandidateGroup group in mapGroup)
+            {
+                text.AppendLine("  " + FormatGroup(group));
+            }
+
+            text.AppendLine();
         }
 
-        text.AppendLine();
         text.AppendLine(
-            "边界：本总览不自动判定算法优越或当前默认；" +
+            "边界：版本差异用于地图设计比较时，地图几何与指纹仍须一致；" +
+            "本总览不自动判定算法优越或当前默认；" +
             "需结合 ADR 状态、逐对反例、场景覆盖和人工评审。");
         return text.ToString().TrimEnd();
     }
@@ -153,6 +166,8 @@ public static class ExperimentComparisonOverviewFormatter
             $"{group.ScenarioCount} 场景/{group.SeedCount} 种子";
         return string.Join(
             " | ",
+            group.BaselineMapVariantLabel,
+            group.VariantMapVariantLabel,
             group.ExperimentId,
             group.ComparisonGroupId,
             $"{group.BaselineCandidateId} → {group.VariantCandidateId}",
@@ -196,7 +211,23 @@ public static class ExperimentComparisonOverviewFormatter
         string variantCandidateId =
             report.VariantComparison?.CandidateId
             ?? DescribeUnlabelledCandidate(report, baseline: false);
+        string mapFamilyName =
+            report.BaselineMapFamilyName
+            ?? report.VariantMapFamilyName
+            ?? report.ScenarioName;
+        string baselineMapVariantLabel =
+            report.BaselineMapVariantLabel
+            ?? report.ScenarioName;
+        string variantMapVariantLabel =
+            report.VariantMapVariantLabel
+            ?? report.VariantScenarioName
+            ?? "未标注";
         return new CandidateGroupKey(
+            mapFamilyName,
+            baselineMapVariantLabel,
+            report.BaselineMapVariantNumber ?? 0,
+            variantMapVariantLabel,
+            report.VariantMapVariantNumber ?? int.MaxValue,
             report.ExperimentId,
             string.Join(", ", report.LinkedAdrIds),
             comparisonGroupId,
@@ -253,6 +284,11 @@ public static class ExperimentComparisonOverviewFormatter
     }
 
     private readonly record struct CandidateGroupKey(
+        string MapFamilyName,
+        string BaselineMapVariantLabel,
+        int BaselineMapVariantNumber,
+        string VariantMapVariantLabel,
+        int VariantMapVariantNumber,
         string ExperimentId,
         string LinkedAdrIds,
         string ComparisonGroupId,
@@ -275,6 +311,16 @@ public static class ExperimentComparisonOverviewFormatter
         int SeedCount,
         string EvidenceBoundary)
     {
+        public string MapFamilyName => Key.MapFamilyName;
+
+        public string BaselineMapVariantLabel => Key.BaselineMapVariantLabel;
+
+        public int BaselineMapVariantNumber => Key.BaselineMapVariantNumber;
+
+        public string VariantMapVariantLabel => Key.VariantMapVariantLabel;
+
+        public int VariantMapVariantNumber => Key.VariantMapVariantNumber;
+
         public string ExperimentId => Key.ExperimentId;
 
         public string LinkedAdrIds => Key.LinkedAdrIds;

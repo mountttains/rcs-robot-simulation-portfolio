@@ -94,6 +94,7 @@ internal sealed class SkiaCanvasControl : SKControl
     private ZoneMap _zones = ZoneMap.Empty;
     private IReadOnlyList<ZoneRect> _lanes = Array.Empty<ZoneRect>();
     private bool _showPaths = true;
+    private bool _showDynamicReservations = true;
     private WorldBounds? _viewContentBounds;
 
     public SkiaCanvasControl()
@@ -182,6 +183,18 @@ internal sealed class SkiaCanvasControl : SKControl
         Invalidate();
     }
 
+    /// <summary>控制执行期预约窗口和选中车阻塞格是否显示。</summary>
+    public void SetDynamicReservationsVisible(bool visible)
+    {
+        if (_showDynamicReservations == visible)
+        {
+            return;
+        }
+
+        _showDynamicReservations = visible;
+        Invalidate();
+    }
+
     /// <summary>视口/光标/点击相关状态变化时触发，供状态栏刷新显示。</summary>
     public event EventHandler? ViewChanged;
 
@@ -190,6 +203,9 @@ internal sealed class SkiaCanvasControl : SKControl
 
     /// <summary>在地图上用「空格+左键」点击某格时触发；具体走路径还是直连由界面模式决定。</summary>
     public event EventHandler<GridCellEventArgs>? CellClicked;
+
+    /// <summary>在停止态点击地图格时触发，供站点编辑菜单使用。</summary>
+    public event EventHandler<GridCellEventArgs>? CellRightClicked;
 
     /// <summary>普通左键单击机器人时触发。</summary>
     public event EventHandler<string>? RobotSelected;
@@ -214,7 +230,7 @@ internal sealed class SkiaCanvasControl : SKControl
     /// </summary>
     /// <param name="visualStates">
     /// 机器人编号 → 视觉状态。颜色语义由调用方按「任务状态 + 调度状态」合并得出，
-    /// 绘制层不参与该判断：调度状态分不出「载货」与「卸货」，那两者是任务状态。
+    /// 绘制层不参与该判断：调度状态分不出「任务占用」与「站点作业」，那两者是任务状态。
     /// 缺项的车按空闲上色，不会因为漏传而消失。
     /// </param>
     public void UpdateFleetSnapshot(
@@ -317,11 +333,12 @@ internal sealed class SkiaCanvasControl : SKControl
         // SKControl 不会用 BackColor 填底，必须自己清屏，否则会看到上一帧残留。
         canvas.Clear(BackgroundColor);
 
-        // 图层顺序固定为「作业通道/区域底色 → 网格 → 场地语义 → 障碍/路径/目的地 → 机器人」：
-        // 通道与业务区域只负责铺底，网格必须压在它们上方才能继续表达格坐标；
-        // 场地语义（区域框、通道边线、站点）压住网格但不能压住路径，
-        // 否则「走去哪」的绿线会被站点方块截断；障碍与路径属于地图事实与计划，
-        // 必须盖住站点方块（车不会开进障碍，视觉上也不该被站点盖住）；
+        // 图层顺序固定为「作业通道/区域底色 → 深色障碍 → 网格 → 场地语义 → 路径/目的地 → 机器人」：
+        // 通道与业务区域只负责铺底；深色障碍先铺底，再由统一网格覆盖，
+        // 使深色区域仍保留与工作区一致的格划分；
+        // 障碍必须先于站点绘制，否则内部货架会挡住上料口与格口；
+        // 场地语义（区域框、通道边线、站点）压住障碍和网格，路径再压住站点，
+        // 确保业务标记与“走去哪”的计划始终可读；
         // 机器人最后画，任何标记都不该盖住它——盖住了就看不出它是否已经到位。
         var viewportSize = new SKSize(e.Info.Width, e.Info.Height);
         _renderer.DrawSurface(canvas, Map, _view, viewportSize);
@@ -330,6 +347,8 @@ internal sealed class SkiaCanvasControl : SKControl
         {
             _siteRenderer.DrawBackdrop(canvas, Map, _view, _lanes, _zones);
         }
+
+        _overlayRenderer.DrawMap(canvas, Map, _view);
 
         _renderer.Draw(canvas, Map, _view, viewportSize);
 
@@ -344,7 +363,6 @@ internal sealed class SkiaCanvasControl : SKControl
                 _lanes);
         }
 
-        _overlayRenderer.DrawMap(canvas, Map, _view);
         if (_showPaths)
         {
             _overlayRenderer.DrawPlan(canvas, Map, _view, _pathCells, _goalCell);
@@ -406,6 +424,16 @@ internal sealed class SkiaCanvasControl : SKControl
                         agv.DeadlockRetreatStep);
                 }
             }
+        }
+
+        if (_showDynamicReservations)
+        {
+            _overlayRenderer.DrawDynamicReservations(
+                canvas,
+                Map,
+                _view,
+                _fleetRobots,
+                _selectedRobotId);
         }
 
         foreach (AgvSnapshot agv in _fleetRobots)
@@ -481,13 +509,20 @@ internal sealed class SkiaCanvasControl : SKControl
             return;
         }
 
-        // 右键取消目的地，与「空格+左键设定」成对。误触设目的地后最直觉的撤销动作就是右键，
-        // 而且它不落在任何一个格子上，不会被误读成「又设了一个新目的地」。
         if (e.Button == MouseButtons.Right)
         {
-            CancelRequested?.Invoke(
-                this,
-                new CancelRequestedEventArgs(ManualCancelSource.RightClick));
+            GridCellEventArgs cell = CreateCellEventArgs(e.Location);
+            if (cell.Cell is { })
+            {
+                CellRightClicked?.Invoke(this, cell);
+            }
+            else
+            {
+                // 地图外右键仍保留“取消目的地”的旧行为。
+                CancelRequested?.Invoke(
+                    this,
+                    new CancelRequestedEventArgs(ManualCancelSource.RightClick));
+            }
         }
     }
 

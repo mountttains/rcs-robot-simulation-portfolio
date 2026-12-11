@@ -296,7 +296,9 @@ public sealed class StationMap
     /// 而「站点落在障碍上」只有结合地图才能判断。加载地图文件时必须调用本方法。
     /// </remarks>
     /// <returns>全部问题描述。空表示相容。</returns>
-    public IReadOnlyList<string> Validate(GridMap map)
+    public IReadOnlyList<string> Validate(
+        GridMap map,
+        bool allowStationCellOnObstacle = false)
     {
         ArgumentNullException.ThrowIfNull(map);
 
@@ -310,7 +312,8 @@ public sealed class StationMap
                 continue;
             }
 
-            if (map.IsObstacle(station.Cell))
+            if (map.IsObstacle(station.Cell)
+                && !allowStationCellOnObstacle)
             {
                 problems.Add($"站点 {station.Id} 的格 {station.Cell} 是障碍格。");
             }

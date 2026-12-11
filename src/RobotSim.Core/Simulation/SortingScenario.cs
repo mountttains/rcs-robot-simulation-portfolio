@@ -1331,7 +1331,12 @@ public sealed class SortingScenario : IDisposable
             ExecutionPlanner: Fleet.ExecutionPlannerPolicyId,
             DeadlockVictimPolicy: Fleet.DeadlockVictimPolicyId,
             ExecutionPreparationFrontierPolicy:
-                Fleet.ExecutionPreparationFrontierPolicyId);
+                Fleet.ExecutionPreparationFrontierPolicyId,
+            MapFamilyId: Venue.MapFamilyId,
+            MapFamilyName: Venue.MapFamilyName,
+            MapVariantLabel: Venue.MapVariantLabel,
+            MapVariantNumber: Venue.MapVariantNumber,
+            SourceMapVariantId: Venue.SourceVariantId);
     }
 
     private TaskPolicyProfile CaptureTaskPolicyProfile() =>

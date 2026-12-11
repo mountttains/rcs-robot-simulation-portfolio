@@ -191,6 +191,8 @@ public sealed class MainForm : Form
     private readonly ContextMenuStrip _mapLayerMenu = new();
     private readonly ToolStripMenuItem _layerStationsItem = new("站点与格口") { CheckOnClick = true };
     private readonly ToolStripMenuItem _layerPathsItem = new("规划路线") { CheckOnClick = true };
+    private readonly ToolStripMenuItem _layerDynamicReservationsItem =
+        new("动态预约窗口") { CheckOnClick = true };
 
     private bool _manualDirectDestinationMode;
     private bool _compactMapHeader;
@@ -265,14 +267,28 @@ public sealed class MainForm : Form
     private readonly Label _mapFileNote = new();
     private readonly UiButton _openMapButton = new();
     private readonly UiButton _saveMapButton = new();
+    private readonly UiButton _saveMapVersionButton = new();
+    private readonly UiButton _discardMapEditButton = new();
     private readonly UiButton _openMonitorButton = new();
-    private readonly List<ShowcaseVenue> _venues = new(ShowcaseVenue.All);
+    private readonly ComboBox _mapVariantCombo = new();
+    private readonly Label _mapVariantLabel = new();
+    private readonly List<ShowcaseVenue> _mapVariantChoices = new();
+    private readonly IMapVariantStore _mapVariantStore =
+        new JsonMapVariantStore();
+    private readonly List<ShowcaseVenue> _venues = new(ShowcaseVenue.Selectable);
     private readonly AlgorithmCatalog _algorithmCatalog =
         AlgorithmCatalog.Default;
     private AlgorithmProfile _algorithmProfile =
         AlgorithmProfile.SortingApplicationDefault;
     private string? _currentMapPath;
     private bool _mapFileOperationInFlight;
+    private bool _mapVariantLoadStarted;
+    private bool _mapVariantsLoaded;
+    private bool _mapVariantEditInFlight;
+    private bool _syncingMapVariantControls;
+    private ShowcaseVenue? _mapEditSource;
+    private ShowcaseVenue? _mapEditDraft;
+    private bool _mapEditDirty;
 
     // ---------------------------------------------------------------- 车队卡片
 
@@ -337,6 +353,9 @@ public sealed class MainForm : Form
 
     /// <summary>规划路线是否显示。路径是高频临时信息，允许从地图标题栏直接切换。</summary>
     private bool _showPaths = true;
+
+    /// <summary>执行期预约窗口与阻塞格是否显示。默认开启，便于解释等待与绕行。</summary>
+    private bool _showDynamicReservations = true;
 
     // ---------------------------------------------------------------- 运行状态
 
@@ -666,13 +685,111 @@ public sealed class MainForm : Form
     /// <summary>把场地分段控件的选中项同步成当前场景的场地，避免设置页显示的与实际跑的不一致。</summary>
     private void SyncVenueSelection()
     {
-        for (int i = 0; i < _venues.Count; i++)
+        IReadOnlyList<ShowcaseVenue> families = GetVenueFamilies();
+        int familyIndex = -1;
+        for (int index = 0; index < families.Count; index++)
         {
-            if (ReferenceEquals(_venues[i], _host.Venue))
+            if (string.Equals(
+                    families[index].MapFamilyId,
+                    _host.Venue.MapFamilyId,
+                    StringComparison.Ordinal))
             {
-                _venueSegment.SetSelectedIndex(i);
-                return;
+                familyIndex = index;
+                break;
             }
+        }
+        if (familyIndex < 0 || familyIndex >= families.Count)
+        {
+            return;
+        }
+
+        _syncingMapVariantControls = true;
+        try
+        {
+            _venueSegment.SetSelectedIndex(familyIndex);
+            PopulateMapVariantChoices(
+                _host.Venue.MapFamilyId,
+                _host.Venue.Id);
+            _venueNote.Text = _host.Venue.Description;
+        }
+        finally
+        {
+            _syncingMapVariantControls = false;
+        }
+    }
+
+    private IReadOnlyList<ShowcaseVenue> GetVenueFamilies()
+    {
+        var families = new List<ShowcaseVenue>();
+        foreach (IGrouping<string, ShowcaseVenue> group in
+                 _venues.GroupBy(
+                     venue => venue.MapFamilyId,
+                     StringComparer.Ordinal))
+        {
+            ShowcaseVenue family = group
+                .OrderBy(venue => venue.MapVariantNumber)
+                .ThenBy(venue => venue.Name, StringComparer.Ordinal)
+                .First();
+            families.Add(family);
+        }
+
+        var preferredOrder = ShowcaseVenue.Selectable
+            .Select((venue, index) => (venue.MapFamilyId, index))
+            .ToDictionary(
+                pair => pair.MapFamilyId,
+                pair => pair.index,
+                StringComparer.Ordinal);
+        return families
+            .OrderBy(venue => preferredOrder.GetValueOrDefault(
+                venue.MapFamilyId,
+                int.MaxValue))
+            .ThenBy(venue => venue.MapFamilyName, StringComparer.Ordinal)
+            .ThenBy(venue => venue.MapFamilyId, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private void PopulateMapVariantChoices(
+        string familyId,
+        string selectedVariantId)
+    {
+        _mapVariantChoices.Clear();
+        _mapVariantChoices.AddRange(
+            _venues
+                .Where(venue => string.Equals(
+                    venue.MapFamilyId,
+                    familyId,
+                    StringComparison.Ordinal))
+                .OrderBy(venue => venue.MapVariantNumber)
+                .ThenBy(venue => venue.Name, StringComparer.Ordinal));
+        _mapVariantCombo.BeginUpdate();
+        try
+        {
+            _mapVariantCombo.Items.Clear();
+            foreach (ShowcaseVenue venue in _mapVariantChoices)
+            {
+                _mapVariantCombo.Items.Add(venue.MapVariantLabel);
+            }
+
+            int selectedIndex = -1;
+            for (int index = 0; index < _mapVariantChoices.Count; index++)
+            {
+                if (string.Equals(
+                        _mapVariantChoices[index].Id,
+                        selectedVariantId,
+                        StringComparison.Ordinal))
+                {
+                    selectedIndex = index;
+                    break;
+                }
+            }
+            _mapVariantCombo.SelectedIndex =
+                selectedIndex >= 0 && selectedIndex < _mapVariantCombo.Items.Count
+                    ? selectedIndex
+                    : 0;
+        }
+        finally
+        {
+            _mapVariantCombo.EndUpdate();
         }
     }
 
@@ -685,6 +802,9 @@ public sealed class MainForm : Form
         UpdateHintText();
 
         _simulationTimer.Start();
+        RunGuardedUiOperation(
+            "地图版本加载",
+            LoadMapVariantsAsync);
         RunGuardedUiOperation(
             "WES DevelopmentLoopback 启动",
             StartWesEndpointsAsync);
@@ -1258,13 +1378,19 @@ public sealed class MainForm : Form
         _mapLegend.Dock = DockStyle.Bottom;
         _mapLegend.SetItems(new[]
         {
-            new MapLegend.Item("空闲", UiTheme.AgvIdle, false, "空闲"),
-            new MapLegend.Item("载货 · 任务中", UiTheme.AgvCarrying, false, "载货"),
-            new MapLegend.Item("卸货", UiTheme.AgvDropping, false, "卸货"),
+            new MapLegend.Item("空闲 · 无任务", UiTheme.AgvIdle, false, "空闲"),
+            new MapLegend.Item("有任务 · 含等待/作业", UiTheme.AgvCarrying, false, "任务中"),
+            new MapLegend.Item("上货/卸货中", UiTheme.AgvDropping, false, "站点作业"),
             new MapLegend.Item("死锁", UiTheme.AgvDeadlocked, false, "死锁"),
             new MapLegend.Item("上料口", UiTheme.PickupFill, true, "上料"),
             new MapLegend.Item("格口空间", UiTheme.ChuteIdleFill, true, "格口"),
             new MapLegend.Item("工作区域", UiTheme.LaneFill, true, "作业区"),
+            new MapLegend.Item(
+                "预约窗口·路径预留",
+                UiTheme.StateWarn,
+                true,
+                "预约"),
+            new MapLegend.Item("阻塞格", UiTheme.StateFault, true, "阻塞"),
         });
         _mapLegend.SetHint("单击机器人选车 · 空格+左键设目的地 · 左键拖动平移");
 
@@ -1331,10 +1457,14 @@ public sealed class MainForm : Form
         {
             _layerStationsItem,
             _layerPathsItem,
+            _layerDynamicReservationsItem,
         });
 
         _layerStationsItem.Click += (_, _) => SetStationsVisible(_layerStationsItem.Checked);
         _layerPathsItem.Click += (_, _) => SetPathsVisible(_layerPathsItem.Checked);
+        _layerDynamicReservationsItem.Click += (_, _) =>
+            SetDynamicReservationsVisible(
+                _layerDynamicReservationsItem.Checked);
         SyncLayerVisibilityControls();
     }
 
@@ -1342,6 +1472,8 @@ public sealed class MainForm : Form
     {
         _layerStationsItem.Checked = _showStations;
         _layerPathsItem.Checked = _showPaths;
+        _layerDynamicReservationsItem.Checked =
+            _showDynamicReservations;
 
         _showLabelCheck.Checked = _showStations;
     }
@@ -1373,6 +1505,26 @@ public sealed class MainForm : Form
         SyncLayerVisibilityControls();
         _canvas.SetPathsVisible(_showPaths);
         _eventLog.Append("参数", _showPaths ? "规划路线已显示" : "规划路线已隐藏");
+        _canvas.Focus();
+    }
+
+    private void SetDynamicReservationsVisible(bool visible)
+    {
+        if (_showDynamicReservations == visible)
+        {
+            SyncLayerVisibilityControls();
+            return;
+        }
+
+        _showDynamicReservations = visible;
+        SyncLayerVisibilityControls();
+        _canvas.SetDynamicReservationsVisible(
+            _showDynamicReservations);
+        _eventLog.Append(
+            "参数",
+            _showDynamicReservations
+                ? "动态预约窗口已显示"
+                : "动态预约窗口已隐藏");
         _canvas.Focus();
     }
 
@@ -1865,14 +2017,17 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
         };
 
-        _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+        IReadOnlyList<ShowcaseVenue> families = GetVenueFamilies();
+        _venueSegment.SetOptions(families
+            .Select(v => v.MapFamilyName)
+            .ToArray());
         _venueSegment.Text = "场地切换";
         _venueSegment.AccessibleName = "场地切换";
         _venueSegment.Margin = new Padding(0, 0, 0, UiTheme.Scale(8));
 
         // 场地说明按容器宽度自动换行，不写死宽度：
         // 写死 760 设计像素时，窗口变窄会溢出到卡片外，窗口变宽又留一大片空白。
-        _venueNote.Text = _venues[0].Description;
+        _venueNote.Text = families[0].Description;
         _venueNote.Font = UiTheme.FontSmall;
         _venueNote.ForeColor = UiTheme.TextMuted;
         _venueNote.BackColor = UiTheme.Card;
@@ -1882,6 +2037,29 @@ public sealed class MainForm : Form
 
         layout.Controls.Add(_venueSegment);
         layout.Controls.Add(_venueNote);
+
+        var variantRow = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            AutoSize = true,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, 0, 0, UiTheme.Scale(4)),
+            Padding = Padding.Empty,
+        };
+        _mapVariantLabel.Text = "地图版本";
+        _mapVariantLabel.AutoSize = true;
+        _mapVariantLabel.Anchor = AnchorStyles.Left;
+        _mapVariantLabel.Font = UiTheme.FontSmall;
+        _mapVariantLabel.ForeColor = UiTheme.TextMuted;
+        _mapVariantLabel.Margin = new Padding(0, 0, UiTheme.Scale(8), 0);
+        _mapVariantCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _mapVariantCombo.AccessibleName = "地图版本";
+        _mapVariantCombo.Width = UiTheme.Scale(190);
+        _mapVariantCombo.Margin = Padding.Empty;
+        variantRow.Controls.Add(_mapVariantLabel);
+        variantRow.Controls.Add(_mapVariantCombo);
+        layout.Controls.Add(variantRow);
 
         var mapActions = new FlowLayoutPanel
         {
@@ -1894,13 +2072,23 @@ public sealed class MainForm : Form
         };
         StyleGhostButton(_openMapButton, "打开地图", 88);
         StyleGhostButton(_saveMapButton, "保存地图", 88);
+        StyleGhostButton(_saveMapVersionButton, "保存地图版本", 112);
+        StyleGhostButton(_discardMapEditButton, "放弃编辑", 88);
         _openMapButton.AccessibleName = "打开地图文件";
         _saveMapButton.AccessibleName = "保存当前地图文件";
+        _saveMapVersionButton.AccessibleName = "保存当前地图编辑为新版本";
+        _discardMapEditButton.AccessibleName = "放弃当前地图编辑";
         _openMapButton.Margin = new Padding(0, 0, UiTheme.Scale(8), 0);
-        _saveMapButton.Margin = Padding.Empty;
+        _saveMapButton.Margin = new Padding(0, 0, UiTheme.Scale(8), 0);
+        _saveMapVersionButton.Margin = new Padding(0, 0, UiTheme.Scale(8), 0);
+        _discardMapEditButton.Margin = Padding.Empty;
         mapActions.Controls.Add(_openMapButton);
         mapActions.Controls.Add(_saveMapButton);
+        mapActions.Controls.Add(_saveMapVersionButton);
+        mapActions.Controls.Add(_discardMapEditButton);
         mapActions.Height = _openMapButton.Height + UiTheme.Scale(4);
+        _saveMapVersionButton.Enabled = false;
+        _discardMapEditButton.Enabled = false;
         layout.Controls.Add(mapActions);
 
         _mapFileNote.AutoSize = false;
@@ -1918,6 +2106,7 @@ public sealed class MainForm : Form
         layout.Height = layout.Padding.Vertical +
             _venueSegment.Height + _venueSegment.Margin.Vertical +
             _venueNote.Height + _venueNote.Margin.Vertical +
+            variantRow.Height + variantRow.Margin.Vertical +
             mapActions.Height + mapActions.Margin.Vertical +
             _mapFileNote.Height + _mapFileNote.Margin.Vertical;
 
@@ -2057,6 +2246,12 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (!ConfirmDiscardMapEdit())
+        {
+            SyncPathPlannerSelection();
+            return;
+        }
+
         AlgorithmProfile requestedProfile =
             _algorithmProfile.WithPathPlannerId(requestedId);
         try
@@ -2118,14 +2313,76 @@ public sealed class MainForm : Form
     /// </remarks>
     private void HandleVenueSelection(int index)
     {
-        if (index < 0 || index >= _venues.Count)
+        if (_syncingMapVariantControls)
         {
             return;
         }
 
-        ShowcaseVenue venue = _venues[index];
-        if (ReferenceEquals(venue, _host.Venue))
+        IReadOnlyList<ShowcaseVenue> families = GetVenueFamilies();
+        if (index < 0 || index >= families.Count)
         {
+            return;
+        }
+
+        ShowcaseVenue family = families[index];
+        if (string.Equals(
+                family.MapFamilyId,
+                _host.Venue.MapFamilyId,
+                StringComparison.Ordinal))
+        {
+            SyncVenueSelection();
+            return;
+        }
+
+        if (!ConfirmDiscardMapEdit())
+        {
+            SyncVenueSelection();
+            return;
+        }
+
+        ShowcaseVenue venue = family;
+        bool hasRunData =
+            _runControl.IsActive ||
+            _host.Snapshot.Fleet.SimulatedSeconds > 0.0 ||
+            _host.Snapshot.Tasks.Count > 0;
+        if (hasRunData)
+        {
+            DialogResult result = MessageBox.Show(
+                this,
+                "切换场地会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
+                "切换场地",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (result != DialogResult.Yes)
+            {
+                SyncVenueSelection();
+                return;
+            }
+        }
+
+        SwitchVenue(venue);
+    }
+
+    private void HandleVariantSelection(int index)
+    {
+        if (_syncingMapVariantControls
+            || index < 0
+            || index >= _mapVariantChoices.Count)
+        {
+            return;
+        }
+
+        ShowcaseVenue venue = _mapVariantChoices[index];
+        if (ReferenceEquals(venue, _host.Venue)
+            || string.Equals(venue.Id, _host.Venue.Id, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (!ConfirmDiscardMapEdit())
+        {
+            SyncVenueSelection();
             return;
         }
 
@@ -2137,8 +2394,8 @@ public sealed class MainForm : Form
         {
             DialogResult result = MessageBox.Show(
                 this,
-                "切换场地会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
-                "切换场地",
+                "切换地图版本会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
+                "切换地图版本",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
@@ -2182,6 +2439,451 @@ public sealed class MainForm : Form
         _canvas.Focus();
     }
 
+    private async Task LoadMapVariantsAsync()
+    {
+        if (_mapVariantLoadStarted || IsDisposed)
+        {
+            return;
+        }
+
+        _mapVariantLoadStarted = true;
+        try
+        {
+            MapVariantCatalogResult result =
+                await _mapVariantStore.LoadAllAsync();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            int added = 0;
+            foreach (ShowcaseVenue variant in result.Variants)
+            {
+                if (_venues.Any(venue => string.Equals(
+                        venue.Id,
+                        variant.Id,
+                        StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                _venues.Add(variant);
+                added++;
+            }
+
+            _mapVariantsLoaded = true;
+            SyncVenueSelection();
+            if (added > 0)
+            {
+                _eventLog.Append(
+                    "地图",
+                    $"已加载 {added} 个地图版本 · " +
+                    $"{JsonMapVariantStore.DefaultDirectory}");
+            }
+
+            foreach (string problem in result.Problems.Take(8))
+            {
+                _eventLog.Append("警示", $"地图版本读取失败 · {problem}");
+            }
+        }
+        catch (Exception exception)
+        {
+            if (!IsDisposed)
+            {
+                _mapVariantsLoaded = true;
+                _eventLog.Append(
+                    "警示",
+                    $"地图版本目录读取失败 · {exception.Message}");
+            }
+        }
+    }
+
+    private void HandleMapCellRightClick(GridPosition cell)
+    {
+        // 运行中右键仍承担“取消当前目的地”，避免编辑菜单打断正在执行的控制。
+        if (!_runControl.IsStopped)
+        {
+            CancelAllDestinations(ManualCancelSource.RightClick);
+            return;
+        }
+
+        if (!_mapVariantsLoaded)
+        {
+            _eventLog.Append("地图", "地图版本目录仍在加载，完成后再编辑站点。");
+            return;
+        }
+
+        Station? existing = _host.Stations.FindByCell(cell);
+        var menu = new ContextMenuStrip
+        {
+            ShowImageMargin = false,
+            ShowCheckMargin = true,
+        };
+        var current = new ToolStripMenuItem(
+            existing is null
+                ? $"格 ({cell.Row}, {cell.Column}) · 当前无站点"
+                : $"格 ({cell.Row}, {cell.Column}) · 当前 {DescribeStationKind(existing.Kind)}")
+        {
+            Enabled = false,
+        };
+        menu.Items.Add(current);
+        menu.Items.Add(new ToolStripSeparator());
+        AddStationEditMenuItem(
+            menu,
+            cell,
+            StationKind.Pickup,
+            existing?.Kind == StationKind.Pickup);
+        AddStationEditMenuItem(
+            menu,
+            cell,
+            StationKind.Drop,
+            existing?.Kind == StationKind.Drop);
+        menu.Items.Add(new ToolStripSeparator());
+        var workArea = new ToolStripMenuItem("设为工作区域");
+        workArea.Click += (_, _) =>
+            RunGuardedUiAction(
+                "扩展工作区域",
+                () => ApplyWorkAreaEditToDraft(cell));
+        menu.Items.Add(workArea);
+        menu.Items.Add(new ToolStripSeparator());
+        var cancel = new ToolStripMenuItem("取消当前目的地")
+        {
+            Enabled = _selectedTaskId is not null
+                || _canvas.Map is not null,
+        };
+        cancel.Click += (_, _) =>
+            CancelAllDestinations(ManualCancelSource.RightClick);
+        menu.Items.Add(cancel);
+        menu.Show(
+            _canvas,
+            _canvas.PointToClient(Cursor.Position));
+    }
+
+    private void AddStationEditMenuItem(
+        ContextMenuStrip menu,
+        GridPosition cell,
+        StationKind kind,
+        bool alreadySet)
+    {
+        var item = new ToolStripMenuItem(
+            alreadySet
+                ? $"已是{DescribeStationKind(kind)}"
+                : $"设为{DescribeStationKind(kind)}")
+        {
+            Enabled = !alreadySet,
+        };
+        item.Click += (_, _) =>
+            RunGuardedUiAction(
+                "地图站点编辑",
+                () => ApplyStationEditToDraft(cell, kind));
+        menu.Items.Add(item);
+    }
+
+    private static string DescribeStationKind(StationKind kind) =>
+        kind switch
+        {
+            StationKind.Pickup => "上料口",
+            StationKind.Drop => "格口",
+            StationKind.Charging => "充电位",
+            StationKind.Parking => "停车位",
+            _ => kind.ToString(),
+        };
+
+    private void ApplyStationEditToDraft(
+        GridPosition cell,
+        StationKind kind)
+    {
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        StationLayoutEditResult edit = StationLayoutEditor.Apply(
+            source,
+            cell,
+            kind);
+        if (!edit.Success)
+        {
+            _eventLog.Append("警示", edit.Problem ?? "站点编辑未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? "站点编辑未应用。",
+                "地图站点编辑",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                source.Map,
+                edit.Stations!,
+                source.Zones,
+                source.Lanes);
+            ActivateMapEditDraft(
+                draft,
+                $"{DescribeStationKind(kind)} ({cell.Row}, {cell.Column})");
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append("警示", $"地图版本装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "地图版本装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ApplyWorkAreaEditToDraft(GridPosition cell)
+    {
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        WorkAreaEditResult edit = WorkAreaEditor.Apply(source, cell);
+        if (!edit.Success)
+        {
+            _eventLog.Append("警示", edit.Problem ?? "工作区域编辑未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? "工作区域编辑未应用。",
+                "工作区域编辑",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                edit.Map!,
+                source.Stations,
+                source.Zones,
+                edit.Lanes!);
+            ActivateMapEditDraft(draft, $"工作区域 ({cell.Row}, {cell.Column})");
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append("警示", $"工作区域装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "工作区域装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ActivateMapEditDraft(
+        ShowcaseVenue draft,
+        string change)
+    {
+        ShowcaseVenue? previousDraft = _mapEditDraft;
+        _mapEditDraft = draft;
+        _mapEditDirty = true;
+        if (previousDraft is null)
+        {
+            _mapEditSource = _host.Venue;
+            _venues.Add(draft);
+        }
+        else
+        {
+            int index = _venues.IndexOf(previousDraft);
+            if (index >= 0)
+            {
+                _venues[index] = draft;
+            }
+            else
+            {
+                _venues.Add(draft);
+            }
+        }
+
+        try
+        {
+            ResetScenarioForNewRun(draft, currentMapPath: null);
+            _eventLog.Append("地图", $"编辑草稿已更新 · {change} · 尚未保存版本");
+            _canvas.Focus();
+            UpdateMapEditControls();
+        }
+        catch
+        {
+            _venues.Remove(draft);
+            _mapEditDraft = previousDraft;
+            _mapEditDirty = previousDraft is not null;
+            throw;
+        }
+    }
+
+    private async Task SaveMapEditVersionAsync()
+    {
+        if (!_mapEditDirty ||
+            _mapEditDraft is not { } draft ||
+            _mapVariantEditInFlight ||
+            IsDisposed)
+        {
+            return;
+        }
+
+        int variantNumber = _venues
+            .Where(venue => !ReferenceEquals(venue, draft) &&
+                string.Equals(
+                    venue.MapFamilyId,
+                    draft.MapFamilyId,
+                    StringComparison.Ordinal))
+            .Select(venue => venue.MapVariantNumber)
+            .DefaultIfEmpty(0)
+            .Max() + 1;
+        string variantId = $"{draft.MapFamilyId}-v{variantNumber}";
+        while (_venues.Any(venue => string.Equals(
+                   venue.Id,
+                   variantId,
+                   StringComparison.Ordinal)))
+        {
+            variantNumber++;
+            variantId = $"{draft.MapFamilyId}-v{variantNumber}";
+        }
+
+        ShowcaseVenue version;
+        try
+        {
+            version = ShowcaseVenue.CreateVariant(
+                variantId,
+                $"{draft.MapFamilyName} · v{variantNumber}",
+                $"基于 {draft.MapFamilyName} 保存的人工编辑版本。",
+                draft.MapFamilyId,
+                draft.MapFamilyName,
+                variantNumber,
+                draft.SourceVariantId,
+                draft.Map,
+                draft.Stations,
+                draft.Zones,
+                draft.Lanes,
+                draft.GenerationSeed);
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append("警示", $"地图版本装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "地图版本装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        _mapVariantEditInFlight = true;
+        UpdateMapEditControls();
+        try
+        {
+            await _mapVariantStore.SaveAsync(version);
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            _venues.Remove(draft);
+            _venues.Add(version);
+            _mapEditDraft = null;
+            _mapEditSource = null;
+            _mapEditDirty = false;
+            ResetScenarioForNewRun(version, currentMapPath: null);
+            UpdateMapEditControls();
+            _eventLog.Append(
+                "地图",
+                $"已保存地图版本 · {version.Name} · {version.Id}");
+            _canvas.Focus();
+        }
+        catch (Exception exception)
+        {
+            if (!IsDisposed)
+            {
+                _eventLog.Append(
+                    "故障",
+                    $"地图版本保存失败 · {exception.Message}");
+                MessageBox.Show(
+                    this,
+                    exception.Message,
+                    "地图版本保存失败",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+        finally
+        {
+            _mapVariantEditInFlight = false;
+            UpdateMapEditControls();
+        }
+    }
+
+    private void DiscardMapEdit()
+    {
+        if (_mapEditDraft is not { } draft)
+        {
+            return;
+        }
+
+        ShowcaseVenue? source = _mapEditSource;
+        _venues.Remove(draft);
+        _mapEditDraft = null;
+        _mapEditSource = null;
+        _mapEditDirty = false;
+        if (source is not null)
+        {
+            ResetScenarioForNewRun(source, currentMapPath: null);
+            _eventLog.Append("地图", "已放弃未保存的地图编辑");
+        }
+
+        UpdateMapEditControls();
+        _canvas.Focus();
+    }
+
+    private bool ConfirmDiscardMapEdit()
+    {
+        if (!_mapEditDirty)
+        {
+            return true;
+        }
+
+        DialogResult result = MessageBox.Show(
+            this,
+            "当前地图有未保存编辑。继续操作将放弃这些修改，是否继续？",
+            "未保存的地图编辑",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (result != DialogResult.Yes)
+        {
+            return false;
+        }
+
+        DiscardMapEdit();
+        return true;
+    }
+
+    private void UpdateMapEditControls()
+    {
+        bool hasDraft = _mapEditDirty && _mapEditDraft is not null;
+        _saveMapVersionButton.Enabled =
+            hasDraft && !_mapVariantEditInFlight && !IsDisposed;
+        _discardMapEditButton.Enabled =
+            hasDraft && !_mapVariantEditInFlight && !IsDisposed;
+        if (hasDraft)
+        {
+            _mapFileNote.Text = "编辑中 · 尚未保存地图版本";
+            _mapFileNote.ForeColor = UiTheme.StateWarn;
+        }
+        else
+        {
+            UpdateMapFileNote();
+        }
+    }
+
     /// <summary>异步打开版本化地图文件；只有解析、装配和场景构造全部成功后才替换当前场景。</summary>
     private async Task OpenMapFileAsync()
     {
@@ -2197,6 +2899,11 @@ public sealed class MainForm : Form
                 MapFileDialogMode.Open,
                 _currentMapPath);
             if (path is null)
+            {
+                return;
+            }
+
+            if (!ConfirmDiscardMapEdit())
             {
                 return;
             }
@@ -2234,7 +2941,10 @@ public sealed class MainForm : Form
             try
             {
                 _venues.Add(venue);
-                _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+                _venueSegment.SetOptions(
+                    GetVenueFamilies()
+                        .Select(v => v.MapFamilyName)
+                        .ToArray());
                 ResetScenarioForNewRun(venue, path);
             }
             catch (Exception ex)
@@ -2248,7 +2958,10 @@ public sealed class MainForm : Form
                 }
 
                 _venues.Remove(venue);
-                _venueSegment.SetOptions(_venues.Select(v => v.Name).ToArray());
+                _venueSegment.SetOptions(
+                    GetVenueFamilies()
+                        .Select(v => v.MapFamilyName)
+                        .ToArray());
                 SyncVenueSelection();
                 ReportMapFileFailure("地图场景启动失败", new[] { ex.Message });
                 return;
@@ -2377,7 +3090,8 @@ public sealed class MainForm : Form
     private void ResetScenarioForNewRun(
         ShowcaseVenue venue,
         string? currentMapPath,
-        AlgorithmProfile? algorithmProfile = null)
+        AlgorithmProfile? algorithmProfile = null,
+        int? robotCount = null)
     {
         if (_sceneGeneration == long.MaxValue)
         {
@@ -2388,7 +3102,10 @@ public sealed class MainForm : Form
         AlgorithmProfile requestedProfile =
             algorithmProfile ?? _algorithmProfile;
         ActivatePreparedScenarioHost(
-            PrepareScenarioHost(venue, requestedProfile),
+            PrepareScenarioHost(
+                venue,
+                requestedProfile,
+                robotCount),
             venue,
             currentMapPath,
             requestedProfile);
@@ -2502,7 +3219,7 @@ public sealed class MainForm : Form
         _venueNote.Text = venue.Description;
         SyncVenueSelection();
         SyncPathPlannerSelection();
-        UpdateMapFileNote();
+        UpdateMapEditControls();
 
         RefreshEverything(_host.Snapshot);
         UpdateRunControlState();
@@ -2738,15 +3455,16 @@ public sealed class MainForm : Form
 
     private SortingScenarioHost PrepareScenarioHost(
         ShowcaseVenue venue,
-        AlgorithmProfile? algorithmProfile = null)
+        AlgorithmProfile? algorithmProfile = null,
+        int? robotCount = null)
     {
-        int robotCount = Math.Clamp(
-            _robotCountTrackBar.Value,
+        int requestedRobotCount = Math.Clamp(
+            robotCount ?? _robotCountTrackBar.Value,
             1,
             MaxRobotCount);
         SortingScenario scenario = CreateScenario(
             venue,
-            robotCount,
+            requestedRobotCount,
             _accelerationTrackBar.Value / 10.0,
             _angularSpeedTrackBar.Value,
             algorithmProfile: algorithmProfile);
@@ -3296,6 +4014,13 @@ public sealed class MainForm : Form
         _canvas.RobotSelected += (_, robotId) => SelectRobot(robotId);
         _canvas.CellClicked += (_, e) => HandleCellClicked(e);
         _canvas.CancelRequested += (_, e) => CancelAllDestinations(e.Source);
+        _canvas.CellRightClicked += (_, e) =>
+        {
+            if (e.Cell is { } cell)
+            {
+                HandleMapCellRightClick(cell);
+            }
+        };
 
         _canvas.ManualControlChanged += (_, e) => HandleManualControl(e);
         _canvas.MotionParameterAdjustmentRequested += (_, e) => AdjustMotionParameter(e);
@@ -3317,6 +4042,9 @@ public sealed class MainForm : Form
                 return;
             }
 
+            // 数字框表达目标值，滑杆必须立即跟随该目标，而不是等车队实际
+            // 重建完成后才一起跳变。这里只同步显示，不触发车队调整。
+            _robotCountTrackBar.Value = (int)_robotCountInput.Value;
             _robotCountDebounce.Stop();
             _robotCountDebounce.Start();
         };
@@ -3383,6 +4111,14 @@ public sealed class MainForm : Form
             RunGuardedUiOperation("地图打开", OpenMapFileAsync);
         _saveMapButton.Click += (_, _) =>
             RunGuardedUiOperation("地图保存", SaveMapFileAsync);
+        _saveMapVersionButton.Click += (_, _) =>
+            RunGuardedUiOperation(
+                "保存地图版本",
+                SaveMapEditVersionAsync);
+        _discardMapEditButton.Click += (_, _) =>
+            RunGuardedUiAction(
+                "放弃地图编辑",
+                DiscardMapEdit);
         _openMonitorButton.Click += (_, _) =>
             RunGuardedUiAction(
                 "切换到监控页",
@@ -3454,6 +4190,11 @@ public sealed class MainForm : Form
             RunGuardedUiAction(
                 "切换场地",
                 () => HandleVenueSelection(index));
+
+        _mapVariantCombo.SelectedIndexChanged += (_, _) =>
+            RunGuardedUiAction(
+                "切换地图版本",
+                () => HandleVariantSelection(_mapVariantCombo.SelectedIndex));
 
         _pathPlannerSegment.SelectionChanged += (_, index) =>
             RunGuardedUiAction(
@@ -5501,7 +6242,8 @@ public sealed class MainForm : Form
 
     private void CompareExperiments()
     {
-        using var dialog = new ExperimentComparisonDialog();
+        using var dialog = new ExperimentComparisonDialog(
+            venues: _venues.ToArray());
         dialog.ShowDialog(this);
     }
 
@@ -6381,6 +7123,18 @@ public sealed class MainForm : Form
             return;
         }
 
+        // 运行停止后的旧宿主已关闭命令入口；设置页表达的是下一次场景
+        // 的目标车队配置，因此直接按目标数量重建，而不是提交注定失败的
+        // 增车/撤车命令。
+        if (_runControl.RequiresNewScene || _runControl.IsStopping)
+        {
+            await RebuildStoppedScenarioForRobotCountAsync(
+                targetCount,
+                keepFocus,
+                sceneGeneration);
+            return;
+        }
+
         int added = 0;
         int removed = 0;
 
@@ -6497,6 +7251,48 @@ public sealed class MainForm : Form
         SyncRobotCountControls(snapshot.Robots.Count);
 
         _eventLog.Append("系统", $"车队调整 · 增 {added} 撤 {removed} · 现有 {snapshot.Robots.Count} 台");
+        if (!keepFocus)
+        {
+            _canvas.Focus();
+        }
+    }
+
+    private async Task RebuildStoppedScenarioForRobotCountAsync(
+        int targetCount,
+        bool keepFocus,
+        long sceneGeneration)
+    {
+        while (_runControl.IsStopping &&
+               !IsDisposed &&
+               sceneGeneration == _sceneGeneration)
+        {
+            await Task.Delay(20);
+        }
+
+        if (IsDisposed ||
+            sceneGeneration != _sceneGeneration ||
+            !_runControl.RequiresNewScene)
+        {
+            return;
+        }
+
+        if (targetCount == _host.Snapshot.Fleet.Robots.Count)
+        {
+            SyncRobotCountControls(targetCount);
+            return;
+        }
+
+        // PrepareScenarioHost 从滑杆读取重建数量；先同步到用户目标。
+        // 重建失败时外层异常边界会把控件回填到旧场景的实际数量。
+        SyncRobotCountControls(targetCount);
+        _eventLog.Append(
+            "系统",
+            $"运行已停止，按目标车辆数 {targetCount} 重建场景");
+        ResetScenarioForNewRun(
+            _host.Venue,
+            _currentMapPath,
+            robotCount: targetCount);
+
         if (!keepFocus)
         {
             _canvas.Focus();
@@ -7797,7 +8593,8 @@ public sealed class MainForm : Form
         FleetSnapshot snapshot = runtimeSnapshot.Fleet;
         UpdateBusyChutes(runtimeSnapshot);
 
-        Dictionary<string, AgvVisualState> visualStates = ResolveVisualStates(snapshot);
+        Dictionary<string, AgvVisualState> visualStates =
+            ResolveVisualStates(runtimeSnapshot);
         UpdateHeaderMetrics(runtimeSnapshot, visualStates);
         _canvas.UpdateFleetSnapshot(
             snapshot.Robots,
@@ -7878,20 +8675,27 @@ public sealed class MainForm : Form
     /// <remarks>
     /// <para>
     /// **必须两路合并，只看一路一定错。** 调度状态（<see cref="DispatchState"/>）描述的是
-    /// 「车能不能走」，它没有「载货」「卸货」这两个概念；而那两者是任务状态。
+    /// 「车能不能走」，它没有「任务占用」「站点作业」这两个概念；而那两者是任务状态。
     /// 反过来只看任务状态又分不出「死锁」——任务仍停在「去卸货」，车却卡住了。
     /// </para>
     /// <para>
-    /// 优先级：死锁 &gt; 卸货 &gt; 载货 &gt; 空闲。
+    /// 优先级：死锁 &gt; 站点作业 &gt; 任务占用 &gt; 空闲。
     /// 死锁最优先是因为它是唯一需要人立刻介入的状态，被别的颜色盖掉就失去意义。
     /// </para>
     /// </remarks>
-    private Dictionary<string, AgvVisualState> ResolveVisualStates(FleetSnapshot snapshot)
+    private Dictionary<string, AgvVisualState> ResolveVisualStates(
+        SortingRuntimeSnapshot runtimeSnapshot)
     {
+        ArgumentNullException.ThrowIfNull(runtimeSnapshot);
+
+        // 车队和任务必须来自同一份运行快照。把任务改从 _host.Snapshot 另取，
+        // 会让快速刷新时用较新的任务状态解释较旧的车队状态，偶发留下绿色残影。
+        FleetSnapshot snapshot = runtimeSnapshot.Fleet;
+
         // 车 → 它在身的任务。任务表里一台车最多一个非终态任务（MaxTasksPerRobot=1）。
         var taskByRobot =
             new Dictionary<string, SortingTaskSnapshot>(StringComparer.Ordinal);
-        foreach (SortingTaskSnapshot task in _host.Snapshot.Tasks)
+        foreach (SortingTaskSnapshot task in runtimeSnapshot.Tasks)
         {
             if (task.IsTerminal || task.AssignedRobotId is not { } robotId)
             {
@@ -7905,7 +8709,16 @@ public sealed class MainForm : Form
 
         foreach (AgvSnapshot robot in snapshot.Robots)
         {
-            states[robot.RobotId] = ResolveVisualState(robot, taskByRobot.GetValueOrDefault(robot.RobotId));
+            // SortingTaskSnapshot 是值类型。GetValueOrDefault 在缺项时会返回
+            // 一个 TaskId/机器人绑定均为空的默认结构体，而不会返回 null；
+            // 直接传给可空参数会把“无任务”误判成“有任务”。必须显式区分命中。
+            SortingTaskSnapshot? task =
+                taskByRobot.TryGetValue(
+                    robot.RobotId,
+                    out SortingTaskSnapshot activeTask)
+                    ? activeTask
+                    : null;
+            states[robot.RobotId] = ResolveVisualState(robot, task);
         }
 
         return states;
@@ -7921,13 +8734,6 @@ public sealed class MainForm : Form
             return AgvVisualState.Deadlocked;
         }
 
-        // 调度状态已经是 Idle 时，界面文字就是“空闲”，颜色必须同口径。
-        // 不能因为快照里还残留任务绑定而把一台空闲车画成“载货”。
-        if (robot.State == DispatchState.Idle)
-        {
-            return AgvVisualState.Idle;
-        }
-
         if (task is null)
         {
             return AgvVisualState.Idle;
@@ -7941,9 +8747,9 @@ public sealed class MainForm : Form
             return AgvVisualState.Dropping;
         }
 
-        // 剩下的一切「任务在身但不在站台作业」的阶段都算载货：
-        // 去上货、去卸货、回流中都是同一个视觉语义——车被占着、正在跑。
-        return AgvVisualState.Carrying;
+        // 去上货、等待预约、等待让行、去卸货和回流都属于任务占用。
+        // 绿色表达“这辆车有任务”，不等同于“这一帧速度大于零”。
+        return AgvVisualState.TaskActive;
     }
 
     private void RefreshSidePanel(FleetSnapshot snapshot, IReadOnlyDictionary<string, AgvVisualState> visualStates)
@@ -8795,7 +9601,7 @@ public sealed class MainForm : Form
     private static Color VisualStateColor(AgvVisualState state) => state switch
     {
         AgvVisualState.Idle => UiTheme.AgvIdle,
-        AgvVisualState.Carrying => UiTheme.AgvCarrying,
+        AgvVisualState.TaskActive => UiTheme.AgvCarrying,
         AgvVisualState.Dropping => UiTheme.StateDroppingText,
         AgvVisualState.Deadlocked => UiTheme.AgvDeadlocked,
         _ => UiTheme.TextMuted,

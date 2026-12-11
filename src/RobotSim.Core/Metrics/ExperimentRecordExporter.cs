@@ -158,7 +158,12 @@ public sealed record ExperimentExecutionProfile
         double AngularSpeedDegPerSec,
         string? ExecutionPlanner = null,
         string? DeadlockVictimPolicy = null,
-        string? ExecutionPreparationFrontierPolicy = null)
+        string? ExecutionPreparationFrontierPolicy = null,
+        string? MapFamilyId = null,
+        string? MapFamilyName = null,
+        string? MapVariantLabel = null,
+        int? MapVariantNumber = null,
+        string? SourceMapVariantId = null)
     {
         ArgumentNullException.ThrowIfNull(Map);
         ArgumentNullException.ThrowIfNull(FleetTuning);
@@ -238,6 +243,48 @@ public sealed record ExperimentExecutionProfile
         this.DeadlockVictimPolicy = DeadlockVictimPolicy;
         this.ExecutionPreparationFrontierPolicy =
             ExecutionPreparationFrontierPolicy;
+        bool hasMapFamilyId = MapFamilyId is not null;
+        bool hasMapFamilyName = MapFamilyName is not null;
+        bool hasMapVariantLabel = MapVariantLabel is not null;
+        bool hasMapVariantNumber = MapVariantNumber is not null;
+        if (hasMapFamilyId
+            != hasMapFamilyName
+            || hasMapFamilyId != hasMapVariantLabel
+            || hasMapFamilyId != hasMapVariantNumber)
+        {
+            throw new ArgumentException(
+                "地图族与版本元数据必须同时提供或同时省略。");
+        }
+
+        if (hasMapFamilyId)
+        {
+            if (!IsIdentifier(MapFamilyId)
+                || !IsMessage(MapFamilyName)
+                || !IsIdentifier(MapVariantLabel)
+                || MapVariantNumber is < 0)
+            {
+                throw new ArgumentException(
+                    "实验执行配置包含无效的地图族或版本元数据。");
+            }
+
+            if (SourceMapVariantId is { } sourceMapVariantId
+                && !IsIdentifier(sourceMapVariantId))
+            {
+                throw new ArgumentException(
+                    "实验执行配置包含无效的地图来源版本标识。");
+            }
+        }
+        else if (SourceMapVariantId is not null)
+        {
+            throw new ArgumentException(
+                "地图来源版本需要同时提供地图族与版本元数据。");
+        }
+
+        this.MapFamilyId = MapFamilyId;
+        this.MapFamilyName = MapFamilyName;
+        this.MapVariantLabel = MapVariantLabel;
+        this.MapVariantNumber = MapVariantNumber;
+        this.SourceMapVariantId = SourceMapVariantId;
 
         ValidatePolicyIdentities();
         FleetTuning.Validate();
@@ -280,6 +327,16 @@ public sealed record ExperimentExecutionProfile
     public string? DeadlockVictimPolicy { get; }
 
     public string? ExecutionPreparationFrontierPolicy { get; }
+
+    public string? MapFamilyId { get; }
+
+    public string? MapFamilyName { get; }
+
+    public string? MapVariantLabel { get; }
+
+    public int? MapVariantNumber { get; }
+
+    public string? SourceMapVariantId { get; }
 
     internal void ValidatePolicyIdentities()
     {

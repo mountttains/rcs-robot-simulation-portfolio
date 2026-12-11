@@ -599,6 +599,7 @@ public static class ExperimentComparisonDocumentReader
         RequireIdentifier(report.ExperimentId, "report.experimentId");
         RequireIdentifier(report.ScenarioId, "report.scenarioId");
         RequireMessage(report.ScenarioName, "report.scenarioName");
+        ValidateOptionalMapVariantMetadata(report);
         if (!Enum.IsDefined(report.Status)
             || report.CompletionDirection is { } direction
                 && !Enum.IsDefined(direction)
@@ -741,6 +742,94 @@ public static class ExperimentComparisonDocumentReader
         {
             throw new InvalidDataException(
                 "可比报告的周期 P50 不得大于 P95。");
+        }
+    }
+
+    private static void ValidateOptionalMapVariantMetadata(
+        ExperimentComparisonReport report)
+    {
+        ValidateOptionalScenarioIdentity(
+            report.BaselineScenarioId,
+            report.BaselineScenarioName,
+            "report.baselineScenario");
+        ValidateOptionalScenarioIdentity(
+            report.VariantScenarioId,
+            report.VariantScenarioName,
+            "report.variantScenario");
+        ValidateOptionalMapFamily(
+            report.BaselineMapFamilyId,
+            report.BaselineMapFamilyName,
+            report.BaselineMapVariantLabel,
+            report.BaselineMapVariantNumber,
+            "report.baselineMapVariant");
+        ValidateOptionalMapFamily(
+            report.VariantMapFamilyId,
+            report.VariantMapFamilyName,
+            report.VariantMapVariantLabel,
+            report.VariantMapVariantNumber,
+            "report.variantMapVariant");
+        if (report.IsMapVariantComparison
+            && (report.BaselineMapFamilyId is null
+                || report.VariantMapFamilyId is null
+                || !string.Equals(
+                    report.BaselineMapFamilyId,
+                    report.VariantMapFamilyId,
+                    StringComparison.Ordinal)))
+        {
+            throw new InvalidDataException(
+                "地图版本比较报告必须携带相同的双方地图族标识。");
+        }
+    }
+
+    private static void ValidateOptionalScenarioIdentity(
+        string? scenarioId,
+        string? scenarioName,
+        string field)
+    {
+        if ((scenarioId is null) != (scenarioName is null))
+        {
+            throw new InvalidDataException(
+                $"{field} 标识与名称必须同时存在或同时缺省。");
+        }
+
+        if (scenarioId is null)
+        {
+            return;
+        }
+
+        RequireIdentifier(scenarioId, $"{field}Id");
+        RequireMessage(scenarioName, $"{field}Name");
+    }
+
+    private static void ValidateOptionalMapFamily(
+        string? familyId,
+        string? familyName,
+        string? variantLabel,
+        int? variantNumber,
+        string field)
+    {
+        int present = (familyId is null ? 0 : 1)
+            + (familyName is null ? 0 : 1)
+            + (variantLabel is null ? 0 : 1)
+            + (variantNumber is null ? 0 : 1);
+        if (present is not (0 or 4))
+        {
+            throw new InvalidDataException(
+                $"{field} 元数据必须同时存在或同时缺省。");
+        }
+
+        if (present == 0)
+        {
+            return;
+        }
+
+        RequireIdentifier(familyId, $"{field}FamilyId");
+        RequireMessage(familyName, $"{field}FamilyName");
+        RequireIdentifier(variantLabel, $"{field}VariantLabel");
+        if (variantNumber is not >= 0)
+        {
+            throw new InvalidDataException(
+                $"{field}VariantNumber 必须是非负整数。");
         }
     }
 

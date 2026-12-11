@@ -29,7 +29,12 @@ public sealed class ShowcaseVenue
         ZoneMap zones,
         IReadOnlyList<ZoneRect> lanes,
         IReadOnlyList<GridPosition> standbyCells,
-        int? generationSeed)
+        int? generationSeed,
+        string? mapFamilyId = null,
+        string? mapFamilyName = null,
+        string? mapVariantLabel = null,
+        int mapVariantNumber = 0,
+        string? sourceVariantId = null)
     {
         ArgumentNullException.ThrowIfNull(lanes);
         ArgumentNullException.ThrowIfNull(standbyCells);
@@ -42,6 +47,27 @@ public sealed class ShowcaseVenue
         Lanes = Array.AsReadOnly(lanes.ToArray());
         StandbyCells = Array.AsReadOnly(standbyCells.ToArray());
         GenerationSeed = generationSeed;
+        MapFamilyId = string.IsNullOrWhiteSpace(mapFamilyId)
+            ? id
+            : mapFamilyId;
+        MapFamilyName = string.IsNullOrWhiteSpace(mapFamilyName)
+            ? name
+            : mapFamilyName;
+        MapVariantLabel = string.IsNullOrWhiteSpace(mapVariantLabel)
+            ? "基准"
+            : mapVariantLabel;
+        if (mapVariantNumber < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(mapVariantNumber),
+                mapVariantNumber,
+                "地图变体序号不能为负。");
+        }
+
+        MapVariantNumber = mapVariantNumber;
+        SourceVariantId = string.IsNullOrWhiteSpace(sourceVariantId)
+            ? null
+            : sourceVariantId;
     }
 
     /// <summary>场地标识，用于切换与日志。</summary>
@@ -49,6 +75,21 @@ public sealed class ShowcaseVenue
 
     /// <summary>场地显示名。</summary>
     public string Name { get; }
+
+    /// <summary>地图族标识。同一底图派生出的版本共享该标识。</summary>
+    public string MapFamilyId { get; }
+
+    /// <summary>地图族显示名，例如“分拣中心”。</summary>
+    public string MapFamilyName { get; }
+
+    /// <summary>地图版本显示名，例如“基准”或“v1”。</summary>
+    public string MapVariantLabel { get; }
+
+    /// <summary>地图版本序号；基准版本为 0。</summary>
+    public int MapVariantNumber { get; }
+
+    /// <summary>派生来源版本标识；基准版本为 null。</summary>
+    public string? SourceVariantId { get; }
 
     /// <summary>一句话说明这张场地的交通特征，显示在设置页。</summary>
     public string Description { get; }
@@ -113,15 +154,18 @@ public sealed class ShowcaseVenue
     public int? GenerationSeed { get; }
 
     /// <summary>
-    /// 全部内置场地，按「由易到难」排序。
+    /// 历史内置场地与实验场景定义。
     /// </summary>
     /// <remarks>
-    /// 顺序有意义：设置页用它决定下拉顺序，也让「换个场地试试」有一条默认的渐进路径。
+    /// 该列表继续供历史实验、旧文件按 ID 复现和兼容 `--venue` 启动使用；
+    /// 当前设置页与快速实验界面使用 <see cref="Selectable"/>，不再直接展示
+    /// 门字形、货架形、回字形等形状地图。
     /// </remarks>
     public static IReadOnlyList<ShowcaseVenue> All { get; } =
         Array.AsReadOnly(new[]
         {
             CreateSortingCenter(),
+            CreateSortingCenterWithReturnAisle(),
             CreateGateway(),
             CreateRackAisle(),
             CreateLoop(),
@@ -133,8 +177,24 @@ public sealed class ShowcaseVenue
     public static ShowcaseVenue Default { get; } =
         All.First(venue => string.Equals(
             venue.Id,
-            "rack-aisle",
+            "sorting-center",
             StringComparison.Ordinal));
+
+    /// <summary>
+    /// 界面当前提供的生产地图集合：分拣中心与三张结构明确的仓库地图。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="All"/> 继续保留历史实验地图，已有实验和恢复文件仍可按 ID
+    /// 找到原定义；用户可见地图不再使用门字形、货架形、回字形等形状命名。
+    /// </remarks>
+    public static IReadOnlyList<ShowcaseVenue> Selectable { get; } =
+        Array.AsReadOnly(new[]
+        {
+            Default,
+            CreateWarehouseA(),
+            CreateWarehouseB(),
+            CreateWarehouseC(),
+        });
 
     /// <summary>按标识取场地。<paramref name="id"/> 为 null 或不存在时返回首个场地。</summary>
     public static ShowcaseVenue FindByIdOrFirst(string? id)
@@ -185,6 +245,93 @@ public sealed class ShowcaseVenue
             Array.Empty<ZoneRect>(),
             generationSeed: null,
             requireChargingStation: false);
+    }
+
+    /// <summary>
+    /// 基于既有地图族创建不可变站点布局变体。
+    /// </summary>
+    /// <remarks>
+    /// 变体只复制地图几何、区域与工作范围，站点表由编辑结果提供。构造时继续
+    /// 复用正式场景装配校验，确保新版本至少在开始实验前就是可运行的。
+    /// </remarks>
+    public static ShowcaseVenue CreateVariant(
+        string id,
+        string name,
+        string description,
+        string mapFamilyId,
+        string mapFamilyName,
+        int mapVariantNumber,
+        string? sourceVariantId,
+        GridMap map,
+        StationMap stations,
+        ZoneMap zones,
+        IReadOnlyList<ZoneRect> lanes,
+        int? generationSeed)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(description);
+        ArgumentException.ThrowIfNullOrWhiteSpace(mapFamilyId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(mapFamilyName);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(stations);
+        ArgumentNullException.ThrowIfNull(zones);
+        ArgumentNullException.ThrowIfNull(lanes);
+
+        return Assemble(
+            id,
+            name,
+            description,
+            map,
+            stations,
+            zones,
+            lanes,
+            generationSeed,
+            requireChargingStation: false,
+            allowStationCellOnObstacle: true,
+            mapFamilyId,
+            mapFamilyName,
+            $"v{mapVariantNumber}",
+            mapVariantNumber,
+            sourceVariantId);
+    }
+
+    /// <summary>
+    /// 创建尚未持久化的地图编辑草稿。
+    /// </summary>
+    /// <remarks>
+    /// 草稿仍复用正式场景装配校验，但不分配 vN、不写入版本目录。
+    /// 用户点击“保存地图版本”后，调用方再从草稿创建正式变体。
+    /// </remarks>
+    public static ShowcaseVenue CreateEditingDraft(
+        ShowcaseVenue source,
+        GridMap map,
+        StationMap stations,
+        ZoneMap zones,
+        IReadOnlyList<ZoneRect> lanes)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(stations);
+        ArgumentNullException.ThrowIfNull(zones);
+        ArgumentNullException.ThrowIfNull(lanes);
+
+        return Assemble(
+            $"{source.MapFamilyId}-draft",
+            $"{source.MapFamilyName} · 编辑中",
+            "未保存的地图编辑草稿；点击保存地图版本后才生成正式版本。",
+            map,
+            stations,
+            zones,
+            lanes,
+            source.GenerationSeed,
+            requireChargingStation: false,
+            allowStationCellOnObstacle: true,
+            mapFamilyId: source.MapFamilyId,
+            mapFamilyName: source.MapFamilyName,
+            mapVariantLabel: "编辑中",
+            mapVariantNumber: source.MapVariantNumber,
+            sourceVariantId: source.Id);
     }
 
     /// <summary>
@@ -277,34 +424,62 @@ public sealed class ShowcaseVenue
     /// 分拣中心：固定 30×30 底图上的双 T 形工作带。
     /// </summary>
     /// <remarks>
-    /// 左侧纵向主干连接上下两条横向工作臂，格口贴在横臂外侧，上料口贴在主干外侧。
+    /// 左侧纵向主干连接上下两条横向工作臂，格口贴在横臂外侧，上料口分布在左右两侧。
     /// 深灰 30×30 网格始终保留为底图，只有浅青 T 形带表示机器人工作区域。
     /// 两台以上车辆会在主干与横臂交汇处相遇，便于观察交通预约行为。
     /// </remarks>
-    private static ShowcaseVenue CreateSortingCenter()
+    private static ShowcaseVenue CreateSortingCenter() =>
+        CreateSortingCenterCore(
+            "sorting-center",
+            "分拣中心",
+            "固定 30×30 底图上的双 T 形工作带；上料口分布在左右两侧，格口贴横臂外侧。",
+            withReturnAisle: false);
+
+    private static ShowcaseVenue CreateSortingCenterWithReturnAisle() =>
+        CreateSortingCenterCore(
+            "sorting-center-return-aisle",
+            "分拣中心·右回环",
+            "在原双 T 形底图基础上加宽左主干并增加右侧回流通道，作为缓解跨区拥堵的独立候选地图。",
+            withReturnAisle: true);
+
+    private static ShowcaseVenue CreateSortingCenterCore(
+        string id,
+        string name,
+        string description,
+        bool withReturnAisle)
     {
         const int rows = 30;
         const int columns = 30;
         const double cell = 0.55;
 
-        // 30×30 是固定底图；真正可通行的是上下两条 T 形工作带。
-        // 沿左侧的一段纵向主干共用，再分别向右伸出上下两条横臂。
-        ZoneRect[] workAreas =
-        [
-            new(2, 2, 27, 4),   // 左纵向主干（加宽一列）
-            new(5, 2, 5, 26),   // 上横臂（加宽一行）
-            new(19, 2, 5, 26),  // 下横臂（加宽一行）
-        ];
+        // 原分拣中心保持 4 格宽左主干和单侧跨区通道；
+        // 右回环地图使用 6 格宽左主干并增加右侧纵向回路。
+        ZoneRect[] workAreas = withReturnAisle
+            ?
+            [
+                new(2, 2, 27, 6),
+                new(5, 2, 5, 26),
+                new(19, 2, 5, 26),
+                new(5, 25, 19, 3),
+            ]
+            :
+            [
+                new(2, 2, 27, 4),
+                new(5, 2, 5, 26),
+                new(19, 2, 5, 26),
+            ];
         var workCells = workAreas
             .SelectMany(area => area.Expand())
             .ToHashSet();
 
         var stations = new List<Station>
         {
-            // 上料口贴着左侧主干，但不占用亮青色工作带。
+            // 上料口贴在工作带外侧，左右两侧都能进货。
             CreatePickup("P1", new GridPosition(3, 1)),
             CreatePickup("P2", new GridPosition(25, 1)),
             CreatePickup("P3", new GridPosition(15, 1)),
+            CreatePickup("P4", new GridPosition(7, 28)),
+            CreatePickup("P5", new GridPosition(21, 28)),
 
             // 待命点位于工作带内，避免开局车辆落到深灰底图上。
             Station.Create("C1", StationKind.Charging, new GridPosition(2, 3)),
@@ -347,9 +522,9 @@ public sealed class ShowcaseVenue
         var map = new GridMap(rows, columns, cell, obstacles);
 
         return Build(
-            "sorting-center",
-            "分拣中心",
-            "固定 30×30 底图上的双 T 形工作带；上料口在左侧，格口贴横臂外侧。",
+            id,
+            name,
+            description,
             map,
             stations,
             ZoneMap.Empty,
@@ -357,7 +532,9 @@ public sealed class ShowcaseVenue
             queueCells: CreatePickupQueues(
                 ("P1", new GridPosition(2, 2), new GridPosition(4, 2)),
                 ("P2", new GridPosition(24, 2), new GridPosition(26, 2)),
-                ("P3", new GridPosition(14, 2), new GridPosition(16, 2))));
+                ("P3", new GridPosition(14, 2), new GridPosition(16, 2)),
+                ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
+                ("P5", new GridPosition(20, 27), new GridPosition(22, 27))));
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形
@@ -366,7 +543,7 @@ public sealed class ShowcaseVenue
     /// 门字形：一道 U 形墙把场地围出半个死角，车必须绕过整个门框才能到达对侧。
     /// </summary>
     /// <remarks>
-    /// 与「中间一道墙」的差别是绕行距离更长，且多个上料口分布在左侧纵向通道，
+    /// 与「中间一道墙」的差别是绕行距离更长，且上料口分布在左右两侧纵向通道，
     /// 会出现「同在门框内但必须绕出去」的路线，适合观察路径长度对调度的影响。
     /// </remarks>
     private static ShowcaseVenue CreateGateway()
@@ -393,11 +570,13 @@ public sealed class ShowcaseVenue
 
         var stations = new List<Station>
         {
-            // 上料全部靠最左列，格口全部靠最下行，与其它场地保持一致。
+            // 上料覆盖左右两列，格口全部靠最下行。
             CreatePickup("P1", new GridPosition(3, 0)),
             CreatePickup("P2", new GridPosition(12, 0)),
             CreatePickup("P3", new GridPosition(19, 0)),
             CreatePickup("P4", new GridPosition(26, 0)),
+            CreatePickup("P5", new GridPosition(13, 29)),
+            CreatePickup("P6", new GridPosition(15, 29)),
 
             Station.Create("D1", StationKind.Drop, new GridPosition(28, 3)),
             Station.Create("D2", StationKind.Drop, new GridPosition(28, 15)),
@@ -436,7 +615,9 @@ public sealed class ShowcaseVenue
                 ("P1", new GridPosition(2, 1), new GridPosition(4, 1)),
                 ("P2", new GridPosition(11, 1), new GridPosition(13, 1)),
                 ("P3", new GridPosition(18, 1), new GridPosition(20, 1)),
-                ("P4", new GridPosition(25, 1), new GridPosition(27, 1))));
+                ("P4", new GridPosition(25, 1), new GridPosition(27, 1)),
+                ("P5", new GridPosition(11, 28), new GridPosition(14, 28)),
+                ("P6", new GridPosition(16, 28), new GridPosition(18, 28))));
     }
 
     // ------------------------------------------------------------------ 场地 C：货架形
@@ -469,10 +650,12 @@ public sealed class ShowcaseVenue
 
         var stations = new List<Station>
         {
-            // 上料口贴工作区左边界外侧。
+            // 上料口贴工作区左右边界外侧。
             CreatePickup("P1", new GridPosition(8, 1)),
             CreatePickup("P2", new GridPosition(16, 1)),
             CreatePickup("P3", new GridPosition(12, 1)),
+            CreatePickup("P4", new GridPosition(8, 29)),
+            CreatePickup("P5", new GridPosition(16, 29)),
 
             // 上下各 5 个格口，均贴工作区外侧。
             Station.Create("D1", StationKind.Drop, new GridPosition(3, 8)),
@@ -495,26 +678,28 @@ public sealed class ShowcaseVenue
         return Build(
             "rack-aisle",
             "货架形",
-            "28×18 横向工作区、三排平行货架；3 个上料口与 10 个外侧格口。",
+            "27×18 横向工作区、三排平行货架；左右两侧共 5 个上料口与 10 个外侧格口。",
             map,
             stations,
             ZoneMap.Empty,
             new[]
             {
-                new ZoneRect(4, 2, 3, 28),
-                new ZoneRect(7, 2, 1, 28),
-                new ZoneRect(10, 2, 2, 28),
-                new ZoneRect(12, 2, 1, 28),
-                new ZoneRect(15, 2, 2, 28),
-                new ZoneRect(17, 2, 1, 28),
-                new ZoneRect(20, 2, 2, 28),
+                new ZoneRect(4, 2, 3, 27),
+                new ZoneRect(7, 2, 1, 27),
+                new ZoneRect(10, 2, 2, 27),
+                new ZoneRect(12, 2, 1, 27),
+                new ZoneRect(15, 2, 2, 27),
+                new ZoneRect(17, 2, 1, 27),
+                new ZoneRect(20, 2, 2, 27),
                 new ZoneRect(4, 2, 18, 4),
-                new ZoneRect(4, 26, 18, 4),
+                new ZoneRect(4, 26, 18, 3),
             },
             queueCells: CreatePickupQueues(
                 ("P1", new GridPosition(7, 2), new GridPosition(9, 2)),
                 ("P2", new GridPosition(15, 2), new GridPosition(17, 2)),
-                ("P3", new GridPosition(11, 2), new GridPosition(13, 2))));
+                ("P3", new GridPosition(11, 2), new GridPosition(13, 2)),
+                ("P4", new GridPosition(7, 28), new GridPosition(9, 28)),
+                ("P5", new GridPosition(15, 28), new GridPosition(17, 28))));
     }
 
     // ------------------------------------------------------------------ 场地 D：回字形
@@ -561,11 +746,13 @@ public sealed class ShowcaseVenue
 
         var stations = new List<Station>
         {
-            // 上料靠最左列、格口靠最下行，与其它场地一致。
+            // 上料覆盖左右两侧、格口靠最下行。
             CreatePickup("P1", new GridPosition(4, 1)),
             CreatePickup("P2", new GridPosition(15, 1)),
             CreatePickup("P3", new GridPosition(20, 1)),
             CreatePickup("P4", new GridPosition(26, 1)),
+            CreatePickup("P5", new GridPosition(12, 28)),
+            CreatePickup("P6", new GridPosition(20, 28)),
 
             // 格口一个在框内、两个在框外：跨框与不跨框两条路线同时存在。
             Station.Create("D1", StationKind.Drop, new GridPosition(28, 4)),
@@ -606,7 +793,246 @@ public sealed class ShowcaseVenue
                 ("P1", new GridPosition(3, 2), new GridPosition(5, 2)),
                 ("P2", new GridPosition(14, 2), new GridPosition(16, 2)),
                 ("P3", new GridPosition(19, 2), new GridPosition(21, 2)),
-                ("P4", new GridPosition(25, 2), new GridPosition(27, 2))));
+                ("P4", new GridPosition(25, 2), new GridPosition(27, 2)),
+                ("P5", new GridPosition(10, 27), new GridPosition(14, 27)),
+                ("P6", new GridPosition(18, 27), new GridPosition(22, 27))));
+    }
+
+    // ------------------------------------------------------------------ 仓库 A / B / C
+
+    /// <summary>仓库 A：横向窄长仓区，不设置货架，保留完整贯通通道。</summary>
+    private static ShowcaseVenue CreateWarehouseA()
+    {
+        const int rows = 30;
+        const int columns = 30;
+        var map = new GridMap(rows, columns, 0.55);
+        var layout = CreateWarehouseStationLayout(
+            leftPickupColumn: 0,
+            rightPickupColumn: 29,
+            topDropRow: 5,
+            bottomDropRow: 24,
+            leftPickupRows: new[] { 9, 15, 20 },
+            rightPickupRows: new[] { 9, 15, 20 },
+            topDropColumns: new[] { 7, 13, 19, 25 },
+            bottomDropColumns: new[] { 7, 13, 19, 25 },
+            chargingCells:
+            [
+                new GridPosition(7, 2),
+                new GridPosition(7, 27),
+                new GridPosition(22, 2),
+                new GridPosition(22, 27),
+            ]);
+
+        return Build(
+            "warehouse-a",
+            "仓库 A",
+            "横向窄长仓区；不设置货架，保留完整贯通通道。",
+            map,
+            layout.Stations,
+            ZoneMap.Empty,
+            new[] { new ZoneRect(6, 1, 18, 28) },
+            queueCells: layout.QueueCells);
+    }
+
+    /// <summary>仓库 B：标准双深货架仓区，多排实体货架由横纵巷道分隔。</summary>
+    private static ShowcaseVenue CreateWarehouseB()
+    {
+        const int rows = 30;
+        const int columns = 30;
+        var obstacles = new HashSet<GridPosition>();
+
+        foreach (int startRow in new[] { 5, 10, 15, 20 })
+        {
+            foreach (int startColumn in new[] { 5, 9, 14, 18, 23 })
+            {
+                AddObstacleBlock(
+                    obstacles,
+                    startRow,
+                    startColumn,
+                    rowCount: 2,
+                    columnCount: 3);
+            }
+        }
+
+        var map = new GridMap(rows, columns, 0.55, obstacles);
+        var layout = CreateWarehouseStationLayout(
+            leftPickupColumn: 0,
+            rightPickupColumn: 29,
+            topDropRow: 0,
+            bottomDropRow: 29,
+            leftPickupRows: new[] { 4, 15, 26 },
+            rightPickupRows: new[] { 4, 15, 26 },
+            topDropColumns: new[] { 7, 11, 15, 19 },
+            bottomDropColumns: new[] { 7, 11, 15, 19 },
+            chargingCells:
+            [
+                new GridPosition(2, 2),
+                new GridPosition(2, 27),
+                new GridPosition(27, 2),
+                new GridPosition(27, 27),
+            ]);
+
+        return Build(
+            "warehouse-b",
+            "仓库 B",
+            "标准双深货架仓区；多排实体货架由外围环路与横纵巷道分隔，所有通道贯通。",
+            map,
+            layout.Stations,
+            ZoneMap.Empty,
+            new[] { new ZoneRect(1, 1, 28, 28) },
+            queueCells: layout.QueueCells);
+    }
+
+    /// <summary>仓库 C：两个大仓区与中部连廊，仓架块尺寸固定种子可复现。</summary>
+    private static ShowcaseVenue CreateWarehouseC()
+    {
+        const int rows = 34;
+        const int columns = 36;
+        const int seed = 20261211;
+        var random = new Random(seed);
+        var obstacles = new HashSet<GridPosition>();
+
+        AddObstacleBlock(obstacles, 5, 6, rowCount: 2, columnCount: 4);
+        AddObstacleBlock(obstacles, 10, 13, rowCount: 2, columnCount: 3);
+        AddObstacleBlock(obstacles, 20, 18, rowCount: 2, columnCount: 3);
+        AddObstacleBlock(obstacles, 25, 24, rowCount: 2, columnCount: 3);
+        AddObstacleBlock(
+            obstacles,
+            29,
+            30,
+            rowCount: random.Next(2, 3),
+            columnCount: 3);
+
+        var map = new GridMap(rows, columns, 0.65, obstacles);
+        var layout = CreateWarehouseStationLayout(
+            leftPickupColumn: 1,
+            rightPickupColumn: 35,
+            topDropRow: 1,
+            bottomDropRow: 32,
+            leftPickupRows: new[] { 5, 10 },
+            rightPickupRows: new[] { 20, 27 },
+            topDropColumns: new[] { 5, 10, 15 },
+            bottomDropColumns: new[] { 19, 24, 29 },
+            chargingCells:
+            [
+                new GridPosition(3, 3),
+                new GridPosition(3, 16),
+                new GridPosition(30, 16),
+                new GridPosition(30, 33),
+            ]);
+
+        return Build(
+            "warehouse-c",
+            "仓库 C",
+            $"两个大仓区通过中部连廊连接；仅设置 5 个岛式货架，固定种子 {seed}，所有可通行格形成连通回路。",
+            map,
+            layout.Stations,
+            ZoneMap.Empty,
+            new[]
+            {
+                new ZoneRect(2, 2, 13, 16),
+                new ZoneRect(12, 15, 7, 4),
+                new ZoneRect(16, 15, 16, 20),
+            },
+            queueCells: layout.QueueCells);
+    }
+
+    private static (
+        List<Station> Stations,
+        IReadOnlyDictionary<string, IReadOnlyList<GridPosition>> QueueCells)
+        CreateWarehouseStationLayout(
+            int leftPickupColumn,
+            int rightPickupColumn,
+            int topDropRow,
+            int bottomDropRow,
+            IReadOnlyList<int> leftPickupRows,
+            IReadOnlyList<int> rightPickupRows,
+            IReadOnlyList<int> topDropColumns,
+            IReadOnlyList<int> bottomDropColumns,
+            IReadOnlyList<GridPosition> chargingCells)
+    {
+        var stations = new List<Station>(
+            leftPickupRows.Count +
+            rightPickupRows.Count +
+            topDropColumns.Count +
+            bottomDropColumns.Count +
+            chargingCells.Count);
+        var queues = new Dictionary<string, IReadOnlyList<GridPosition>>(
+            StringComparer.Ordinal);
+
+        for (int index = 0; index < leftPickupRows.Count; index++)
+        {
+            int row = leftPickupRows[index];
+            string leftId = $"P{index + 1}";
+            stations.Add(CreatePickup(
+                leftId,
+                new GridPosition(row, leftPickupColumn)));
+            queues[leftId] =
+            [
+                new GridPosition(row - 1, leftPickupColumn + 1),
+                new GridPosition(row + 1, leftPickupColumn + 1),
+            ];
+        }
+
+        for (int index = 0; index < rightPickupRows.Count; index++)
+        {
+            int row = rightPickupRows[index];
+            string rightId = $"P{leftPickupRows.Count + index + 1}";
+            stations.Add(CreatePickup(
+                rightId,
+                new GridPosition(row, rightPickupColumn)));
+            queues[rightId] =
+            [
+                new GridPosition(row - 1, rightPickupColumn - 1),
+                new GridPosition(row + 1, rightPickupColumn - 1),
+            ];
+        }
+
+        for (int index = 0; index < topDropColumns.Count; index++)
+        {
+            int column = topDropColumns[index];
+            stations.Add(Station.Create(
+                $"D{index + 1}",
+                StationKind.Drop,
+                new GridPosition(topDropRow, column)));
+        }
+
+        for (int index = 0; index < bottomDropColumns.Count; index++)
+        {
+            int column = bottomDropColumns[index];
+            stations.Add(Station.Create(
+                $"D{topDropColumns.Count + index + 1}",
+                StationKind.Drop,
+                new GridPosition(bottomDropRow, column)));
+        }
+
+        for (int index = 0; index < chargingCells.Count; index++)
+        {
+            stations.Add(Station.Create(
+                $"C{index + 1}",
+                StationKind.Charging,
+                chargingCells[index]));
+        }
+
+        return (stations, queues);
+    }
+
+    private static void AddObstacleBlock(
+        ISet<GridPosition> obstacles,
+        int startRow,
+        int startColumn,
+        int rowCount,
+        int columnCount)
+    {
+        for (int row = startRow; row < startRow + rowCount; row++)
+        {
+            for (int column = startColumn;
+                 column < startColumn + columnCount;
+                 column++)
+            {
+                obstacles.Add(new GridPosition(row, column));
+            }
+        }
     }
 
     /// <summary>
@@ -664,9 +1090,13 @@ public sealed class ShowcaseVenue
                 $"P{i + 1}",
                 new GridPosition(pickupRows[i], 0)));
         }
-        stations.Add(CreatePickup(
-            $"P{pickupRows.Length + 1}",
-            new GridPosition(17, columns - 1)));
+        int[] rightPickupRows = { 11, 23 };
+        for (int i = 0; i < rightPickupRows.Length; i++)
+        {
+            stations.Add(CreatePickup(
+                $"P{pickupRows.Length + i + 1}",
+                new GridPosition(rightPickupRows[i], columns - 1)));
+        }
 
         for (int i = 0; i < dropColumns.Length; i++)
         {
@@ -688,7 +1118,7 @@ public sealed class ShowcaseVenue
         return Build(
             $"generated-{seed}",
             name,
-            $"种子 {seed} · 三格主通道 · 双深货架与随机仓块尺寸",
+            $"种子 {seed} · 三格主通道 · 双深货架 · 左右双侧上料口",
             map,
             stations,
             zones,
@@ -711,10 +1141,11 @@ public sealed class ShowcaseVenue
                         $"P{index + 1}",
                         new GridPosition(row - 1, 1),
                         new GridPosition(row + 1, 1)))
-                    .Append((
-                        $"P{pickupRows.Length + 1}",
-                        new GridPosition(16, columns - 2),
-                        new GridPosition(18, columns - 2)))
+                    .Concat(rightPickupRows
+                        .Select((row, index) => (
+                            $"P{pickupRows.Length + index + 1}",
+                            new GridPosition(row - 1, columns - 2),
+                            new GridPosition(row + 1, columns - 2))))
                     .ToArray()));
     }
 
@@ -803,10 +1234,18 @@ public sealed class ShowcaseVenue
         ZoneMap zones,
         IReadOnlyList<ZoneRect> lanes,
         int? generationSeed,
-        bool requireChargingStation)
+        bool requireChargingStation,
+        bool allowStationCellOnObstacle = false,
+        string? mapFamilyId = null,
+        string? mapFamilyName = null,
+        string? mapVariantLabel = null,
+        int mapVariantNumber = 0,
+        string? sourceVariantId = null)
     {
         var problems = new List<string>();
-        problems.AddRange(stationMap.Validate(map));
+        problems.AddRange(stationMap.Validate(
+            map,
+            allowStationCellOnObstacle));
         problems.AddRange(zones.Validate(map));
 
         foreach (ZoneRect lane in lanes)
@@ -923,7 +1362,12 @@ public sealed class ShowcaseVenue
             zones,
             lanes,
             standby,
-            generationSeed);
+            generationSeed,
+            mapFamilyId,
+            mapFamilyName,
+            mapVariantLabel,
+            mapVariantNumber,
+            sourceVariantId);
     }
 
     private static GridPosition? FindFirstWalkable(GridMap map)

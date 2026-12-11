@@ -1,5 +1,6 @@
 using RobotSim.Core.Metrics;
 using RobotSim.Core.Persistence;
+using RobotSim.Core.Sites;
 
 namespace RobotSim.WinForms.Forms;
 
@@ -29,6 +30,7 @@ internal sealed class ExperimentComparisonDialog : Form
     private readonly HashSet<string> _batchComparisonIdentities =
         new(StringComparer.Ordinal);
     private readonly List<ExperimentComparisonBatchPair> _batchPairs = new();
+    private readonly IReadOnlyList<ShowcaseVenue> _venues;
     private ExperimentComparisonReport? _lastReport;
     private ExperimentComparisonBatchPair? _lastPair;
     private bool _lastReportDuplicate;
@@ -36,11 +38,15 @@ internal sealed class ExperimentComparisonDialog : Form
 
     public ExperimentComparisonDialog(
         IExperimentComparisonStore? store = null,
-        IExperimentComparisonBatchManifestStore? manifestStore = null)
+        IExperimentComparisonBatchManifestStore? manifestStore = null,
+        IReadOnlyList<ShowcaseVenue>? venues = null)
     {
         _store = store ?? new JsonExperimentComparisonStore();
         _manifestStore =
             manifestStore ?? new JsonExperimentComparisonBatchManifestStore();
+        _venues = venues is { Count: > 0 }
+            ? venues.ToArray()
+            : ShowcaseVenue.Selectable;
         Text = "实验比较与候选总览";
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(1120, 760);
@@ -849,7 +855,9 @@ internal sealed class ExperimentComparisonDialog : Form
     private async Task RunQuickComparisonAsync()
     {
         QuickAlgorithmComparisonOptions? options =
-            QuickAlgorithmComparisonDialog.Prompt(FindForm() ?? this);
+            QuickAlgorithmComparisonDialog.Prompt(
+                FindForm() ?? this,
+                _venues);
         if (options is null)
         {
             return;

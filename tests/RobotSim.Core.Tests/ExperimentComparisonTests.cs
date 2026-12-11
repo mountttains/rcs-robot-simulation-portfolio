@@ -509,9 +509,54 @@ public class ExperimentComparisonTests
         Assert.Contains("| — | — | — | — |", text);
     }
 
+    [Fact]
+    public void MapVariantComparison_AllowsStationLayoutVersionWithinSameMapFamily()
+    {
+        const string comparisonGroup = "map-layout";
+        ExperimentComparisonReport report = ExperimentComparisonEvaluator.Compare(
+            CreateRecord(
+                scenarioName: "分拣中心",
+                mapFamilyId: "sorting-center",
+                mapFamilyName: "分拣中心",
+                mapVariantLabel: "基准",
+                mapVariantNumber: 0,
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "base",
+                    ExperimentRunRole.Baseline)),
+            CreateRecord(
+                scenarioId: "sorting-center-v1",
+                scenarioName: "分拣中心 · v1",
+                mapFamilyId: "sorting-center",
+                mapFamilyName: "分拣中心",
+                mapVariantLabel: "v1",
+                mapVariantNumber: 1,
+                stationCount: 13,
+                comparison: new ExperimentComparisonMetadata(
+                    comparisonGroup,
+                    "v1",
+                    ExperimentRunRole.Variant)));
+
+        Assert.Equal(ExperimentComparisonStatus.Comparable, report.Status);
+        Assert.True(report.IsMapVariantComparison);
+        Assert.Contains(
+            report.ConfigurationDifferences,
+            difference => difference.Field == "mapVariant");
+        Assert.Contains(
+            report.ConfigurationDifferences,
+            difference => difference.Field == "stationCount");
+
+        string text = ExperimentComparisonOverviewFormatter.Format(
+            new[] { report });
+        Assert.Contains("地图族：分拣中心", text);
+        Assert.Contains("基线版本 | 候选版本", text);
+        Assert.Contains("基准 | v1", text);
+    }
+
     private static ExperimentRecord CreateRecord(
         int completedTasks = 4,
         string scenarioId = "sorting-center",
+        string? scenarioName = null,
         int seed = 20261201,
         string priorityPolicy = "FifoTaskPriorityPolicy",
         string preemptionPolicy = "NeverPreemptTaskPreemptionPolicy",
@@ -519,6 +564,11 @@ public class ExperimentComparisonTests
         string? mapFingerprint = null,
         int pickupCapacity = 1,
         int pickupQueueCellCount = 0,
+        int stationCount = 12,
+        string? mapFamilyId = null,
+        string? mapFamilyName = null,
+        string? mapVariantLabel = null,
+        int? mapVariantNumber = null,
         ExperimentComparisonMetadata? comparison = null,
         long waitingRobotTicks = 0,
         double distanceMeters = 0.0,
@@ -586,12 +636,18 @@ public class ExperimentComparisonTests
             DeadlockCycle: Array.Empty<string>());
         var profile = CreateProfile(
             scenarioId,
+            scenarioName,
             seed,
             priorityPolicy,
             mapFingerprint ?? new string('a', 64),
             pickupCapacity,
             pickupQueueCellCount,
-            preemptionPolicy);
+            preemptionPolicy,
+            stationCount,
+            mapFamilyId,
+            mapFamilyName,
+            mapVariantLabel,
+            mapVariantNumber);
         CompletedTaskMetricFact[] completedTaskFacts = tasks
             .Where(task => task.State == TaskState.Completed)
             .Select(task => new CompletedTaskMetricFact(
@@ -633,15 +689,21 @@ public class ExperimentComparisonTests
 
     private static ExperimentExecutionProfile CreateProfile(
         string scenarioId,
+        string? scenarioName,
         int? seed,
         string priorityPolicy,
         string mapFingerprint,
         int pickupCapacity,
         int pickupQueueCellCount,
-        string preemptionPolicy) =>
+        string preemptionPolicy,
+        int stationCount,
+        string? mapFamilyId,
+        string? mapFamilyName,
+        string? mapVariantLabel,
+        int? mapVariantNumber) =>
         new(
             ScenarioId: scenarioId,
-            ScenarioName: scenarioId,
+            ScenarioName: scenarioName ?? scenarioId,
             GenerationSeed: seed,
             Map: new ExperimentMapSummary(
                 Rows: 30,
@@ -649,7 +711,7 @@ public class ExperimentComparisonTests
                 CellSizeMeters: 0.55,
                 ObstacleCount: 72,
                 WalkableCellCount: 828,
-                StationCount: 12,
+                StationCount: stationCount,
                 ZoneCount: 2),
             MapFingerprintAlgorithm: "SHA-256",
             MapFingerprint: mapFingerprint,
@@ -682,7 +744,11 @@ public class ExperimentComparisonTests
                 executionFailurePolicy: "PreserveTaskExecutionFailurePolicy"),
             MaxSpeedMps: 1.5,
             AccelerationMps2: 2.0,
-            AngularSpeedDegPerSec: 90.0);
+            AngularSpeedDegPerSec: 90.0,
+            MapFamilyId: mapFamilyId,
+            MapFamilyName: mapFamilyName,
+            MapVariantLabel: mapVariantLabel,
+            MapVariantNumber: mapVariantNumber);
 
     private static SortingRuntimeSnapshot CreateSnapshotWithPathPlanner(
         SortingRuntimeSnapshot snapshot,
