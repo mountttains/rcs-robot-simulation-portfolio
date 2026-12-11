@@ -169,14 +169,14 @@ internal static class UiTheme
     /// <summary>待命/停靠区域填充。</summary>
     public static readonly Color StandbyFill = Color.FromArgb(241, 246, 251);
 
-    /// <summary>障碍格填充。冷蓝灰实体块，比空地更明确，但不抢机器人状态色。</summary>
-    public static readonly Color MapObstacle = Color.FromArgb(168, 188, 210);
+    /// <summary>障碍格填充。与深色底图一致的实体块，不抢作业区和状态色。</summary>
+    public static readonly Color MapObstacle = Color.FromArgb(69, 76, 82);
 
     /// <summary>障碍格斜纹。</summary>
-    public static readonly Color MapObstacleStripe = Color.FromArgb(102, 127, 158);
+    public static readonly Color MapObstacleStripe = Color.FromArgb(100, 109, 116);
 
-    /// <summary>障碍镂空边缘。深色地图上必须比底色亮，否则墙体轮廓会消失。</summary>
-    public static readonly Color MapObstacleEdge = Color.FromArgb(150, 164, 174);
+    /// <summary>障碍外框。使用中性深色，保持与原深色墙体一致的观感。</summary>
+    public static readonly Color MapObstacleEdge = Color.FromArgb(46, 53, 58);
 
     /// <summary>格口空闲态填充。</summary>
     public static readonly Color ChuteIdleFill = Color.FromArgb(49, 139, 99);

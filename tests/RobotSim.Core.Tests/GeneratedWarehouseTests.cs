@@ -45,7 +45,7 @@ public sealed class GeneratedWarehouseTests
                 cell => Assert.True(venue.Map.IsWalkable(cell), $"主通道格 {cell} 不应被货架占用。"));
         }
 
-        Assert.Equal(5, venue.Stations.GetByKind(StationKind.Pickup).Count);
+        Assert.Equal(6, venue.Stations.GetByKind(StationKind.Pickup).Count);
         Assert.Equal(4, venue.Stations.GetByKind(StationKind.Drop).Count);
         Assert.Equal(4, venue.Stations.GetByKind(StationKind.Charging).Count);
     }

@@ -282,6 +282,7 @@ public sealed class MainForm : Form
         AlgorithmProfile.SortingApplicationDefault;
     private string? _currentMapPath;
     private bool _mapFileOperationInFlight;
+    private bool _mapImportRequired;
     private bool _mapVariantLoadStarted;
     private bool _mapVariantsLoaded;
     private bool _mapVariantEditInFlight;
@@ -511,10 +512,12 @@ public sealed class MainForm : Form
         bool testRejectDevice = false,
         bool testInvariantFault = false,
         DeviceCommandAcceptance? testDeviceFailure = null,
-        long? testDeviceFailureCount = null)
+        long? testDeviceFailureCount = null,
+        bool requireInitialMapImport = false)
     {
         ArgumentNullException.ThrowIfNull(venue);
 
+        _mapImportRequired = requireInitialMapImport;
         _wesLoopbackPort = wesLoopbackPort ?? DefaultWesLoopbackPort;
         _testUiBlockOnStartMs = testUiBlockOnStartMs;
         _testManualDirectCell = testManualDirectCell;
@@ -566,9 +569,13 @@ public sealed class MainForm : Form
         Resize += (_, _) => ApplyResponsiveLayout();
         WireEvents();
 
-        SwitchView(initialView ?? ViewMonitor);
+        SwitchView(
+            requireInitialMapImport
+                ? ViewSettings
+                : initialView ?? ViewMonitor);
         SyncVenueSelection();
         RefreshEverything(_host.Snapshot);
+        UpdateMapImportGateControls();
         AppendStartupLog();
         ApplyResponsiveLayout();
     }
@@ -2000,7 +2007,11 @@ public sealed class MainForm : Form
     /// </remarks>
     private CardPanel BuildVenueCard()
     {
-        var card = new CardPanel("场地切换", "切换后重建场景，任务与统计归零")
+        var card = new CardPanel(
+            "地图导入与场景",
+            _mapImportRequired
+                ? "请先导入 JSON 地图；导入成功后才开放监控与仿真"
+                : "切换后重建场景，任务与统计归零")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(10)),
@@ -2070,11 +2081,20 @@ public sealed class MainForm : Form
             Margin = new Padding(0, 0, 0, UiTheme.Scale(4)),
             Padding = Padding.Empty,
         };
-        StyleGhostButton(_openMapButton, "打开地图", 88);
+        if (_mapImportRequired)
+        {
+            StylePrimaryButton(_openMapButton, "导入 JSON 地图", 128);
+        }
+        else
+        {
+            StyleGhostButton(_openMapButton, "打开地图", 88);
+        }
         StyleGhostButton(_saveMapButton, "保存地图", 88);
         StyleGhostButton(_saveMapVersionButton, "保存地图版本", 112);
         StyleGhostButton(_discardMapEditButton, "放弃编辑", 88);
-        _openMapButton.AccessibleName = "打开地图文件";
+        _openMapButton.AccessibleName = _mapImportRequired
+            ? "导入 JSON 地图"
+            : "打开地图文件";
         _saveMapButton.AccessibleName = "保存当前地图文件";
         _saveMapVersionButton.AccessibleName = "保存当前地图编辑为新版本";
         _discardMapEditButton.AccessibleName = "放弃当前地图编辑";
@@ -2127,6 +2147,7 @@ public sealed class MainForm : Form
         };
 
         card.AddContent(layout);
+        UpdateMapImportGateControls();
         return card;
     }
 
@@ -2870,9 +2891,15 @@ public sealed class MainForm : Form
     {
         bool hasDraft = _mapEditDirty && _mapEditDraft is not null;
         _saveMapVersionButton.Enabled =
-            hasDraft && !_mapVariantEditInFlight && !IsDisposed;
+            !_mapImportRequired
+            && hasDraft
+            && !_mapVariantEditInFlight
+            && !IsDisposed;
         _discardMapEditButton.Enabled =
-            hasDraft && !_mapVariantEditInFlight && !IsDisposed;
+            !_mapImportRequired
+            && hasDraft
+            && !_mapVariantEditInFlight
+            && !IsDisposed;
         if (hasDraft)
         {
             _mapFileNote.Text = "编辑中 · 尚未保存地图版本";
@@ -2972,6 +2999,15 @@ public sealed class MainForm : Form
                 $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
                 $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
                 $"障碍 {loaded.Map.ObstacleCount} · 站点 {loaded.Stations!.Count} · 区域 {loaded.Zones!.Count}");
+            if (_mapImportRequired)
+            {
+                _mapImportRequired = false;
+                UpdateMapImportGateControls();
+                SwitchView(ViewMonitor);
+                _eventLog.Append(
+                    "系统",
+                    "JSON 地图导入完成 · 场景已就绪，监控与仿真入口已开放");
+            }
             _canvas.Focus();
         }
         finally
@@ -3572,10 +3608,50 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_mapImportRequired)
+        {
+            _mapFileNote.Text =
+                "尚未导入地图 · 请选择 RCS JSON 地图文件；导入成功后才开放监控与仿真";
+            _mapFileNote.ForeColor = UiTheme.StateWarn;
+            return;
+        }
+
         _mapFileNote.Text = _currentMapPath is { } path
             ? $"地图文件 · {Path.GetFileName(path)}"
             : $"内置场景 · {_host.Venue.Name}";
         _mapFileNote.ForeColor = UiTheme.TextMuted;
+    }
+
+    /// <summary>
+    /// 启动地图导入门禁：未导入 JSON 前只开放设置页和导入入口，
+    /// 避免默认场景被误认为用户已经选择的正式场景。
+    /// </summary>
+    private void UpdateMapImportGateControls()
+    {
+        bool mapReady = !_mapImportRequired;
+        _venueSegment.Enabled = mapReady;
+        _mapVariantLabel.Enabled = mapReady;
+        _mapVariantCombo.Enabled = mapReady;
+        _saveMapButton.Enabled =
+            mapReady && !_mapFileOperationInFlight;
+        _openMapButton.Enabled = !_mapFileOperationInFlight;
+        _headerMetrics.Visible = mapReady;
+
+        if (_mapImportRequired)
+        {
+            SetButtonText(_openMapButton, "导入 JSON 地图", 128);
+            _openMapButton.Variant = UiButtonVariant.Primary;
+            _openMapButton.AccessibleName = "导入 JSON 地图";
+        }
+        else
+        {
+            SetButtonText(_openMapButton, "打开地图", 88);
+            _openMapButton.Variant = UiButtonVariant.Secondary;
+            _openMapButton.AccessibleName = "打开地图文件";
+        }
+
+        UpdateMapEditControls();
+        UpdateRunControlState();
     }
 
     private CardPanel BuildFleetSettingsCard()
@@ -4283,6 +4359,11 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_mapImportRequired && index != ViewSettings)
+        {
+            index = ViewSettings;
+        }
+
         _activeView = index;
 
         bool monitor = index == ViewMonitor;
@@ -4365,6 +4446,12 @@ public sealed class MainForm : Form
         bool? autoIssueOverride = null,
         SimulationFaultReplayExecution? replayExecution = null)
     {
+        if (_mapImportRequired)
+        {
+            SwitchView(ViewSettings);
+            return false;
+        }
+
         if (!_runControl.IsStopped)
         {
             return false;
@@ -4526,6 +4613,12 @@ public sealed class MainForm : Form
     /// <summary>在暂停点单步推进恰好一个固定 tick，完成后仍停在暂停态。</summary>
     private void StepSimulationRun()
     {
+        if (_mapImportRequired)
+        {
+            SwitchView(ViewSettings);
+            return;
+        }
+
         if (!_runControl.TryStep())
         {
             _eventLog.Append(
@@ -4908,17 +5001,20 @@ public sealed class MainForm : Form
             SimulationRunState.Running or
             SimulationRunState.Paused or
             SimulationRunState.Stepping;
-        _runButton.Enabled = (_runControl.State is
+        _runButton.Enabled = !_mapImportRequired
+            && (_runControl.State is
                 SimulationRunState.Stopped or
                 SimulationRunState.Running or
                 SimulationRunState.Paused or
                 SimulationRunState.Faulted)
             && !_taskRepositoryIoInFlight;
         _stepButton.Enabled =
-            _runControl.State == SimulationRunState.Paused
+            !_mapImportRequired
+            && _runControl.State == SimulationRunState.Paused
             && !_taskRepositoryIoInFlight;
         _stopButton.Enabled =
-            canRequestStop
+            !_mapImportRequired
+            && canRequestStop
             && !_taskRepositoryIoInFlight;
         _clearScreenButton.Visible =
             _runControl.State != SimulationRunState.Faulted;
@@ -9625,6 +9721,13 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_mapImportRequired)
+        {
+            _hintLabel.Text =
+                "请先在设置页导入 RCS JSON 地图 · 导入成功后才可进入监控与仿真";
+            return;
+        }
+
         if (_runControl.State == SimulationRunState.Faulted)
         {
             string reason =
@@ -9740,8 +9843,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        _openMapButton.Enabled = true;
-        _saveMapButton.Enabled = true;
+        UpdateMapImportGateControls();
         UseWaitCursor = false;
     }
 

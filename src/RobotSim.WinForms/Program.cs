@@ -26,6 +26,7 @@ internal static class Program
         // 主要给截图工具用：模拟点击在不同窗口状态下容易落空，
         // 而「截图拍到的是哪一页」必须可靠，否则会对着错页面做评审。
         int? view = ParseViewIndex(args);
+        bool requireInitialMapImport = view is null;
         int? wesLoopbackPort = ParseWesLoopbackPort(args);
         int? uiBlockOnStartMs = ParseUiBlockOnStartMs(args);
         GridPosition? manualDirectCell = ParseManualDirectCell(args);
@@ -54,7 +55,8 @@ internal static class Program
             testRejectDevice,
             testInvariantFault,
             testDeviceFailure,
-            testDeviceFailureCount));
+            testDeviceFailureCount,
+            requireInitialMapImport));
     }
 
     private static string? ParseVenueId(string[] args)

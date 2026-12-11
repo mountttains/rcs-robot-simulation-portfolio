@@ -9,20 +9,17 @@ namespace RobotSim.Core.Tests;
 public class SortingCenterVenueLayoutTests
 {
     [Fact]
-    public void ApplicationDefaultVenue_IsRackAisle()
+    public void ApplicationDefaultVenue_IsSortingCenter()
     {
-        Assert.Equal("rack-aisle", ShowcaseVenue.Default.Id);
+        Assert.Equal("sorting-center", ShowcaseVenue.Default.Id);
     }
 
     [Fact]
-    public void DefaultVenue_UsesWideWorkAreaAndRequestedStationCounts()
+    public void DefaultVenue_HasFivePickupsAndTenDrops()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;
-        double width = venue.FocusBounds.RightMeters - venue.FocusBounds.LeftMeters;
-        double height = venue.FocusBounds.BottomMeters - venue.FocusBounds.TopMeters;
 
-        Assert.True(width / height > 1.3);
-        Assert.Equal(3, venue.Stations.GetByKind(StationKind.Pickup).Count);
+        Assert.Equal(5, venue.Stations.GetByKind(StationKind.Pickup).Count);
         Assert.Equal(10, venue.Stations.GetByKind(StationKind.Drop).Count);
     }
 
@@ -65,7 +62,7 @@ public class SortingCenterVenueLayoutTests
     }
 
     [Fact]
-    public void SortingCenterVenue_UsesDoubleTWorkAreas()
+    public void SortingCenterVenue_UsesOriginalDoubleTWorkAreas()
     {
         ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst("sorting-center");
         HashSet<RobotSim.Core.Map.GridPosition> workCells = venue.Lanes
@@ -73,12 +70,44 @@ public class SortingCenterVenueLayoutTests
             .ToHashSet();
 
         Assert.Equal(3, venue.Lanes.Count);
+        Assert.Contains(
+            venue.Lanes,
+            lane => lane.StartRow == 2 &&
+                    lane.StartColumn == 2 &&
+                    lane.RowCount == 27 &&
+                    lane.ColumnCount == 4);
         Assert.NotEmpty(workCells);
         Assert.All(workCells, cell => Assert.True(venue.Map.IsWalkable(cell)));
     }
 
     [Fact]
-    public void SortingCenterVenue_HasThreePickupsAndMoreDropsOutsideWorkAreas()
+    public void ReturnAisleVariant_UsesWiderLeftTrunkAndRightReturnAisle()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst(
+            "sorting-center-return-aisle");
+        HashSet<RobotSim.Core.Map.GridPosition> workCells = venue.Lanes
+            .SelectMany(lane => lane.Expand())
+            .ToHashSet();
+
+        Assert.Equal(4, venue.Lanes.Count);
+        Assert.Contains(
+            venue.Lanes,
+            lane => lane.StartRow == 2 &&
+                    lane.StartColumn == 2 &&
+                    lane.RowCount == 27 &&
+                    lane.ColumnCount == 6);
+        Assert.Contains(
+            venue.Lanes,
+            lane => lane.StartRow == 5 &&
+                    lane.StartColumn == 25 &&
+                    lane.RowCount == 19 &&
+                    lane.ColumnCount == 3);
+        Assert.NotEmpty(workCells);
+        Assert.All(workCells, cell => Assert.True(venue.Map.IsWalkable(cell)));
+    }
+
+    [Fact]
+    public void SortingCenterVenue_HasThreeLeftAndTwoRightPickupsOutsideWorkAreas()
     {
         ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst("sorting-center");
         HashSet<RobotSim.Core.Map.GridPosition> workCells = venue.Lanes
@@ -90,7 +119,8 @@ public class SortingCenterVenueLayoutTests
         IReadOnlyList<Station> drops =
             venue.Stations.GetByKind(StationKind.Drop);
 
-        Assert.Equal(3, pickups.Count);
+        Assert.Equal(3, pickups.Count(station => station.Cell.Column == 1));
+        Assert.Equal(2, pickups.Count(station => station.Cell.Column == 28));
         Assert.True(drops.Count >= 10);
         Assert.All(pickups, station => Assert.DoesNotContain(station.Cell, workCells));
         Assert.All(drops, station => Assert.DoesNotContain(station.Cell, workCells));

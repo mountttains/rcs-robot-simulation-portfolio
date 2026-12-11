@@ -1,5 +1,6 @@
 using RobotSim.Core.Map;
 using RobotSim.Core.Robots;
+using RobotSim.Core.Simulation;
 using RobotSim.Core.Viewport;
 using RobotSim.WinForms.Controls;
 using SkiaSharp;
@@ -16,7 +17,7 @@ namespace RobotSim.WinForms.Rendering;
 /// 也不会因为覆盖层要重画就带着整张网格重算。
 /// </para>
 /// <para>
-/// 障碍格仍参与寻路与碰撞，但默认不绘制灰色设施块；视觉上保留空网格。
+/// 障碍格既参与寻路与碰撞，也绘制为实心货架/墙体，避免内部货架被误看成空地。
 /// 目的地必须最后画，避免被路径覆盖后让人误以为点击没有生效。
 /// </para>
 /// </remarks>
@@ -25,14 +26,12 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// <summary>障碍填充色。中性灰，避免与机器人蓝、路径绿混淆。</summary>
     private static readonly SKColor ObstacleFill = SkiaPalette.Of(UiTheme.MapObstacle);
 
-    /// <summary>障碍斜纹色，略深于填充色，让障碍看起来是「实体」而不是普通格子。</summary>
-    private static readonly SKColor ObstacleStripe = SkiaPalette.Of(UiTheme.MapObstacleStripe);
-
-    /// <summary>设施外轮廓与内部梁线。比填充色深，但低于路径和机器人。</summary>
-    private static readonly SKColor ObstacleEdge = new(98, 120, 148);
+    /// <summary>设施外轮廓与内部梁线。使用中性深色，避免出现蓝色设施块。</summary>
+    private static readonly SKColor ObstacleEdge =
+        SkiaPalette.Of(UiTheme.MapObstacleEdge);
 
     /// <summary>设施上沿亮边，用来模拟仓架或墙体的薄高光。</summary>
-    private static readonly SKColor ObstacleHighlight = new(239, 247, 255, 210);
+    private static readonly SKColor ObstacleHighlight = new(190, 198, 204, 80);
 
     /// <summary>连续设施外侧的短阴影，让货架与墙体从地面抬起来。</summary>
     private static readonly SKColor ObstacleShadow = new(40, 48, 60, 24);
@@ -51,9 +50,14 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     private static readonly SKColor GoalColor = new(196, 132, 120, 170);
     private static readonly SKColor RetreatColor = new(214, 158, 64, 220);
     private static readonly SKColor DeadlockCycleColor = new(210, 82, 92, 220);
+    private static readonly SKColor ReservationColor =
+        SkiaPalette.Of(UiTheme.StateWarn);
+    private static readonly SKColor SelectedReservationColor =
+        SkiaPalette.Of(UiTheme.NavigationAccent);
+    private static readonly SKColor BlockedCellColor =
+        SkiaPalette.Of(UiTheme.StateFault);
 
     private readonly SKPaint _obstacleFillPaint;
-    private readonly SKPaint _obstacleStripePaint;
     private readonly SKPaint _obstacleEdgePaint;
     private readonly SKPaint _obstacleHighlightPaint;
     private readonly SKPaint _obstacleShadowPaint;
@@ -67,8 +71,14 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     private readonly SKPaint _retreatTargetStrokePaint;
     private readonly SKPaint _retreatStepPaint;
     private readonly SKPaint _deadlockCyclePaint;
-    private readonly SKPaint _obstacleCutoutEdgePaint;
-    private readonly bool _showObstacleGeometry = false;
+    private readonly SKPaint _reservationFillPaint;
+    private readonly SKPaint _reservationStrokePaint;
+    private readonly SKPaint _selectedReservationFillPaint;
+    private readonly SKPaint _selectedReservationStrokePaint;
+    private readonly SKPaint _blockerReservationFillPaint;
+    private readonly SKPaint _blockerReservationStrokePaint;
+    private readonly SKPaint _blockedCellFillPaint;
+    private readonly SKPaint _blockedCellStrokePaint;
     private GridMap? _cachedMap;
     private IReadOnlyList<ObstacleGroup> _obstacleGroups = Array.Empty<ObstacleGroup>();
     private bool _disposed;
@@ -79,14 +89,6 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         {
             Color = ObstacleFill,
             Style = SKPaintStyle.Fill,
-            IsAntialias = false,
-        };
-
-        _obstacleStripePaint = new SKPaint
-        {
-            Color = ObstacleStripe,
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1.35f,
             IsAntialias = false,
         };
 
@@ -187,13 +189,59 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             IsAntialias = true,
         };
 
-        _obstacleCutoutEdgePaint = new SKPaint
+        _reservationFillPaint = new SKPaint
         {
-            Color = SkiaPalette.Of(UiTheme.MapObstacleEdge),
+            Color = ReservationColor.WithAlpha(52),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+        _reservationStrokePaint = new SKPaint
+        {
+            Color = ReservationColor.WithAlpha(205),
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = 1.8f,
+            StrokeWidth = 1.2f,
             IsAntialias = true,
         };
+        _selectedReservationFillPaint = new SKPaint
+        {
+            Color = ReservationColor.WithAlpha(86),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+        _selectedReservationStrokePaint = new SKPaint
+        {
+            Color = SelectedReservationColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.3f,
+            IsAntialias = true,
+        };
+        _blockerReservationFillPaint = new SKPaint
+        {
+            Color = BlockedCellColor.WithAlpha(72),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+        _blockerReservationStrokePaint = new SKPaint
+        {
+            Color = BlockedCellColor.WithAlpha(225),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.0f,
+            IsAntialias = true,
+        };
+        _blockedCellFillPaint = new SKPaint
+        {
+            Color = BlockedCellColor.WithAlpha(105),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = false,
+        };
+        _blockedCellStrokePaint = new SKPaint
+        {
+            Color = BlockedCellColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.4f,
+            IsAntialias = true,
+        };
+
     }
 
     /// <summary>
@@ -233,7 +281,6 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         }
 
         _obstacleFillPaint.Dispose();
-        _obstacleStripePaint.Dispose();
         _obstacleEdgePaint.Dispose();
         _obstacleHighlightPaint.Dispose();
         _obstacleShadowPaint.Dispose();
@@ -247,7 +294,14 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         _retreatTargetStrokePaint.Dispose();
         _retreatStepPaint.Dispose();
         _deadlockCyclePaint.Dispose();
-        _obstacleCutoutEdgePaint.Dispose();
+        _reservationFillPaint.Dispose();
+        _reservationStrokePaint.Dispose();
+        _selectedReservationFillPaint.Dispose();
+        _selectedReservationStrokePaint.Dispose();
+        _blockerReservationFillPaint.Dispose();
+        _blockerReservationStrokePaint.Dispose();
+        _blockedCellFillPaint.Dispose();
+        _blockedCellStrokePaint.Dispose();
         _disposed = true;
     }
 
@@ -262,6 +316,165 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         return new SKRect((float)left, (float)top, (float)right, (float)bottom);
     }
 
+    /// <summary>
+    /// 绘制动态交通窗口：预约格、选中车预约和选中车当前阻塞格。
+    /// </summary>
+    /// <remarks>
+    /// 这些格来自执行期交通状态，不是静态地图障碍。普通预约用琥珀色，
+    /// 选中车用蓝框强化，直接阻塞方与阻塞格用红色；机器人最后绘制，
+    /// 因此圆点仍能说明车辆实际位置。
+    /// </remarks>
+    public void DrawDynamicReservations(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        IReadOnlyList<AgvSnapshot> robots,
+        string? selectedRobotId)
+    {
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(view);
+        ArgumentNullException.ThrowIfNull(robots);
+
+        AgvSnapshot? selected = null;
+        foreach (AgvSnapshot robot in robots)
+        {
+            if (string.Equals(
+                    robot.RobotId,
+                    selectedRobotId,
+                    StringComparison.Ordinal))
+            {
+                selected = robot;
+                break;
+            }
+        }
+
+        string? blockerId = selected?.WaitingForRobotId;
+
+        // 普通预约先画，选中车与直接阻塞方后画，避免被其它车的窗口盖住。
+        foreach (AgvSnapshot robot in robots)
+        {
+            if (string.Equals(
+                    robot.RobotId,
+                    selectedRobotId,
+                    StringComparison.Ordinal) ||
+                string.Equals(
+                    robot.RobotId,
+                    blockerId,
+                    StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            DrawReservationCells(
+                canvas,
+                map,
+                view,
+                robot.ReservedPath,
+                _reservationFillPaint,
+                _reservationStrokePaint);
+        }
+
+        if (blockerId is { } blockingRobot)
+        {
+            AgvSnapshot blocker = robots.FirstOrDefault(robot =>
+                string.Equals(
+                    robot.RobotId,
+                    blockingRobot,
+                    StringComparison.Ordinal));
+            DrawReservationCells(
+                canvas,
+                map,
+                view,
+                blocker.ReservedPath,
+                _blockerReservationFillPaint,
+                _blockerReservationStrokePaint);
+        }
+
+        if (selected is { } selectedRobot)
+        {
+            DrawReservationCells(
+                canvas,
+                map,
+                view,
+                selectedRobot.ReservedPath,
+                _selectedReservationFillPaint,
+                _selectedReservationStrokePaint);
+            if (selectedRobot.BlockedCell is { } blockedCell)
+            {
+                DrawBlockedCell(canvas, map, view, blockedCell);
+            }
+        }
+    }
+
+    private void DrawReservationCells(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        IReadOnlyList<GridPosition>? cells,
+        SKPaint fillPaint,
+        SKPaint strokePaint)
+    {
+        if (cells is not { Count: > 0 })
+        {
+            return;
+        }
+
+        foreach (GridPosition cell in cells)
+        {
+            if (!map.IsWithinBounds(cell))
+            {
+                continue;
+            }
+
+            SKRect rect = GetCellRect(map, view, cell);
+            if (rect.Width < 4f || rect.Height < 4f)
+            {
+                continue;
+            }
+
+            rect.Inflate(-1.4f, -1.4f);
+            canvas.DrawRect(rect, fillPaint);
+            canvas.DrawRect(rect, strokePaint);
+        }
+    }
+
+    private void DrawBlockedCell(
+        SKCanvas canvas,
+        GridMap map,
+        ViewTransform view,
+        GridPosition cell)
+    {
+        if (!map.IsWithinBounds(cell))
+        {
+            return;
+        }
+
+        SKRect rect = GetCellRect(map, view, cell);
+        if (rect.Width < 4f || rect.Height < 4f)
+        {
+            return;
+        }
+
+        rect.Inflate(-2f, -2f);
+        canvas.DrawRect(rect, _blockedCellFillPaint);
+        canvas.DrawRect(rect, _blockedCellStrokePaint);
+
+        float inset = Math.Max(3f, Math.Min(rect.Width, rect.Height) * 0.24f);
+        canvas.DrawLine(
+            rect.Left + inset,
+            rect.Top + inset,
+            rect.Right - inset,
+            rect.Bottom - inset,
+            _blockedCellStrokePaint);
+        canvas.DrawLine(
+            rect.Right - inset,
+            rect.Top + inset,
+            rect.Left + inset,
+            rect.Bottom - inset,
+            _blockedCellStrokePaint);
+    }
+
     /// <summary>格中心的屏幕坐标。</summary>
     private static SKPoint GetCellCenter(GridMap map, ViewTransform view, GridPosition cell)
     {
@@ -274,7 +487,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
     /// <summary>只绘制地图固定设施。每帧调用一次，避免每台车的路径重复重画障碍。</summary>
     public void DrawMap(SKCanvas canvas, GridMap map, ViewTransform view)
     {
-        DrawObstacleCutouts(canvas, map, view);
+        DrawObstacles(canvas, map, view);
     }
 
     /// <summary>只绘制机器人计划路径与目的地。</summary>
@@ -409,11 +622,6 @@ internal sealed class SkiaOverlayRenderer : IDisposable
 
     private void DrawObstacles(SKCanvas canvas, GridMap map, ViewTransform view)
     {
-        if (!_showObstacleGeometry)
-        {
-            return;
-        }
-
         foreach (ObstacleGroup group in GetObstacleGroups(map))
         {
             // 先画偏移阴影，再画实心设施。连续格使用同一颜色且不描内部网格，
@@ -435,42 +643,6 @@ internal sealed class SkiaOverlayRenderer : IDisposable
             }
 
             DrawFacilityEdges(canvas, map, view, group);
-            DrawFacilityDetails(canvas, map, view, group);
-        }
-    }
-
-    private void DrawObstacleCutouts(SKCanvas canvas, GridMap map, ViewTransform view)
-    {
-        ArgumentNullException.ThrowIfNull(canvas);
-        ArgumentNullException.ThrowIfNull(map);
-        ArgumentNullException.ThrowIfNull(view);
-
-        foreach (ObstacleGroup group in GetObstacleGroups(map))
-        {
-            var cells = group.Cells.ToHashSet();
-            foreach (GridPosition cell in group.Cells)
-            {
-                SKRect rect = GetCellRect(map, view, cell);
-                if (!cells.Contains(new GridPosition(cell.Row - 1, cell.Column)))
-                {
-                    canvas.DrawLine(rect.Left, rect.Top, rect.Right, rect.Top, _obstacleCutoutEdgePaint);
-                }
-
-                if (!cells.Contains(new GridPosition(cell.Row + 1, cell.Column)))
-                {
-                    canvas.DrawLine(rect.Left, rect.Bottom, rect.Right, rect.Bottom, _obstacleCutoutEdgePaint);
-                }
-
-                if (!cells.Contains(new GridPosition(cell.Row, cell.Column - 1)))
-                {
-                    canvas.DrawLine(rect.Left, rect.Top, rect.Left, rect.Bottom, _obstacleCutoutEdgePaint);
-                }
-
-                if (!cells.Contains(new GridPosition(cell.Row, cell.Column + 1)))
-                {
-                    canvas.DrawLine(rect.Right, rect.Top, rect.Right, rect.Bottom, _obstacleCutoutEdgePaint);
-                }
-            }
         }
     }
 
@@ -515,27 +687,7 @@ internal sealed class SkiaOverlayRenderer : IDisposable
                 }
             }
 
-            int minRow = cells.Min(cell => cell.Row);
-            int maxRow = cells.Max(cell => cell.Row);
-            int minColumn = cells.Min(cell => cell.Column);
-            int maxColumn = cells.Max(cell => cell.Column);
-            int width = maxColumn - minColumn + 1;
-            int height = maxRow - minRow + 1;
-            double density = cells.Count / (double)(width * height);
-
-            ObstacleKind kind =
-                height <= 2 && width >= 5 ? ObstacleKind.HorizontalRack :
-                width <= 2 && height >= 5 ? ObstacleKind.VerticalBarrier :
-                density < 0.55 && width >= 4 && height >= 4 ? ObstacleKind.WallFrame :
-                ObstacleKind.Block;
-
-            groups.Add(new ObstacleGroup(
-                cells,
-                minRow,
-                maxRow,
-                minColumn,
-                maxColumn,
-                kind));
+            groups.Add(new ObstacleGroup(cells));
         }
 
         _cachedMap = map;
@@ -583,80 +735,6 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         }
     }
 
-    private void DrawFacilityDetails(SKCanvas canvas, GridMap map, ViewTransform view, ObstacleGroup group)
-    {
-        SKRect bounds = GetCellSpanRect(map, view, group);
-        if (bounds.Width < 12f || bounds.Height < 12f)
-        {
-            return;
-        }
-
-        switch (group.Kind)
-        {
-            case ObstacleKind.HorizontalRack:
-            {
-                float centerY = bounds.MidY;
-                canvas.DrawLine(bounds.Left + 2f, centerY, bounds.Right - 2f, centerY, _obstacleStripePaint);
-
-                float cellWidth = bounds.Width / (group.MaxColumn - group.MinColumn + 1);
-                for (float x = bounds.Left + (cellWidth * 2f); x < bounds.Right - 1f; x += cellWidth * 2f)
-                {
-                    canvas.DrawLine(x, bounds.Top + 2f, x, bounds.Bottom - 2f, _obstacleStripePaint);
-                }
-
-                break;
-            }
-
-            case ObstacleKind.VerticalBarrier:
-            {
-                float centerX = bounds.MidX;
-                canvas.DrawLine(centerX, bounds.Top + 2f, centerX, bounds.Bottom - 2f, _obstacleStripePaint);
-
-                float cellHeight = bounds.Height / (group.MaxRow - group.MinRow + 1);
-                for (float y = bounds.Top + (cellHeight * 3f); y < bounds.Bottom - 1f; y += cellHeight * 3f)
-                {
-                    canvas.DrawLine(bounds.Left + 2f, y, bounds.Right - 2f, y, _obstacleStripePaint);
-                }
-
-                break;
-            }
-
-            case ObstacleKind.WallFrame:
-            {
-                // U 形与回字形围挡内部再压一层浅边，强化“连续围挡”而不是散点障碍。
-                bounds.Inflate(-2f, -2f);
-                canvas.DrawRect(bounds, _obstacleStripePaint);
-                break;
-            }
-
-            case ObstacleKind.Block:
-            {
-                // 实心设备区加一圈内沿和一条中心梁线，避免大块障碍退化成普通灰色色块。
-                bounds.Inflate(-2f, -2f);
-                canvas.DrawRect(bounds, _obstacleStripePaint);
-                if (bounds.Width >= bounds.Height)
-                {
-                    canvas.DrawLine(bounds.Left + 2f, bounds.MidY, bounds.Right - 2f, bounds.MidY, _obstacleStripePaint);
-                }
-                else
-                {
-                    canvas.DrawLine(bounds.MidX, bounds.Top + 2f, bounds.MidX, bounds.Bottom - 2f, _obstacleStripePaint);
-                }
-
-                break;
-            }
-        }
-    }
-
-    private static SKRect GetCellSpanRect(GridMap map, ViewTransform view, ObstacleGroup group)
-    {
-        return new SKRect(
-            (float)view.WorldXToScreenX(group.MinColumn * map.CellSizeMeters),
-            (float)view.WorldYToScreenY(group.MinRow * map.CellSizeMeters),
-            (float)view.WorldXToScreenX((group.MaxColumn + 1) * map.CellSizeMeters),
-            (float)view.WorldYToScreenY((group.MaxRow + 1) * map.CellSizeMeters));
-    }
-
     private void DrawPath(SKCanvas canvas, GridMap map, ViewTransform view, IReadOnlyList<GridPosition> cells)
     {
         // 折线一次成形，避免逐段 DrawLine 时端点圆角叠加成疙瘩。
@@ -693,19 +771,5 @@ internal sealed class SkiaOverlayRenderer : IDisposable
         canvas.DrawRect(rect, _goalStrokePaint);
     }
 
-    private enum ObstacleKind
-    {
-        Block,
-        HorizontalRack,
-        VerticalBarrier,
-        WallFrame,
-    }
-
-    private sealed record ObstacleGroup(
-        IReadOnlyList<GridPosition> Cells,
-        int MinRow,
-        int MaxRow,
-        int MinColumn,
-        int MaxColumn,
-        ObstacleKind Kind);
+    private sealed record ObstacleGroup(IReadOnlyList<GridPosition> Cells);
 }
