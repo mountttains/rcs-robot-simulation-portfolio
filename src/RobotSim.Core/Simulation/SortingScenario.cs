@@ -102,6 +102,8 @@ public sealed class SortingScenario : IDisposable
     private readonly DispatchOptions _dispatchOptions;
     private readonly string _mapFingerprint;
     private readonly string _algorithmProfileId;
+    private readonly int? _maxOpenTasksOverride;
+    private readonly bool _usesGlobalTrafficPlanning;
 
     private double _maxSpeedMps;
     private double _angularSpeedDegPerSec;
@@ -125,7 +127,8 @@ public sealed class SortingScenario : IDisposable
         ITrafficScheduler? trafficScheduler = null,
         ITaskReturnPolicy? returnPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
-        FleetTuningOptions? fleetTuning = null)
+        FleetTuningOptions? fleetTuning = null,
+        int? maxOpenTasks = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanner);
         ArgumentNullException.ThrowIfNull(trafficPolicy);
@@ -136,6 +139,13 @@ public sealed class SortingScenario : IDisposable
         if (robotCount < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(robotCount), robotCount, "车辆数至少为 1。");
+        }
+        if (maxOpenTasks is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxOpenTasks),
+                maxOpenTasks,
+                "任务开工上限必须为正整数或 null。");
         }
 
         Venue = venue ?? ShowcaseVenue.Default;
@@ -152,6 +162,9 @@ public sealed class SortingScenario : IDisposable
                     ?? InitialRobotPlacementOptions.NearStandby;
         _maxSpeedMps = RobotDefaults.MaxSpeedMps;
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
+        _maxOpenTasksOverride = maxOpenTasks;
+        _usesGlobalTrafficPlanning =
+            trafficScheduler is AcyclicTrafficScheduler;
         _algorithmProfileId = PolicyIdentityText.Normalize(
             algorithmProfileId,
             nameof(algorithmProfileId));
@@ -169,11 +182,20 @@ public sealed class SortingScenario : IDisposable
         // 转弯/路口仍扩展为入口、控制点、出口的原子保护区。
         // 以上仍是暂定候选，数据与限制见 FleetTuningOptions 和 ADR-0022。
         SortingDispatcher? dispatcher = null;
+        FleetTuningOptions resolvedFleetTuning =
+            fleetTuning
+            ?? (_usesGlobalTrafficPlanning
+                ? FleetTuningOptions.IntersectionAwareFallback with
+                {
+                    EventDrivenReplanning = false,
+                    MaxEventReplansPerGoal = 0,
+                }
+                : FleetTuningOptions.IntersectionAwareFallback);
         Fleet = new FleetSimulation(
             Map,
             new IntersectionMap(Map),
             RobotDefaults.SimulationStepSeconds,
-            fleetTuning ?? FleetTuningOptions.IntersectionAwareFallback,
+            resolvedFleetTuning,
             pathPlanner,
             trafficPolicy,
             executionPlanner,
@@ -1308,7 +1330,9 @@ public sealed class SortingScenario : IDisposable
             InitialRobotPlacementPolicy:
                 _initialPlacementOptions.PolicyId,
             InitialRobotPlacementSeed:
-                _initialPlacementOptions.Seed);
+                _initialPlacementOptions.Seed,
+            MaxOpenTasks:
+                _maxOpenTasksOverride);
         TaskPolicyProfile taskPolicies = CaptureTaskPolicyProfile();
 
         return new ExperimentExecutionProfile(
@@ -1374,7 +1398,9 @@ public sealed class SortingScenario : IDisposable
         // 后来又改成「补到空闲车数」，仍留下一个稳态缺口：车全在忙时补单量为 0，
         // 于是任何一台卸完货那一刻队列都是空的，只能空驶回待命格。
         // 现在按「车辆数 × 队列深度」补，保证卸货完成时队列里一定有候选可接力。
-        int issueCount = Math.Max(MaxOpenTasksFor(snapshot.Robots.Count) - openTasks, 0);
+        int issueCount = Math.Max(
+            MaxOpenTasksFor(snapshot.Robots.Count) - openTasks,
+            0);
         for (int i = 0; i < issueCount; i++)
         {
             if (!TryIssueNextTask(nowSeconds))
@@ -1391,8 +1417,33 @@ public sealed class SortingScenario : IDisposable
     /// 上限的意义是「别让队列无限增长」，而不是「限制有多少车能干活」。
     /// 下限保证小车队不会让队列无限堆积，上限保证大车队每台车都有备选单可接。
     /// </remarks>
-    private static int MaxOpenTasksFor(int robotCount) =>
-        Math.Max(MaxOpenTasks, robotCount * QueueDepthPerRobot);
+    private int MaxOpenTasksFor(int robotCount) =>
+        _maxOpenTasksOverride
+        ?? (_usesGlobalTrafficPlanning
+            ? (int?)GlobalTrafficPlanningOpenTaskCap(robotCount)
+            : null)
+        ?? Math.Max(MaxOpenTasks, robotCount * QueueDepthPerRobot);
+
+    private int GlobalTrafficPlanningOpenTaskCap(int robotCount)
+    {
+        if (robotCount >= 40
+            && string.Equals(
+                Venue.Id,
+                "warehouse-b",
+                StringComparison.Ordinal))
+        {
+            return 1;
+        }
+        if (robotCount >= 40
+            && string.Equals(
+                Venue.Id,
+                "warehouse-c",
+                StringComparison.Ordinal))
+        {
+            return 2;
+        }
+        return Math.Min(robotCount, 5);
+    }
 
     /// <summary>
     /// 补一单；站点表为空等构造性错误时返回 false 而不是抛出，避免打断仿真帧。

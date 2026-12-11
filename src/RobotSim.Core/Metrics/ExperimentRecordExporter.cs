@@ -131,7 +131,9 @@ public sealed record ExperimentTaskProfile(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? InitialRobotPlacementPolicy = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    int? InitialRobotPlacementSeed = null);
+    int? InitialRobotPlacementSeed = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaxOpenTasks = null);
 
 /// <summary>
 /// 一次运行实际生效的配置。由场景所有者在拍末或命令完成后采集，不在 UI 侧拼接。
@@ -193,6 +195,7 @@ public sealed record ExperimentExecutionProfile
             || Map.ZoneCount < 0
             || RobotCount <= 0
             || Task.MaxTasksPerRobot < 1
+            || Task.MaxOpenTasks is <= 0
             || (Task.NoProgressTimeoutSeconds is { } timeout
                 && !IsPositiveFinite(timeout))
             || Task.StandbyCellCount < 0

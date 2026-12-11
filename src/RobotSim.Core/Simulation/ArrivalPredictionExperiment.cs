@@ -91,7 +91,8 @@ public readonly record struct ArrivalPredictionCellTiming(
 /// 模型假设：从当前路径游标所在格心出发，同向段使用梯形加减速，
 /// 每次折线执行一次停车转向；预测事件是进入目标格的边界时刻，与拍末
 /// `ValidCell` 首次变化保持同一定义。它不预测交通等待、重规划或死锁退让，
-/// 只用于建立“当前理想估计器与真实执行”的误差基线。
+/// 既用于建立“当前理想估计器与真实执行”的误差基线，也用于候选的阻塞释放 ETA 比较；
+/// 它不是未来格子的时间窗所有权，也不能替代交通控制器的实际授权。
 /// </remarks>
 public static class ArrivalPredictionTimeModel
 {

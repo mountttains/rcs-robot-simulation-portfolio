@@ -39,8 +39,8 @@ public sealed class RelayThroughputProbe
     private static Measurement Run(bool relayEnabled, int robotCount, int taskCount)
     {
         ShowcaseVenue venue = ShowcaseVenue.FindByIdOrFirst("sorting-center");
-        GridMap map = venue.Map;
-        StationMap stations = CreateRelayStations(venue);
+        GridMap map = CreateRelayMap(venue);
+        StationMap stations = CreateRelayStations(venue, map);
 
         var fleet = new FleetSimulation(
             map,
@@ -134,12 +134,55 @@ public sealed class RelayThroughputProbe
             metrics.AverageCycleSeconds ?? 0.0);
     }
 
+    private static GridMap CreateRelayMap(ShowcaseVenue venue)
+    {
+        // 接力探针保留历史 4 格左主干、无右侧回流的单侧场地口径。
+        // 分拣中心后续的生产布局优化不应改变这项历史实验的输入。
+        ZoneRect[] historicalLanes =
+        [
+            new(2, 2, 27, 4),
+            new(5, 2, 5, 26),
+            new(19, 2, 5, 26),
+        ];
+        HashSet<GridPosition> allowed = historicalLanes
+            .SelectMany(lane => lane.Expand())
+            .ToHashSet();
+        var obstacles = new List<GridPosition>();
+        for (int row = 0; row < venue.Map.Rows; row++)
+        {
+            for (int column = 0; column < venue.Map.Columns; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (!allowed.Contains(cell))
+                {
+                    obstacles.Add(cell);
+                }
+            }
+        }
+
+        return new GridMap(
+            venue.Map.Rows,
+            venue.Map.Columns,
+            venue.Map.CellSizeMeters,
+            obstacles);
+    }
+
     private static StationMap CreateRelayStations(
-        ShowcaseVenue venue)
+        ShowcaseVenue venue,
+        GridMap map)
     {
         var stationCells = venue.Stations.Stations
             .Select(station => station.Cell)
             .ToHashSet();
+        // 接力探针保留历史单侧 3 站夹具，不随生产场地新增右侧上料口而改变
+        // 结论口径。生产布局是否增加右侧站点由独立映射测试和布局实验覆盖。
+        HashSet<string> relayPickupIds = venue.Stations
+            .GetByKind(StationKind.Pickup)
+            .Where(station =>
+                station.Cell.Column < venue.Map.Columns / 2)
+            .Take(3)
+            .Select(station => station.Id)
+            .ToHashSet(StringComparer.Ordinal);
         var usedQueueCells = new HashSet<GridPosition>();
         var queueCells =
             new Dictionary<string, IReadOnlyList<GridPosition>>(
@@ -148,6 +191,11 @@ public sealed class RelayThroughputProbe
         foreach (Station station in venue.Stations.Stations)
         {
             bool isPickup = station.Kind == StationKind.Pickup;
+            if (isPickup && !relayPickupIds.Contains(station.Id))
+            {
+                continue;
+            }
+
             stations.Add(Station.Create(
                 station.Id,
                 station.Kind,
@@ -168,7 +216,7 @@ public sealed class RelayThroughputProbe
                     new GridPosition(station.Cell.Row + distance, station.Cell.Column),
                 })
                 .Where(cell =>
-                    venue.Map.IsWalkable(cell) &&
+                    map.IsWalkable(cell) &&
                     !stationCells.Contains(cell) &&
                     usedQueueCells.Add(cell))
                 .Take(2)

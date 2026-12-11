@@ -6,8 +6,8 @@ namespace RobotSim.Core.Pathfinding;
 /// 把格路径转换为理想执行时间估计：每次转向停车，随后按梯形/三角形速度曲线直行。
 /// </summary>
 /// <remarks>
-/// 当前仅用于观测和算法对比，不参与默认路径选择。估计从格心开始，尚不考虑机器人
-/// 起步时偏离格心的额外回中距离；该信息需要后续把完整 Pose 纳入规划请求。
+/// 用于路径代价观测和事件重规划中的等待/绕行时间比较。估计从格心开始，
+/// 尚不考虑机器人起步时偏离格心的额外回中距离；该信息需要后续把完整 Pose 纳入规划请求。
 /// </remarks>
 internal static class PathExecutionEstimator
 {

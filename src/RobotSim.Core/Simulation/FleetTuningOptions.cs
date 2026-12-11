@@ -154,6 +154,13 @@ public enum EventReplanQualityPolicy
 /// 是否允许事件重规划安装额外格数受控的绕行；首次允许 2 格，后续逐级放宽。
 /// 默认关闭以保持历史实验语义。
 /// </param>
+/// <param name="WaitForShortBlockerBeforeDetour">
+/// 阻塞车的预计释放时间不晚于绕行增加时间时，优先等待而不安装绕行路径。
+/// 默认关闭；排序应用候选启用。
+/// </param>
+/// <param name="WaitBeforeDetourMarginTicks">
+/// 等待/绕行比较时对预计释放时间保留的 tick 余量，用于吸收理想到达估计误差。
+/// </param>
 /// <param name="MaxExecutionRetryAttempts">
 /// 自动目标出现连续执行失败时，冷却恢复最多允许重试的次数。成功受理动作后计数归零。
 /// 默认 3；仅在 <paramref name="FailedRetryCooldownTicks"/> 为正时生效。
@@ -224,6 +231,10 @@ public sealed record FleetTuningOptions(
         FleetTuningOptions.DefaultEventReplanQualityPolicy,
     bool AllowBoundedEventReplanDetour =
         FleetTuningOptions.DefaultAllowBoundedEventReplanDetour,
+    bool WaitForShortBlockerBeforeDetour =
+        FleetTuningOptions.DefaultWaitForShortBlockerBeforeDetour,
+    int WaitBeforeDetourMarginTicks =
+        FleetTuningOptions.DefaultWaitBeforeDetourMarginTicks,
     bool CooperativeEvacuation =
         FleetTuningOptions.DefaultCooperativeEvacuation,
     bool ResetRecoveryBudgetAfterFailure =
@@ -329,6 +340,12 @@ public sealed record FleetTuningOptions(
 
     /// <summary>默认不接受额外格数更多的绕行，保持历史质量门禁。</summary>
     public const bool DefaultAllowBoundedEventReplanDetour = false;
+
+    /// <summary>阻塞车很快释放时不主动绕行。</summary>
+    public const bool DefaultWaitForShortBlockerBeforeDetour = false;
+
+    /// <summary>等待/绕行比较默认不附加额外 tick。</summary>
+    public const int DefaultWaitBeforeDetourMarginTicks = 0;
 
     /// <summary>默认关闭无任务静态阻塞车主动让位，保留历史失败判据。</summary>
     public const bool DefaultCooperativeEvacuation = false;
@@ -447,13 +464,18 @@ public sealed record FleetTuningOptions(
             FailedRetryCooldownTicks = 20,
             EventDrivenReplanning = true,
             EventReplanCooldownTicks = 5,
-            MaxEventReplansPerGoal = 2,
+            // 30 车应用场景中，第二次换路会把 R04 从 14 格路线扩到 18 格，
+            // 表现为先离开目标方向再折回。应用只保留一次事件换路处理
+            // 短时阻塞，后续交给等待与死锁恢复，避免持续放大路径。
+            MaxEventReplansPerGoal = 1,
             EventReplanTrigger = EventReplanTrigger.Blocked,
             EventReplanReplacementPolicy =
                 EventReplanReplacementPolicy.SkipUnchanged,
             EventReplanQualityPolicy =
                 EventReplanQualityPolicy.RequireLowerObjectiveCost,
             AllowBoundedEventReplanDetour = true,
+            WaitForShortBlockerBeforeDetour = true,
+            WaitBeforeDetourMarginTicks = 2,
             CooperativeEvacuation = true,
             ResetRecoveryBudgetAfterFailure = false,
         };
@@ -594,6 +616,14 @@ public sealed record FleetTuningOptions(
                 nameof(EventReplanReplacementPolicy),
                 EventReplanReplacementPolicy,
                 "事件重规划路径替换规则未定义。");
+        }
+
+        if (WaitBeforeDetourMarginTicks < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(WaitBeforeDetourMarginTicks),
+                WaitBeforeDetourMarginTicks,
+                "等待/绕行比较余量不能为负。");
         }
 
         if (EventReplanBlockedTicks < 1)

@@ -10,6 +10,46 @@ namespace RobotSim.Core.Tests;
 public class PathExecutionControllerTests
 {
     [Fact]
+    public void PrefixEndedBeforeGoal_ReportsPrefixWithoutPublishingArrival()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner());
+        GridPosition[] prefix =
+        {
+            new(5, 5),
+            new(5, 6),
+        };
+        var goal = new GridPosition(5, 7);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        controller.State.AssignGoal(goal);
+        controller.State.Accept(prefix);
+        Assert.True(traffic.TryReserve(
+            "R01",
+            prefix).IsGranted);
+        controller.State.BeginSegment(1);
+        controller.State.MarkMoving();
+        Assert.True(controller.CompleteMovingSegment(prefix[1]));
+
+        WorldPosition end = map.GetCellCenter(prefix[1]);
+        ExecutionPathStepResult result = controller.AdvanceReservedPath(
+            new Pose2D(end.XMeters, end.YMeters, 0.0),
+            isRobotIdle: true,
+            robotId: "R01",
+            traffic,
+            reservationWindowCells: 0,
+            tick: 10);
+
+        Assert.Equal(
+            ExecutionPathStepStatus.PrefixReached,
+            result.Status);
+        Assert.Equal(goal, controller.State.GoalCell);
+        Assert.False(controller.State.HasActivePath);
+        Assert.Null(controller.State.LastOutcome);
+    }
+
+    [Fact]
     public void AcceptedMove_AdvancesExecutionStateToMoving()
     {
         GridMap map = PathfindingTestMaps.CreateEmpty();

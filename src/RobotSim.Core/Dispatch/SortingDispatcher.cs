@@ -1922,7 +1922,9 @@ public sealed class SortingDispatcher
             pending.RemoveAt(priorityIndex);
 
             Station pickup = RequireStation(task.PickupStationId, StationKind.Pickup);
-            GridPosition pickupTarget = GetPickupTarget(task);
+            GridPosition pickupTarget = GetPickupTarget(
+                task,
+                snapshots: snapshots);
             WorldPosition target = _map.GetCellCenter(pickupTarget);
             var estimatedTravelSeconds =
                 new Dictionary<string, double>(
@@ -2049,26 +2051,17 @@ public sealed class SortingDispatcher
     /// <summary>计算任务应前往的上料站槽位。</summary>
     private GridPosition GetPickupTarget(
         SortingTask task,
-        IReadOnlyList<SortingTask>? taskSource = null)
+        IReadOnlyList<SortingTask>? taskSource = null,
+        IReadOnlyList<AgvSnapshot>? snapshots = null)
     {
         Station station = RequireStation(
             task.PickupStationId,
             StationKind.Pickup);
         IReadOnlyList<SortingTask> source = taskSource ?? _tasks;
-        List<SortingTask> active = source
-            .Where(candidate =>
-                string.Equals(
-                    candidate.PickupStationId,
-                    station.Id,
-                    StringComparison.Ordinal) &&
-                candidate.AssignedRobotId is not null &&
-                candidate.State is TaskState.ToPickup or TaskState.Picking)
-            .OrderBy(candidate =>
-                candidate.State == TaskState.Picking ? 0 : 1)
-            .ThenBy(candidate =>
-                candidate.StartedSeconds ?? double.MaxValue)
-            .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
-            .ToList();
+        List<SortingTask> active = OrderActivePickupTasks(
+            station,
+            source,
+            snapshots);
 
         int index = active.IndexOf(task);
         if (index < 0)
@@ -2100,20 +2093,10 @@ public sealed class SortingDispatcher
             }
 
             IReadOnlyList<GridPosition> slots = GetPickupSlots(station);
-            List<SortingTask> active = _tasks
-                .Where(candidate =>
-                    string.Equals(
-                        candidate.PickupStationId,
-                        station.Id,
-                        StringComparison.Ordinal) &&
-                    candidate.AssignedRobotId is not null &&
-                    candidate.State is TaskState.ToPickup or TaskState.Picking)
-                .OrderBy(candidate =>
-                    candidate.State == TaskState.Picking ? 0 : 1)
-                .ThenBy(candidate =>
-                    candidate.StartedSeconds ?? double.MaxValue)
-                .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
-                .ToList();
+            List<SortingTask> active = OrderActivePickupTasks(
+                station,
+                _tasks,
+                snapshots);
 
             for (int index = 0;
                  index < active.Count && index < slots.Count;
@@ -2160,6 +2143,64 @@ public sealed class SortingDispatcher
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// 按物理队列位置排序，而不是只按任务启动时间排序。
+    /// </summary>
+    /// <remarks>
+    /// 车辆可能从队列远端先到达。若仍按任务创建/启动顺序分配槽位，
+    /// 后车会占用前车进入服务格所需的唯一通道，形成“有预约但谁都不动”的队列死锁。
+    /// 在 `Picking` 任务之后，优先使用车辆当前到服务格的曼哈顿距离；
+    /// 位置相同再接回启动时刻与任务号，保持结果可复现。
+    /// </remarks>
+    private List<SortingTask> OrderActivePickupTasks(
+        Station station,
+        IEnumerable<SortingTask> source,
+        IReadOnlyList<AgvSnapshot>? snapshots)
+    {
+        SortingTask[] active = source
+            .Where(candidate =>
+                string.Equals(
+                    candidate.PickupStationId,
+                    station.Id,
+                    StringComparison.Ordinal) &&
+                candidate.AssignedRobotId is not null &&
+                candidate.State is TaskState.ToPickup or TaskState.Picking)
+            .ToArray();
+        if (snapshots is null)
+        {
+            return active
+                .OrderBy(candidate =>
+                    candidate.State == TaskState.Picking ? 0 : 1)
+                .ThenBy(candidate =>
+                    candidate.StartedSeconds ?? double.MaxValue)
+                .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        GridPosition serviceCell = GetStationServiceCell(
+            station.Id,
+            StationKind.Pickup);
+        var snapshotById = snapshots
+            .Where(snapshot => snapshot.HasValidCell)
+            .ToDictionary(
+                snapshot => snapshot.RobotId,
+                snapshot => snapshot.ValidCell!.Value,
+                StringComparer.Ordinal);
+        return active
+            .OrderBy(candidate =>
+                candidate.State == TaskState.Picking ? 0 : 1)
+            .ThenBy(candidate =>
+                candidate.AssignedRobotId is { } robotId &&
+                snapshotById.TryGetValue(robotId, out GridPosition cell)
+                    ? Math.Abs(cell.Row - serviceCell.Row) +
+                      Math.Abs(cell.Column - serviceCell.Column)
+                    : int.MaxValue)
+            .ThenBy(candidate =>
+                candidate.StartedSeconds ?? double.MaxValue)
+            .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+            .ToList();
     }
 
     private void AdvanceTask(

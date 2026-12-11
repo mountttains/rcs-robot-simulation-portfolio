@@ -343,9 +343,12 @@ public sealed class FleetSimulation : IDisposable
     public const int BlockedStallTicks = FleetTuningOptions.DefaultBlockedStallTicks;
 
     private readonly GridMap _map;
+    private readonly string _mapFingerprint;
     private readonly IntersectionMap _intersections;
     private readonly ITrafficPolicy _traffic;
     private readonly ITrafficScheduler _trafficScheduler;
+    private readonly FleetPlanOwnership _planOwnership;
+    private readonly bool _enforcePlanContentOwnership;
     private readonly IDeadlockVictimPolicy _deadlockVictimPolicy;
     private readonly RobotTaskPriorityLookup _robotTaskPriority;
     private readonly RobotTaskPresenceLookup _robotTaskPresence;
@@ -412,6 +415,7 @@ public sealed class FleetSimulation : IDisposable
     private int _trafficRouteCandidatePlanningCount;
     private int _trafficRouteAllocatedCount;
     private int _trafficRouteLoadBalancedCount;
+    private int _planContentCommitRejectedCount;
     private int _maximumReservedPathCells;
     private DeadlockVictimRule _victimRule =
         DeadlockVictimRule.LongestWaiting;
@@ -444,10 +448,19 @@ public sealed class FleetSimulation : IDisposable
         _tuning.Validate();
 
         _map = map;
+        _mapFingerprint = GridMapFingerprint.Compute(map);
         _intersections = intersections;
         _traffic = trafficPolicy ?? new TrafficController(intersections);
         _trafficScheduler =
             trafficScheduler ?? new SequentialTrafficScheduler();
+        bool requiresDisjointActivePaths =
+            _trafficScheduler is not
+                IFleetPlanContentOwnershipPolicy ownershipPolicy
+            || ownershipPolicy.RequiresDisjointActivePaths;
+        _planOwnership = new FleetPlanOwnership(
+            requiresDisjointActivePaths);
+        _enforcePlanContentOwnership =
+            _trafficScheduler is IFleetPlanContentOwnershipPolicy;
         _trafficSchedulerPolicyId =
             PolicyIdentityText.Describe(_trafficScheduler);
         _pathPlanner = pathPlanner ?? new AStarPathPlanner();
@@ -913,6 +926,9 @@ public sealed class FleetSimulation : IDisposable
 
     public int PreparedPathRejectedCount => _preparedPathRejectedCount;
 
+    public int PlanContentCommitRejectedCount =>
+        _planContentCommitRejectedCount;
+
     public int FrontierPathPlanningCount => _frontierPathPlanningCount;
 
     public int FrontierPathAcceptedCount => _frontierPathAcceptedCount;
@@ -1188,6 +1204,8 @@ public sealed class FleetSimulation : IDisposable
             goal,
             InitialHeadingRadians:
                 TrackedPoseOf(robot).ThetaRadians,
+            CellPenalties:
+                CreateTrafficRouteGuidancePenalties(start, goal),
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
@@ -1426,6 +1444,7 @@ public sealed class FleetSimulation : IDisposable
         RobotPlan plan)
     {
         plan.Execution.ResetForManualTakeover();
+        _planOwnership.ClearRobot(robotId);
         _deadlockRecoveryEpisodes.Abort(robotId, _tickCount);
         plan.Deadlock.ResetForNewContext();
     }
@@ -1802,6 +1821,7 @@ public sealed class FleetSimulation : IDisposable
         _robots.Remove(robot);
         _tracks.Remove(robotId);
         _plans.Remove(robotId);
+        _planOwnership.ClearRobot(robotId);
         var releaseFailures = new List<Exception>();
         TryReleaseDevicePort(
             devicePort,
@@ -3686,7 +3706,10 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
-        var candidates = new List<(RobotPlan Plan, PreparedPathPlan Path)>(
+        var candidates = new List<(
+            string RobotId,
+            RobotPlan Plan,
+            PreparedPathPlan Path)>(
             _pendingBatchPathRobotIds.Count);
         bool allCompatible = true;
         foreach (string robotId in _pendingBatchPathRobotIds)
@@ -3711,15 +3734,22 @@ public sealed class FleetSimulation : IDisposable
 
             if (prepared is not null)
             {
-                candidates.Add((plan, prepared));
+                candidates.Add((robotId, plan, prepared));
             }
         }
 
         if (allCompatible)
         {
-            foreach ((RobotPlan plan, PreparedPathPlan path) in candidates)
+            foreach ((
+                         string robotId,
+                         RobotPlan plan,
+                         PreparedPathPlan path) in candidates)
             {
-                plan.Execution.InstallExecutablePath(path.Cells);
+                InstallFleetExecutablePath(
+                    robotId,
+                    plan,
+                    path.Cells,
+                    FleetPathInstallSource.BatchPlanning);
                 plan.Execution.ClearStagedPath();
             }
 
@@ -3729,7 +3759,10 @@ public sealed class FleetSimulation : IDisposable
         }
         else
         {
-            foreach ((RobotPlan plan, _) in candidates)
+            foreach ((
+                         _,
+                         RobotPlan plan,
+                         _) in candidates)
             {
                 plan.Execution.ClearStagedPath();
             }
@@ -4044,6 +4077,13 @@ public sealed class FleetSimulation : IDisposable
                 "仿真 tick 或仿真时间已达到可表示上限。");
         }
 
+        _planOwnership.BeginScheduling(
+            _enforcePlanContentOwnership
+                ? "FLEET-OWNED"
+                : $"FLEET-{_tickCount}",
+            _traffic.Revision,
+            _tickCount);
+
         // 非环阻塞的兜底必须放在最前：PlanDeadlockRecovery 在「没有环」时会立刻 return，
         // 而恰恰是这种情况下等待方会被无声地永久挂住。
         EnforceBlockedStallWatchdog();
@@ -4100,8 +4140,101 @@ public sealed class FleetSimulation : IDisposable
         }
 
         ObserveReservationWidth();
+        CommitObservedPlanContentIfRequired();
         _tickCount++;
         _simulatedSeconds += StepSeconds;
+    }
+
+    private void CommitObservedPlanContentIfRequired()
+    {
+        if (!_enforcePlanContentOwnership)
+        {
+            return;
+        }
+
+        var robots = new List<FleetPlanRobotContent>();
+        foreach (AgvRobot robot in _robots
+                     .OrderBy(item => item.RobotId, StringComparer.Ordinal))
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            bool hasActivePath = plan.Execution.TryGetActivePath(
+                out _,
+                out _);
+
+            IReadOnlyList<GridPosition> path;
+            if (hasActivePath)
+            {
+                path = plan.Execution.GetRemainingPathCopy();
+            }
+            else
+            {
+                GridPosition? current =
+                    CellOf(TrackedPoseOf(robot))
+                    ?? ReadHeldCells(robot.RobotId).FirstOrDefault();
+                if (current is null)
+                {
+                    continue;
+                }
+                path = new[] { current.Value };
+            }
+
+            FleetPathInstallSource source =
+                _planOwnership.GetGrant(robot.RobotId)?.Source
+                ?? (hasActivePath
+                    ? FleetPathInstallSource.AutomaticPlanning
+                    : FleetPathInstallSource.EventReplan);
+            string? waitForRobotId = null;
+            if (plan.Execution.TryGetWaiting(
+                    out ExecutionWaitObservation waiting)
+                && waiting.SinceTick >= 0)
+            {
+                waitForRobotId = waiting.BlockingRobotId;
+            }
+            robots.Add(new FleetPlanRobotContent(
+                robot.RobotId,
+                source,
+                path,
+                waitForRobotId));
+        }
+
+        FleetPlanContentSnapshot? previous =
+            _planOwnership.CommittedSnapshot;
+        var exited = previous is null
+            ? Array.Empty<string>()
+            : previous.Robots
+                .Select(robot => robot.RobotId)
+                .Except(
+                    robots.Select(robot => robot.RobotId),
+                    StringComparer.Ordinal)
+                .ToArray();
+        var next = new FleetPlanContentSnapshot(
+            "FLEET-OWNED",
+            _planOwnership.PlanRevision,
+            _traffic.Revision,
+            _tickCount,
+            Array.AsReadOnly(robots.ToArray()));
+        if (_trafficScheduler is
+            IFleetPlanContentConstraintPolicy constraintPolicy)
+        {
+            FleetPlanContentValidation constrained =
+                constraintPolicy.Validate(next);
+            if (!constrained.IsValid)
+            {
+                _planContentCommitRejectedCount =
+                    SaturatingIncrement(
+                        _planContentCommitRejectedCount);
+                return;
+            }
+        }
+        if (!_planOwnership.TryReplaceSnapshot(
+                next,
+                exited,
+                out FleetPlanContentValidation validation))
+        {
+            _planContentCommitRejectedCount =
+                SaturatingIncrement(_planContentCommitRejectedCount);
+            return;
+        }
     }
 
     private void ObserveReservationWidth()
@@ -4165,6 +4298,8 @@ public sealed class FleetSimulation : IDisposable
             PathPlanningRequest request =
                 CreatePathPlanningRequest(robot, currentCell, goal);
             PathResult plain = PlanPath(robot, currentCell, goal);
+            _pathPlanningCount =
+                SaturatingIncrement(_pathPlanningCount);
             _trafficRouteCandidatePlanningCount = SaturatingIncrement(
                 _trafficRouteCandidatePlanningCount);
             if (!plain.Success)
@@ -4190,7 +4325,11 @@ public sealed class FleetSimulation : IDisposable
             PathCostModel.StepWeight / 4;
         foreach (var entry in pending)
         {
-            var penalties = new Dictionary<GridPosition, int>();
+            var penalties = new Dictionary<GridPosition, int>(
+                CreateTrafficRouteGuidancePenalties(
+                    entry.CurrentCell,
+                    entry.Goal)
+                ?? new Dictionary<GridPosition, int>());
             foreach ((GridPosition cell, int count) in demand)
             {
                 if (count > 1)
@@ -4280,16 +4419,67 @@ public sealed class FleetSimulation : IDisposable
     private PathPlanningRequest CreatePathPlanningRequest(
         AgvRobot robot,
         GridPosition start,
-        GridPosition goal) =>
-        new(
+        GridPosition goal)
+    {
+        return new PathPlanningRequest(
             _map,
             start,
             goal,
             InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
+            CellPenalties:
+                CreateTrafficRouteGuidancePenalties(start, goal),
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
                 robot.Rotation.AngularSpeedDegPerSec));
+    }
+
+    private IReadOnlyDictionary<GridPosition, int>?
+        CreateTrafficRouteGuidancePenalties(
+            GridPosition start,
+            GridPosition goal)
+    {
+        if (_trafficScheduler is not
+            ITrafficSchedulingRouteGuidance guidance)
+        {
+            return null;
+        }
+
+        IReadOnlyDictionary<GridPosition, int> penalties =
+            guidance.CreatePathCellPenalties(start, goal);
+        return penalties.Count == 0
+            ? null
+            : penalties.ToFrozenDictionary();
+    }
+
+    private static IReadOnlyDictionary<GridPosition, int>?
+        MergeTrafficPenalties(
+            IReadOnlyDictionary<GridPosition, int>? first,
+            IReadOnlyDictionary<GridPosition, int>? second)
+    {
+        if (first is null || first.Count == 0)
+        {
+            return second is null || second.Count == 0
+                ? null
+                : second.ToFrozenDictionary();
+        }
+        if (second is null || second.Count == 0)
+        {
+            return first.ToFrozenDictionary();
+        }
+
+        var merged = new Dictionary<GridPosition, int>(first);
+        foreach ((GridPosition cell, int penalty) in second)
+        {
+            merged[cell] = merged.TryGetValue(
+                    cell,
+                    out int existing) &&
+                existing > int.MaxValue - penalty
+                    ? int.MaxValue
+                    : existing + penalty;
+        }
+        return merged.ToFrozenDictionary();
+    }
 
     private static TrafficRouteCandidate CreateTrafficRouteCandidate(
         string candidateId,
@@ -4343,6 +4533,7 @@ public sealed class FleetSimulation : IDisposable
         {
             AgvRobot robot = robotsById[decision.RobotId];
             RobotPlan plan = _plans[decision.RobotId];
+            bool installRejected = false;
             if (decision.SelectedRouteIndex >= 0)
             {
                 if (!_trafficRouteCandidates.TryGetValue(
@@ -4357,21 +4548,49 @@ public sealed class FleetSimulation : IDisposable
 
                 TrafficRouteCandidate selected =
                     candidates[decision.SelectedRouteIndex];
-                plan.Execution.InstallExecutablePath(selected.Cells);
-                _trafficRouteAllocatedCount = SaturatingIncrement(
-                    _trafficRouteAllocatedCount);
-                if (string.Equals(
-                        selected.CandidateId,
-                        "load-balanced",
-                        StringComparison.Ordinal))
+                IReadOnlyList<GridPosition> installedCells =
+                    selected.Cells;
+                if (_trafficScheduler is
+                    IJointRouteCommitPolicy commitPolicy)
                 {
-                    _trafficRouteLoadBalancedCount = SaturatingIncrement(
-                        _trafficRouteLoadBalancedCount);
+                    int committedCount = Math.Min(
+                        commitPolicy.CommittedPrefixCells,
+                        selected.Cells.Count);
+                    if (committedCount < selected.Cells.Count)
+                    {
+                        installedCells = selected.Cells
+                            .Take(committedCount)
+                            .ToArray();
+                    }
+                }
+
+                if (InstallFleetExecutablePath(
+                        robot.RobotId,
+                        plan,
+                        installedCells,
+                        FleetPathInstallSource.Scheduler))
+                {
+                    _trafficRouteAllocatedCount = SaturatingIncrement(
+                        _trafficRouteAllocatedCount);
+                    if (string.Equals(
+                            selected.CandidateId,
+                            "load-balanced",
+                            StringComparison.Ordinal))
+                    {
+                        _trafficRouteLoadBalancedCount =
+                            SaturatingIncrement(
+                                _trafficRouteLoadBalancedCount);
+                    }
+                }
+                else
+                {
+                    installRejected = true;
                 }
             }
 
             bool allowTrafficRequest =
-                decision.Action == TrafficSchedulingAction.Proceed;
+                decision.Action == TrafficSchedulingAction.Proceed
+                && !installRejected;
             if (allowTrafficRequest)
             {
                 plan.Execution.ClearTrafficSchedulingDefer();
@@ -4396,8 +4615,126 @@ public sealed class FleetSimulation : IDisposable
         _trafficRouteCandidates.Clear();
     }
 
+    private bool InstallFleetExecutablePath(
+        string robotId,
+        RobotPlan plan,
+        IReadOnlyList<GridPosition> cells,
+        FleetPathInstallSource source)
+    {
+        if (_enforcePlanContentOwnership &&
+            !ValidateProjectedPlanContent(
+                robotId,
+                cells,
+                source,
+                out _))
+        {
+            return false;
+        }
+
+        if (!_planOwnership.TryAuthorizeInstall(
+                robotId,
+                source,
+                _traffic.Revision,
+                cells,
+                out FleetPathInstallGrant? grant)
+            || grant is null)
+        {
+            throw new InvalidOperationException(
+                $"机器人 {robotId} 的路径安装未获得当前车队计划授权。");
+        }
+
+        plan.Execution.InstallExecutablePath(cells);
+        return true;
+    }
+
+    private bool ValidateProjectedPlanContent(
+        string robotId,
+        IReadOnlyList<GridPosition> cells,
+        FleetPathInstallSource source,
+        out FleetPlanContentValidation validation)
+    {
+        FleetPlanContentSnapshot? committed =
+            _planOwnership.CommittedSnapshot;
+        var projected = committed?.Robots.ToDictionary(
+            robot => robot.RobotId,
+            StringComparer.Ordinal)
+            ?? new Dictionary<string, FleetPlanRobotContent>(
+                StringComparer.Ordinal);
+        FleetPlanContentSnapshot? installedThisTick =
+            _planOwnership.CaptureSnapshot();
+        if (installedThisTick is not null)
+        {
+            foreach (FleetPlanRobotContent robot in
+                     installedThisTick.Robots)
+            {
+                projected[robot.RobotId] = robot;
+            }
+        }
+        projected[robotId] = new FleetPlanRobotContent(
+            robotId,
+            source,
+            Array.AsReadOnly(cells.ToArray()),
+            CurrentWaitFor(robotId));
+        FleetPlanContentSnapshot baseline = committed
+            ?? new FleetPlanContentSnapshot(
+                "FLEET-OWNED",
+                0,
+                _traffic.Revision,
+                _tickCount,
+                Array.Empty<FleetPlanRobotContent>());
+        string[] exited = baseline.Robots
+            .Select(robot => robot.RobotId)
+            .Where(id => !projected.ContainsKey(id))
+            .ToArray();
+        var candidate = new FleetPlanContentSnapshot(
+            "FLEET-OWNED",
+            _planOwnership.PlanRevision,
+            _traffic.Revision,
+            _tickCount,
+            Array.AsReadOnly(projected.Values
+                .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
+                .ToArray()));
+        validation = FleetPlanContentGate.Validate(
+            baseline,
+            candidate,
+            exited,
+            _planOwnership.RequiresDisjointActivePaths);
+        if (!validation.IsValid)
+        {
+            return false;
+        }
+
+        if (_trafficScheduler is
+            IFleetPlanContentConstraintPolicy constraintPolicy)
+        {
+            validation = constraintPolicy.Validate(candidate);
+            return validation.IsValid;
+        }
+
+        return true;
+    }
+
+    private string? CurrentWaitFor(string robotId)
+    {
+        if (_plans.TryGetValue(robotId, out RobotPlan? plan)
+            && plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting)
+            && waiting.SinceTick >= 0)
+        {
+            return waiting.BlockingRobotId;
+        }
+        return null;
+    }
+
     private TrafficSchedulingRequest CaptureTrafficSchedulingRequest()
     {
+        IReadOnlyDictionary<string, IReadOnlyList<string>>
+            trafficWaitEdges =
+                _traffic.GetWaitForEdgesCopy()
+                ?? new Dictionary<
+                    string,
+                    IReadOnlyList<string>>(
+                    StringComparer.Ordinal);
         var robots = new List<TrafficSchedulingRobotContext>(
             _robots.Count);
         foreach (AgvRobot robot in _robots
@@ -4446,11 +4783,13 @@ public sealed class FleetSimulation : IDisposable
             }
 
             long schedulingWaitSinceTick = -1;
+            string? waitForRobotId = null;
             if (plan.Execution.TryGetWaiting(
                     out ExecutionWaitObservation waiting) &&
                 waiting.SinceTick >= 0)
             {
                 schedulingWaitSinceTick = waiting.SinceTick;
+                waitForRobotId = waiting.BlockingRobotId;
             }
 
             if (plan.Execution.TrafficSchedulingDeferSinceTick is
@@ -4482,12 +4821,20 @@ public sealed class FleetSimulation : IDisposable
                 remainingPathCells,
                 routeCandidates,
                 estimatedTicksPerCell:
-                    EstimatedTicksPerCell(robot)));
+                    EstimatedTicksPerCell(robot),
+                waitForRobotId: waitForRobotId,
+                waitForRobotIds: trafficWaitEdges.TryGetValue(
+                    robot.RobotId,
+                    out IReadOnlyList<string>? waitEdges)
+                    ? waitEdges
+                    : null));
         }
 
         return new TrafficSchedulingRequest(
             _tickCount,
-            robots.AsReadOnly());
+            robots.AsReadOnly(),
+            _mapFingerprint,
+            _traffic.Revision);
     }
 
     private int EstimatedTicksPerCell(AgvRobot robot)
@@ -5166,6 +5513,10 @@ public sealed class FleetSimulation : IDisposable
             retreat.Target,
             goal,
             InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
+            CellPenalties:
+                CreateTrafficRouteGuidancePenalties(
+                    retreat.Target,
+                    goal),
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
@@ -5179,7 +5530,9 @@ public sealed class FleetSimulation : IDisposable
             result = PlanWithPathPort(request with
             {
                 BlockedCells = context.BlockedCells.ToFrozenSet(),
-                CellPenalties = context.CellPenalties.ToFrozenDictionary(),
+                CellPenalties = MergeTrafficPenalties(
+                    request.CellPenalties,
+                    context.CellPenalties),
             });
             if (!result.Success &&
                 context.BlockedCells.Count > 0 &&
@@ -6152,18 +6505,38 @@ public sealed class FleetSimulation : IDisposable
                     SaturatingIncrement(_pathPlanningCount);
                 _frontierPathPlanningCount =
                     SaturatingIncrement(_frontierPathPlanningCount);
-                if (!plan.Execution.InstallPlannedPath(path))
+                if (!path.Success)
                 {
+                    plan.Execution.InstallPlannedPath(path);
                     plan.SetDispatchState(DispatchState.Idle);
                     return true;
                 }
 
+                if (!InstallFleetExecutablePath(
+                        robot.RobotId,
+                        plan,
+                        path.Cells,
+                        FleetPathInstallSource.AutomaticPlanning))
+                {
+                    plan.SetDispatchState(
+                        DispatchState.AwaitingReservation);
+                    return false;
+                }
                 _frontierPathAcceptedCount =
                     SaturatingIncrement(_frontierPathAcceptedCount);
             }
             else
             {
-                plan.Execution.InstallExecutablePath(prepared.Cells);
+                if (!InstallFleetExecutablePath(
+                        robot.RobotId,
+                        plan,
+                        prepared.Cells,
+                        FleetPathInstallSource.PreparedPath))
+                {
+                    plan.SetDispatchState(
+                        DispatchState.AwaitingReservation);
+                    return false;
+                }
             }
 
             plan.SetDispatchState(DispatchState.AwaitingReservation);
@@ -6189,6 +6562,13 @@ public sealed class FleetSimulation : IDisposable
             case ExecutionPathStepStatus.Arrived:
                 plan.SetDispatchState(DispatchState.Arrived);
                 return true;
+
+            case ExecutionPathStepStatus.PrefixReached:
+                plan.SetDispatchState(
+                    plan.Execution.HasGoal
+                        ? DispatchState.AwaitingReservation
+                        : DispatchState.Idle);
+                return false;
 
             case ExecutionPathStepStatus.Waiting:
                 _reservationRejectionCount =
@@ -6436,6 +6816,8 @@ public sealed class FleetSimulation : IDisposable
             start,
             goal,
             InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
+            CellPenalties:
+                CreateTrafficRouteGuidancePenalties(start, goal),
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
@@ -6466,8 +6848,9 @@ public sealed class FleetSimulation : IDisposable
                 ? request
                 : request with
                 {
-                    CellPenalties =
-                        reentryPenalties.ToFrozenDictionary(),
+                    CellPenalties = MergeTrafficPenalties(
+                        request.CellPenalties,
+                        reentryPenalties),
                 };
 
         if (!_tuning.TrafficAwarePlanning)
@@ -6489,7 +6872,19 @@ public sealed class FleetSimulation : IDisposable
             _tuning.MaxHardTrafficBlockerCells;
         var combinedPenalties =
             new Dictionary<GridPosition, int>(
-                context.CellPenalties);
+                request.CellPenalties
+                ?? new Dictionary<GridPosition, int>());
+        foreach ((GridPosition cell, int penalty) in
+                 context.CellPenalties)
+        {
+            combinedPenalties[cell] =
+                combinedPenalties.TryGetValue(
+                    cell,
+                    out int existing) &&
+                existing > int.MaxValue - penalty
+                    ? int.MaxValue
+                    : existing + penalty;
+        }
         foreach ((GridPosition cell, int penalty) in
                  reentryPenalties)
         {
@@ -6633,7 +7028,9 @@ public sealed class FleetSimulation : IDisposable
             robot,
             plan,
             currentCell,
-            goal);
+            goal,
+            waiting.BlockingRobotId,
+            blockedCell.Cell);
     }
 
     /// <summary>
@@ -6661,7 +7058,8 @@ public sealed class FleetSimulation : IDisposable
         string? blockerId = FindNearTermHeldCellBlocker(
             robot.RobotId,
             plan,
-            currentCell);
+            currentCell,
+            out GridPosition blockedCell);
         if (blockerId is null)
         {
             return;
@@ -6679,14 +7077,18 @@ public sealed class FleetSimulation : IDisposable
             robot,
             plan,
             currentCell,
-            goal);
+            goal,
+            blockerId,
+            blockedCell);
     }
 
     private string? FindNearTermHeldCellBlocker(
         string selfId,
         RobotPlan plan,
-        GridPosition currentCell)
+        GridPosition currentCell,
+        out GridPosition blockedCell)
     {
+        blockedCell = default;
         const int preflightHorizonCells = 5;
         if (!plan.Execution.TryGetActivePath(
                 out IReadOnlyList<GridPosition> route,
@@ -6695,20 +7097,16 @@ public sealed class FleetSimulation : IDisposable
             return null;
         }
 
-        var ahead = new HashSet<GridPosition>();
         int from = Math.Max(pathIndex + 1, 0);
         int to = Math.Min(
             route.Count,
             from + preflightHorizonCells);
-        for (int index = from; index < to; index++)
-        {
-            if (route[index] != currentCell)
-            {
-                ahead.Add(route[index]);
-            }
-        }
-
-        if (ahead.Count == 0)
+        var ahead = route
+            .Skip(from)
+            .Take(Math.Max(0, to - from))
+            .Where(cell => cell != currentCell)
+            .ToArray();
+        if (ahead.Length == 0)
         {
             return null;
         }
@@ -6723,9 +7121,13 @@ public sealed class FleetSimulation : IDisposable
                 continue;
             }
 
-            if (ReadHeldCells(other.RobotId).Any(ahead.Contains))
+            foreach (GridPosition cell in ahead)
             {
-                return other.RobotId;
+                if (ReadHeldCells(other.RobotId).Contains(cell))
+                {
+                    blockedCell = cell;
+                    return other.RobotId;
+                }
             }
         }
 
@@ -6832,8 +7234,21 @@ public sealed class FleetSimulation : IDisposable
         AgvRobot robot,
         RobotPlan plan,
         GridPosition currentCell,
-        GridPosition goal)
+        GridPosition goal,
+        string? blockerId,
+        GridPosition blockedCell)
     {
+        IReadOnlyList<GridPosition> currentRemaining =
+            plan.Execution.GetRemainingPathCopy();
+        if (currentRemaining.Count == 0 ||
+            currentRemaining[^1] != goal)
+        {
+            // 联合规划只安装有界前缀；前缀末端不是任务目标，不能与完整目标路径
+            // 做“谁的终点代价更低”比较。前缀执行完后会重新生成候选并重新验证。
+            plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
+
         _eventReplanAttemptCount =
             SaturatingIncrement(_eventReplanAttemptCount);
         int? maxExtraPathCells =
@@ -6859,8 +7274,6 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
-        IReadOnlyList<GridPosition> currentRemaining =
-            plan.Execution.GetRemainingPathCopy();
         if (!ShouldReplaceEventReplanPath(
                 _tuning.EventReplanReplacementPolicy,
                 currentRemaining,
@@ -6869,6 +7282,19 @@ public sealed class FleetSimulation : IDisposable
             _eventReplanSkippedUnchangedCount = SaturatingIncrement(
                 _eventReplanSkippedUnchangedCount);
             plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
+
+        if (ShouldWaitForBlocker(
+                robot,
+                currentCell,
+                goal,
+                currentRemaining,
+                replanned.Cells,
+                blockerId,
+                blockedCell))
+        {
+            plan.Execution.MarkEventReplanEvaluation(_tickCount);
             return;
         }
 
@@ -6886,13 +7312,148 @@ public sealed class FleetSimulation : IDisposable
             return;
         }
 
-        plan.Execution.InstallExecutablePath(replanned.Cells);
+        if (!InstallFleetExecutablePath(
+                robot.RobotId,
+                plan,
+                replanned.Cells,
+                FleetPathInstallSource.EventReplan))
+        {
+            _eventReplanQualityRejectedCount = SaturatingIncrement(
+                _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return;
+        }
         plan.Deadlock.ResetForNewPathContext(
             plan.Execution.State.PathIndex);
         _eventReplanInstalledCount = SaturatingIncrement(
             _eventReplanInstalledCount);
         plan.Execution.MarkEventReplan(_tickCount);
         plan.SetDispatchState(DispatchState.AwaitingReservation);
+    }
+
+    private bool ShouldWaitForBlocker(
+        AgvRobot robot,
+        GridPosition currentCell,
+        GridPosition goal,
+        IReadOnlyList<GridPosition> currentRemaining,
+        IReadOnlyList<GridPosition> candidate,
+        string? blockerId,
+        GridPosition blockedCell)
+    {
+        if (!_tuning.WaitForShortBlockerBeforeDetour ||
+            string.IsNullOrWhiteSpace(blockerId) ||
+            !TryEstimateBlockerReleaseSeconds(
+                blockerId,
+                blockedCell,
+                out double releaseSeconds))
+        {
+            return false;
+        }
+
+        var motion = new PathMotionParameters(
+            robot.LinearMotion.MaxSpeedMps,
+            robot.LinearMotion.AccelerationMps2,
+            robot.Rotation.AngularSpeedDegPerSec);
+        double? currentSeconds = PathExecutionEstimator.Estimate(
+            _map,
+            currentRemaining,
+            TrackedPoseOf(robot).ThetaRadians,
+            motion);
+        double? candidateSeconds = PathExecutionEstimator.Estimate(
+            _map,
+            candidate,
+            TrackedPoseOf(robot).ThetaRadians,
+            motion);
+        if (currentSeconds is null || candidateSeconds is null)
+        {
+            return false;
+        }
+
+        double detourExtraSeconds = Math.Max(
+            0.0,
+            candidateSeconds.Value - currentSeconds.Value);
+        return ShouldPreferWaitForBlocker(
+            detourExtraSeconds,
+            releaseSeconds,
+            _tuning.WaitBeforeDetourMarginTicks * StepSeconds);
+    }
+
+    internal static bool ShouldPreferWaitForBlocker(
+        double detourExtraSeconds,
+        double releaseSeconds,
+        double safetySeconds)
+    {
+        if (!double.IsFinite(detourExtraSeconds)
+            || !double.IsFinite(releaseSeconds)
+            || !double.IsFinite(safetySeconds)
+            || detourExtraSeconds < 0.0
+            || releaseSeconds < 0.0
+            || safetySeconds < 0.0)
+        {
+            return false;
+        }
+
+        return detourExtraSeconds >= releaseSeconds + safetySeconds;
+    }
+
+    private bool TryEstimateBlockerReleaseSeconds(
+        string blockerId,
+        GridPosition blockedCell,
+        out double releaseSeconds)
+    {
+        releaseSeconds = double.PositiveInfinity;
+        if (!_plans.TryGetValue(blockerId, out RobotPlan? blockerPlan) ||
+            FindRobot(blockerId) is not { } blocker ||
+            !blockerPlan.Execution.TryGetActivePath(
+                out IReadOnlyList<GridPosition> route,
+                out int pathIndex))
+        {
+            return false;
+        }
+
+        int blockedIndex = -1;
+        for (int index = pathIndex; index < route.Count; index++)
+        {
+            if (route[index] == blockedCell)
+            {
+                blockedIndex = index;
+                break;
+            }
+        }
+
+        if (blockedIndex < 0 || blockedIndex + 1 >= route.Count)
+        {
+            return false;
+        }
+
+        var motion = new PathMotionParameters(
+            blocker.LinearMotion.MaxSpeedMps,
+            blocker.LinearMotion.AccelerationMps2,
+            blocker.Rotation.AngularSpeedDegPerSec);
+        if (!ArrivalPredictionTimeModel.TryPredict(
+                _map,
+                route,
+                pathIndex,
+                TrackedPoseOf(blocker).ThetaRadians,
+                motion,
+                _tickCount,
+                StepSeconds,
+                out IReadOnlyList<ArrivalPredictionCellTiming> timings))
+        {
+            return false;
+        }
+
+        ArrivalPredictionCellTiming release =
+            timings.FirstOrDefault(timing =>
+                timing.PathIndex == blockedIndex + 1);
+        if (release.PredictedEnterTick < _tickCount)
+        {
+            return false;
+        }
+
+        releaseSeconds =
+            (release.PredictedEnterTick - _tickCount) * StepSeconds;
+        return double.IsFinite(releaseSeconds) && releaseSeconds >= 0.0;
     }
 
     internal static bool IsEventReplanTriggered(
@@ -7090,7 +7651,11 @@ public sealed class FleetSimulation : IDisposable
             currentCell,
             goal,
             InitialHeadingRadians: TrackedPoseOf(robot).ThetaRadians,
-            CellPenalties: penalties,
+            CellPenalties: MergeTrafficPenalties(
+                CreateTrafficRouteGuidancePenalties(
+                    currentCell,
+                    goal),
+                penalties),
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,

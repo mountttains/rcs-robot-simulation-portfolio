@@ -41,6 +41,7 @@ public enum ExecutionPathStepStatus
     Waiting,
     Deferred,
     Executing,
+    PrefixReached,
     Arrived,
     DeviceRejected,
     PathInconsistent,
@@ -989,10 +990,11 @@ public sealed class PathExecutionController
                     $"({route[^1].Row}, {route[^1].Column})。");
             }
 
-            return CompleteArrival(
+            return CompletePathEnd(
                 robotId,
                 traffic,
                 currentCell,
+                route,
                 tick);
         }
 
@@ -1046,10 +1048,11 @@ public sealed class PathExecutionController
                     $"({route[^1].Row}, {route[^1].Column})。");
             }
 
-            return CompleteArrival(
+            return CompletePathEnd(
                 robotId,
                 traffic,
                 currentCell,
+                route,
                 tick);
         }
 
@@ -1181,6 +1184,9 @@ public sealed class PathExecutionController
     /// <summary>记录一次事件驱动重规划。</summary>
     public void MarkEventReplan(long tick) =>
         State.MarkEventReplan(tick);
+
+    internal void MarkEventReplanEvaluation(long tick) =>
+        State.MarkEventReplanEvaluation(tick);
 
     /// <summary>开始一次自动执行重试，清除旧结果/阻塞观察并增加重试计数。</summary>
     public void BeginAutomaticExecutionRetry()
@@ -1820,6 +1826,31 @@ public sealed class PathExecutionController
         State.Clear();
         return new ExecutionPathStepResult(
             ExecutionPathStepStatus.Arrived);
+    }
+
+    private ExecutionPathStepResult CompletePathEnd(
+        string robotId,
+        ITrafficPolicy traffic,
+        GridPosition currentCell,
+        IReadOnlyList<GridPosition> route,
+        long tick)
+    {
+        if (State.GoalCell is { } goal && route[^1] != goal)
+        {
+            RequireReservationShrunkToCurrentCell(
+                robotId,
+                traffic,
+                currentCell);
+            State.Clear();
+            return new ExecutionPathStepResult(
+                ExecutionPathStepStatus.PrefixReached);
+        }
+
+        return CompleteArrival(
+            robotId,
+            traffic,
+            currentCell,
+            tick);
     }
 
     private static ExecutionPathStepResult PathStateInconsistent(string reason) =>

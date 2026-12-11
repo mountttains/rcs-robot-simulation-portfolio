@@ -196,7 +196,7 @@ public sealed record AlgorithmProfile
     public static AlgorithmProfile SortingApplicationDefault { get; } =
         Default
             .WithTrafficSchedulerPolicyId(
-                nameof(BottleneckAwareTrafficScheduler))
+                nameof(AcyclicTrafficScheduler))
             .WithTaskAssignmentPolicyId(
                 nameof(LeastAssignedTrafficAwareIdleRobotAssignmentPolicy))
             .WithTaskReturnPolicyId(

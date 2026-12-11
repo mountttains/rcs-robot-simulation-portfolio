@@ -878,6 +878,8 @@ public static class SimulationFaultEvidenceReader
             "eventReplanBlockedTicks",
             "eventReplanQualityPolicy",
             "allowBoundedEventReplanDetour",
+            "waitForShortBlockerBeforeDetour",
+            "waitBeforeDetourMarginTicks",
             "cooperativeEvacuation",
             "resetRecoveryBudgetAfterFailure",
             "plannedRoutePenaltyHorizonCells",

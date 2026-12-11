@@ -687,6 +687,19 @@ public sealed class PathExecutionState
         }
     }
 
+    /// <summary>
+    /// 记录一次“已检查但决定继续等待”的重规划评估。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="MarkEventReplan"/> 不同，本方法不消耗每目标重规划预算，
+    /// 只刷新冷却检查点，避免阻塞仍然存在时每 tick 重复规划。
+    /// </remarks>
+    public void MarkEventReplanEvaluation(long tick)
+    {
+        ValidateTick(tick, nameof(tick));
+        LastEventReplanTick = tick;
+    }
+
     /// <summary>正常执行中只允许向前推进路径游标。</summary>
     public void AdvanceTo(int index)
     {

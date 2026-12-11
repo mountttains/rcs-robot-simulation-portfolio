@@ -290,7 +290,7 @@ public sealed class IntersectionAwareReservationTests
             FleetTuningOptions.IntersectionAwareFallback
                 .EventReplanTrigger);
         Assert.Equal(
-            2,
+            1,
             FleetTuningOptions.IntersectionAwareFallback
                 .MaxEventReplansPerGoal);
         Assert.True(

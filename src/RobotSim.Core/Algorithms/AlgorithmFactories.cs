@@ -169,6 +169,10 @@ public sealed class TrafficSchedulerAlgorithmFactory
         nameof(LoadBalancedTrafficScheduler);
     public const string TemporalWindowPolicyId =
         nameof(TemporalWindowTrafficScheduler);
+    public const string JointRouteSelectionPolicyId =
+        nameof(JointRouteSelectionTrafficScheduler);
+    public const string AcyclicPolicyId =
+        nameof(AcyclicTrafficScheduler);
 
     private readonly IReadOnlyDictionary<
         string,
@@ -178,9 +182,14 @@ public sealed class TrafficSchedulerAlgorithmFactory
     {
         new AlgorithmRegistration<ITrafficScheduler>(
             SequentialPolicyId,
-            "逐车顺序全局调度（当前默认）",
-            AlgorithmMaturity.CurrentDefault,
+            "逐车顺序全局调度（对照基线）",
+            AlgorithmMaturity.ExperimentalCandidate,
             () => new SequentialTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            AcyclicPolicyId,
+            "等待图无环联合交通规划（当前默认）",
+            AlgorithmMaturity.CurrentDefault,
+            () => new AcyclicTrafficScheduler(int.MaxValue)),
         new AlgorithmRegistration<ITrafficScheduler>(
             LoadBalancedPolicyId,
             "阻塞后全局负载均衡选路（实验候选）",
@@ -201,6 +210,11 @@ public sealed class TrafficSchedulerAlgorithmFactory
             "局部短时窗交通准入（实验候选）",
             AlgorithmMaturity.ExperimentalCandidate,
             () => new TemporalWindowTrafficScheduler()),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            JointRouteSelectionPolicyId,
+            "短时窗联合路线选择（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new JointRouteSelectionTrafficScheduler()),
     });
 
     public TrafficSchedulerAlgorithmFactory(

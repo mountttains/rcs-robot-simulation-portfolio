@@ -1,5 +1,6 @@
 using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
+using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
@@ -38,7 +39,7 @@ public class ApplicationDefaultsTests
                 LeastAssignedTrafficAwareIdleRobotAssignmentPolicy),
             snapshot.ExecutionProfile.TaskPolicies.AssignmentPolicy);
         Assert.Equal(
-            nameof(BottleneckAwareTrafficScheduler),
+            nameof(AcyclicTrafficScheduler),
             scenario.Fleet.TrafficSchedulerPolicyId);
         Assert.True(
             snapshot.ExecutionProfile.FleetTuning.CooperativeEvacuation);
@@ -52,11 +53,11 @@ public class ApplicationDefaultsTests
         Assert.True(
             snapshot.ExecutionProfile.FleetTuning
                 .AvoidDeadlockReentry);
-        Assert.True(
+        Assert.False(
             snapshot.ExecutionProfile.FleetTuning
-                .AllowBoundedEventReplanDetour);
+                .EventDrivenReplanning);
         Assert.Equal(
-            2,
+            0,
             snapshot.ExecutionProfile.FleetTuning
                 .MaxEventReplansPerGoal);
         Assert.Equal(
@@ -90,7 +91,7 @@ public class ApplicationDefaultsTests
     }
 
     [Fact]
-    public void SortingApplication_FirstBusinessTickUsesPickupQueueCapacity()
+    public void SortingApplication_FirstBusinessTickUsesGlobalPlanningQuota()
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -105,9 +106,60 @@ public class ApplicationDefaultsTests
         int assigned = scenario.Dispatcher.Tasks.Count(task =>
             !task.IsTerminal &&
             task.AssignedRobotId is not null);
-        Assert.True(
-            assigned >= 9,
-            $"第三个上料口和每站 2 个队列格应至少允许 9 台车首拍获派，实际 {assigned}。");
+        Assert.Equal(5, assigned);
+    }
+
+    [Fact]
+    public void SortingApplication_MaxOpenTasksOverrideAppliesBackpressure()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                30,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea,
+                maxOpenTasks: 7);
+
+        scenario.Step();
+
+        Assert.Equal(
+            7,
+            scenario.Dispatcher.Tasks.Count(task => !task.IsTerminal));
+        Assert.Equal(
+            7,
+            scenario.CaptureRuntimeSnapshot(version: 1)
+                .ExecutionProfile.Task.MaxOpenTasks);
+    }
+
+    [Theory]
+    [InlineData("sorting-center", 30, 5)]
+    [InlineData("warehouse-b", 40, 1)]
+    [InlineData("warehouse-c", 40, 2)]
+    public void GlobalTrafficPlanning_AppliesMapCapacityQuota(
+        string venueId,
+        int robotCount,
+        int expectedOpenTasks)
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Selectable.Single(
+            item => item.Id == venueId);
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                venue,
+                robotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+
+        scenario.Step();
+
+        Assert.Equal(
+            expectedOpenTasks,
+            scenario.Dispatcher.Tasks.Count(task => !task.IsTerminal));
     }
 
     [Fact]
@@ -136,5 +188,57 @@ public class ApplicationDefaultsTests
             snapshot.RuntimeMetrics.MaximumReservedPathCells,
             snapshot.Metrics.GetRequiredValue(
                 MetricRegistry.MaximumReservedPathCellsId));
+    }
+
+    [Fact]
+    public void SortingApplication_ThirtyRobotGrowth_DoesNotEscalateR04Detour()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+        for (int index = 0; index < 10; index++)
+        {
+            Assert.True(
+                scenario.TryAddRobot(
+                    out _,
+                    out string? failureReason),
+                failureReason);
+        }
+
+        GridPosition? previousGoal = null;
+        IReadOnlyList<GridPosition> previousRoute = [];
+        for (int tick = 0; tick < 700; tick++)
+        {
+            SortingRuntimeSnapshot snapshot =
+                scenario.CaptureRuntimeSnapshot(version: tick);
+            AgvSnapshot robot = snapshot.Fleet.Robots.Single(
+                item => string.Equals(
+                    item.RobotId,
+                    "R04",
+                    StringComparison.Ordinal));
+            IReadOnlyList<GridPosition> route =
+                robot.RemainingPath;
+            if (previousGoal is { } goal &&
+                robot.GoalCell == goal &&
+                previousRoute.Count > 0 &&
+                route.Count > previousRoute.Count + 1)
+            {
+                Assert.Fail(
+                    $"R04 在 tick {tick} 从 {previousRoute.Count} 格路线扩展到 " +
+                    $"{route.Count} 格，出现超出单次预算的事件绕行。" +
+                    $"旧路线：{string.Join(" ", previousRoute)}；" +
+                    $"新路线：{string.Join(" ", route)}");
+            }
+
+            previousGoal = robot.GoalCell;
+            previousRoute = route.ToArray();
+            scenario.Step();
+        }
     }
 }

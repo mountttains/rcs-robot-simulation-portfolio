@@ -105,7 +105,9 @@ public sealed record TrafficSchedulingRobotContext
         bool hasPreparedPath = false,
         IReadOnlyList<GridPosition>? remainingPathCells = null,
         IReadOnlyList<TrafficRouteCandidate>? routeCandidates = null,
-        int estimatedTicksPerCell = 0)
+        int estimatedTicksPerCell = 0,
+        string? waitForRobotId = null,
+        IReadOnlyList<string>? waitForRobotIds = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         if (robotId.Length > 128
@@ -186,6 +188,49 @@ public sealed record TrafficSchedulingRobotContext
                 "单格预计 tick 数不能为负。");
         }
 
+        if (waitForRobotId is { } blocker
+            && (string.IsNullOrWhiteSpace(blocker)
+                || blocker.Length > 128
+                || blocker.Any(char.IsControl)
+                || !string.Equals(
+                    blocker,
+                    blocker.Trim(),
+                    StringComparison.Ordinal)))
+        {
+            throw new ArgumentException(
+                "交通调度被等待机器人标识必须规范且不超过 128 个字符。",
+                nameof(waitForRobotId));
+        }
+
+        string[]? blockerSnapshot = waitForRobotIds?.ToArray();
+        if (blockerSnapshot is not null
+            && (blockerSnapshot.Any(blocker =>
+                    string.IsNullOrWhiteSpace(blocker)
+                    || blocker.Length > 128
+                    || blocker.Any(char.IsControl)
+                    || !string.Equals(
+                        blocker,
+                        blocker.Trim(),
+                        StringComparison.Ordinal))
+                || blockerSnapshot
+                    .GroupBy(blocker => blocker, StringComparer.Ordinal)
+                    .Any(group => group.Count() > 1)))
+        {
+            throw new ArgumentException(
+                "交通调度等待集合必须由唯一、规范的机器人标识组成。",
+                nameof(waitForRobotIds));
+        }
+        if (waitForRobotId is not null
+            && blockerSnapshot is not null
+            && !blockerSnapshot.Contains(
+                waitForRobotId,
+                StringComparer.Ordinal))
+        {
+            throw new ArgumentException(
+                "直接等待机器人必须包含在完整等待集合中。",
+                nameof(waitForRobotIds));
+        }
+
         if (routeCandidates is not null)
         {
             if (routeCandidates.Count == 0)
@@ -235,6 +280,12 @@ public sealed record TrafficSchedulingRobotContext
             ? Array.Empty<GridPosition>()
             : Array.AsReadOnly(remainingPathCells.ToArray());
         EstimatedTicksPerCell = estimatedTicksPerCell;
+        WaitForRobotId = waitForRobotId;
+        WaitForRobotIds = blockerSnapshot is not null
+            ? Array.AsReadOnly(blockerSnapshot)
+            : waitForRobotId is not null
+                ? Array.AsReadOnly(new[] { waitForRobotId })
+                : Array.Empty<string>();
     }
 
     public string RobotId { get; }
@@ -271,6 +322,14 @@ public sealed record TrafficSchedulingRobotContext
     /// <summary>按当前速度估算的每格 tick 数；0 表示调用方未提供。</summary>
     public int EstimatedTicksPerCell { get; }
 
+    /// <summary>当前自动等待的直接阻塞方；无自动等待时为 null。</summary>
+    public string? WaitForRobotId { get; }
+
+    /// <summary>
+    /// 当前交通等待图中的全部直接阻塞方；用于在预约前检测多边等待环。
+    /// </summary>
+    public IReadOnlyList<string> WaitForRobotIds { get; }
+
     /// <summary>
     /// 当前尚无活动路径时，由现有规划器生成、等待全局交通调度选择的路线。
     /// </summary>
@@ -284,13 +343,22 @@ public sealed record TrafficSchedulingRequest
 {
     public TrafficSchedulingRequest(
         long tick,
-        IReadOnlyList<TrafficSchedulingRobotContext> robots)
+        IReadOnlyList<TrafficSchedulingRobotContext> robots,
+        string mapFingerprint = "unknown-map",
+        long trafficRevision = 0)
     {
         if (tick < 0)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(tick),
                 "交通调度 tick 不能为负。");
+        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(mapFingerprint);
+        if (trafficRevision < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(trafficRevision),
+                "交通调度版本不能为负。");
         }
 
         ArgumentNullException.ThrowIfNull(robots);
@@ -334,11 +402,17 @@ public sealed record TrafficSchedulingRequest
 
         Tick = tick;
         Robots = Array.AsReadOnly(snapshot);
+        MapFingerprint = mapFingerprint;
+        TrafficRevision = trafficRevision;
     }
 
     public long Tick { get; }
 
     public IReadOnlyList<TrafficSchedulingRobotContext> Robots { get; }
+
+    public string MapFingerprint { get; }
+
+    public long TrafficRevision { get; }
 }
 
 /// <summary>
@@ -485,6 +559,16 @@ public interface ITrafficRouteSelector
     int SelectRoute(
         TrafficSchedulingRequest request,
         string robotId);
+}
+
+/// <summary>
+/// 交通调度器向路径规划提供区域方向代价，使路线候选与全局通行方向一致。
+/// </summary>
+public interface ITrafficSchedulingRouteGuidance
+{
+    IReadOnlyDictionary<GridPosition, int> CreatePathCellPenalties(
+        GridPosition start,
+        GridPosition goal);
 }
 
 /// <summary>

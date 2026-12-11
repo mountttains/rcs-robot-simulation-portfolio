@@ -48,7 +48,9 @@ public static class ScenarioCompositionRoot
         ITaskAssignmentPolicy? assignmentPolicy = null,
         ITaskReturnPolicy? returnPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
-        FleetTuningOptions? fleetTuning = null)
+        FleetTuningOptions? fleetTuning = null,
+        ITrafficScheduler? trafficScheduler = null,
+        int? maxOpenTasks = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -58,8 +60,9 @@ public static class ScenarioCompositionRoot
         ITrafficPolicy trafficPolicy = catalog.CreateTrafficPolicy(
             profile.Traffic,
             intersections);
-        ITrafficScheduler trafficScheduler =
-            catalog.CreateTrafficScheduler(profile.Traffic);
+        ITrafficScheduler resolvedTrafficScheduler =
+            trafficScheduler
+            ?? catalog.CreateTrafficScheduler(profile.Traffic);
         IDeadlockVictimPolicy deadlockVictimPolicy =
             catalog.CreateDeadlockVictimPolicy(profile.Deadlock);
         IPathExecutionPlanner executionPlanner =
@@ -86,7 +89,7 @@ public static class ScenarioCompositionRoot
             angularSpeedDegPerSec,
             pathPlanner: pathPlanner,
             trafficPolicy: trafficPolicy,
-            trafficScheduler: trafficScheduler,
+            trafficScheduler: resolvedTrafficScheduler,
             executionPlanner: executionPlanner,
             deadlockVictimPolicy: deadlockVictimPolicy,
             executionPreparationFrontierPolicy: preparationFrontierPolicy,
@@ -99,7 +102,8 @@ public static class ScenarioCompositionRoot
             assignmentPolicy: resolvedAssignmentPolicy,
             returnPolicy: resolvedReturnPolicy,
             executionFailurePolicy: resolvedExecutionFailurePolicy,
-            fleetTuning: fleetTuning);
+            fleetTuning: fleetTuning,
+            maxOpenTasks: maxOpenTasks);
     }
 
     public static SortingScenario CreateSortingScenario(
@@ -114,7 +118,9 @@ public static class ScenarioCompositionRoot
         ITaskAssignmentPolicy? assignmentPolicy = null,
         ITaskReturnPolicy? returnPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
-        FleetTuningOptions? fleetTuning = null) =>
+        FleetTuningOptions? fleetTuning = null,
+        ITrafficScheduler? trafficScheduler = null,
+        int? maxOpenTasks = null) =>
         CreateSortingScenario(
             venue,
             robotCount,
@@ -128,7 +134,9 @@ public static class ScenarioCompositionRoot
             assignmentPolicy,
             returnPolicy,
             executionFailurePolicy,
-            fleetTuning);
+            fleetTuning,
+            trafficScheduler,
+            maxOpenTasks);
 
     /// <summary>
     /// 只允许在 Stopped 状态按 Profile 重建场景。运行、暂停、单步、停止中或故障
@@ -148,7 +156,9 @@ public static class ScenarioCompositionRoot
         ITaskAssignmentPolicy? assignmentPolicy = null,
         ITaskReturnPolicy? returnPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
-        FleetTuningOptions? fleetTuning = null)
+        FleetTuningOptions? fleetTuning = null,
+        ITrafficScheduler? trafficScheduler = null,
+        int? maxOpenTasks = null)
     {
         if (ValidateAlgorithmSelectionState(runState) is { } rejection)
         {
@@ -173,7 +183,9 @@ public static class ScenarioCompositionRoot
                 assignmentPolicy,
                 returnPolicy,
                 executionFailurePolicy,
-                fleetTuning),
+                fleetTuning,
+                trafficScheduler,
+                maxOpenTasks),
             RejectionReason: null);
     }
 
