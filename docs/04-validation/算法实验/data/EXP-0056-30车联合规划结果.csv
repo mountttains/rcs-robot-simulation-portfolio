@@ -1,0 +1,13 @@
+seed,candidate,completed,failed,throughput_per_minute,cycle_p95_seconds,average_cycle_seconds,waiting_robot_ticks,deadlock_recovery_episodes,invariant_violations
+20261209,current,61,2,12.2,212.4,103.029,100408,132,0
+20261209,backpressure-30,110,0,22,144.55,68.942,55090,138,0
+20261209,joint-prefix,2,30,0.4,23.3,19,1200,0,0
+20261209,joint-prefix-backpressure-30,2,30,0.4,23.3,19,1200,0,0
+20261210,current,78,1,15.6,259.45,123.538,82484,132,0
+20261210,backpressure-30,121,0,24.2,110.8,60.848,44288,141,0
+20261210,joint-prefix,3,31,0.6,273.35,103.867,1800,0,0
+20261210,joint-prefix-backpressure-30,3,31,0.6,151.35,63.2,1800,0,0
+20261211,current,76,0,15.2,229.2,120.627,80925,140,0
+20261211,backpressure-30,131,0,26.2,112,60.294,43057,137,0
+20261211,joint-prefix,3,34,0.6,140.5,63.817,1196,0,0
+20261211,joint-prefix-backpressure-30,3,34,0.6,140.5,63.817,1196,0,0

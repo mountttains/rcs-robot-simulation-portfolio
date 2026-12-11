@@ -5,7 +5,7 @@
 | 目录 | `docs/01-architecture/adr/` |
 | 模板 | `ADR-0001-决策记录模板.md` |
 | 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` |
-| 最近更新 | 2026-12-09 |
+| 最近更新 | 2026-12-11 |
 
 ## 最近登记
 
@@ -27,6 +27,11 @@
 | ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用卸货后立即完成任务；通用回流策略保留，空车不再为回待命格穿过拥堵区 |
 | ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025、ADR-0029；A1、A2、A9、A10 | 预约窗口和局部时空准入的上位决策；具体单步预约由 ADR-0029 承载，时空租约仍未准入 |
 | ADR-0029 | 单步移动预约 | **Provisional** | TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0028；A1、A2、A6、A9、A10 | EXP-0054 四场地 20 车 3 种子：完成 245→455、每完成单等待 1,510→364，但恢复 183→372；最大持有固定 2 格 |
+| ADR-0030 | 地图站点编辑与实验版本 | **Proposed** | MAP、VIEW、ADPT、STAT | ADR-0007、ADR-0009；A1、A9、A10；M4、M6 | 停止态格网站点编辑、应用托管不可变 vN 版本、地图族/版本实验分组已实现；设计效率矩阵和版本保留策略未验证 |
+| ADR-0031 | 阻塞释放估算与等待绕行比较 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0020、ADR-0022；A1、A2、A6、A9、A10 | 排序应用候选已接入释放 ETA 比较；需要多场地矩阵确认短阻塞等待收益 |
+| ADR-0032 | 上料队列物理顺序前移 | **Proposed** | TASK、MAP、EXEC、VIEW、STAT | ADR-0017、ADR-0018；A1、A9、A10；M4、M6 | 队列目标加入车辆物理距离排序以修复窄通道错位死锁；长跑和槽位抖动待验证 |
+| ADR-0033 | 瓶颈准入与方向令牌 | **Proposed** | TRAF、TASK、SIM、PLAN、STAT、VIEW | ADR-0003、ADR-0004、ADR-0017、ADR-0023、ADR-0024、ADR-0028、ADR-0029；A1、A2、A6、A9、A10 | EXP-0056 中 30 车开工人数上限显著改善；仅覆盖单地图/单任务流，生产默认不切换 |
+| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | EXP-0056 生产矩阵 48 次运行完成 2,141、失败 0、死锁恢复 0、监督违例 0；AcyclicTrafficScheduler 与地图分级配额已设为生产默认 |
 
 ## 编号规则
 
@@ -80,8 +85,13 @@
 | ADR-0027 | 自动分拣暂不回流 | **Provisional** | TASK、EXEC、TRAF、SIM、VIEW、STAT | ADR-0011、ADR-0017、ADR-0023；A1、A3、A9、A10 | 排序应用采用无回流策略；通用回流与历史实验保留 |
 | ADR-0028 | 局部移动预约窗口与短时窗准入 | **Provisional** | TRAF、EXEC、SIM、TASK、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0025、ADR-0029；A1、A2、A9、A10 | 预约窗口与局部时空准入上位决策；局部时空准入仍为候选 |
 | ADR-0029 | 单步移动预约 | **Provisional** | TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0022、ADR-0028；A1、A2、A6、A9、A10 | 应用暂定每次申请脚下格 + 下一格，最大持有 2 格；保护区超限时拆分 |
+| ADR-0030 | 地图站点编辑与实验版本 | **Proposed** | MAP、VIEW、ADPT、STAT | ADR-0007、ADR-0009；A1、A9、A10；M4、M6 | 停止态格网站点编辑、应用托管不可变 vN 版本、地图族/版本实验分组已实现；设计效率矩阵和版本保留策略未验证 |
+| ADR-0031 | 阻塞释放估算与等待绕行比较 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0020、ADR-0022；A1、A2、A6、A9、A10 | 排序应用候选已接入释放 ETA 比较；需要多场地矩阵确认短阻塞等待收益 |
+| ADR-0032 | 上料队列物理顺序前移 | **Proposed** | TASK、MAP、EXEC、VIEW、STAT | ADR-0017、ADR-0018；A1、A9、A10；M4、M6 | 队列目标加入车辆物理距离排序以修复窄通道错位死锁；长跑和槽位抖动待验证 |
+| ADR-0033 | 瓶颈准入与方向令牌 | **Proposed** | TRAF、TASK、SIM、PLAN、STAT、VIEW | ADR-0003、ADR-0004、ADR-0017、ADR-0023、ADR-0024、ADR-0028、ADR-0029；A1、A2、A6、A9、A10 | EXP-0056：30 车开工人数上限完成 215→362、失败 3→0、等待下降 46%；范围仍有限 |
+| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | `AcyclicTrafficScheduler` 在预约前拒绝闭合等待环，配合关闭事件重规划与地图容量分级任务背压；四地图 × 8/20/30/40 车 × 3 种子全部硬门禁通过 |
 
-> **现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0011 的 Provisional 只表示排序应用暂用取货前改派，通用默认仍保持等待。
+> **除 ADR-0034 外，现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0034 已由 48 次生产矩阵和运行默认切换升级为 Accepted。
 >
 > **0005 / 0006 / 0007 的状态含义**：Provisional 表示当前按该决策实现，但决策依据仍不足以升级为 Accepted。实现事实应写入实现基线与测试报告，并同时标注 ADR 状态；不得把“代码已实现”写成“算法或机制已验证更优”。ADR-0005 已接通可注入执行规划端口，ADR-0006 已接通六态与只读监督器；两者仍需补齐各自实验。
 

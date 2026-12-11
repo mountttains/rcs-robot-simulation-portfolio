@@ -1,0 +1,6 @@
+open_task_cap,completed,failed,throughput_per_minute,cycle_p95_seconds,waiting_robot_ticks,deadlock_recovery_episodes
+8,63,1,12.6,56.6,7385,13
+12,88,0,17.6,66.95,15728,10
+16,78,4,15.6,87.85,29470,50
+20,92,1,18.4,115.65,42614,76
+24,100,1,20,98.25,51358,95
