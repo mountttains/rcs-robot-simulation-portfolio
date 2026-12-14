@@ -11,7 +11,11 @@ sorting-center,fixed-eta,40,0,15.579,7427,25,,16331,100369,1165,0
 sorting-center,dynamic-eta,40,0,17.798,5403,17,,16498,89818,739,0
 sorting-center,fixed-eta-seed-20261215,40,0,14.656,5150,17,,15236,93168,985,0
 sorting-center,dynamic-eta-seed-20261215,40,0,15.296,5013,18,,17595,95198,624,0
-warehouse-a,dynamic-validity-5,40,0,15.296,5013,18,,,,624,0
-warehouse-a,dynamic-validity-8,40,0,15.296,5010,18,,,,623,0
-warehouse-a,dynamic-offset-0,40,0,15.296,5013,18,,,,624,0
-warehouse-a,dynamic-offset-4,40,0,15.195,4231,15,,,,219,0
+sorting-center,dynamic-validity-5,40,0,15.296,5013,18,,,,624,0
+sorting-center,dynamic-validity-8,40,0,15.296,5010,18,,,,623,0
+sorting-center,dynamic-offset-0,40,0,15.296,5013,18,,,,624,0
+sorting-center,dynamic-offset-4,40,0,15.195,4231,15,,,,219,0
+warehouse-a,dynamic-offset-0,40,0,16.961,715,4,,,,7,0
+warehouse-a,dynamic-offset-4,40,0,16.961,715,4,,,,6,0
+warehouse-b,dynamic-offset-0,40,0,15.821,781,2,,,,34,0
+warehouse-b,dynamic-offset-4,40,0,15.821,781,2,,,,32,0

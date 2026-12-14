@@ -96,10 +96,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
-    public void WarehouseA_TracesDynamicEtaRecoveryDeltas()
+    public void SortingCenter_TracesDynamicEtaRecoveryDeltas()
     {
-        ShowcaseVenue venue =
-            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+        ShowcaseVenue venue = ShowcaseVenue.Default;
         RunResult fixedWindow = Run(
             venue,
             seed: 20261215,
@@ -112,19 +111,20 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             useDynamicEta: true);
 
         output.WriteLine(
-            $"WAREHOUSE-A-ETA,fixed,{fixedWindow.Completed}," +
+            $"SORTING-CENTER-ETA,fixed,{fixedWindow.Completed}," +
             $"{fixedWindow.Throughput:0.###}," +
             $"{fixedWindow.WaitingRobotTicks},{fixedWindow.Recoveries}," +
             $"events={string.Join('|', fixedWindow.RecoveryEvents)}");
         output.WriteLine(
-            $"WAREHOUSE-A-ETA,dynamic,{dynamicWindow.Completed}," +
+            $"SORTING-CENTER-ETA,dynamic,{dynamicWindow.Completed}," +
             $"{dynamicWindow.Throughput:0.###}," +
             $"{dynamicWindow.WaitingRobotTicks}," +
             $"{dynamicWindow.Recoveries}," +
             $"events={string.Join('|', dynamicWindow.RecoveryEvents)}");
         string divergence = DescribeFirstRouteDivergence(
             fixedWindow,
-            dynamicWindow);
+            dynamicWindow,
+            "SORTING-CENTER");
         output.WriteLine(divergence);
         Assert.Equal(0, fixedWindow.Conflicts);
         Assert.Equal(0, dynamicWindow.Conflicts);
@@ -138,7 +138,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     public void WarehouseA_ComparesLeaseValidity5And8()
     {
         ShowcaseVenue venue =
-            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+            FindSelectableVenue("warehouse-a");
         RunResult validity5 = Run(
             venue,
             seed: 20261215,
@@ -165,7 +165,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             $"{validity8.LeaseDeferred}," +
             $"events={string.Join('|', validity8.RecoveryEvents)}");
         output.WriteLine(
-            DescribeFirstRouteDivergence(validity5, validity8));
+            DescribeFirstRouteDivergence(
+                validity5,
+                validity8,
+                "WAREHOUSE-A"));
         Assert.Equal(0, validity5.Conflicts);
         Assert.Equal(0, validity8.Conflicts);
     }
@@ -174,7 +177,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     public void WarehouseA_ComparesActivationOffset0And4()
     {
         ShowcaseVenue venue =
-            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+            FindSelectableVenue("warehouse-a");
         RunResult offset0 = Run(
             venue,
             seed: 20261215,
@@ -201,14 +204,60 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             $"{offset4.LeaseDeferred}," +
             $"events={string.Join('|', offset4.RecoveryEvents)}");
         output.WriteLine(
-            DescribeFirstRouteDivergence(offset0, offset4));
+            DescribeFirstRouteDivergence(
+                offset0,
+                offset4,
+                "WAREHOUSE-A"));
+        Assert.Equal(0, offset0.Conflicts);
+        Assert.Equal(0, offset4.Conflicts);
+    }
+
+    [Fact]
+    public void WarehouseB_ComparesActivationOffset0And4()
+    {
+        ShowcaseVenue warehouseA =
+            FindSelectableVenue("warehouse-a");
+        ShowcaseVenue venue =
+            FindSelectableVenue("warehouse-b");
+        Assert.NotEqual(
+            GridMapFingerprint.Compute(warehouseA.Map),
+            GridMapFingerprint.Compute(venue.Map));
+        RunResult offset0 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 0);
+        RunResult offset4 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 4);
+
+        output.WriteLine(
+            $"WAREHOUSE-B-OFFSET,0,{offset0.Completed}," +
+            $"{offset0.Throughput:0.###}," +
+            $"{offset0.WaitingRobotTicks},{offset0.Recoveries}," +
+            $"{offset0.LeaseDeferred},{offset0.Conflicts}");
+        output.WriteLine(
+            $"WAREHOUSE-B-OFFSET,4,{offset4.Completed}," +
+            $"{offset4.Throughput:0.###}," +
+            $"{offset4.WaitingRobotTicks},{offset4.Recoveries}," +
+            $"{offset4.LeaseDeferred},{offset4.Conflicts}");
+        output.WriteLine(
+            DescribeFirstRouteDivergence(
+                offset0,
+                offset4,
+                "WAREHOUSE-B"));
         Assert.Equal(0, offset0.Conflicts);
         Assert.Equal(0, offset4.Conflicts);
     }
 
     private static string DescribeFirstRouteDivergence(
         RunResult fixedRun,
-        RunResult dynamicRun)
+        RunResult dynamicRun,
+        string venueLabel)
     {
         foreach (DeadlockCycleRecoveryObservation fixedObservation in
                  fixedRun.RecoveryObservations.OrderBy(item => item.Tick))
@@ -239,7 +288,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     continue;
                 }
 
-                return $"WAREHOUSE-A-ROUTE-DIVERGENCE," +
+                return $"{venueLabel}-ROUTE-DIVERGENCE," +
                     $"{fixedObservation.Tick}," +
                     $"{fixedRobot.RobotId}," +
                     $"fixedCycle={string.Join('>', fixedObservation.RobotIds)}," +
@@ -272,7 +321,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     dynamicMembers,
                     StringComparer.Ordinal))
             {
-                return "WAREHOUSE-A-CYCLE-ORDER-DIVERGENCE," +
+                return $"{venueLabel}-CYCLE-ORDER-DIVERGENCE," +
                     $"{index}," +
                     $"fixedTick={fixedSequence[index].Tick}," +
                     $"fixedCycle={string.Join('>', fixedMembers)}," +
@@ -281,7 +330,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             }
         }
 
-        return "WAREHOUSE-A-ROUTE-DIVERGENCE,none";
+        return $"{venueLabel}-ROUTE-DIVERGENCE,none";
     }
 
     private static string FormatPath(
@@ -290,6 +339,13 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             '>',
             path.Take(12).Select(cell =>
                 $"{cell.Row},{cell.Column}"));
+
+    private static ShowcaseVenue FindSelectableVenue(string id) =>
+        ShowcaseVenue.Selectable.Single(venue =>
+            string.Equals(
+                venue.Id,
+                id,
+                StringComparison.Ordinal));
 
     private static RunResult Run(
         ShowcaseVenue venue,
