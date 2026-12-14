@@ -1,0 +1,9 @@
+venue,mode,completed,failed,throughput,waiting_robot_ticks,recoveries,path_plans,lease_issued,lease_renewed,lease_deferred,conflicts
+sorting-center,off,40,0,17.035,5086.667,19.333,20738.333,0,0,0,0
+sorting-center,on,40,0,14.992,7423.333,26.667,24389,19046.333,98538,867.333,0
+warehouse-a,off,40,0,15.607,792.667,2.667,32184.333,0,0,0,0
+warehouse-a,on,40,0,16.439,748.667,4,29314.333,8610.333,67097,37.667,0
+warehouse-b,off,40,0,15.567,945,3,28718.667,0,0,0,0
+warehouse-b,on,40,0,14.778,953.333,2.667,32047.667,10030.667,76735.333,81.333,0
+warehouse-c,off,40,0,9.662,988,3.667,55435.667,0,0,0,0
+warehouse-c,on,40,0,9.465,861.333,3,57843.333,10598.667,96026,56.333,0

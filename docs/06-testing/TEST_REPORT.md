@@ -9642,3 +9642,16 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | 故障证据回读 | Fast 回归内覆盖新增 fleet tuning 字段 | 通过 |
 
 未执行：Core Full、Release 全量、真实窗口长时间运行和 40 车/多任务到达分布矩阵。
+
+## 测试批次 — 2026-12-14 跨拍时间窗租约
+
+| 项目 | 实际命令/范围 | 结果 |
+|---|---|---|
+| Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
+| Debug Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1150 / 1150 通过，0 失败** |
+| 租约定向 | `TimeWindowLeaseTests` | **9 / 9 通过**，覆盖重叠、非重叠、续签、过期、路径版本撤销、优先级暂缓、动态 ETA、长尾缓冲和场景集成 |
+| 算法目录定向 | `AlgorithmPolicyProfileTests` | **6 / 6 通过** |
+| 四场地租约实验 | Release；4 场地 × 3 种子 × 开/关 | **通过；全部 40/40、冲突 0；见 EXP-0105** |
+
+未执行：Release Core Fast（本批次后续复核）、Core Full、真实窗口租约可视化、
+租约检查点持久化和 30/40 车矩阵。
