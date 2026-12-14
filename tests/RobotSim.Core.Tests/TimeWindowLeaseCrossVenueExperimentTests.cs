@@ -397,6 +397,41 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesObservedDelayLowerBoundAndUpperOnly()
+    {
+        RunResult lowerAndUpper = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 100,
+            useObservedDelayInIdealEta: true);
+        RunResult upperOnly = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 100,
+            useObservedDelayInIdealEta: false);
+
+        output.WriteLine(
+            $"SORTING-CENTER-ETA-BOUND,lower-and-upper," +
+            $"{lowerAndUpper.Completed}," +
+            $"{lowerAndUpper.Throughput:0.###}," +
+            $"{lowerAndUpper.WaitingRobotTicks}," +
+            $"{lowerAndUpper.Recoveries}," +
+            $"{lowerAndUpper.LeaseDeferred}," +
+            $"{lowerAndUpper.Conflicts}");
+        output.WriteLine(
+            $"SORTING-CENTER-ETA-BOUND,upper-only," +
+            $"{upperOnly.Completed},{upperOnly.Throughput:0.###}," +
+            $"{upperOnly.WaitingRobotTicks},{upperOnly.Recoveries}," +
+            $"{upperOnly.LeaseDeferred},{upperOnly.Conflicts}");
+        Assert.Equal(0, lowerAndUpper.Conflicts);
+        Assert.Equal(0, upperOnly.Conflicts);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -541,7 +576,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int observedDelayGainPercent = 0,
         int observedDelayLowGainPercent = 0,
         int observedDelayAdaptiveThresholdTicks = 10,
-        bool useObservedDelayInWaitDecision = false)
+        bool useObservedDelayInWaitDecision = false,
+        bool useObservedDelayInIdealEta = false)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -563,6 +599,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                             observedDelayLowGainPercent,
                         ObservedDelayAdaptiveThresholdTicks:
                             observedDelayAdaptiveThresholdTicks,
+                        UseObservedDelayInIdealEta:
+                            useObservedDelayInIdealEta,
                         UseObservedDelayInWaitDecision:
                             useObservedDelayInWaitDecision),
                     TimeWindowLease: new TimeWindowLeaseOptions(

@@ -5163,7 +5163,10 @@ public sealed class FleetSimulation : IDisposable
                 return new TrafficCellTimeEstimate(
                     timing.Cell,
                     timing.PredictedEnterTick +
-                        observedDelayBiasTicks,
+                        (_realtimeEtaOptions
+                            .UseObservedDelayInIdealEta
+                            ? observedDelayBiasTicks
+                            : 0),
                     timing.PathIndex,
                     P95UpperEntryTick:
                         timing.PredictedEnterTick +

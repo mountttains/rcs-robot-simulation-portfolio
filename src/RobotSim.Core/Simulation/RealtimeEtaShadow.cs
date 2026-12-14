@@ -18,6 +18,7 @@ public sealed record RealtimeEtaShadowOptions(
     int ObservedDelayAdaptiveThresholdTicks = 10,
     int ObservedDelayDecayPercent = 25,
     int MaxObservedDelayTicks = 120,
+    bool UseObservedDelayInIdealEta = false,
     bool UseObservedDelayInWaitDecision = false)
 {
     public static RealtimeEtaShadowOptions Default { get; } = new();
@@ -466,7 +467,9 @@ public sealed class RealtimeEtaShadowTracker
         long idealTicks = Math.Max(
             0,
             last.PredictedEnterTick +
-            observedDelayBiasTicks -
+            (_options.UseObservedDelayInIdealEta
+                ? observedDelayBiasTicks
+                : 0) -
             context.TickCount);
         long waitingTicks = context.WaitingSinceTick >= 0
             ? Math.Max(0, context.TickCount - context.WaitingSinceTick)
@@ -498,10 +501,19 @@ public sealed class RealtimeEtaShadowTracker
             horizon,
             remaining,
             last.PredictedElapsedSeconds +
-                observedDelayBiasTicks * context.StepSeconds,
+                (_options.UseObservedDelayInIdealEta
+                    ? observedDelayBiasTicks *
+                        context.StepSeconds
+                    : 0.0),
             idealTicks,
             idealTicks,
-            SaturatingAdd(idealTicks, upperDelta),
+            SaturatingAdd(
+                idealTicks,
+                SaturatingAdd(
+                    upperDelta,
+                    _options.UseObservedDelayInIdealEta
+                        ? 0
+                        : observedDelayBiasTicks)),
             _options.SafetyBufferTicks,
             waitingTicks,
             observedDelayBiasTicks,

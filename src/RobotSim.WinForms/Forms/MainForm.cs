@@ -7821,6 +7821,10 @@ public sealed class MainForm : Form
                         (_scenarioTuning.RealtimeEtaShadow ??
                          RealtimeEtaShadowOptions.Default)
                         .ObservedDelayAdaptiveThresholdTicks,
+                    UseObservedDelayInIdealEta:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .UseObservedDelayInIdealEta,
                     UseObservedDelayInWaitDecision:
                         (_scenarioTuning.RealtimeEtaShadow ??
                          RealtimeEtaShadowOptions.Default)

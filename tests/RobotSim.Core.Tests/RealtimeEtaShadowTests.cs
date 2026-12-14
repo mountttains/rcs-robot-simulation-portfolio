@@ -274,6 +274,27 @@ public sealed class RealtimeEtaShadowTests
         Assert.Equal(15, tracker.GetDelayBiasTicks("R01"));
     }
 
+    [Fact]
+    public void ObservedDelayByDefaultExpandsOnlyP95UpperBound()
+    {
+        RealtimeEtaPrediction upperOnly = PredictWithObservedDelay(
+            useObservedDelayInIdeal: false);
+        RealtimeEtaPrediction idealShifted = PredictWithObservedDelay(
+            useObservedDelayInIdeal: true);
+
+        Assert.Equal(100, upperOnly.ObservedDelayBiasTicks);
+        Assert.Equal(
+            100,
+            upperOnly.P95UpperBoundTicks -
+            upperOnly.IdealEtaTicks);
+        Assert.Equal(
+            upperOnly.IdealEtaTicks + 100,
+            idealShifted.IdealEtaTicks);
+        Assert.Equal(
+            idealShifted.IdealEtaTicks,
+            idealShifted.P95UpperBoundTicks);
+    }
+
     private static FleetArrivalPredictionContext CreateContext(
         GridMap map,
         long tick,
@@ -313,5 +334,52 @@ public sealed class RealtimeEtaShadowTests
             waitingForRobotId,
             blockedCell,
             new PathMotionParameters(3.0, 2.0, 360.0));
+    }
+
+    private static RealtimeEtaPrediction PredictWithObservedDelay(
+        bool useObservedDelayInIdeal)
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var tracker = new RealtimeEtaShadowTracker(
+            map,
+            new RealtimeEtaShadowOptions(
+                ValidityTicks: 600,
+                SafetyBufferTicks: 0,
+                BaseUncertaintyTicks: 0,
+                WaitingUncertaintyDivisor: 0,
+                BlockedOrRecoveryUncertaintyTicks: 0,
+                MaxUncertaintyTicks: 0,
+                ObservedDelayGainPercent: 100,
+                ObservedDelayAdaptiveThresholdTicks: 0,
+                MaxObservedDelayTicks: 100,
+                UseObservedDelayInIdealEta:
+                    useObservedDelayInIdeal));
+        FleetArrivalPredictionContext first =
+            CreateContext(map, tick: 10);
+        tracker.Observe(new[] { first }, 1, 1);
+
+        GridPosition[] nextPath =
+        [
+            new(5, 6),
+            new(5, 7),
+            new(5, 8),
+            new(5, 9),
+            new(5, 10),
+        ];
+        WorldPosition nextStart = map.GetCellCenter(nextPath[0]);
+        FleetArrivalPredictionContext second = first with
+        {
+            TickCount = 200,
+            SimulatedSeconds = 10.0,
+            Pose = new Pose2D(
+                nextStart.XMeters,
+                nextStart.YMeters,
+                0.0),
+            CurrentCell = nextPath[0],
+            ActivePath = nextPath,
+            PathIndex = 0,
+        };
+        tracker.Observe(new[] { second }, 1, 1);
+        return tracker.CaptureCurrent()["R01"];
     }
 }
