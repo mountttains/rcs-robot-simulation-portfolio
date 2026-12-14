@@ -17,7 +17,9 @@ public sealed record TimeWindowLeaseOptions(
     bool EnableAdaptiveLeaseConflictResolution = false,
     bool EnableConflictAwareRerouting = false,
     int MaxConflictReroutesPerGoal = 1,
-    bool EnableInitialLeaseAwareRouteSelection = false)
+    bool EnableInitialLeaseAwareRouteSelection = false,
+    bool EnableJointLeaseAwareRouteSelection = false,
+    int MaxJointLeaseRouteRobots = 6)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -78,6 +80,13 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(MaxConflictReroutesPerGoal),
                 MaxConflictReroutesPerGoal,
                 "每目标租约冲突重规划次数必须在 0..100 内。");
+        }
+        if (MaxJointLeaseRouteRobots is < 0 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxJointLeaseRouteRobots),
+                MaxJointLeaseRouteRobots,
+                "联合租约选路参与的车辆数上限必须在 0..32 内。");
         }
     }
 }
@@ -219,6 +228,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>首次多候选选路因租约冲突更少而替换原选择结果的累计次数。</summary>
     public int LeaseAwareRouteSelectionCount { get; init; }
+
+    /// <summary>联合选路中被组合方案替换候选的机器人累计次数。</summary>
+    public int JointLeaseAwareRouteSelectionCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1011,6 +1023,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _conflictPrefixTruncationCount;
     private int _selectivePriorityPreemptionCount;
     private int _leaseAwareRouteSelectionCount;
+    private int _jointLeaseAwareRouteSelectionCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1063,6 +1076,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int LeaseAwareRouteSelectionCount =>
         _leaseAwareRouteSelectionCount;
+
+    public int JointLeaseAwareRouteSelectionCount =>
+        _jointLeaseAwareRouteSelectionCount;
 
     public bool ConflictAwareReroutingEnabled =>
         Options.EnableConflictAwareRerouting;
@@ -1228,6 +1244,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _selectivePriorityPreemptionCount,
             LeaseAwareRouteSelectionCount =
                 _leaseAwareRouteSelectionCount,
+            JointLeaseAwareRouteSelectionCount =
+                _jointLeaseAwareRouteSelectionCount,
         };
     }
 
@@ -1335,6 +1353,11 @@ public sealed class PersistentTimeWindowTrafficScheduler
         var decisions = innerPlan.Decisions.ToDictionary(
             decision => decision.RobotId,
             StringComparer.Ordinal);
+        SelectJointLeaseAwareRoutes(
+            request,
+            decisions,
+            request.Tick,
+            priority);
 
         foreach (TrafficSchedulingRobotContext robot in request.Robots
                      .Where(robot =>
@@ -1344,10 +1367,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             TrafficSchedulingDecision innerDecision =
                 decisions[robot.RobotId];
-            innerDecision = SelectInitialLeaseAwareRoute(
-                robot,
-                innerDecision,
-                request.Tick);
+            if (!Options.EnableJointLeaseAwareRouteSelection)
+            {
+                innerDecision = SelectInitialLeaseAwareRoute(
+                    robot,
+                    innerDecision,
+                    request.Tick);
+            }
             decisions[robot.RobotId] = AdmitRobotLeases(
                 robot,
                 request.Tick,
@@ -1476,6 +1502,255 @@ public sealed class PersistentTimeWindowTrafficScheduler
             .Take(Options.HorizonCells)
             .Distinct()
             .Count(leasedCells.Contains);
+
+    private void SelectJointLeaseAwareRoutes(
+        TrafficSchedulingRequest request,
+        Dictionary<string, TrafficSchedulingDecision> decisions,
+        long tick,
+        IReadOnlyDictionary<string, int> priority)
+    {
+        if (!Options.EnableJointLeaseAwareRouteSelection ||
+            Options.MaxJointLeaseRouteRobots == 0)
+        {
+            return;
+        }
+
+        var routeRobots = new List<(
+            TrafficSchedulingRobotContext Robot,
+            int SelectedIndex)>();
+        var variableRobots = new List<(
+            TrafficSchedulingRobotContext Robot,
+            int SelectedIndex,
+            int AlternativeIndex)>();
+        foreach (TrafficSchedulingRobotContext robot in request.Robots
+                     .Where(robot =>
+                         !robot.HasActivePath &&
+                         robot.RouteCandidates.Count > 1)
+                     .OrderBy(robot => priority[robot.RobotId])
+                     .ThenBy(robot => robot.RobotId, StringComparer.Ordinal))
+        {
+            TrafficSchedulingDecision decision =
+                decisions[robot.RobotId];
+            if (decision.Action !=
+                    TrafficSchedulingAction.Proceed ||
+                decision.SelectedRouteIndex < 0 ||
+                decision.SelectedRouteIndex >=
+                    robot.RouteCandidates.Count)
+            {
+                continue;
+            }
+
+            routeRobots.Add((
+                robot,
+                decision.SelectedRouteIndex));
+            int alternativeIndex = Enumerable
+                .Range(0, robot.RouteCandidates.Count)
+                .FirstOrDefault(index =>
+                    index != decision.SelectedRouteIndex,
+                    defaultValue: -1);
+            if (alternativeIndex >= 0 &&
+                variableRobots.Count <
+                    Math.Min(
+                        Options.MaxJointLeaseRouteRobots,
+                        16))
+            {
+                variableRobots.Add((
+                    robot,
+                    decision.SelectedRouteIndex,
+                    alternativeIndex));
+            }
+        }
+        if (variableRobots.Count == 0 || routeRobots.Count == 0)
+        {
+            return;
+        }
+
+        TimeWindowLease[] activeLeases = _leaseTable
+            .CaptureLeases()
+            .Where(lease =>
+                lease.EndTick > tick &&
+                lease.ValidUntilTick >= tick)
+            .ToArray();
+        var variablePositions = variableRobots
+            .Select((entry, index) => (entry.Robot.RobotId, index))
+            .ToDictionary(
+                pair => pair.RobotId,
+                pair => pair.index,
+                StringComparer.Ordinal);
+        var choices = new int[variableRobots.Count];
+        for (int index = 0;
+             index < variableRobots.Count;
+             index++)
+        {
+            choices[index] =
+                variableRobots[index].SelectedIndex;
+        }
+        JointRouteMetrics baseline = EvaluateJointRouteSelection(
+            routeRobots,
+            variablePositions,
+            choices,
+            activeLeases,
+            tick);
+        if (baseline.LeaseConflicts == 0)
+        {
+            return;
+        }
+
+        JointRouteMetrics best = baseline;
+        int[]? bestChoices = null;
+        int combinationCount = 1 << variableRobots.Count;
+        for (int mask = 1; mask < combinationCount; mask++)
+        {
+            for (int index = 0;
+                 index < variableRobots.Count;
+                 index++)
+            {
+                choices[index] = (mask & (1 << index)) == 0
+                    ? variableRobots[index].SelectedIndex
+                    : variableRobots[index].AlternativeIndex;
+            }
+
+            JointRouteMetrics candidate = EvaluateJointRouteSelection(
+                routeRobots,
+                variablePositions,
+                choices,
+                activeLeases,
+                tick);
+            bool acceptable =
+                candidate.LeaseConflicts <
+                    baseline.LeaseConflicts &&
+                candidate.PairConflicts <=
+                    baseline.PairConflicts &&
+                candidate.Cells <= baseline.Cells &&
+                candidate.Seconds <= baseline.Seconds + 1e-9 &&
+                IsBetterJointRouteMetrics(candidate, best);
+            if (!acceptable)
+            {
+                continue;
+            }
+
+            best = candidate;
+            bestChoices = choices.ToArray();
+        }
+        if (bestChoices is null)
+        {
+            return;
+        }
+
+        for (int index = 0;
+             index < variableRobots.Count;
+             index++)
+        {
+            TrafficSchedulingRobotContext robot =
+                variableRobots[index].Robot;
+            int selectedIndex = bestChoices[index];
+            if (selectedIndex ==
+                decisions[robot.RobotId].SelectedRouteIndex)
+            {
+                continue;
+            }
+
+            decisions[robot.RobotId] =
+                decisions[robot.RobotId] with
+                {
+                    SelectedRouteIndex = selectedIndex,
+                    Reason = "time-window-joint-lease-route-selected",
+                };
+            _jointLeaseAwareRouteSelectionCount =
+                SaturatingIncrement(
+                    _jointLeaseAwareRouteSelectionCount);
+        }
+    }
+
+    private JointRouteMetrics EvaluateJointRouteSelection(
+        IReadOnlyList<(
+            TrafficSchedulingRobotContext Robot,
+            int SelectedIndex)> routeRobots,
+        IReadOnlyDictionary<string, int> variablePositions,
+        IReadOnlyList<int> choices,
+        IReadOnlyList<TimeWindowLease> activeLeases,
+        long tick)
+    {
+        int leaseConflicts = 0;
+        int cells = 0;
+        double seconds = 0.0;
+        int turns = 0;
+        var selectedPaths =
+            new List<IReadOnlyList<GridPosition>>(routeRobots.Count);
+        foreach ((TrafficSchedulingRobotContext robot,
+                 int selectedIndex) in routeRobots)
+        {
+            int index = variablePositions.TryGetValue(
+                    robot.RobotId,
+                    out int variablePosition)
+                ? choices[variablePosition]
+                : selectedIndex;
+            TrafficRouteCandidate candidate =
+                robot.RouteCandidates[index];
+            HashSet<GridPosition> leasedCells = activeLeases
+                .Where(lease =>
+                    !string.Equals(
+                        lease.RobotId,
+                        robot.RobotId,
+                        StringComparison.Ordinal))
+                .Select(lease => lease.Cell)
+                .ToHashSet();
+            leaseConflicts += CountLeaseConflicts(
+                candidate.Cells,
+                leasedCells);
+            cells += candidate.Cells.Count;
+            seconds += candidate.EstimatedTravelSeconds ??
+                double.PositiveInfinity;
+            turns += candidate.TurnCount;
+            selectedPaths.Add(candidate.Cells);
+        }
+
+        int pairConflicts = 0;
+        for (int left = 0; left < selectedPaths.Count; left++)
+        {
+            HashSet<GridPosition> leftCells = selectedPaths[left]
+                .Skip(1)
+                .Take(Options.HorizonCells)
+                .ToHashSet();
+            for (int right = left + 1;
+                 right < selectedPaths.Count;
+                 right++)
+            {
+                pairConflicts += selectedPaths[right]
+                    .Skip(1)
+                    .Take(Options.HorizonCells)
+                    .Distinct()
+                    .Count(leftCells.Contains);
+            }
+        }
+
+        return new JointRouteMetrics(
+            leaseConflicts,
+            pairConflicts,
+            cells,
+            seconds,
+            turns);
+    }
+
+    private static bool IsBetterJointRouteMetrics(
+        JointRouteMetrics candidate,
+        JointRouteMetrics current) =>
+        candidate.LeaseConflicts < current.LeaseConflicts ||
+        candidate.LeaseConflicts == current.LeaseConflicts &&
+        (candidate.PairConflicts < current.PairConflicts ||
+         candidate.PairConflicts == current.PairConflicts &&
+         (candidate.Cells < current.Cells ||
+          candidate.Cells == current.Cells &&
+          (candidate.Seconds < current.Seconds ||
+           candidate.Seconds == current.Seconds &&
+           candidate.Turns < current.Turns)));
+
+    private readonly record struct JointRouteMetrics(
+        int LeaseConflicts,
+        int PairConflicts,
+        int Cells,
+        double Seconds,
+        int Turns);
 
     public TrafficSchedulingDecision AdmitInstalledPath(
         TrafficSchedulingRobotContext robot,
@@ -1676,12 +1951,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
             innerDecision.Action,
             innerDecision.Action ==
                 TrafficSchedulingAction.Proceed
-                ? string.Equals(
-                    innerDecision.Reason,
-                    "time-window-lease-route-selected",
-                    StringComparison.Ordinal)
-                    ? "time-window-lease-route-admitted"
-                    : "time-window-lease-admitted"
+                ? innerDecision.Reason switch
+                {
+                    "time-window-lease-route-selected" =>
+                        "time-window-lease-route-admitted",
+                    "time-window-joint-lease-route-selected" =>
+                        "time-window-joint-lease-route-admitted",
+                    _ => "time-window-lease-admitted",
+                }
                 : innerDecision.Reason,
             innerDecision.SelectedRouteIndex);
     }
@@ -1773,6 +2050,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _conflictPrefixTruncationCount = 0;
         _selectivePriorityPreemptionCount = 0;
         _leaseAwareRouteSelectionCount = 0;
+        _jointLeaseAwareRouteSelectionCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

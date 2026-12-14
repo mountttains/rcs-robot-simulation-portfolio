@@ -336,6 +336,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _leaseSafetyBufferInput = new();
     private readonly NumericUpDown _leaseActivationOffsetInput = new();
     private readonly NumericUpDown _leaseRerouteMaxInput = new();
+    private readonly NumericUpDown _jointLeaseRouteRobotsInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -356,6 +357,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _adaptiveLeaseConflictCheck = new();
     private readonly UiSwitch _leaseConflictRerouteCheck = new();
     private readonly UiSwitch _initialLeaseRouteSelectionCheck = new();
+    private readonly UiSwitch _jointLeaseRouteSelectionCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -965,6 +967,12 @@ public sealed class MainForm : Form
                 100,
                 lease.MaxConflictReroutesPerGoal,
                 "每目标租约冲突重规划次数");
+            ConfigureIntegerInput(
+                _jointLeaseRouteRobotsInput,
+                0,
+                16,
+                lease.MaxJointLeaseRouteRobots,
+                "联合租约选路车辆数上限");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
@@ -977,6 +985,8 @@ public sealed class MainForm : Form
                 lease.EnableConflictAwareRerouting;
             _initialLeaseRouteSelectionCheck.Checked =
                 lease.EnableInitialLeaseAwareRouteSelection;
+            _jointLeaseRouteSelectionCheck.Checked =
+                lease.EnableJointLeaseAwareRouteSelection;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -995,9 +1005,14 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _initialLeaseRouteSelectionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _jointLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _leaseConflictRerouteCheck.Checked;
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -4146,6 +4161,11 @@ public sealed class MainForm : Form
             15,
             "租约冲突改路上限",
             _leaseRerouteMaxInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            16,
+            "联合租约选路车辆",
+            _jointLeaseRouteRobotsInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4177,6 +4197,7 @@ public sealed class MainForm : Form
             _adaptiveLeaseConflictCheck,
             _leaseConflictRerouteCheck,
             _initialLeaseRouteSelectionCheck,
+            _jointLeaseRouteSelectionCheck,
         ];
         string[] strategyLabels =
         [
@@ -4199,6 +4220,7 @@ public sealed class MainForm : Form
             "租约自适应冲突治理",
             "租约冲突感知改路",
             "租约感知首次多候选选路",
+            "租约感知车队联合选路",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4889,15 +4911,26 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _initialLeaseRouteSelectionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _jointLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _leaseConflictRerouteCheck.Checked;
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
         };
         _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
         {
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _leaseConflictRerouteCheck.Checked;
+        };
+        _jointLeaseRouteSelectionCheck.CheckedChanged += (_, _) =>
+        {
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -7937,7 +7970,11 @@ public sealed class MainForm : Form
                     MaxConflictReroutesPerGoal:
                         (int)_leaseRerouteMaxInput.Value,
                     EnableInitialLeaseAwareRouteSelection:
-                        _initialLeaseRouteSelectionCheck.Checked));
+                        _initialLeaseRouteSelectionCheck.Checked,
+                    EnableJointLeaseAwareRouteSelection:
+                        _jointLeaseRouteSelectionCheck.Checked,
+                    MaxJointLeaseRouteRobots:
+                        (int)_jointLeaseRouteRobotsInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9563,7 +9600,8 @@ public sealed class MainForm : Form
             $"最大版本 {leases.MaximumLeaseVersion} · " +
             $"准入拒绝 {leases.ReservationGateRejectionCount:N0} · " +
             $"前缀截断 {leases.ConflictPrefixTruncationCount:N0} · " +
-            $"选择性抢占 {leases.SelectivePriorityPreemptionCount:N0}";
+            $"选择性抢占 {leases.SelectivePriorityPreemptionCount:N0} · " +
+            $"联合选路 {leases.JointLeaseAwareRouteSelectionCount:N0}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =

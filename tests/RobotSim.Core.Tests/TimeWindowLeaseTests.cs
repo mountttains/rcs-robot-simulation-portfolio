@@ -559,6 +559,110 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_SelectsJointCombinationWithoutIncreasingTotalCells()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                ValidityTicks: 100,
+                EnableJointLeaseAwareRouteSelection: true,
+                MaxJointLeaseRouteRobots: 6));
+        GridPosition aCurrent = new(0, 0);
+        GridPosition aBlocked = new(0, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R03",
+                pathRevision: 1,
+                Window(aBlocked, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        var a0 = new TrafficRouteCandidate(
+            "a0",
+            "test",
+            new[]
+            {
+                aCurrent,
+                aBlocked,
+                new GridPosition(0, 2),
+            },
+            turnCount: 0,
+            estimatedTravelSeconds: 1.0);
+        var a1 = new TrafficRouteCandidate(
+            "a1",
+            "test",
+            new[]
+            {
+                aCurrent,
+                new GridPosition(1, 0),
+                new GridPosition(1, 1),
+                new GridPosition(1, 2),
+            },
+            turnCount: 1,
+            estimatedTravelSeconds: 1.5);
+        GridPosition bCurrent = new(2, 3);
+        var b0 = new TrafficRouteCandidate(
+            "b0",
+            "test",
+            new[]
+            {
+                bCurrent,
+                new GridPosition(2, 2),
+                new GridPosition(2, 1),
+                new GridPosition(2, 0),
+            },
+            turnCount: 0,
+            estimatedTravelSeconds: 2.0);
+        var b1 = new TrafficRouteCandidate(
+            "b1",
+            "test",
+            new[]
+            {
+                bCurrent,
+                new GridPosition(3, 3),
+                new GridPosition(3, 2),
+            },
+            turnCount: 1,
+            estimatedTravelSeconds: 1.5);
+        var contextA = new TrafficSchedulingRobotContext(
+            "R01",
+            aCurrent,
+            isTrafficDecisionCandidate: true,
+            hasActivePath: false,
+            needsReservationRequest: false,
+            requestedSegment: null,
+            heldCells: new[] { aCurrent },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 2,
+            remainingPathCellCount: 0,
+            routeCandidates: new[] { a0, a1 },
+            pathRevision: 0);
+        var contextB = new TrafficSchedulingRobotContext(
+            "R02",
+            bCurrent,
+            isTrafficDecisionCandidate: true,
+            hasActivePath: false,
+            needsReservationRequest: false,
+            requestedSegment: null,
+            heldCells: new[] { bCurrent },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 1,
+            remainingPathCellCount: 0,
+            routeCandidates: new[] { b0, b1 },
+            pathRevision: 0);
+
+        TrafficSchedulingPlan plan = scheduler.Schedule(
+            Request(tick: 0, contextA, contextB));
+
+        Assert.Equal(1, Decision(plan, "R01").SelectedRouteIndex);
+        Assert.Equal(1, Decision(plan, "R02").SelectedRouteIndex);
+        Assert.Equal(
+            "time-window-joint-lease-route-admitted",
+            Decision(plan, "R01").Reason);
+        Assert.Equal(2, scheduler.JointLeaseAwareRouteSelectionCount);
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -975,6 +1079,13 @@ public sealed class TimeWindowLeaseTests
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableInitialLeaseAwareRouteSelection);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableJointLeaseAwareRouteSelection);
+        Assert.Equal(
+            6,
+            TimeWindowLeaseOptions.Default
+                .MaxJointLeaseRouteRobots);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }
