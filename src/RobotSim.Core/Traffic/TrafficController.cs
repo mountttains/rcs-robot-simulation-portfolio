@@ -16,16 +16,26 @@ public enum ReservationOutcome
 
     /// <summary>换约与当前持有格完全不重叠，无法证明机器人仍在连续位置上。</summary>
     DiscontinuousChange = 3,
+
+    /// <summary>
+    /// 自动执行段未持有覆盖全部未来格的有效时间窗租约，因此在写入 TRAF 前被拒绝。
+    /// </summary>
+    RejectedByTimeWindowLease = 4,
 }
 
 /// <summary>一次通行申请的结果详情。</summary>
 /// <param name="Outcome">结果。</param>
 /// <param name="BlockingRobotId">阻塞方。仅在 <see cref="ReservationOutcome.BlockedByOccupancy"/> 时有值。</param>
 /// <param name="BlockingCell">被占用的格。同上。</param>
+/// <param name="LeaseTokens">
+/// 自动预约通过租约门禁后实际匹配到的租约令牌。人工、退让、恢复和非租约场景为空。
+/// 这些令牌是本次准入的审计凭证，不构成第二套空间所有权。
+/// </param>
 public readonly record struct ReservationResult(
     ReservationOutcome Outcome,
     string? BlockingRobotId = null,
-    GridPosition? BlockingCell = null)
+    GridPosition? BlockingCell = null,
+    IReadOnlyList<string>? LeaseTokens = null)
 {
     /// <summary>是否通过。</summary>
     public bool IsGranted => Outcome == ReservationOutcome.Granted;
@@ -59,6 +69,12 @@ public readonly record struct ReservationResult(
                     "占位拒绝必须包含非自身、非负格的有效阻塞归因。",
                     parameterName);
             }
+            if (LeaseTokens is not null)
+            {
+                throw new ArgumentException(
+                    "只有已授予的预约才能携带租约令牌。",
+                    parameterName);
+            }
 
             return;
         }
@@ -67,6 +83,22 @@ public readonly record struct ReservationResult(
         {
             throw new ArgumentException(
                 "非占位拒绝结果不得携带阻塞归因。",
+                parameterName);
+        }
+
+        if (LeaseTokens is null)
+        {
+            return;
+        }
+
+        if (Outcome != ReservationOutcome.Granted
+            || LeaseTokens.Count == 0
+            || LeaseTokens.Any(string.IsNullOrWhiteSpace)
+            || LeaseTokens.Distinct(StringComparer.Ordinal).Count() !=
+                LeaseTokens.Count)
+        {
+            throw new ArgumentException(
+                "只有已授予的预约才能携带非空、唯一、非空白的租约令牌。",
                 parameterName);
         }
     }

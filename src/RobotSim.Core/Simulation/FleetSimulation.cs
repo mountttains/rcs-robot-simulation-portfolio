@@ -369,6 +369,8 @@ public sealed class FleetSimulation : IDisposable
     private readonly IntersectionMap _intersections;
     private readonly ITrafficPolicy _traffic;
     private readonly ITrafficScheduler _trafficScheduler;
+    private readonly ITimeWindowLeaseReservationValidator?
+        _timeWindowLeaseValidator;
     private readonly FleetPlanOwnership _planOwnership;
     private readonly bool _enforcePlanContentOwnership;
     private readonly IDeadlockVictimPolicy _deadlockVictimPolicy;
@@ -504,6 +506,9 @@ public sealed class FleetSimulation : IDisposable
         _traffic = trafficPolicy ?? new TrafficController(intersections);
         _trafficScheduler =
             trafficScheduler ?? new SequentialTrafficScheduler();
+        _timeWindowLeaseValidator =
+            _trafficScheduler as
+                ITimeWindowLeaseReservationValidator;
         bool requiresDisjointActivePaths =
             _trafficScheduler is not
                 IFleetPlanContentOwnershipPolicy ownershipPolicy
@@ -1624,7 +1629,11 @@ public sealed class FleetSimulation : IDisposable
             }
 
             var track = new RobotTrack(robot.RobotId, robot, robot.Pose);
-            var plan = new RobotPlan(_map, _executionPlanner, devicePort);
+            var plan = new RobotPlan(
+                _map,
+                _executionPlanner,
+                devicePort,
+                _timeWindowLeaseValidator);
 
             // 初始格立即占住：否则开局那一瞬间别的车可以「合法」挤进同一格。
             RequireCurrentCellReservation(
@@ -9008,12 +9017,15 @@ public sealed class FleetSimulation : IDisposable
         public RobotPlan(
             GridMap map,
             IPathExecutionPlanner planner,
-            IRobotDevicePort devicePort)
+            IRobotDevicePort devicePort,
+            ITimeWindowLeaseReservationValidator?
+                timeWindowLeaseValidator)
         {
             Execution = new PathExecutionController(
                 map,
                 planner,
-                devicePort);
+                devicePort,
+                timeWindowLeaseValidator);
         }
 
         public DispatchState State { get; private set; } = DispatchState.Idle;

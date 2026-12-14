@@ -1,7 +1,9 @@
 using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Persistence;
+using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Traffic;
@@ -289,6 +291,240 @@ public sealed class TimeWindowLeaseTests
             scheduler.LeaseTable.CaptureLeases());
         // start=106, base=5, adaptive waiting tail=min(120, 100/2)=50
         Assert.Equal(161, lease.EndTick);
+    }
+
+    [Fact]
+    public void AutomaticReservation_WithoutLeaseIsRejectedBeforeTrafficMutation()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 10));
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: scheduler);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        GridPosition[] route =
+        {
+            new(5, 5),
+            new(5, 6),
+        };
+        controller.State.Accept(route);
+        long trafficRevision = traffic.Revision;
+
+        SegmentReservationAttempt attempt =
+            controller.TryReserveNextSegment(
+                "R01",
+                traffic,
+                reservationWindowCells: 0,
+                tick: 0);
+
+        Assert.False(attempt.IsGranted);
+        Assert.Equal(
+            ReservationOutcome.RejectedByTimeWindowLease,
+            attempt.Result.Outcome);
+        Assert.Empty(traffic.GetHeldCells("R01"));
+        Assert.Equal(trafficRevision, traffic.Revision);
+        Assert.Equal(
+            PathExecutionSegmentPhase.Unrequested,
+            controller.State.SegmentPhase);
+        Assert.Equal(1, scheduler.ReservationGateRejectionCount);
+        Assert.Equal(
+            1,
+            scheduler.CaptureRuntimeSnapshot()
+                .ReservationGateRejectionCount);
+    }
+
+    [Fact]
+    public void AutomaticReservation_BindsMatchedLeaseTokenToTrafficGrant()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 20));
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: scheduler);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        GridPosition[] route =
+        {
+            new(5, 5),
+            new(5, 6),
+        };
+        scheduler.Schedule(Request(
+            tick: 0,
+            Context("R01", route[0], route[1])));
+        TimeWindowLease lease = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+        controller.State.Accept(route);
+
+        SegmentReservationAttempt attempt =
+            controller.TryReserveNextSegment(
+                "R01",
+                traffic,
+                reservationWindowCells: 0,
+                tick: 0);
+
+        Assert.True(attempt.IsGranted);
+        Assert.Equal(
+            lease.Token,
+            Assert.Single(attempt.Result.LeaseTokens!));
+        Assert.Equal(route, traffic.GetHeldCells("R01"));
+        Assert.Equal(0, scheduler.ReservationGateRejectionCount);
+    }
+
+    [Fact]
+    public void AutomaticReservation_RejectsExpiredOrConsumedLease()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler());
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: scheduler);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        GridPosition[] route =
+        {
+            new(5, 5),
+            new(5, 6),
+        };
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R01",
+                pathRevision: 1,
+                Window(route[1], 1, 5),
+                currentTick: 0,
+                validUntilTick: 2).Granted);
+        controller.State.Accept(route);
+
+        SegmentReservationAttempt attempt =
+            controller.TryReserveNextSegment(
+                "R01",
+                traffic,
+                reservationWindowCells: 0,
+                tick: 3);
+
+        Assert.Equal(
+            ReservationOutcome.RejectedByTimeWindowLease,
+            attempt.Result.Outcome);
+        Assert.Empty(traffic.GetHeldCells("R01"));
+
+        var consumedScheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler());
+        var consumedController = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: consumedScheduler);
+        var consumedTraffic =
+            new TrafficController(new IntersectionMap(map));
+        Assert.True(
+            consumedScheduler.LeaseTable.ReplaceRobotLeases(
+                "R01",
+                pathRevision: 1,
+                Window(route[1], 0, 10),
+                currentTick: 0,
+                validUntilTick: 10).Granted);
+        Assert.Equal(
+            1,
+            consumedScheduler.LeaseTable.TryConsume(
+                "R01",
+                route[1],
+                tick: 0));
+        consumedController.State.Accept(route);
+
+        SegmentReservationAttempt consumedAttempt =
+            consumedController.TryReserveNextSegment(
+                "R01",
+                consumedTraffic,
+                reservationWindowCells: 0,
+                tick: 0);
+
+        Assert.Equal(
+            ReservationOutcome.RejectedByTimeWindowLease,
+            consumedAttempt.Result.Outcome);
+        Assert.Empty(consumedTraffic.GetHeldCells("R01"));
+    }
+
+    [Fact]
+    public void AutomaticReservation_RejectsLeaseFromOldPathRevision()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler());
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: scheduler);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        GridPosition[] route =
+        {
+            new(5, 5),
+            new(5, 6),
+        };
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R01",
+                pathRevision: 1,
+                Window(route[1], 1, 10),
+                currentTick: 0,
+                validUntilTick: 10).Granted);
+        controller.State.Accept(route);
+        controller.State.Accept(route);
+
+        SegmentReservationAttempt attempt =
+            controller.TryReserveNextSegment(
+                "R01",
+                traffic,
+                reservationWindowCells: 0,
+                tick: 0);
+
+        Assert.Equal(
+            ReservationOutcome.RejectedByTimeWindowLease,
+            attempt.Result.Outcome);
+        Assert.Empty(traffic.GetHeldCells("R01"));
+    }
+
+    [Fact]
+    public void ManualStep_DoesNotRequireAutomaticTimeWindowLease()
+    {
+        GridMap map = PathfindingTestMaps.CreateEmpty();
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler());
+        var controller = new PathExecutionController(
+            map,
+            new DefaultPathExecutionPlanner(),
+            timeWindowLeaseValidator: scheduler);
+        var traffic = new TrafficController(new IntersectionMap(map));
+        var current = new GridPosition(5, 5);
+        var next = new GridPosition(5, 6);
+        WorldPosition center = map.GetCellCenter(current);
+        var pose = new Pose2D(center.XMeters, center.YMeters, 0.0);
+        Assert.True(
+            traffic.TryReserve("R01", new[] { current }).IsGranted);
+
+        bool accepted = controller.TryReserveManualStep(
+            "R01",
+            pose,
+            current,
+            distanceMeters: map.CellSizeMeters,
+            traffic,
+            out string? blockingRobotId);
+
+        Assert.True(accepted);
+        Assert.Null(blockingRobotId);
+        Assert.Equal(
+            new[] { current, next },
+            traffic.GetHeldCells("R01").ToArray());
+        Assert.Equal(0, scheduler.ReservationGateRejectionCount);
     }
 
     [Fact]
