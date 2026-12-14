@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!--
+      SkiaSharp.Views.WindowsForms 4.x 只提供 net10.0-windows10.0.19041 资产，
+      不声明平台版本会回退到 net48 资产并触发 NU1701，因此这里写全平台版本。
+    -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>RobotSim.WinForms</RootNamespace>
+    <AssemblyName>RobotSim.WinForms</AssemblyName>
+    <!-- M0 只支持窗口级 DPI 感知，避免缩放时网格线错位；后续课题再评估 PerMonitorV2。 -->
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <!--
+      不要改成 LatestMajor。本机装了 .NET 11 运行时，LatestMajor 会让进程实际跑在 .NET 11 上，
+      而 VS 2026 18.12 只自带 net10/net8 的运行时与 DAC，调试器不识别 .NET 11，
+      表现为「能生成、F5 却无法启动调试」。
+      Minor 允许向上取同 major 的更高补丁（10.0.15），既能在本机运行，又保证 VS 能调试。
+    -->
+    <RollForward>Minor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RobotSim.Core\RobotSim.Core.csproj" />
+    <ProjectReference Include="..\RobotSim.WesConsole\RobotSim.WesConsole.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      只显式引用 Views.WindowsForms：它传递依赖 SkiaSharp 与 SkiaSharp.NativeAssets.Win32，
+      渲染用到的 SKCanvas/SKPaint/SKFont 都来自传递依赖，无需重复声明。
+    -->
+    <PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.157.0" />
+  </ItemGroup>
+
+</Project>

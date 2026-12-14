@@ -1,0 +1,52 @@
+# 构建产物
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+
+# Visual Studio / VS Code
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.rsuser
+
+# NuGet
+*.nupkg
+*.snupkg
+packages/
+!packages/build/
+project.lock.json
+project.fragment.lock.json
+
+# 测试与覆盖率
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# 企微联动本地参数（含私密 webhook），不入库
+.github/hooks/WechatNotify.local.psd1
+
+# 构建/调试临时输出
+err.txt
+out.txt
+
+# PowerShell 误生成的空文件
+/$null
+/EXEC
+
+# 个人学习记录，不入库
+docs/08-input/0-学习记录笔记.md
