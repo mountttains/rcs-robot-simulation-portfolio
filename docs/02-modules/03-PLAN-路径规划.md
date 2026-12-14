@@ -284,7 +284,7 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 |---|---|
 | 运动时间转向权重已进入目标函数，但跨场地效率尚未标定 | 待实验 |
 | 动态交通代价尚无默认策略 | 待实验 |
-| A*/Dijkstra 最终选型未完成 | ADR-0002 Proposed |
+| A* 暂定当前运行基线，Dijkstra 仍为实验候选；最终选型未完成 | ADR-0002 Provisional |
 | 规划端口仍以枚举标识算法 | 契约待完善；需避免算法清单固化 |
 | 执行时间估计与转向权重使用同一运动参数，但加减速完整时序尚未进入主目标 | 待实验 |
 | 到达时刻与等待前事件预测均已否定当前时间窗准入 | EXP-0047 未通过等待/退让 ETA 门禁；EXP-0048 未通过事件 Precision/Recall/lead 门禁。当前时间窗/M4 实现序列终止 |
@@ -318,7 +318,7 @@ PLAN 解决的是“从当前业务起点到目标格，应该依次经过哪些
 - Q7：路径平滑当前位于规划成功后、EXEC 安装前；正式端口化与任意角候选仍待评估。
 - Q15：事件驱动重规划候选已由 ADR-0020（Proposed）承载；当前默认仍是首次规划后保持路径。
 - Q1/Q2：规划端口与参数契约最终形式。
-- ADR-0002 状态升级需实验记录。
+- ADR-0002 已以 A* 当前运行基线升级为 Provisional；升级为最终选型仍需要稳定支配候选和跨场景矩阵。
 - Q15：运行中重规划准入条件与频率。
 - 动态交通上下文是否允许在首次规划中作为硬阻塞，见 ADR-0008（Proposed）。
 - 代码位置：`src/RobotSim.Core/Pathfinding/IPathPlanner.cs`、`PathResult.cs`、`PathCostModel.cs`、`PathSmoother.cs`、`AStarPathfinder.cs`、`DijkstraPathfinder.cs`、`PathExecutionEstimator.cs`。

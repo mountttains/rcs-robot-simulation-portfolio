@@ -20,7 +20,7 @@
 | 主要实现类 | `TrafficController`（裁决 + 占用与等待状态）、`GridReservationTable`（格 → 主人）、`DeadlockRecoveryPolicy`（受害者选择）、`IntersectionMap`（路口识别，零消费者） |
 | 恢复与看门狗实现位置 | `FleetSimulation.PlanDeadlockRecovery`、`TryAdvanceRetreat`、`CompleteRetreat`、`FailRobot`、`EnforceBlockedStallWatchdog`、`EnforceCycleStallWatchdog` |
 | 主要测试文件 | `TrafficControllerTests`、`DeadlockRecoveryTests`、`DeadlockRecoveryPolicyTests`、`BlockedStallTests`、`ManualCommandArbitrationTests`、`FleetSimulationTests`、`ReservationWindowExperimentTests` |
-| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0019（**Proposed**）退让后活锁屏障；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Proposed**）仅涉 PLAN/TRAF 互不依赖 |
+| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0019（**Proposed**）退让后活锁屏障；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Provisional**，A* 当前运行基线）仅涉 PLAN/TRAF 互不依赖 |
 | 成熟度基线 | 「一格一主」「原子授予」「先落表后释放」等结构性约束可作准入门禁；策略选择、恢复规则、全部阈值不可作为选型依据 |
 
 ## 2. 职责与边界
@@ -318,6 +318,17 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | `DeadlockRecoveryCount` | 累计退让动作次数 | 进程内累计，无时间分布 |
 | `DeadlockAutoRetryCount` | 失败态被自动清除次数 | 与上一项必须分开看（主动让路 vs 卡死后重试） |
 | `DeadlockRecoveryEpisodeTracker` | 记录开始、完成、放弃、失败、P50/P95/Max 和恢复上下文重入率 | 已接入 `FleetRuntimeMetrics` 与 STAT；不参与决策 |
+
+2026-12-14 阻塞观测补充：全局交通调度返回 `DeferReservation` 时同时报告实际持有
+阻塞格的机器人编号；Fleet 将这批关系作为本拍瞬时物理阻塞观测，仅参与死锁环检测，
+不写入 `TrafficController` 预约表。实际预约等待与物理阻塞因此保持分离：前者约束
+资源所有权，后者只描述当前现场。若阻塞方预计在退让冷却窗内解除，恢复策略先保持
+有界等待，再按原规则选择受害者。
+
+候选路线选择同时比较现有活动路径的相向同边冲突。每条候选都存在相向冲突时，
+调度结果必须返回带阻塞机器人编号的 `DeferReservation`，不得先返回 `Proceed`
+再由计划内容门禁拒绝。安装某条候选失败时，Fleet 继续尝试其余候选；全部失败才
+暂缓，避免车辆长期停在 `AwaitingReservation`。
 | `AgvSnapshot` / `FleetSnapshot` | `WaitingForRobotId`、`RecoveryAttempts`（投影自 `DeadlockRecoveryState`）、`ReservedPath`（已获授予的格段，界面只应画这个）；`DeadlockCycle`、`StuckRobotIds` | 每拍快照，无历史 |
 | 界面差量日志 | 状态转为 `Recovering` / `DeadlockRecoveryFailed` 时写文字告警 | 纯 UI 侧差量，核心无感知 |
 | 缺：无「申请被拒」/「阻塞格变化」事件 | 无法统计拒绝率、单次等待时长分布；无法区分正常排队与永久阻塞的发生频率 | 全部需新增机制，不是「接一下已有事件」 |
@@ -429,7 +440,7 @@ TRAF 自身**没有失败态**，只有授予与拒绝两种结果；失败语�
 | ADR-0004 死锁检测与恢复策略 | **Provisional** | §7 检测与恢复、§8.2 失败语义 |
 | ADR-0005 路径执行职责与状态归属 | **Provisional** | §2 申请方为 EXEC、§5 恢复意图边界 |
 | ADR-0007 决策能力端口契约 | **Provisional** | §4 三类端口形式与试点顺序 |
-| ADR-0002 路径规划算法选择 | Proposed | 仅涉 ARC-002「PLAN 与 TRAF 互不依赖」 |
+| ADR-0002 路径规划算法选择 | Provisional | A* 为当前运行基线；仅涉 ARC-002「PLAN 与 TRAF 互不依赖」，不是多机联合规划选型 |
 
 > 以上五份**全部不是 Accepted**。引用本文档的任何材料都不得把这些结论写成「已定方案」。
 >

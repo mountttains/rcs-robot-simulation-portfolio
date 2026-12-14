@@ -262,7 +262,7 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 
 1. SIM 在下一拍任务阶段消费已准入的创建命令。
 2. TASK 校验内部任务不变量并创建 `Created` 记录。
-3. TASK 先按目标上料站的 `ServiceCapacity` 过滤候选任务；容量已满的任务继续停留在 `Created`，不绑定机器人。站点若配置 `queueCells`，容量对应的目标槽位由服务格和有序队列格共同组成。
+3. TASK 按目标上料站和目标卸货口的 `ServiceCapacity` 同时过滤候选任务；任一站点容量已满时任务继续停留在 `Created`，不绑定机器人。上料站若配置 `queueCells`，容量对应的目标槽位由服务格和有序队列格共同组成。
 4. 分配策略从有容量的未终结任务和可分配机器人中选择绑定；策略通过 `ITaskAssignmentPolicy` 注入。
 5. 状态迁移为 `Assigned`，随后进入 `ToPickup`。
 6. TASK 生成上货目标，请求 PLAN；路径只作为临时只读结果。
@@ -315,11 +315,13 @@ Completed / Failed / Cancelled -> 任意状态      禁止
 - `SortingDispatcher.Tasks` 返回缓存的只读包装，保持实时任务视图且禁止调用方向下转型为可变列表；新增/移除和状态写回仍由 Dispatcher 独占。该边界已开发未验证。
 - 任务分配策略通过端口注入。通用工厂默认 `NearestIdleRobotAssignmentPolicy` 保持历史兼容；排序应用当前使用 `LeastAssignedTrafficAwareIdleRobotAssignmentPolicy`。Dispatcher 仅对声明 `ITrafficAwareTaskAssignmentPolicy` 的策略计算各空闲车到上货格的只读预计行驶时间，不改变路径、预约或指标；派单计数和最近获派游标继续进入 TASK 批次快照与任务仓库恢复。
 - 上料站活动数只统计已绑定机器人且状态为 `ToPickup` 或 `Picking` 的任务；任务进入 `ToDrop` 后释放站点容量。容量准入不写交通预约，TRAF 仍是格通行权的唯一授权者。
+- 卸货口采用预占容量与最小队列：任务从 `Assigned` 至 `Dropping` 占用目标卸货口容量；`Returning` 和终态不占用。内置分拣中心每格口配置 1 服务位、1 队列位和容量 2，队列车辆在前序服务任务释放后前移。卸货后接力先排除当前任务，再检查下一单的上料和卸货容量。
 - 卸货后直接接力的候选路径遵守同一上料站容量约束；满站任务不会被当作“无其他任务”的兜底目标。
 - 上料站有队列格时，活动 `ToPickup/Picking` 任务按开始时刻、任务号稳定排序；首位目标为服务格，后续按地图 `queueCells` 近端到远端排列。车辆已在队列格停稳后，前序任务释放会使其逐格前移；任务状态仍保持 `ToPickup`。
 - 排序应用的全部内置场地当前至少提供 3 个上料口；每个上料口配置 1 个服务位、
-  2 个队列格和容量 3。`ShowcaseVenue.Default` 首拍可至少分配 9 台车，
-  其余任务保持待分配，等待服务位或队列位释放。
+  2 个队列格和容量 3。`ShowcaseVenue.Default` 同时提供 10 个
+  “1 服务位 + 1 队列位、容量 2”的卸货口，因此 20 车、40 个开放任务的首拍
+  仍由上料侧 `5 × 3` 限制为 15 台车；其余任务保持待分配。
 
 ## 8. 不变量与失败语义
 
@@ -454,6 +456,7 @@ TASK 对执行端口结果统一要求非空稳定码、非负交通版本、`Is
 | TASK-T12 | 执行失败策略可显式处置，取货前改派不得复制已取货物 | 对 `Picking`/`ToDrop` 自动改派，判据必须失败 |
 | TASK-T13 | 事件轨迹容量有界、序号严格递增，完整周期可见创建/分配/状态迁移 | 允许无界增长、序号回退或静默丢弃执行失败，判据必须失败 |
 | TASK-T14 | 同一上料站的活动任务数不超过 `ServiceCapacity` | 容量 1 时两台车进入 `ToPickup/Picking`，判据必须失败 |
+| TASK-T15 | 同一卸货口的预占任务数不超过 `ServiceCapacity` | 容量 1 时两张任务同时从 `Assigned` 至 `Dropping` 预占同一格口，判据必须失败 |
 | TASK-T15 | 有队列格时首位任务进入服务格，后续占用不同队列格，并在前车释放后逐格前移 | 三台车同时瞄准服务格或前车离开后队列不移动，判据必须失败 |
 
 2026-12-02 已执行 TASK-T10 相关默认策略/注入策略判据，并纳入 Core 全量。
@@ -493,6 +496,12 @@ EXP-0050 中最近车三个种子仅 12/20 车获派，公平 + 分层均 20/20�
 任务压力。该参数目前仅用于实验装配，没有成为应用默认；它作为可选
 `ExperimentTaskProfile.MaxOpenTasks` 进入实验执行配置并参与比较，未配置时不写入
 JSON。任务仓库恢复不保存该实验参数，运行默认仍由应用 Profile 决定。
+2026-12-14 确认 `AcyclicTrafficScheduler` 不得隐式改变上述默认口径；此前代码中的
+5/1/2 地图分级配额已移除，只在实验显式传入 `maxOpenTasks` 时生效。
+
+2026-12-14 路径语义补充：`TaskExecutionHandoff` 可携带只读上料通道 `CellPenalties`。
+去卸货、回流和驻车 handoff 默认附带所有上料服务格与队列格的高软代价；去上料 handoff
+不附加该约束。该代价只引导 PLAN，不把地图格改成永久障碍，因此无替代路线时仍可回退。
 
 ## 12. 待决策与代码索引
 
@@ -525,3 +534,13 @@ JSON。任务仓库恢复不保存该实验参数，运行默认仍由应用 Pro
 2026-12-08 恢复身份补充：任务仓库当前格式为 `rcs-task-repository-v5`，
 `FleetPolicies` 新增必填 `AlgorithmProfileId`。恢复时先比较 Task、PLAN、TRAF、
 EXEC、死锁、路径准备前沿和组合 Profile 身份，任一不一致即拒绝，不写入运行状态。
+
+2026-12-14 卸货口容量准入：任务绑定机器人时同时检查上料站和目标卸货口
+`ServiceCapacity`。卸货口采用预占语义，`Assigned` 至 `Dropping` 的任务占用容量，
+`Returning` 和终态释放；容量已满的任务保持 `Created`，调度器可跳过该任务并选择
+其他格口。当前只实现业务预占，不建立卸货口物理队列，也不把容量语义写入 TRAF。
+Debug Core `SortingDispatcherTests`、`ApplicationDefaultsTests` 与地图回读定向
+50/50、Core Fast 1122/1122 通过；
+卸货口进一步配置 1 个队列位和容量 2，已到达队列格的车辆会在前序服务任务释放后
+前移到服务格，20 车、40 个开放任务的内置分拣中心首批确定性绑定数保持 15。
+ADR-0036 为 Provisional，尚缺吞吐、周期和多场地矩阵。

@@ -5,7 +5,7 @@
 | 目录 | `docs/01-architecture/adr/` |
 | 模板 | `ADR-0001-决策记录模板.md` |
 | 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` |
-| 最近更新 | 2026-12-11 |
+| 最近更新 | 2026-12-14 |
 
 ## 最近登记
 
@@ -14,8 +14,8 @@
 | ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 项目负责人确认真实底盘只接受前进/转向；按下发送长行程或长转角，松开发送零值停止，命令统一经设备端口 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 已建立候选与 EXP-0026 未执行矩阵；场景生命周期与全局幂等边界待人工评审 |
-| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 排序应用当前每站容量 3；EXP-0027/0028 的旧容量结果保留，新增队列场景由 EXP-0052 继续验证 |
-| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 排序应用为每个上料站配置 2 个队列格并启用前移；跨场地效率仍待扩展实验 |
+| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | EXP-0099/0100 显示 20/30/40 车最优容量分别为 2/3/2；应用暂保留容量 3，不固化跨规模结论 |
+| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 上料队列前移已验证；EXP-0100 表明队列深度需随车队规模选择，不能以首批绑定数决定 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | EXP-0029 改善 2 / 回退 1，已否定用于默认 |
 | ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | EXP-0036～0044：冷却、预算、事件类型、组合、目标代价/同伴压力质量门禁及预算均未形成默认替换 |
 | ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | 项目负责人确认日常入口合并；嵌入式视图仍只通过 HTTP/TCP/UDP 协议访问 RCS |
@@ -31,7 +31,9 @@
 | ADR-0031 | 阻塞释放估算与等待绕行比较 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0020、ADR-0022；A1、A2、A6、A9、A10 | 排序应用候选已接入释放 ETA 比较；需要多场地矩阵确认短阻塞等待收益 |
 | ADR-0032 | 上料队列物理顺序前移 | **Proposed** | TASK、MAP、EXEC、VIEW、STAT | ADR-0017、ADR-0018；A1、A9、A10；M4、M6 | 队列目标加入车辆物理距离排序以修复窄通道错位死锁；长跑和槽位抖动待验证 |
 | ADR-0033 | 瓶颈准入与方向令牌 | **Proposed** | TRAF、TASK、SIM、PLAN、STAT、VIEW | ADR-0003、ADR-0004、ADR-0017、ADR-0023、ADR-0024、ADR-0028、ADR-0029；A1、A2、A6、A9、A10 | EXP-0056 中 30 车开工人数上限显著改善；仅覆盖单地图/单任务流，生产默认不切换 |
-| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | EXP-0056 生产矩阵 48 次运行完成 2,141、失败 0、死锁恢复 0、监督违例 0；AcyclicTrafficScheduler 与地图分级配额已设为生产默认 |
+| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | `AcyclicTrafficScheduler` 已设为生产默认；2026-12-14 撤销地图分级任务配额默认，恢复车辆数 × 2 补单口径 |
+| ADR-0035 | 物理阻塞观测与上料通道约束 | **Provisional** | TASK、PLAN、TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004、ADR-0017、ADR-0018、ADR-0032、ADR-0034；A1、A6、A9、A10；M4、M6 | 调度暂缓方作为独立物理阻塞观测参与死锁检测；卸货/回流避开上料服务与队列区；快释放时先等待一秒 |
+| ADR-0036 | 卸货口预占容量与队列准入 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | ADR-0017、ADR-0018、ADR-0023、ADR-0027、ADR-0032、ADR-0035；A1、A3、A9、A10；M4、M6 | 任务绑定机器人时同时预占卸货口容量；内置分拣中心配置 1 服务位 + 1 队列位、容量 2 |
 
 ## 编号规则
 
@@ -57,7 +59,7 @@
 | 编号 | 标题 | 状态 | 影响模块 | 关联约束 | 决策依据 |
 |---|---|---|---|---|---|
 | ADR-0001 | 决策记录模板 | 模板 | — | — | — |
-| ADR-0002 | 路径规划算法选择 | **Proposed** | PLAN、VEH、TRAF | A1、A10；P1/P2/P3/P5；M1/M4/M5/M6；Q1/Q2/Q6/Q7 | EXP-0030 完成 576 次统一基线消融；纯步数 A* 回退、转向感知 A* 仍有反例、Dijkstra 无结果收益，未形成最终选型 |
+| ADR-0002 | 路径规划算法选择 | **Provisional** | PLAN、VEH、TRAF | A1、A10；P1/P2/P3/P5；M1/M4/M5/M6；Q1/Q2/Q6/Q7 | 2026-12-14 暂定 A* 为当前单机路径运行基线；Dijkstra 保留实验对照，时空 A* 与 MAPF 未选型 |
 | ADR-0003 | 多机器人交通控制策略 | **Provisional** | TRAF、TASK、SIM、PLAN | A1、A6、A8、A9、A10；P1/P2/P3；M1/M4/M5/M6；Q3/Q9/Q13 | EXP-0006 覆盖非环永久阻塞；EXP-0007 完成有限阈值敏感性；仍待 EXP-0004、EXP-0005 的策略对比 |
 | ADR-0004 | 死锁检测与恢复策略 | **Provisional** | TRAF、TASK、SIM、VIEW | A6、A9、A10；P1/P2；M4/M6；Q4/Q5/Q13 | EXP-0006 和 EXP-0007 完成有限恢复/阈值数据；仍缺多场地、多车数、Release 分位与 Q5 失败处置 |
 | ADR-0005 | 路径执行职责与状态归属 | **Provisional** | TASK、PLAN、**EXEC**、VEH、TRAF、SIM | A1、A2、A8、A9；P1/P3；M1；Q1/Q2/Q7 | 执行规划、路径状态、等待归因、结果序号与到达消费已接入；完整交通/取消/失败上下文与整条路径 handoff 仍缺 |
@@ -72,8 +74,8 @@
 | ADR-0014 | WES 联调控制台与 RCS 接入服务的进程边界 | **Superseded** | VIEW、ADPT/WES、SIM、TASK | A1、A7、A8；REQ-035～REQ-040 | 已由 ADR-0021 替代；历史决定保留独立控制台进程 |
 | ADR-0015 | 手动底盘命令与真实约束 | **Accepted** | VIEW、EXEC、VEH、ADPT/设备、SIM | A1、A7、A13 | 手动控制只使用前进/转向两条执行命令；设备端口验证按下与零值停止序列 |
 | ADR-0016 | WES 跨场景幂等重放语义 | **Proposed** | ADPT/WES、TASK、SIM、VIEW | ADR-0010；ARC-030～ARC-035；A8、A9、A10 | 当前持久键无场景身份；跨场景返回旧结果、场景键隔离、场景不一致拒绝与重置清理均待 EXP-0026 比较 |
-| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 排序应用每站容量 3；旧实验不支持外推为普遍最优 |
-| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 排序应用每站 2 个队列格；容量与前移机制已验证，跨场地效率待实验 |
+| ADR-0017 | 上料站容量准入策略 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | A1、A9、A10；P2、M4、M6 | 应用默认容量 3；EXP-0100 证明最优容量随车队规模变化，跨地图矩阵待补 |
+| ADR-0018 | 上料站显式队列前移策略 | **Provisional** | TASK、MAP、EXEC、TRAF、VIEW、STAT | ADR-0017；A1、A9、A10；P2、M4、M6 | 应用默认 2 个队列格；前移机制已验证，队列深度跨规模存在条件差异 |
 | ADR-0019 | 退让后活锁屏障策略 | **Proposed** | TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004；A9、A10；P2、M6 | 可配置机制已实现；Default 与 EfficiencyFirst 均关闭 |
 | ADR-0020 | 事件驱动重规划准入 | **Proposed** | PLAN、EXEC、TRAF、SIM、STAT、VIEW | ADR-0002、ADR-0008；Q15 | 目标代价门禁 combined-120 回退 5；budget-4 回退 7；同伴压力门禁回退 26，不能替代目标代价 |
 | ADR-0021 | WES 联调视图并入 RCS 主窗口 | **Accepted** | VIEW、ADPT/WES、SIM、TASK | ADR-0010；REQ-035～REQ-040；A1、A7 | RCS 默认启动本机回环端点，主窗口复用协议客户端视图；独立控制台保留为自检与跨进程诊断入口 |
@@ -89,9 +91,11 @@
 | ADR-0031 | 阻塞释放估算与等待绕行比较 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0003、ADR-0004、ADR-0020、ADR-0022；A1、A2、A6、A9、A10 | 排序应用候选已接入释放 ETA 比较；需要多场地矩阵确认短阻塞等待收益 |
 | ADR-0032 | 上料队列物理顺序前移 | **Proposed** | TASK、MAP、EXEC、VIEW、STAT | ADR-0017、ADR-0018；A1、A9、A10；M4、M6 | 队列目标加入车辆物理距离排序以修复窄通道错位死锁；长跑和槽位抖动待验证 |
 | ADR-0033 | 瓶颈准入与方向令牌 | **Proposed** | TRAF、TASK、SIM、PLAN、STAT、VIEW | ADR-0003、ADR-0004、ADR-0017、ADR-0023、ADR-0024、ADR-0028、ADR-0029；A1、A2、A6、A9、A10 | EXP-0056：30 车开工人数上限完成 215→362、失败 3→0、等待下降 46%；范围仍有限 |
-| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | `AcyclicTrafficScheduler` 在预约前拒绝闭合等待环，配合关闭事件重规划与地图容量分级任务背压；四地图 × 8/20/30/40 车 × 3 种子全部硬门禁通过 |
+| ADR-0034 | 车队级联合交通规划策略 | **Accepted** | PLAN、TRAF、TASK、EXEC、SIM、STAT、VIEW | ADR-0002、ADR-0003、ADR-0004、ADR-0005、ADR-0025、ADR-0028、ADR-0029、ADR-0033；A1、A2、A6、A8、A9、A10 | `AcyclicTrafficScheduler` 在预约前拒绝闭合等待环并关闭事件重规划；任务配额 5/1/2 仅保留为 EXP-0056 历史实验配置，不再是应用默认 |
+| ADR-0035 | 物理阻塞观测与上料通道约束 | **Provisional** | TASK、PLAN、TRAF、EXEC、SIM、VIEW、STAT | ADR-0003、ADR-0004、ADR-0017、ADR-0018、ADR-0032、ADR-0034；A1、A6、A9、A10；M4、M6 | 物理阻塞观测与预约所有权分离；非上料任务绕过上料通道；快释放等待窗已完成定向判据，矩阵待执行 |
+| ADR-0036 | 卸货口预占容量与队列准入 | **Provisional** | TASK、MAP、VIEW、STAT、SIM | ADR-0017、ADR-0018、ADR-0023、ADR-0027、ADR-0032、ADR-0035；A1、A3、A9、A10；M4、M6 | 任务在取货前预占目标卸货口容量；容量满的任务保持 Created，队列车辆在服务位释放后前移 |
 
-> **除 ADR-0034 外，现有实验均不足以支撑相应 ADR 升级。** ADR-0002/0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0034 已由 48 次生产矩阵和运行默认切换升级为 Accepted。
+> **现有 Provisional 只表示当前采用，不表示最终最优。** ADR-0002 已把 A* 定为当前运行基线，但 Dijkstra 仍无替换收益、转向感知 A* 仍有反例，不能升级为最终选型。ADR-0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0034 已由 48 次生产矩阵和运行默认切换升级为 Accepted。ADR-0036 已完成定向 50/50 与 Core Fast 1122/1122，尚无吞吐与周期矩阵。
 >
 > **0005 / 0006 / 0007 的状态含义**：Provisional 表示当前按该决策实现，但决策依据仍不足以升级为 Accepted。实现事实应写入实现基线与测试报告，并同时标注 ADR 状态；不得把“代码已实现”写成“算法或机制已验证更优”。ADR-0005 已接通可注入执行规划端口，ADR-0006 已接通六态与只读监督器；两者仍需补齐各自实验。
 
@@ -145,7 +149,7 @@
 
 ```mermaid
 flowchart TD
-    A2["ADR-0002<br/>路径规划<br/>Proposed"]
+    A2["ADR-0002<br/>路径规划<br/>Provisional"]
     A3["ADR-0003<br/>交通控制<br/>Provisional"]
     A4["ADR-0004<br/>死锁<br/>Provisional"]
     A5["ADR-0005<br/>路径执行<br/>**Provisional**"]

@@ -408,7 +408,7 @@ flowchart LR
 
 | 编号 | 能力 | 形式 | 模块 | 决策状态 | 备注 |
 |---|---|---|---|---|---|
-| P-01 | 单次路径求解 | **命名接口** | PLAN | 已建立 `IPathPlanner`；算法选型待 ADR-0002 | A*、Dijkstra 与兼容适配器可注入 |
+| P-01 | 单次路径求解 | **命名接口** | PLAN | 已建立 `IPathPlanner`；ADR-0002 暂定 A* 为当前运行基线 | A*、Dijkstra 与兼容适配器可注入 |
 | P-02 | 路径代价模型 | **纯函数 + 不可变参数** | PLAN | 待决策（Q6） | 不建对象端口 |
 | P-03 | 任务分配 | **命名接口** | TASK | 暂定（ADR-0023 Provisional） | 最近车、严格轮转、最少派单 + 最近车可注入比较 |
 | P-04 | 通行资源仲裁与准入 | **命名接口** | TRAF | 已建立 `ITrafficPolicy`、`ITrafficScheduler`；策略选型待 ADR-0003/0025 | 当前单步预约与瓶颈调度为暂定 |
@@ -917,7 +917,7 @@ PLAN 的基础搜索模型为四方向栅格搜索，不允许对角穿越障碍
 
 | 项 | 当前设计 | 成熟度 |
 |---|---|---|
-| 单次路径求解 | 通过 `IPathPlanner` 注入可替换实现 | 端口已建立；最终选型见 ADR-0002（**Proposed**） |
+| 单次路径求解 | 通过 `IPathPlanner` 注入可替换实现 | 端口已建立；当前暂定 A*，最终选型见 ADR-0002（**Provisional**） |
 | A* / Dijkstra | 两个实现共享邻接、端点、代价和失败契约 | 当前装配默认 A* 属实现事实，不代表最终算法决策 |
 | 代价模型 | 步长、转向、贴边和动态惩罚参数化 | 运动时间转向见 ADR-0026（**Provisional**） |
 | 拥堵前视窗口 | 只读取其他车辆前方有限路线作为软代价 | 当前默认 8 格；跨场地标定未完成 |
@@ -2483,9 +2483,9 @@ REQ → ARC/MOD → ADR → 实现位置 → TEST/EXP → 当前状态
 
 | REQ | 需求 | ARC/MOD | ADR | 实现位置 | TEST/EXP | 当前状态 |
 |---|---|---|---|---|---|---|
-| REQ-007 | 规划结果须自洽：相邻可达、含两端点、代价与序列一致 | PLAN | ADR-0002（**Proposed**） | `Pathfinding/AStarPathfinder`；`DijkstraPathfinder` | TEST-007；EXP-0002 | 部分验证（有单测；反转实验覆盖不明） |
-| REQ-008 | 规划失败须分类（越界 / 端点不可通行 / 不可达 / 其他），不得用布尔表达失败 | PLAN | ADR-0002（**Proposed**） | `Pathfinding/PathResult` | TEST-008 | 部分验证（有分类单测） |
-| REQ-009 | 同输入、同参数、同实现须确定性同输出 | A6；PLAN | ADR-0002（**Proposed**） | `Pathfinding/PathCostModel`（含确定性 tie-break） | TEST-009；EXP-0002 | 部分验证（有单测；跨批次一致性未验证） |
+| REQ-007 | 规划结果须自洽：相邻可达、含两端点、代价与序列一致 | PLAN | ADR-0002（**Provisional**） | `Pathfinding/AStarPathfinder`；`DijkstraPathfinder` | TEST-007；EXP-0002 | 部分验证（有单测；反转实验覆盖不明） |
+| REQ-008 | 规划失败须分类（越界 / 端点不可通行 / 不可达 / 其他），不得用布尔表达失败 | PLAN | ADR-0002（**Provisional**） | `Pathfinding/PathResult` | TEST-008 | 部分验证（有分类单测） |
+| REQ-009 | 同输入、同参数、同实现须确定性同输出 | A6；PLAN | ADR-0002（**Provisional**） | `Pathfinding/PathCostModel`（含确定性 tie-break） | TEST-009；EXP-0002 | 部分验证（有单测；跨批次一致性未验证） |
 
 ##### 交通策略比较（REQ-010 ~ REQ-012）
 
@@ -2766,7 +2766,7 @@ flowchart TD
 | 文档 | 主题 | 状态 |
 |---|---|---|
 | [`ADR-0001`](adr/ADR-0001-决策记录模板.md) | 决策记录模板 | 模板（非决策） |
-| [`ADR-0002`](adr/ADR-0002-路径规划算法选择.md) | 路径规划算法选择 | **Proposed** |
+| [`ADR-0002`](adr/ADR-0002-路径规划算法选择.md) | 路径规划算法选择 | **Provisional**（A* 当前运行基线） |
 | [`ADR-0003`](adr/ADR-0003-多机器人交通控制策略.md) | 多机器人交通控制策略 | **Provisional** |
 | [`ADR-0004`](adr/ADR-0004-死锁检测与恢复策略.md) | 死锁检测与恢复策略 | **Provisional** |
 | [`ADR-0005`](adr/ADR-0005-路径执行职责与状态归属.md) | 路径执行职责与状态归属（EXEC 引入） | **Provisional** |
@@ -2782,8 +2782,8 @@ flowchart TD
 | [`ADR-0015`](adr/ADR-0015-手动底盘命令与真实约束.md) | 手动底盘命令与真实约束 | **Accepted** |
 | [`ADR-0016`](adr/ADR-0016-WES跨场景幂等重放语义.md) | WES 跨场景幂等重放语义 | **Proposed** |
 
-> **状态纪律**：ADR-0001 是模板，不构成决策。ADR-0002、0008、0010、0011、0012、0016
-> 为 Proposed；ADR-0003～0007、0013 为 Provisional。引用时必须标注对应状态。
+> **状态纪律**：ADR-0001 是模板，不构成决策。ADR-0008、0010、0011、0012、0016
+> 为 Proposed；ADR-0002～0007、0013 为 Provisional。引用时必须标注对应状态。
 > ADR-0009、0014、0015 为 Accepted：前两者分别是项目负责人确认的真实机器人边界和进程职责拆分，
 > 后者是已确认的手动底盘命令约束，都不构成算法效果实验。
 >
