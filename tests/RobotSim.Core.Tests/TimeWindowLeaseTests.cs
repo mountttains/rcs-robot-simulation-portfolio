@@ -39,6 +39,16 @@ public sealed class TimeWindowLeaseTests
         Assert.True(disjoint.Granted);
         Assert.True(table.TryUse("R01", new GridPosition(5, 5), 12));
         Assert.False(table.TryUse("R02", new GridPosition(5, 5), 12));
+        Assert.Equal(
+            1,
+            table.TryConsume(
+                "R01",
+                new GridPosition(5, 5),
+                12));
+        Assert.False(table.TryUse("R01", new GridPosition(5, 5), 12));
+        Assert.Equal(
+            1,
+            table.CaptureDiagnostics().ConsumedCount);
     }
 
     [Fact]
@@ -315,6 +325,7 @@ public sealed class TimeWindowLeaseTests
             scenario.CaptureRuntimeSnapshot(version: 1);
         Assert.True(runtime.TimeWindowLeases?.Enabled);
         Assert.True(runtime.TimeWindowLeases?.ActiveLeaseCount > 0);
+        Assert.True(runtime.TimeWindowLeases?.ConsumedCount > 0);
         Assert.NotNull(runtime.ObservedEtaDelays);
         Assert.Contains(
             runtime.ObservedEtaDelays!.Robots,

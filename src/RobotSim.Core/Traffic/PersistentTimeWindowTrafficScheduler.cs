@@ -105,7 +105,8 @@ public sealed record TimeWindowLeaseDiagnostics(
     int RenewedCount,
     int RevokedCount,
     int ExpiredCount,
-    int ConflictRejectionCount);
+    int ConflictRejectionCount,
+    int ConsumedCount = 0);
 
 public sealed record TimeWindowLeaseRuntimeSnapshot(
     bool Enabled,
@@ -114,6 +115,7 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     int RenewedCount,
     int RevokedCount,
     int ExpiredCount,
+    int ConsumedCount,
     int ConflictRejectionCount,
     int DeferredConflictCount,
     long? EarliestWindowStartTick,
@@ -126,6 +128,7 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
             false,
+            0,
             0,
             0,
             0,
@@ -238,6 +241,7 @@ public sealed class TimeWindowLeaseTable
     private int _renewedCount;
     private int _revokedCount;
     private int _expiredCount;
+    private int _consumedCount;
     private int _conflictRejectionCount;
 
     public TimeWindowLeaseTable(int maxActiveLeases = 10_000)
@@ -266,7 +270,8 @@ public sealed class TimeWindowLeaseTable
             _renewedCount,
             _revokedCount,
             _expiredCount,
-            _conflictRejectionCount);
+            _conflictRejectionCount,
+            _consumedCount);
 
     public TimeWindowLeaseCheckpoint CaptureCheckpoint() =>
         new(Array.AsReadOnly(CaptureLeases().ToArray()));
@@ -571,6 +576,41 @@ public sealed class TimeWindowLeaseTable
             tick <= lease.ValidUntilTick);
     }
 
+    public int TryConsume(
+        string robotId,
+        GridPosition cell,
+        long tick)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (tick < 0 ||
+            !_tokensByRobot.TryGetValue(
+                robotId,
+                out HashSet<string>? tokens))
+        {
+            return 0;
+        }
+
+        string? consumed = tokens
+            .Where(token =>
+            {
+                TimeWindowLease lease = _leases[token];
+                return lease.Cell == cell &&
+                    tick < lease.EndTick &&
+                    tick <= lease.ValidUntilTick;
+            })
+            .OrderBy(token => _leases[token].StartTick)
+            .ThenBy(token => token, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (consumed is not null)
+        {
+            _leases.Remove(consumed);
+            RemoveTokenIndex(robotId, consumed);
+            _consumedCount = SaturatingIncrement(_consumedCount);
+            return 1;
+        }
+        return 0;
+    }
+
     public bool Revoke(string token)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(token);
@@ -662,6 +702,7 @@ public sealed class TimeWindowLeaseTable
         _renewedCount = 0;
         _revokedCount = 0;
         _expiredCount = 0;
+        _consumedCount = 0;
         _conflictRejectionCount = 0;
     }
 
@@ -836,6 +877,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
             diagnostics.RenewedCount,
             diagnostics.RevokedCount,
             diagnostics.ExpiredCount,
+            diagnostics.ConsumedCount,
             diagnostics.ConflictRejectionCount,
             _deferredConflictCount,
             leases.Length == 0
@@ -885,6 +927,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
                      .OrderBy(robot => priority[robot.RobotId])
                      .ThenBy(robot => robot.RobotId, StringComparer.Ordinal))
         {
+            _leaseTable.TryConsume(
+                robot.RobotId,
+                robot.CurrentCell,
+                request.Tick);
             IReadOnlyList<TimeWindowLeaseWindow> windows =
                 BuildWindows(robot, request.Tick);
             var desiredCells = windows

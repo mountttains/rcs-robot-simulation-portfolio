@@ -9478,7 +9478,8 @@ public sealed class MainForm : Form
             window;
         string tooltip =
             $"发放 {leases.IssuedCount:N0} · 撤销 {leases.RevokedCount:N0} · " +
-            $"过期 {leases.ExpiredCount:N0} · 最大版本 {leases.MaximumLeaseVersion}";
+            $"过期 {leases.ExpiredCount:N0} · 消费 {leases.ConsumedCount:N0} · " +
+            $"最大版本 {leases.MaximumLeaseVersion}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =
