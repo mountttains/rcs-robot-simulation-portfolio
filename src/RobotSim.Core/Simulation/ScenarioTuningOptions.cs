@@ -11,6 +11,8 @@ public sealed record ScenarioTuningOptions(
     int? DropServiceCapacity = null,
     int TaskQueueDepthPerRobot =
         SortingScenario.QueueDepthPerRobot,
+    int AssignmentFairnessMaxAssignmentCountLead = 1,
+    double AssignmentMinimumEtaSavingSeconds = 5.0,
     bool? TrafficAwarePlanning = null,
     bool? UseHardTrafficBlockers = null,
     bool? RetreatIntoPeersPath = null,
@@ -46,6 +48,21 @@ public sealed record ScenarioTuningOptions(
                 nameof(TaskQueueDepthPerRobot),
                 TaskQueueDepthPerRobot,
                 "每车任务队列深度必须在 1..100 内。");
+        }
+        if (AssignmentFairnessMaxAssignmentCountLead is < 0 or > 10)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AssignmentFairnessMaxAssignmentCountLead),
+                AssignmentFairnessMaxAssignmentCountLead,
+                "任务分配允许的累计派单次数领先量必须在 0..10 内。");
+        }
+        if (!double.IsFinite(AssignmentMinimumEtaSavingSeconds) ||
+            AssignmentMinimumEtaSavingSeconds is < 0.0 or > 10_000.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AssignmentMinimumEtaSavingSeconds),
+                AssignmentMinimumEtaSavingSeconds,
+                "ETA 追赶阈值必须为 0..10000 内的有限秒数。");
         }
 
         if (IdleEvacuationDelayTicks is < 0 or > 600)

@@ -324,6 +324,8 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _pickupCapacityInput = new();
     private readonly NumericUpDown _dropCapacityInput = new();
     private readonly NumericUpDown _taskQueueDepthInput = new();
+    private readonly NumericUpDown _assignmentFairnessLeadInput = new();
+    private readonly NumericUpDown _assignmentEtaSavingInput = new();
     private readonly NumericUpDown _idleEvacuationDelayInput = new();
     private readonly NumericUpDown _idleEvacuationRadiusInput = new();
     private readonly NumericUpDown _routeCacheCapacityInput = new();
@@ -833,6 +835,22 @@ public sealed class MainForm : Form
                 100,
                 _scenarioTuning.TaskQueueDepthPerRobot,
                 "每车任务队列深度");
+            ConfigureIntegerInput(
+                _assignmentFairnessLeadInput,
+                0,
+                10,
+                _scenarioTuning
+                    .AssignmentFairnessMaxAssignmentCountLead,
+                "有界 ETA 追赶允许的累计派单次数领先量");
+            ConfigureDecimalInput(
+                _assignmentEtaSavingInput,
+                0m,
+                10_000m,
+                (decimal)_scenarioTuning
+                    .AssignmentMinimumEtaSavingSeconds,
+                increment: 0.5m,
+                decimalPlaces: 1,
+                "有界 ETA 追赶所需最小节省秒数");
             ConfigureIntegerInput(
                 _idleEvacuationDelayInput,
                 0,
@@ -4320,6 +4338,16 @@ public sealed class MainForm : Form
             25,
             "退场无进展回滚(拍)",
             _pressureLeaseSuspensionProbeInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            26,
+            "派单公平领先量",
+            _assignmentFairnessLeadInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            27,
+            "ETA 追赶阈值(秒)",
+            _assignmentEtaSavingInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4768,6 +4796,38 @@ public sealed class MainForm : Form
             value,
             (int)input.Minimum,
             (int)input.Maximum);
+        input.Font = UiTheme.FontBody;
+        input.AccessibleName = accessibleName;
+        input.ForeColor = UiTheme.TextPrimary;
+        input.BackColor = UiTheme.Card;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.TextAlign = HorizontalAlignment.Center;
+        input.AutoSize = false;
+        input.Dock = DockStyle.Fill;
+        input.Margin = new Padding(
+            UiTheme.Scale(6),
+            UiTheme.Scale(2),
+            0,
+            UiTheme.Scale(2));
+    }
+
+    private static void ConfigureDecimalInput(
+        NumericUpDown input,
+        decimal minimum,
+        decimal maximum,
+        decimal value,
+        decimal increment,
+        int decimalPlaces,
+        string accessibleName)
+    {
+        input.DecimalPlaces = decimalPlaces;
+        input.Minimum = Math.Min(minimum, maximum);
+        input.Maximum = Math.Max(minimum, maximum);
+        input.Increment = increment;
+        input.Value = Math.Clamp(
+            value,
+            input.Minimum,
+            input.Maximum);
         input.Font = UiTheme.FontBody;
         input.AccessibleName = accessibleName;
         input.ForeColor = UiTheme.TextPrimary;
@@ -8077,6 +8137,10 @@ public sealed class MainForm : Form
             PickupServiceCapacity: (int)_pickupCapacityInput.Value,
             DropServiceCapacity: (int)_dropCapacityInput.Value,
             TaskQueueDepthPerRobot: (int)_taskQueueDepthInput.Value,
+            AssignmentFairnessMaxAssignmentCountLead:
+                (int)_assignmentFairnessLeadInput.Value,
+            AssignmentMinimumEtaSavingSeconds:
+                (double)_assignmentEtaSavingInput.Value,
             TrafficAwarePlanning:
                 _fleetScalePresetCheck.Checked
                     ? null

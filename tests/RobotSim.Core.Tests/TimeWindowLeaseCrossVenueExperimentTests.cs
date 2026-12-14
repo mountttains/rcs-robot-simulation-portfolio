@@ -1,4 +1,5 @@
 using RobotSim.Core.Algorithms;
+using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
@@ -483,6 +484,151 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_20Robots_ComparesBoundedFairnessAssignmentUnderPressure()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        var arms = new[]
+        {
+            new
+            {
+                Name = "fairness-first",
+                MinimumEtaSavingSeconds = -1.0,
+            },
+            new
+            {
+                Name = "fairness-eta-2s",
+                MinimumEtaSavingSeconds = 2.0,
+            },
+            new
+            {
+                Name = "fairness-eta-5s",
+                MinimumEtaSavingSeconds = 5.0,
+            },
+        };
+        foreach (int seed in seeds)
+        {
+            foreach (var arm in arms)
+            {
+                ITaskAssignmentPolicy? assignmentPolicy =
+                    arm.MinimumEtaSavingSeconds < 0.0
+                        ? null
+                        : new
+                            FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                                new
+                                    FairnessBoundedTrafficAwareAssignmentOptions(
+                                        MaxAssignmentCountLead: 1,
+                                        MinimumEtaSavingSeconds:
+                                            arm.MinimumEtaSavingSeconds));
+                var outcomes = new List<TaskOutcomeObservation>();
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 20,
+                    enableProgressDrivenHorizon: true,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: 100,
+                    assignmentPolicy: assignmentPolicy,
+                    taskOutcomes: outcomes);
+                TaskOutcomeObservation t29 = outcomes.Single(task =>
+                    task.TaskId == "T0029");
+                TaskOutcomeObservation t39 = outcomes.Single(task =>
+                    task.TaskId == "T0039");
+                output.WriteLine(
+                    $"BOUNDED-FAIRNESS,{venue.Id},robots=20,{seed}," +
+                    $"{arm.Name},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"T0029cycle={t29.CycleSeconds:0.###}," +
+                    $"T0039cycle={t39.CycleSeconds:0.###}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(
+                    40,
+                    result.Completed + result.Failed);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_20Robots_ComparesBoundedFairnessAtBaselineLeaseModes()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        var leaseModes = new[]
+        {
+            new { Name = "lease-off", Enabled = false },
+            new { Name = "lease-recommended", Enabled = true },
+        };
+        var assignmentModes = new[]
+        {
+            new
+            {
+                Name = "fairness-first",
+                MinimumEtaSavingSeconds = -1.0,
+            },
+            new
+            {
+                Name = "fairness-eta-2s",
+                MinimumEtaSavingSeconds = 2.0,
+            },
+            new
+            {
+                Name = "fairness-eta-5s",
+                MinimumEtaSavingSeconds = 5.0,
+            },
+        };
+        foreach (int seed in seeds)
+        {
+            foreach (var leaseMode in leaseModes)
+            {
+                foreach (var assignmentMode in assignmentModes)
+                {
+                    ITaskAssignmentPolicy? assignmentPolicy =
+                        assignmentMode.MinimumEtaSavingSeconds < 0.0
+                            ? null
+                            : new
+                                FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                                    new
+                                        FairnessBoundedTrafficAwareAssignmentOptions(
+                                            MaxAssignmentCountLead: 1,
+                                            MinimumEtaSavingSeconds:
+                                                assignmentMode
+                                                    .MinimumEtaSavingSeconds));
+                    RunResult result = Run(
+                        venue,
+                        seed,
+                        leaseMode.Enabled,
+                        robotCount: 20,
+                        enableProgressDrivenHorizon:
+                            leaseMode.Enabled,
+                        minProgressStalledConflictRobots: 3,
+                        assignmentPolicy: assignmentPolicy);
+                    output.WriteLine(
+                        $"BOUNDED-FAIRNESS-BASELINE,{venue.Id},robots=20," +
+                        $"{seed},{leaseMode.Name},{assignmentMode.Name}," +
+                        $"completed={result.Completed},{result.Failed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.Equal(
+                        40,
+                        result.Completed + result.Failed);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void SortingCenter_20Robots_TracesPressureSuspensionImpact()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;
@@ -624,6 +770,22 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             $"tick={recommendedFinish.Tick}," +
             $"completed={pressureAtRecommendedFinish.Completed}," +
             $"tasks={pressureAtRecommendedFinish.NonTerminalTasks}");
+        WriteAssignmentContext(
+            output,
+            "T0029",
+            "R19",
+            "R04",
+            "R16",
+            recommendedTrace,
+            pressureTrace);
+        WriteAssignmentContext(
+            output,
+            "T0039",
+            "R16",
+            "R14",
+            "R19",
+            recommendedTrace,
+            pressureTrace);
         foreach (string taskId in new[] { "T0029", "T0039" })
         {
             TaskOutcomeObservation recommendedTask =
@@ -692,6 +854,56 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     StringComparison.Ordinal)) ??
             "completed-or-missing";
     }
+
+    private static void WriteAssignmentContext(
+        ITestOutputHelper output,
+        string taskId,
+        string recommendedRobotId,
+        string pressureRobotId,
+        string peerRobotId,
+        IReadOnlyList<RunTickObservation> recommendedTrace,
+        IReadOnlyList<RunTickObservation> pressureTrace)
+    {
+        RunTickObservation recommended = recommendedTrace.First(
+            observation =>
+                TaskDetailForRobot(
+                    observation,
+                    recommendedRobotId)
+                .StartsWith(
+                    $"{taskId}:",
+                    StringComparison.Ordinal));
+        RunTickObservation pressure = pressureTrace.First(
+            observation =>
+                TaskDetailForRobot(
+                    observation,
+                    pressureRobotId)
+                .StartsWith(
+                    $"{taskId}:",
+                    StringComparison.Ordinal));
+        output.WriteLine(
+            $"PRESSURE-TRACE-ASSIGN-CONTEXT,{taskId}," +
+            $"recommendedTick={recommended.Tick}," +
+            $"recommendedRobot={recommendedRobotId}:" +
+            $"{TaskDetailForRobot(recommended, recommendedRobotId)}," +
+            $"peer={peerRobotId}:" +
+            $"{TaskDetailForRobot(recommended, peerRobotId)};" +
+            $"pressureTick={pressure.Tick}," +
+            $"pressureRobot={pressureRobotId}:" +
+            $"{TaskDetailForRobot(pressure, pressureRobotId)}," +
+            $"near={recommendedRobotId}:" +
+            $"{TaskDetailForRobot(pressure, recommendedRobotId)}," +
+            $"peer={peerRobotId}:" +
+            $"{TaskDetailForRobot(pressure, peerRobotId)}");
+    }
+
+    private static string TaskDetailForRobot(
+        RunTickObservation observation,
+        string robotId) =>
+        observation.NonTerminalTasks
+            .Split('|', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(item =>
+                item.Split(':').ElementAtOrDefault(2) == robotId) ??
+        "idle-or-terminal";
 
     [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
@@ -1951,7 +2163,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int pressureLeaseSuspensionProbeTicks = 0,
         int robotCount = 20,
         List<RunTickObservation>? observations = null,
-        List<TaskOutcomeObservation>? taskOutcomes = null)
+        List<TaskOutcomeObservation>? taskOutcomes = null,
+        ITaskAssignmentPolicy? assignmentPolicy = null)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1964,6 +2177,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     new InitialRobotPlacementOptions(
                         InitialRobotPlacementMode.StratifiedByWorkArea,
                         seed),
+                assignmentPolicy: assignmentPolicy,
                 scenarioTuning: new ScenarioTuningOptions(
                     EnableTimeWindowLease: enabled,
                     RealtimeEtaShadow: new RealtimeEtaShadowOptions(

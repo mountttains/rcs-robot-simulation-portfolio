@@ -71,10 +71,19 @@ public static class ScenarioCompositionRoot
         IExecutionPreparationFrontierPolicy preparationFrontierPolicy =
             catalog.CreateExecutionPreparationFrontierPolicy(
                 profile.Execution);
+        ScenarioTuningOptions resolvedScenarioTuning =
+            scenarioTuning ?? ScenarioTuningOptions.Default;
+        var fairnessAssignmentOptions =
+            new FairnessBoundedTrafficAwareAssignmentOptions(
+                resolvedScenarioTuning
+                    .AssignmentFairnessMaxAssignmentCountLead,
+                resolvedScenarioTuning
+                    .AssignmentMinimumEtaSavingSeconds);
         ITaskAssignmentPolicy resolvedAssignmentPolicy =
             assignmentPolicy
             ?? TaskAssignmentPolicyFactory.CreateById(
-                profile.Task.AssignmentPolicyId);
+                profile.Task.AssignmentPolicyId,
+                fairnessAssignmentOptions);
         ITaskReturnPolicy resolvedReturnPolicy =
             returnPolicy
             ?? TaskReturnPolicyFactory.CreateById(
