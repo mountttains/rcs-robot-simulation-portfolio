@@ -166,22 +166,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
 
         var supervisor = new InvariantSupervisor();
         int conflicts = 0;
-        var recoveryEvents = new List<string>();
         for (int tick = 0; tick < TickLimit; tick++)
         {
-            int recoveryCountBefore =
-                scenario.Fleet.DeadlockRecoveryCount;
             scenario.Step();
             FleetSnapshot snapshot = scenario.Fleet.GetSnapshot();
             conflicts += supervisor.Check(snapshot).Count;
-            if (scenario.Fleet.DeadlockRecoveryCount >
-                recoveryCountBefore)
-            {
-                recoveryEvents.Add(
-                    $"{tick}:{string.Join(
-                        '>',
-                        snapshot.DeadlockCycle)}");
-            }
             if (tasks.All(task => task.IsTerminal))
             {
                 break;
@@ -210,7 +199,14 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             lease.IssuedCount,
             lease.RenewedCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
-            Array.AsReadOnly(recoveryEvents.ToArray()),
+            Array.AsReadOnly(
+                scenario.Fleet
+                    .CaptureDeadlockCycleRecoveryObservations()
+                    .Select(observation =>
+                        $"{observation.Tick}:" +
+                        $"{string.Join('>', observation.RobotIds)}" +
+                        $":{observation.VictimRobotId ?? "-"}")
+                    .ToArray()),
             conflicts);
     }
 

@@ -243,6 +243,11 @@ public readonly record struct RobotMotionConfigurationSnapshot(
     double AccelerationMps2,
     double AngularSpeedDegPerSec);
 
+public sealed record DeadlockCycleRecoveryObservation(
+    long Tick,
+    IReadOnlyList<string> RobotIds,
+    string? VictimRobotId);
+
 /// <summary>批量 handoff 中一个机器人的目标。</summary>
 public readonly record struct BatchPathGoal(
     string RobotId,
@@ -430,6 +435,8 @@ public sealed class FleetSimulation : IDisposable
     private int _pathCacheMissCount;
     private int _pathCacheInvalidatedEntryCount;
     private int _unchangedPathInstallSkippedCount;
+    private readonly List<DeadlockCycleRecoveryObservation>
+        _deadlockCycleRecoveryObservations = new();
     private double _totalPathPlanningMilliseconds;
     private int _trafficAwarePlanningCount;
     private int _trafficAwarePlanningFallbackCount;
@@ -904,6 +911,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         checkpointTraffic.RestoreCheckpoint(checkpoint.Traffic);
+        _deadlockCycleRecoveryObservations.Clear();
         if (checkpoint.TimeWindowLeases is { } leaseCheckpoint)
         {
             if (_trafficScheduler is not
@@ -989,6 +997,7 @@ public sealed class FleetSimulation : IDisposable
     /// <summary>累计消耗的执行失败自动重试次数。</summary>
     public int ExecutionRetryCount => _executionRetryCount;
 
+
     public int PreparedPathCount => _preparedPathCount;
 
     public int PreparedPathAcceptedCount => _preparedPathAcceptedCount;
@@ -1069,6 +1078,11 @@ public sealed class FleetSimulation : IDisposable
             robotId,
             StringComparison.Ordinal);
     }
+
+    public IReadOnlyList<DeadlockCycleRecoveryObservation>
+        CaptureDeadlockCycleRecoveryObservations() =>
+        Array.AsReadOnly(
+            _deadlockCycleRecoveryObservations.ToArray());
 
     /// <summary>读取累计运行指标。</summary>
     public FleetRuntimeMetrics GetRuntimeMetrics() =>
@@ -1334,6 +1348,7 @@ public sealed class FleetSimulation : IDisposable
         {
             resetScheduler.Reset();
         }
+        _deadlockCycleRecoveryObservations.Clear();
         foreach (AgvRobot robot in _robots)
         {
             RobotPlan plan = _plans[robot.RobotId];
@@ -5311,6 +5326,9 @@ public sealed class FleetSimulation : IDisposable
         }
 
         victimPlan.SetDispatchState(DispatchState.Recovering);
+        RecordDeadlockCycleRecoveryObservation(
+            cycle,
+            victim.RobotId);
         victimPlan.Deadlock.RecordAttempt(
             victimPlan.Execution.State.PathIndex);
 
@@ -5319,6 +5337,23 @@ public sealed class FleetSimulation : IDisposable
         {
             FailRobot(victim.RobotId, victimPlan);
         }
+    }
+
+    private void RecordDeadlockCycleRecoveryObservation(
+        IReadOnlyList<string> cycle,
+        string? victimRobotId)
+    {
+        const int maxObservations = 2_048;
+        if (_deadlockCycleRecoveryObservations.Count >=
+            maxObservations)
+        {
+            _deadlockCycleRecoveryObservations.RemoveAt(0);
+        }
+        _deadlockCycleRecoveryObservations.Add(
+            new DeadlockCycleRecoveryObservation(
+                _tickCount,
+                Array.AsReadOnly(cycle.ToArray()),
+                victimRobotId));
     }
 
     /// <summary>
