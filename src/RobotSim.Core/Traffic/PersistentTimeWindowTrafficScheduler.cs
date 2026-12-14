@@ -232,6 +232,12 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     /// <summary>联合选路中被组合方案替换候选的机器人累计次数。</summary>
     public int JointLeaseAwareRouteSelectionCount { get; init; }
 
+    /// <summary>联合选路单次实际参与枚举的最大候选车辆数。</summary>
+    public int MaxJointLeaseRouteRobotsEvaluated { get; init; }
+
+    /// <summary>联合选路累计求值的候选组合数量。</summary>
+    public long JointLeaseRouteCombinationEvaluationCount { get; init; }
+
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
             false,
@@ -1024,6 +1030,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _selectivePriorityPreemptionCount;
     private int _leaseAwareRouteSelectionCount;
     private int _jointLeaseAwareRouteSelectionCount;
+    private int _maxJointLeaseRouteRobotsEvaluated;
+    private long _jointLeaseRouteCombinationEvaluationCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1079,6 +1087,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int JointLeaseAwareRouteSelectionCount =>
         _jointLeaseAwareRouteSelectionCount;
+
+    public int MaxJointLeaseRouteRobotsEvaluated =>
+        _maxJointLeaseRouteRobotsEvaluated;
+
+    public long JointLeaseRouteCombinationEvaluationCount =>
+        _jointLeaseRouteCombinationEvaluationCount;
 
     public bool ConflictAwareReroutingEnabled =>
         Options.EnableConflictAwareRerouting;
@@ -1246,6 +1260,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _leaseAwareRouteSelectionCount,
             JointLeaseAwareRouteSelectionCount =
                 _jointLeaseAwareRouteSelectionCount,
+            MaxJointLeaseRouteRobotsEvaluated =
+                _maxJointLeaseRouteRobotsEvaluated,
+            JointLeaseRouteCombinationEvaluationCount =
+                _jointLeaseRouteCombinationEvaluationCount,
         };
     }
 
@@ -1564,6 +1582,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             return;
         }
+        _maxJointLeaseRouteRobotsEvaluated = Math.Max(
+            _maxJointLeaseRouteRobotsEvaluated,
+            variableRobots.Count);
 
         TimeWindowLease[] activeLeases = _leaseTable
             .CaptureLeases()
@@ -1599,6 +1620,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         JointRouteMetrics best = baseline;
         int[]? bestChoices = null;
         int combinationCount = 1 << variableRobots.Count;
+        _jointLeaseRouteCombinationEvaluationCount =
+            SaturatingAdd(
+                _jointLeaseRouteCombinationEvaluationCount,
+                combinationCount);
         for (int mask = 1; mask < combinationCount; mask++)
         {
             for (int index = 0;
@@ -2051,6 +2076,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _selectivePriorityPreemptionCount = 0;
         _leaseAwareRouteSelectionCount = 0;
         _jointLeaseAwareRouteSelectionCount = 0;
+        _maxJointLeaseRouteRobotsEvaluated = 0;
+        _jointLeaseRouteCombinationEvaluationCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

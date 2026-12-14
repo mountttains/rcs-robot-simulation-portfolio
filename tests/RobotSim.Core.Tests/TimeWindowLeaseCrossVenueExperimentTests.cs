@@ -779,6 +779,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 $"deferred={result.LeaseDeferred}," +
                 $"gateRejected={result.LeaseGateRejections}," +
                 $"jointSelections={result.JointLeaseAwareRouteSelections}," +
+                $"maxJointRobots={result.MaxJointRouteRobotsEvaluated}," +
+                $"combinations={result.JointRouteCombinationsEvaluated}," +
                 $"conflicts={result.Conflicts}");
             Assert.Equal(0, result.Conflicts);
             Assert.True(result.Completed > 0);
@@ -1118,6 +1120,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .LeaseAwareRouteSelectionCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .JointLeaseAwareRouteSelectionCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .MaxJointLeaseRouteRobotsEvaluated ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .JointLeaseRouteCombinationEvaluationCount ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1160,6 +1166,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int SelectivePreemptions,
         int LeaseAwareRouteSelections,
         int JointLeaseAwareRouteSelections,
+        int MaxJointRouteRobotsEvaluated,
+        long JointRouteCombinationsEvaluated,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,
