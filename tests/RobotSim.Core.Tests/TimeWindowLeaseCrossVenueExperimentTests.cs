@@ -788,6 +788,73 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesLeaseHorizons1_2_4()
+    {
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (int? horizon in new int?[] { null, 1, 2, 4 })
+            {
+                RunResult result = Run(
+                    ShowcaseVenue.Default,
+                    seed: seed,
+                    enabled: horizon is not null,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: horizon ?? 4);
+                output.WriteLine(
+                    $"LEASE-HORIZON,{seed}:{(horizon is null ? "off" : horizon)}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void Warehouses_CompareLeaseOffAndHorizon1()
+    {
+        foreach (string venueId in new[]
+                 {
+                     "warehouse-a",
+                     "warehouse-b",
+                     "warehouse-c",
+                 })
+        {
+            ShowcaseVenue venue = FindSelectableVenue(venueId);
+            foreach (int? horizon in new int?[] { null, 1 })
+            {
+                RunResult result = Run(
+                    venue,
+                    seed: 20261215,
+                    enabled: horizon is not null,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: horizon ?? 1);
+                output.WriteLine(
+                    $"WAREHOUSE-LEASE-HORIZON,{venueId}:" +
+                    $"{(horizon is null ? "off" : "h1")}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -949,7 +1016,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int maxConflictReroutesPerGoal = 1,
         bool enableInitialLeaseAwareRouteSelection = false,
         bool enableJointLeaseAwareRouteSelection = false,
-        int maxJointLeaseRouteRobots = 6)
+        int maxJointLeaseRouteRobots = 6,
+        int horizonCells = 4)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -976,7 +1044,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         UseObservedDelayInWaitDecision:
                             useObservedDelayInWaitDecision),
                     TimeWindowLease: new TimeWindowLeaseOptions(
-                        HorizonCells: 4,
+                        HorizonCells: horizonCells,
                         SafetyBufferTicks: 2,
                         ValidityTicks: validityTicks,
                         ActivationOffsetTicks:
