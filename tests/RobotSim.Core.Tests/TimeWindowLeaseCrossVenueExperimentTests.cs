@@ -708,6 +708,45 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesInitialLeaseAwareRouteSelection()
+    {
+        var samples = new List<(string Label, RunResult Result)>();
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (bool leaseAware in new[] { false, true })
+            {
+                samples.Add((
+                    $"{seed}:{(leaseAware ? "lease-aware-on" : "baseline")}",
+                    Run(
+                        ShowcaseVenue.Default,
+                        seed: seed,
+                        enabled: true,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        enableInitialLeaseAwareRouteSelection:
+                            leaseAware)));
+            }
+        }
+
+        foreach ((string label, RunResult result) in samples)
+        {
+            output.WriteLine(
+                $"LEASE-AWARE-ROUTE-SELECTION,{label}," +
+                $"completed={result.Completed}," +
+                $"throughput={result.Throughput:0.###}," +
+                $"wait={result.WaitingRobotTicks}," +
+                $"recovery={result.Recoveries}," +
+                $"plans={result.PathPlans}," +
+                $"deferred={result.LeaseDeferred}," +
+                $"gateRejected={result.LeaseGateRejections}," +
+                $"routeSelections={result.LeaseAwareRouteSelections}," +
+                $"conflicts={result.Conflicts}");
+            Assert.Equal(0, result.Conflicts);
+            Assert.True(result.Completed > 0);
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -866,7 +905,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool enableSelectivePriorityPreemption = false,
         bool enableAdaptiveLeaseConflictResolution = false,
         bool enableConflictAwareRerouting = false,
-        int maxConflictReroutesPerGoal = 1)
+        int maxConflictReroutesPerGoal = 1,
+        bool enableInitialLeaseAwareRouteSelection = false)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -908,7 +948,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         EnableConflictAwareRerouting:
                             enableConflictAwareRerouting,
                         MaxConflictReroutesPerGoal:
-                            maxConflictReroutesPerGoal)));
+                            maxConflictReroutesPerGoal,
+                        EnableInitialLeaseAwareRouteSelection:
+                            enableInitialLeaseAwareRouteSelection)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1027,6 +1069,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .ConflictPrefixTruncationCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .SelectivePriorityPreemptionCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .LeaseAwareRouteSelectionCount ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1067,6 +1111,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int LeaseGateRejections,
         int LeasePrefixTruncations,
         int SelectivePreemptions,
+        int LeaseAwareRouteSelections,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,

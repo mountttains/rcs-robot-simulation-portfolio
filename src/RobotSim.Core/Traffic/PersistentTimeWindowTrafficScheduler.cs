@@ -16,7 +16,8 @@ public sealed record TimeWindowLeaseOptions(
     bool EnableSelectivePriorityPreemption = false,
     bool EnableAdaptiveLeaseConflictResolution = false,
     bool EnableConflictAwareRerouting = false,
-    int MaxConflictReroutesPerGoal = 1)
+    int MaxConflictReroutesPerGoal = 1,
+    bool EnableInitialLeaseAwareRouteSelection = false)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -215,6 +216,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>只撤销真正冲突的低优先级租约的累计次数。</summary>
     public int SelectivePriorityPreemptionCount { get; init; }
+
+    /// <summary>首次多候选选路因租约冲突更少而替换原选择结果的累计次数。</summary>
+    public int LeaseAwareRouteSelectionCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1006,6 +1010,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _reservationGateRejectionCount;
     private int _conflictPrefixTruncationCount;
     private int _selectivePriorityPreemptionCount;
+    private int _leaseAwareRouteSelectionCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1055,6 +1060,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int SelectivePriorityPreemptionCount =>
         _selectivePriorityPreemptionCount;
+
+    public int LeaseAwareRouteSelectionCount =>
+        _leaseAwareRouteSelectionCount;
 
     public bool ConflictAwareReroutingEnabled =>
         Options.EnableConflictAwareRerouting;
@@ -1218,6 +1226,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _conflictPrefixTruncationCount,
             SelectivePriorityPreemptionCount =
                 _selectivePriorityPreemptionCount,
+            LeaseAwareRouteSelectionCount =
+                _leaseAwareRouteSelectionCount,
         };
     }
 
@@ -1334,6 +1344,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             TrafficSchedulingDecision innerDecision =
                 decisions[robot.RobotId];
+            innerDecision = SelectInitialLeaseAwareRoute(
+                robot,
+                innerDecision,
+                request.Tick);
             decisions[robot.RobotId] = AdmitRobotLeases(
                 robot,
                 request.Tick,
@@ -1347,6 +1361,121 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 .Select(robot => decisions[robot.RobotId])
                 .ToArray());
     }
+
+    private TrafficSchedulingDecision SelectInitialLeaseAwareRoute(
+        TrafficSchedulingRobotContext robot,
+        TrafficSchedulingDecision innerDecision,
+        long tick)
+    {
+        if (!Options.EnableInitialLeaseAwareRouteSelection ||
+            innerDecision.Action !=
+                TrafficSchedulingAction.Proceed ||
+            robot.HasActivePath ||
+            innerDecision.SelectedRouteIndex < 0 ||
+            innerDecision.SelectedRouteIndex >=
+                robot.RouteCandidates.Count)
+        {
+            return innerDecision;
+        }
+
+        TrafficRouteCandidate baseline =
+            robot.RouteCandidates[innerDecision.SelectedRouteIndex];
+        HashSet<GridPosition> leasedCells = _leaseTable
+            .CaptureLeases()
+            .Where(lease =>
+                !string.Equals(
+                    lease.RobotId,
+                    robot.RobotId,
+                    StringComparison.Ordinal) &&
+                lease.EndTick > tick &&
+                lease.ValidUntilTick >= tick)
+            .Select(lease => lease.Cell)
+            .ToHashSet();
+        int baselineConflicts = CountLeaseConflicts(
+            baseline.Cells,
+            leasedCells);
+        if (baselineConflicts == 0)
+        {
+            return innerDecision;
+        }
+
+        int bestIndex = innerDecision.SelectedRouteIndex;
+        int bestConflicts = baselineConflicts;
+        int bestCells = baseline.Cells.Count;
+        double baselineSeconds =
+            baseline.EstimatedTravelSeconds ??
+            double.PositiveInfinity;
+        double bestSeconds = baselineSeconds;
+        int bestTurns = baseline.TurnCount;
+        for (int index = 0;
+             index < robot.RouteCandidates.Count;
+             index++)
+        {
+            if (index == innerDecision.SelectedRouteIndex)
+            {
+                continue;
+            }
+            TrafficRouteCandidate candidate =
+                robot.RouteCandidates[index];
+            if (candidate.Cells.Count > baseline.Cells.Count)
+            {
+                continue;
+            }
+            double seconds =
+                candidate.EstimatedTravelSeconds ??
+                double.PositiveInfinity;
+            if (seconds > baselineSeconds)
+            {
+                continue;
+            }
+
+            int conflicts = CountLeaseConflicts(
+                candidate.Cells,
+                leasedCells);
+            bool better =
+                conflicts < bestConflicts ||
+                conflicts == bestConflicts &&
+                (candidate.Cells.Count < bestCells ||
+                 candidate.Cells.Count == bestCells &&
+                 (seconds < bestSeconds ||
+                  seconds == bestSeconds &&
+                  (candidate.TurnCount < bestTurns ||
+                   candidate.TurnCount == bestTurns &&
+                   index < bestIndex)));
+            if (!better)
+            {
+                continue;
+            }
+
+            bestIndex = index;
+            bestConflicts = conflicts;
+            bestCells = candidate.Cells.Count;
+            bestSeconds = seconds;
+            bestTurns = candidate.TurnCount;
+        }
+
+        if (bestIndex == innerDecision.SelectedRouteIndex ||
+            bestConflicts >= baselineConflicts)
+        {
+            return innerDecision;
+        }
+
+        _leaseAwareRouteSelectionCount =
+            SaturatingIncrement(_leaseAwareRouteSelectionCount);
+        return innerDecision with
+        {
+            SelectedRouteIndex = bestIndex,
+            Reason = "time-window-lease-route-selected",
+        };
+    }
+
+    private int CountLeaseConflicts(
+        IReadOnlyList<GridPosition> path,
+        IReadOnlySet<GridPosition> leasedCells) =>
+        path.Skip(1)
+            .Take(Options.HorizonCells)
+            .Distinct()
+            .Count(leasedCells.Contains);
 
     public TrafficSchedulingDecision AdmitInstalledPath(
         TrafficSchedulingRobotContext robot,
@@ -1547,7 +1676,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
             innerDecision.Action,
             innerDecision.Action ==
                 TrafficSchedulingAction.Proceed
-                ? "time-window-lease-admitted"
+                ? string.Equals(
+                    innerDecision.Reason,
+                    "time-window-lease-route-selected",
+                    StringComparison.Ordinal)
+                    ? "time-window-lease-route-admitted"
+                    : "time-window-lease-admitted"
                 : innerDecision.Reason,
             innerDecision.SelectedRouteIndex);
     }
@@ -1638,6 +1772,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _reservationGateRejectionCount = 0;
         _conflictPrefixTruncationCount = 0;
         _selectivePriorityPreemptionCount = 0;
+        _leaseAwareRouteSelectionCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

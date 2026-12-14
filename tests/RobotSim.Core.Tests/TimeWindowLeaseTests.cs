@@ -491,6 +491,74 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_SelectsEqualLengthCandidateWithFewerLeaseConflicts()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                ValidityTicks: 100,
+                EnableInitialLeaseAwareRouteSelection: true));
+        GridPosition current = new(0, 0);
+        GridPosition blockedNext = new(0, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(blockedNext, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        var plain = new TrafficRouteCandidate(
+            "plain",
+            "test",
+            new[]
+            {
+                current,
+                blockedNext,
+                new GridPosition(0, 2),
+            },
+            turnCount: 0,
+            estimatedTravelSeconds: 1.0);
+        var alternative = new TrafficRouteCandidate(
+            "alternative",
+            "test",
+            new[]
+            {
+                current,
+                new GridPosition(1, 0),
+                new GridPosition(1, 1),
+            },
+            turnCount: 1,
+            estimatedTravelSeconds: 1.0);
+        var context = new TrafficSchedulingRobotContext(
+            "R01",
+            current,
+            isTrafficDecisionCandidate: true,
+            hasActivePath: false,
+            needsReservationRequest: false,
+            requestedSegment: null,
+            heldCells: new[] { current },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 1,
+            remainingPathCellCount: 0,
+            routeCandidates: new[] { plain, alternative },
+            pathRevision: 0);
+
+        TrafficSchedulingDecision decision = Decision(
+            scheduler.Schedule(Request(tick: 0, context)),
+            "R01");
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            decision.Action);
+        Assert.Equal(1, decision.SelectedRouteIndex);
+        Assert.Equal(
+            "time-window-lease-route-admitted",
+            decision.Reason);
+        Assert.Equal(1, scheduler.LeaseAwareRouteSelectionCount);
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -904,6 +972,9 @@ public sealed class TimeWindowLeaseTests
             1,
             TimeWindowLeaseOptions.Default
                 .MaxConflictReroutesPerGoal);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableInitialLeaseAwareRouteSelection);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }

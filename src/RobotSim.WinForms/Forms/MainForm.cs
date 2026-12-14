@@ -355,6 +355,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _selectiveLeasePreemptionCheck = new();
     private readonly UiSwitch _adaptiveLeaseConflictCheck = new();
     private readonly UiSwitch _leaseConflictRerouteCheck = new();
+    private readonly UiSwitch _initialLeaseRouteSelectionCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -974,6 +975,8 @@ public sealed class MainForm : Form
                 lease.EnableAdaptiveLeaseConflictResolution;
             _leaseConflictRerouteCheck.Checked =
                 lease.EnableConflictAwareRerouting;
+            _initialLeaseRouteSelectionCheck.Checked =
+                lease.EnableInitialLeaseAwareRouteSelection;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -989,6 +992,8 @@ public sealed class MainForm : Form
             _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _initialLeaseRouteSelectionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
@@ -4171,6 +4176,7 @@ public sealed class MainForm : Form
             _selectiveLeasePreemptionCheck,
             _adaptiveLeaseConflictCheck,
             _leaseConflictRerouteCheck,
+            _initialLeaseRouteSelectionCheck,
         ];
         string[] strategyLabels =
         [
@@ -4192,6 +4198,7 @@ public sealed class MainForm : Form
             "租约选择性优先级抢占",
             "租约自适应冲突治理",
             "租约冲突感知改路",
+            "租约感知首次多候选选路",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4879,6 +4886,8 @@ public sealed class MainForm : Form
             _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _initialLeaseRouteSelectionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
@@ -7926,7 +7935,9 @@ public sealed class MainForm : Form
                     EnableConflictAwareRerouting:
                         _leaseConflictRerouteCheck.Checked,
                     MaxConflictReroutesPerGoal:
-                        (int)_leaseRerouteMaxInput.Value));
+                        (int)_leaseRerouteMaxInput.Value,
+                    EnableInitialLeaseAwareRouteSelection:
+                        _initialLeaseRouteSelectionCheck.Checked));
         if (next == _scenarioTuning)
         {
             return;
