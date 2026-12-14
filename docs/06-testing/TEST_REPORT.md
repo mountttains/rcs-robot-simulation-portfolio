@@ -9609,13 +9609,36 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | Debug Core 构建 | `dotnet build src/RobotSim.Core/RobotSim.Core.csproj --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | 调度、默认配置与地图回读定向 | `dotnet test ... --filter "FullyQualifiedName~SortingDispatcherTests|FullyQualifiedName~ApplicationDefaultsTests|FullyQualifiedName~SampleMapFileTests"` | **50 / 50 通过，0 失败** |
 | Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
-| Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1122 / 1122 通过，0 失败** |
+| Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1125 / 1125 通过，0 失败** |
 | 同卸货口容量 | 容量 1 时只允许一张任务预占，同批其他卸货口仍可派单 | 通过 |
 | 容量释放 | 取消预占任务后，等待任务重新获得绑定 | 通过 |
 | 默认首拍与队列 | 20 车、40 个开放任务首批绑定 15 台；容量 2 下服务位/队列位分配和前移通过 | 通过 |
 | 上下料容量 2/3 实验 | `StationCapacitySensitivityExperimentTests`；20 车、40 单、5 种子、4 个容量组合，共 20 次运行 | **通过；全部 40/40 完成、冲突 0；原始数据见 EXP-0099** |
 | 上料跨车队规模确认 | 同测试类；20/30/40 车、任务数=车辆数×2、5 种子、上料容量 1/2/3，共 45 次运行 | **通过；冲突 0；最优容量随车数变化，原始数据见 EXP-0100** |
+| 可配置效率参数 | `ApplicationDefaultsTests` 覆盖上料/格口容量、任务深度和超地图容量拒绝 | 通过 |
+| 高级策略配置 | `ApplicationDefaultsTests` 覆盖九个布尔策略覆盖与生效值；真实窗口设置页已人工观察 | 通过 |
+| 高级策略默认消融 | Release；`StrategyDefaultAblationExperimentTests`，20/30 车 × 3 种子 × 10 策略臂，共 60 次 | **通过；同格/监督冲突 0；结果见 EXP-0101** |
+| 交通安全路径平滑 | Release；20/30 车 × 3 种子 × 开/关，共 12 次；另有动态拥堵新格拒绝单测 | **通过；冲突 0；结果见 EXP-0102** |
+| 四场地平滑与遗留问题 | Release；4 场地 × 3 种子 × 3 平滑模式，共 36 次 | **通过；全部 40/40、冲突 0；旧平滑恢复默认，见 EXP-0103** |
+| 目标释放事件配置 | `ApplicationDefaultsTests`、`EventReplanTriggerPolicyTests` 共 39 项通过 | 通过 |
 
 首次并行执行测试与构建时，测试进程遇到 `VBCSCompiler` 对 Core DLL 的写锁，属于
 并行动作冲突；改以串行执行后测试全部通过。未执行 Core Full、Release 解决方案、
 真实窗口、30/40 车及多地图容量矩阵；ADR-0036 仍需扩展实验。
+## 测试批次 — 2026-12-14 效率运行时增强与实时 ETA 影子层
+
+| 项目 | 实际命令/范围 | 结果 |
+|---|---|---|
+| Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
+| Debug Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1143 / 1143 通过，0 失败** |
+| Release 解决方案构建 | `dotnet build RcsRobotSimulation.sln -c Release --no-restore --nologo` | **通过，0 警告 / 0 错误** |
+| Release Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -Configuration Release -NoRestore` | **1143 / 1143 通过，0 失败** |
+| 空闲离场定向 | `IdleEvacuationTests` | **5 / 5 通过**，含偏移服务格、下一任务优先、关闭退化、参数拒绝 |
+| 路线缓存定向 | `RoutePlanningCacheTests` | **4 / 4 通过**，含 LRU、版本失效、手工停止失效 |
+| 车队规模预设定向 | `FleetScaleStrategyPresetTests` | **4 / 4 通过**，含预设候选和默认关闭 |
+| 实时 ETA 定向 | `RealtimeEtaShadowTests` | **5 / 5 通过**，含过期/失效/上界/只读不变 |
+| 四场地离场宽限实验 | Release；4 场地 × 3 种子 × 4 臂 | **通过；48 次冲突 0；见 EXP-0104** |
+| 30 车预设复验 | Release；分拣中心 × 3 种子 × 2 臂 | **通过；6 次冲突 0；预设未优于均衡** |
+| 故障证据回读 | Fast 回归内覆盖新增 fleet tuning 字段 | 通过 |
+
+未执行：Core Full、Release 全量、真实窗口长时间运行和 40 车/多任务到达分布矩阵。
