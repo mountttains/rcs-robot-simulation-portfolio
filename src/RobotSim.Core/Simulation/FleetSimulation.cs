@@ -4591,49 +4591,6 @@ public sealed class FleetSimulation : IDisposable
                     "traffic-route-load-balancing",
                     balanced));
             }
-            if (_leaseRoutingSignal is
-                {
-                    LeaseAwareRouteCandidateGenerationEnabled: true,
-                } leaseSignal)
-            {
-                GridPosition[] leasedCells = leaseSignal
-                    .CaptureActiveLeases(
-                        entry.Robot.RobotId,
-                        _tickCount)
-                    .Select(lease => lease.Cell)
-                    .Distinct()
-                    .ToArray();
-                if (leasedCells.Length > 0)
-                {
-                    int leasePenalty = (int)Math.Min(
-                        int.MaxValue / 4L,
-                        (long)PathCostModel.StepWeight *
-                            (leaseSignal.RoutingHorizonCells + 1));
-                    var leasePenalties = leasedCells.ToDictionary(
-                        cell => cell,
-                        _ => leasePenalty);
-                    PathResult leaseAvoiding = PlanPath(
-                        entry.Robot,
-                        entry.CurrentCell,
-                        entry.Goal,
-                        leaseSignal.RoutingHorizonCells,
-                        leasePenalties);
-                    _trafficRouteCandidatePlanningCount =
-                        SaturatingIncrement(
-                            _trafficRouteCandidatePlanningCount);
-                    if (leaseAvoiding.Success &&
-                        !candidates.Any(candidate =>
-                            candidate.Cells.SequenceEqual(
-                                leaseAvoiding.Cells)))
-                    {
-                        candidates.Add(CreateTrafficRouteCandidate(
-                            "lease-avoiding",
-                            "time-window-lease-avoiding",
-                            leaseAvoiding));
-                    }
-                }
-            }
-
             _trafficRouteCandidates[entry.Robot.RobotId] =
                 Array.AsReadOnly(candidates.ToArray());
         }
@@ -4774,6 +4731,9 @@ public sealed class FleetSimulation : IDisposable
             ?? throw new InvalidOperationException(
                 $"全局交通调度策略 {_trafficSchedulerPolicyId} 返回了 null。");
         schedulingPlan.ValidateFor(request);
+        schedulingPlan = RefineInitialRoutesWithLeaseOverlays(
+            request,
+            schedulingPlan);
         ObserveSchedulerBlockingRelations(schedulingPlan);
 
         var robotsById = _robots.ToDictionary(
@@ -4897,6 +4857,140 @@ public sealed class FleetSimulation : IDisposable
         }
 
         _trafficRouteCandidates.Clear();
+    }
+
+    private TrafficSchedulingPlan RefineInitialRoutesWithLeaseOverlays(
+        TrafficSchedulingRequest request,
+        TrafficSchedulingPlan selectedPlan)
+    {
+        if (_trafficScheduler is not
+                ITimeWindowLeaseRouteRefinementPolicy refinementPolicy ||
+            _leaseRoutingSignal is not
+                {
+                    LeaseAwareRouteCandidateGenerationEnabled: true,
+                } leaseSignal)
+        {
+            return selectedPlan;
+        }
+
+        var overlays =
+            new Dictionary<string, IReadOnlyList<TrafficRouteCandidate>>(
+                StringComparer.Ordinal);
+        foreach (TrafficSchedulingDecision decision in
+                 selectedPlan.Decisions)
+        {
+            if (decision.SelectedRouteIndex < 0)
+            {
+                continue;
+            }
+            TrafficSchedulingRobotContext? context = request.Robots
+                .FirstOrDefault(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        decision.RobotId,
+                        StringComparison.Ordinal));
+            if (context is null ||
+                context.HasActivePath ||
+                !_trafficRouteCandidates.TryGetValue(
+                    decision.RobotId,
+                    out IReadOnlyList<TrafficRouteCandidate>?
+                        baseCandidates) ||
+                !_plans.TryGetValue(
+                    decision.RobotId,
+                    out RobotPlan? plan) ||
+                FindRobot(decision.RobotId) is not { } robot ||
+                !plan.Execution.TryGetGoal(out GridPosition goal))
+            {
+                continue;
+            }
+
+            GridPosition[] leasedCells = leaseSignal
+                .CaptureActiveLeases(
+                    decision.RobotId,
+                    _tickCount)
+                .Select(lease => lease.Cell)
+                .Distinct()
+                .ToArray();
+            if (leasedCells.Length == 0)
+            {
+                continue;
+            }
+
+            int leasePenalty = (int)Math.Min(
+                int.MaxValue / 4L,
+                (long)PathCostModel.StepWeight *
+                    (leaseSignal.RoutingHorizonCells + 1));
+            var leasePenalties = leasedCells.ToDictionary(
+                cell => cell,
+                _ => leasePenalty);
+            PathResult leaseAvoiding = PlanPath(
+                robot,
+                context.CurrentCell,
+                goal,
+                leaseSignal.RoutingHorizonCells,
+                leasePenalties);
+            _trafficRouteCandidatePlanningCount =
+                SaturatingIncrement(
+                    _trafficRouteCandidatePlanningCount);
+            if (!leaseAvoiding.Success ||
+                baseCandidates.Any(candidate =>
+                    candidate.Cells.SequenceEqual(
+                        leaseAvoiding.Cells)))
+            {
+                continue;
+            }
+
+            overlays[decision.RobotId] = new[]
+            {
+                CreateTrafficRouteCandidate(
+                    "lease-avoiding",
+                    "time-window-lease-avoiding",
+                    leaseAvoiding),
+            };
+        }
+        if (overlays.Count == 0)
+        {
+            return selectedPlan;
+        }
+
+        IReadOnlyDictionary<string, int> overrides =
+            refinementPolicy.SelectRouteOverrides(
+                request,
+                selectedPlan,
+                overlays);
+        if (overrides.Count == 0)
+        {
+            return selectedPlan;
+        }
+
+        foreach ((string robotId, IReadOnlyList<TrafficRouteCandidate>
+                     robotOverlays) in overlays)
+        {
+            if (!overrides.ContainsKey(robotId))
+            {
+                continue;
+            }
+            IReadOnlyList<TrafficRouteCandidate> baseCandidates =
+                _trafficRouteCandidates[robotId];
+            _trafficRouteCandidates[robotId] = Array.AsReadOnly(
+                baseCandidates
+                    .Concat(robotOverlays)
+                    .ToArray());
+        }
+        return new TrafficSchedulingPlan(
+            selectedPlan.Decisions
+                .Select(decision =>
+                    overrides.TryGetValue(
+                        decision.RobotId,
+                        out int selectedIndex)
+                        ? decision with
+                        {
+                            SelectedRouteIndex = selectedIndex,
+                            Reason =
+                                "time-window-joint-lease-route-selected",
+                        }
+                        : decision)
+                .ToArray());
     }
 
     private bool InstallFleetExecutablePath(

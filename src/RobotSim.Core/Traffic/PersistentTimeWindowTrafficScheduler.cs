@@ -144,6 +144,17 @@ public interface ITimeWindowLeasePathAdmissionPort
         IReadOnlyDictionary<string, int> priorityRanks);
 }
 
+/// <summary>在内层调度器完成原选路后，评估只属于租约层的旁路候选覆盖。</summary>
+public interface ITimeWindowLeaseRouteRefinementPolicy
+{
+    /// <summary>返回需要替换的机器人路线索引；索引相对“原候选 + 覆盖候选”。</summary>
+    IReadOnlyDictionary<string, int> SelectRouteOverrides(
+        TrafficSchedulingRequest request,
+        TrafficSchedulingPlan selectedPlan,
+        IReadOnlyDictionary<string, IReadOnlyList<TrafficRouteCandidate>>
+            overlayCandidates);
+}
+
 /// <summary>向路径层提供只读租约冲突信号，不直接触发或安装路径。</summary>
 public interface ITimeWindowLeaseRoutingSignal
 {
@@ -1022,6 +1033,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
       ITimeWindowLeaseCheckpointPort,
       ITimeWindowLeaseReservationValidator,
       ITimeWindowLeasePathAdmissionPort,
+      ITimeWindowLeaseRouteRefinementPolicy,
       ITimeWindowLeaseRoutingSignal
 {
     private readonly ITrafficScheduler _inner;
@@ -1376,12 +1388,6 @@ public sealed class PersistentTimeWindowTrafficScheduler
         var decisions = innerPlan.Decisions.ToDictionary(
             decision => decision.RobotId,
             StringComparer.Ordinal);
-        SelectJointLeaseAwareRoutes(
-            request,
-            decisions,
-            request.Tick,
-            priority);
-
         foreach (TrafficSchedulingRobotContext robot in request.Robots
                      .Where(robot =>
                          robot.IsTrafficDecisionCandidate)
@@ -1526,11 +1532,72 @@ public sealed class PersistentTimeWindowTrafficScheduler
             .Distinct()
             .Count(leasedCells.Contains);
 
+    public IReadOnlyDictionary<string, int> SelectRouteOverrides(
+        TrafficSchedulingRequest request,
+        TrafficSchedulingPlan selectedPlan,
+        IReadOnlyDictionary<string, IReadOnlyList<TrafficRouteCandidate>>
+            overlayCandidates)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(selectedPlan);
+        ArgumentNullException.ThrowIfNull(overlayCandidates);
+        if (!Options.EnableJointLeaseAwareRouteSelection ||
+            Options.MaxJointLeaseRouteRobots == 0)
+        {
+            return new Dictionary<string, int>(
+                StringComparer.Ordinal);
+        }
+
+        selectedPlan.ValidateFor(request);
+        var combinedCandidates =
+            new Dictionary<string, IReadOnlyList<TrafficRouteCandidate>>(
+                StringComparer.Ordinal);
+        foreach (TrafficSchedulingRobotContext robot in request.Robots)
+        {
+            IReadOnlyList<TrafficRouteCandidate> overlays =
+                overlayCandidates.TryGetValue(
+                    robot.RobotId,
+                    out IReadOnlyList<TrafficRouteCandidate>? found)
+                    ? found
+                    : Array.Empty<TrafficRouteCandidate>();
+            combinedCandidates[robot.RobotId] =
+                Array.AsReadOnly(
+                    robot.RouteCandidates
+                        .Concat(overlays)
+                        .ToArray());
+        }
+
+        var decisions = selectedPlan.Decisions.ToDictionary(
+            decision => decision.RobotId,
+            StringComparer.Ordinal);
+        SelectJointLeaseAwareRoutes(
+            request,
+            decisions,
+            request.Tick,
+            BuildPriority(request),
+            combinedCandidates);
+        return decisions
+            .Where(pair =>
+                pair.Value.SelectedRouteIndex !=
+                selectedPlan.Decisions.Single(decision =>
+                    string.Equals(
+                        decision.RobotId,
+                        pair.Key,
+                        StringComparison.Ordinal))
+                    .SelectedRouteIndex)
+            .ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.SelectedRouteIndex,
+                StringComparer.Ordinal);
+    }
+
     private void SelectJointLeaseAwareRoutes(
         TrafficSchedulingRequest request,
         Dictionary<string, TrafficSchedulingDecision> decisions,
         long tick,
-        IReadOnlyDictionary<string, int> priority)
+        IReadOnlyDictionary<string, int> priority,
+        IReadOnlyDictionary<string, IReadOnlyList<TrafficRouteCandidate>>
+            candidatesById)
     {
         if (!Options.EnableJointLeaseAwareRouteSelection ||
             Options.MaxJointLeaseRouteRobots == 0)
@@ -1547,18 +1614,23 @@ public sealed class PersistentTimeWindowTrafficScheduler
             int AlternativeIndex)>();
         foreach (TrafficSchedulingRobotContext robot in request.Robots
                      .Where(robot =>
-                         !robot.HasActivePath &&
-                         robot.RouteCandidates.Count > 1)
+                         !robot.HasActivePath)
                      .OrderBy(robot => priority[robot.RobotId])
                      .ThenBy(robot => robot.RobotId, StringComparer.Ordinal))
         {
+            IReadOnlyList<TrafficRouteCandidate> candidates =
+                candidatesById[robot.RobotId];
+            if (candidates.Count <= 1)
+            {
+                continue;
+            }
             TrafficSchedulingDecision decision =
                 decisions[robot.RobotId];
             if (decision.Action !=
                     TrafficSchedulingAction.Proceed ||
                 decision.SelectedRouteIndex < 0 ||
                 decision.SelectedRouteIndex >=
-                    robot.RouteCandidates.Count)
+                    candidates.Count)
             {
                 continue;
             }
@@ -1568,12 +1640,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 decision.SelectedRouteIndex));
             int alternativeIndex = -1;
             for (int index = 0;
-                 index < robot.RouteCandidates.Count;
+                 index < candidates.Count;
                  index++)
             {
                 if (index != decision.SelectedRouteIndex &&
                     string.Equals(
-                        robot.RouteCandidates[index].CandidateId,
+                        candidates[index].CandidateId,
                         "lease-avoiding",
                         StringComparison.Ordinal))
                 {
@@ -1584,7 +1656,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
             if (alternativeIndex < 0)
             {
                 alternativeIndex = Enumerable
-                    .Range(0, robot.RouteCandidates.Count)
+                    .Range(0, candidates.Count)
                     .FirstOrDefault(index =>
                         index != decision.SelectedRouteIndex,
                         defaultValue: -1);
@@ -1634,7 +1706,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
             variablePositions,
             choices,
             activeLeases,
-            tick);
+            tick,
+            candidatesById);
         if (baseline.LeaseConflicts == 0)
         {
             return;
@@ -1663,7 +1736,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 variablePositions,
                 choices,
                 activeLeases,
-                tick);
+                tick,
+                candidatesById);
             bool acceptable =
                 candidate.LeaseConflicts <
                     baseline.LeaseConflicts &&
@@ -1717,7 +1791,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
         IReadOnlyDictionary<string, int> variablePositions,
         IReadOnlyList<int> choices,
         IReadOnlyList<TimeWindowLease> activeLeases,
-        long tick)
+        long tick,
+        IReadOnlyDictionary<string, IReadOnlyList<TrafficRouteCandidate>>
+            candidatesById)
     {
         int leaseConflicts = 0;
         int cells = 0;
@@ -1734,7 +1810,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 ? choices[variablePosition]
                 : selectedIndex;
             TrafficRouteCandidate candidate =
-                robot.RouteCandidates[index];
+                candidatesById[robot.RobotId][index];
             HashSet<GridPosition> leasedCells = activeLeases
                 .Where(lease =>
                     !string.Equals(

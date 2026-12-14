@@ -641,7 +641,7 @@ public sealed class TimeWindowLeaseTests
             schedulingWaitSinceTick: -1,
             taskPriority: 2,
             remainingPathCellCount: 0,
-            routeCandidates: new[] { a0, noise, a1 },
+            routeCandidates: new[] { a0, noise },
             pathRevision: 0);
         var contextB = new TrafficSchedulingRobotContext(
             "R02",
@@ -654,17 +654,30 @@ public sealed class TimeWindowLeaseTests
             schedulingWaitSinceTick: -1,
             taskPriority: 1,
             remainingPathCellCount: 0,
-            routeCandidates: new[] { b0, b1 },
+            routeCandidates: new[] { b0 },
             pathRevision: 0);
 
-        TrafficSchedulingPlan plan = scheduler.Schedule(
-            Request(tick: 0, contextA, contextB));
+        TrafficSchedulingRequest request =
+            Request(tick: 0, contextA, contextB);
+        TrafficSchedulingPlan basePlan =
+            scheduler.Schedule(request);
+        Assert.Equal(0, Decision(basePlan, "R01").SelectedRouteIndex);
+        Assert.Equal(0, Decision(basePlan, "R02").SelectedRouteIndex);
 
-        Assert.Equal(2, Decision(plan, "R01").SelectedRouteIndex);
-        Assert.Equal(1, Decision(plan, "R02").SelectedRouteIndex);
-        Assert.Equal(
-            "time-window-joint-lease-route-admitted",
-            Decision(plan, "R01").Reason);
+        IReadOnlyDictionary<string, int> overrides =
+            scheduler.SelectRouteOverrides(
+                request,
+                basePlan,
+                new Dictionary<
+                    string,
+                    IReadOnlyList<TrafficRouteCandidate>>
+                {
+                    ["R01"] = new[] { a1 },
+                    ["R02"] = new[] { b1 },
+                });
+
+        Assert.Equal(2, overrides["R01"]);
+        Assert.Equal(1, overrides["R02"]);
         Assert.Equal(2, scheduler.JointLeaseAwareRouteSelectionCount);
     }
 
