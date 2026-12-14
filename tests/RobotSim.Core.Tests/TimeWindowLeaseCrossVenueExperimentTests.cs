@@ -273,6 +273,36 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesObservedEtaDelayGain25And50()
+    {
+        RunResult gain25 = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 25);
+        RunResult gain50 = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 50);
+
+        output.WriteLine(
+            $"SORTING-CENTER-DELAY-GAIN,25,{gain25.Completed}," +
+            $"{gain25.Throughput:0.###},{gain25.WaitingRobotTicks}," +
+            $"{gain25.Recoveries},{gain25.LeaseDeferred}," +
+            $"{gain25.Conflicts}");
+        output.WriteLine(
+            $"SORTING-CENTER-DELAY-GAIN,50,{gain50.Completed}," +
+            $"{gain50.Throughput:0.###},{gain50.WaitingRobotTicks}," +
+            $"{gain50.Recoveries},{gain50.LeaseDeferred}," +
+            $"{gain50.Conflicts}");
+        Assert.Equal(0, gain25.Conflicts);
+        Assert.Equal(0, gain50.Conflicts);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -414,7 +444,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool useDynamicEta = true,
         int validityTicks = 5,
         int activationOffsetTicks = 0,
-        int observedDelayGainPercent = 100)
+        int observedDelayGainPercent = 0)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
