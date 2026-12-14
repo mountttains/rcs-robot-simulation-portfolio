@@ -974,6 +974,47 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesProgressDrivenLeaseHorizon()
+    {
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach ((string label, bool enabled, bool global,
+                      bool progressDriven) in new[]
+                     {
+                         ("off", false, false, false),
+                         ("fixed4", true, false, false),
+                         ("global-adaptive", true, true, false),
+                         ("progress-driven", true, false, true),
+                     })
+            {
+                RunResult result = Run(
+                    ShowcaseVenue.Default,
+                    seed: seed,
+                    enabled: enabled,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: 4,
+                    enableContentionAdaptiveHorizon: global,
+                    contendedHorizonCells: 1,
+                    enableProgressDrivenHorizon: progressDriven);
+                output.WriteLine(
+                    $"LEASE-PROGRESS-HORIZON,{seed}:{label}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -1140,7 +1181,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool enableContentionAdaptiveHorizon = false,
         int contendedHorizonCells = 1,
         int maxContendedHorizonTicks = 0,
-        int contendedHorizonCooldownTicks = 0)
+        int contendedHorizonCooldownTicks = 0,
+        bool enableProgressDrivenHorizon = false)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1196,7 +1238,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         MaxContendedHorizonTicks:
                             maxContendedHorizonTicks,
                         ContendedHorizonCooldownTicks:
-                            contendedHorizonCooldownTicks)));
+                            contendedHorizonCooldownTicks,
+                        EnableProgressDrivenHorizon:
+                            enableProgressDrivenHorizon)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1328,6 +1372,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .ContendedHorizonTickCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .ContendedHorizonCooldownBlockedTickCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .ProgressDrivenHorizonShrinkCount ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1374,6 +1420,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long JointRouteCombinationsEvaluated,
         long ContendedHorizonTicks,
         long ContendedCooldownBlockedTicks,
+        long ProgressDrivenHorizonShrinks,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,

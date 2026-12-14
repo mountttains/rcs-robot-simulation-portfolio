@@ -362,6 +362,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _initialLeaseRouteSelectionCheck = new();
     private readonly UiSwitch _jointLeaseRouteSelectionCheck = new();
     private readonly UiSwitch _contentionAdaptiveHorizonCheck = new();
+    private readonly UiSwitch _progressDrivenHorizonCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -1011,6 +1012,8 @@ public sealed class MainForm : Form
                 lease.EnableJointLeaseAwareRouteSelection;
             _contentionAdaptiveHorizonCheck.Checked =
                 lease.EnableContentionAdaptiveHorizon;
+            _progressDrivenHorizonCheck.Checked =
+                lease.EnableProgressDrivenHorizon;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -1033,6 +1036,10 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _contentionAdaptiveHorizonCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _progressDrivenHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _progressDrivenHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _leaseConflictRerouteCheck.Checked;
@@ -1041,7 +1048,8 @@ public sealed class MainForm : Form
                 _jointLeaseRouteSelectionCheck.Checked;
             _contendedHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
-                _contentionAdaptiveHorizonCheck.Checked;
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
             _contendedHorizonLimitInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
@@ -4249,6 +4257,7 @@ public sealed class MainForm : Form
             _initialLeaseRouteSelectionCheck,
             _jointLeaseRouteSelectionCheck,
             _contentionAdaptiveHorizonCheck,
+            _progressDrivenHorizonCheck,
         ];
         string[] strategyLabels =
         [
@@ -4273,6 +4282,7 @@ public sealed class MainForm : Form
             "租约感知首次多候选选路",
             "租约感知车队联合选路",
             "租约拥塞自适应前视",
+            "租约进展驱动前视",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4975,7 +4985,8 @@ public sealed class MainForm : Form
                 _jointLeaseRouteSelectionCheck.Checked;
             _contendedHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
-                _contentionAdaptiveHorizonCheck.Checked;
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
             _contendedHorizonLimitInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
@@ -4999,13 +5010,21 @@ public sealed class MainForm : Form
         {
             _contendedHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
-                _contentionAdaptiveHorizonCheck.Checked;
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
             _contendedHorizonLimitInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
             _contendedHorizonCooldownInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
+        };
+        _progressDrivenHorizonCheck.CheckedChanged += (_, _) =>
+        {
+            _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -8057,7 +8076,9 @@ public sealed class MainForm : Form
                     MaxContendedHorizonTicks:
                         (int)_contendedHorizonLimitInput.Value,
                     ContendedHorizonCooldownTicks:
-                        (int)_contendedHorizonCooldownInput.Value));
+                        (int)_contendedHorizonCooldownInput.Value,
+                    EnableProgressDrivenHorizon:
+                        _progressDrivenHorizonCheck.Checked));
         if (next == _scenarioTuning)
         {
             return;
@@ -9690,7 +9711,8 @@ public sealed class MainForm : Form
             $"连续 {leases.CurrentContendedHorizonStreakTicks} · " +
             $"上限触发 {(leases.ContendedHorizonBudgetExhausted ? "是" : "否")} · " +
             $"冷却 {leases.CurrentContendedHorizonCooldownTicks} · " +
-            $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0}";
+            $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0} · " +
+            $"进展收缩 {leases.ProgressDrivenHorizonShrinkCount:N0}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =

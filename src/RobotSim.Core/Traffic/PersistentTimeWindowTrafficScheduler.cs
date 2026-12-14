@@ -23,7 +23,8 @@ public sealed record TimeWindowLeaseOptions(
     bool EnableContentionAdaptiveHorizon = false,
     int ContendedHorizonCells = 1,
     int MaxContendedHorizonTicks = 0,
-    int ContendedHorizonCooldownTicks = 0)
+    int ContendedHorizonCooldownTicks = 0,
+    bool EnableProgressDrivenHorizon = false)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -277,7 +278,7 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     /// <summary>联合选路累计求值的候选组合数量。</summary>
     public long JointLeaseRouteCombinationEvaluationCount { get; init; }
 
-    /// <summary>当前交通调度拍实际使用的前视格数。</summary>
+    /// <summary>当前交通调度拍正在使用的最小前视格数。</summary>
     public int CurrentEffectiveHorizonCells { get; init; }
 
     /// <summary>因检测到租约冲突而收缩前视的累计调度拍数。</summary>
@@ -294,6 +295,12 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>因冷却而未再次收缩前视的累计拍数。</summary>
     public long ContendedHorizonCooldownBlockedTickCount { get; init; }
+
+    /// <summary>因本车无进展且仍有租约冲突而收缩前视的累计车·拍数。</summary>
+    public long ProgressDrivenHorizonShrinkCount { get; init; }
+
+    /// <summary>当前同时满足无进展且带租约冲突的候选车辆数。</summary>
+    public int CurrentStalledConflictRobotCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1096,6 +1103,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private bool _contendedHorizonBudgetExhausted;
     private int _contendedHorizonCooldownRemaining;
     private long _contendedHorizonCooldownBlockedTickCount;
+    private long _progressDrivenHorizonShrinkCount;
+    private int _effectiveProgressStalledConflictRobotCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1104,6 +1113,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, TimeWindowLeaseConflictObservation>
         _leaseConflictByRobot = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (
+        GridPosition Cell,
+        int RemainingCells,
+        long PathRevision)> _horizonProgress =
+        new(StringComparer.Ordinal);
+    private readonly HashSet<string> _progressStalledRobots =
+        new(StringComparer.Ordinal);
     private long _lastScheduleTick;
 
     public PersistentTimeWindowTrafficScheduler(
@@ -1185,6 +1201,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public long ContendedHorizonCooldownBlockedTickCount =>
         _contendedHorizonCooldownBlockedTickCount;
+
+    public long ProgressDrivenHorizonShrinkCount =>
+        _progressDrivenHorizonShrinkCount;
+
+    public int CurrentStalledConflictRobotCount =>
+        _effectiveProgressStalledConflictRobotCount;
 
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
@@ -1362,6 +1384,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _contendedHorizonCooldownRemaining,
             ContendedHorizonCooldownBlockedTickCount =
                 _contendedHorizonCooldownBlockedTickCount,
+            ProgressDrivenHorizonShrinkCount =
+                _progressDrivenHorizonShrinkCount,
+            CurrentStalledConflictRobotCount =
+                _effectiveProgressStalledConflictRobotCount,
         };
     }
 
@@ -1440,6 +1466,65 @@ public sealed class PersistentTimeWindowTrafficScheduler
         return true;
     }
 
+    private void UpdateProgressDrivenHorizonState(
+        TrafficSchedulingRequest request,
+        IReadOnlySet<string> presentRobotIds)
+    {
+        foreach (string robotId in _horizonProgress.Keys
+                     .Where(robotId =>
+                         !presentRobotIds.Contains(robotId))
+                     .ToArray())
+        {
+            _horizonProgress.Remove(robotId);
+        }
+
+        _progressStalledRobots.Clear();
+        foreach (TrafficSchedulingRobotContext robot in request.Robots
+                     .Where(robot =>
+                         robot.IsTrafficDecisionCandidate))
+        {
+            (GridPosition Cell, int RemainingCells, long PathRevision)
+                current = (
+                    robot.CurrentCell,
+                    robot.RemainingPathCellCount,
+                    Math.Max(0, robot.PathRevision));
+            if (_horizonProgress.TryGetValue(
+                    robot.RobotId,
+                    out (GridPosition Cell, int RemainingCells,
+                        long PathRevision) previous) &&
+                current.Cell == previous.Cell &&
+                current.RemainingCells >= previous.RemainingCells &&
+                current.PathRevision == previous.PathRevision)
+            {
+                _progressStalledRobots.Add(robot.RobotId);
+            }
+            _horizonProgress[robot.RobotId] = current;
+        }
+
+        int stalledConflicts = _progressStalledRobots.Count(robotId =>
+            _leaseConflictByRobot.ContainsKey(robotId));
+        _effectiveProgressStalledConflictRobotCount = stalledConflicts;
+        _progressDrivenHorizonShrinkCount = SaturatingAdd(
+            _progressDrivenHorizonShrinkCount,
+            stalledConflicts);
+        _effectiveHorizonCells = stalledConflicts > 0
+            ? Math.Min(
+                Options.HorizonCells,
+                Options.ContendedHorizonCells)
+            : Options.HorizonCells;
+    }
+
+    private int EffectiveHorizonCellsFor(
+        TrafficSchedulingRobotContext robot) =>
+        Options.EnableProgressDrivenHorizon
+            ? _progressStalledRobots.Contains(robot.RobotId) &&
+              _leaseConflictByRobot.ContainsKey(robot.RobotId)
+                ? Math.Min(
+                    Options.HorizonCells,
+                    Options.ContendedHorizonCells)
+                : Options.HorizonCells
+            : _effectiveHorizonCells;
+
     public TrafficSchedulingPlan Schedule(TrafficSchedulingRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -1461,55 +1546,70 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             _leaseConflictByRobot.Remove(robotId);
         }
-        bool hasActiveConflict =
-            Options.EnableContentionAdaptiveHorizon &&
-            _leaseConflictByRobot.Count > 0;
-        bool cooling =
-            _contendedHorizonCooldownRemaining > 0;
-        if (!hasActiveConflict)
+        if (Options.EnableProgressDrivenHorizon)
         {
-            if (_contendedHorizonStreakTicks > 0)
-            {
-                _contendedHorizonCooldownRemaining =
-                    Options.ContendedHorizonCooldownTicks;
-            }
+            UpdateProgressDrivenHorizonState(
+                request,
+                presentRobotIds);
             _contendedHorizonStreakTicks = 0;
             _contendedHorizonBudgetExhausted = false;
-            _effectiveHorizonCells = Options.HorizonCells;
-        }
-        else if (_contendedHorizonBudgetExhausted || cooling)
-        {
-            _effectiveHorizonCells = Options.HorizonCells;
-            if (cooling)
-            {
-                _contendedHorizonCooldownBlockedTickCount =
-                    SaturatingAdd(
-                        _contendedHorizonCooldownBlockedTickCount,
-                        1);
-            }
+            _contendedHorizonCooldownRemaining = 0;
         }
         else
         {
-            _effectiveHorizonCells = Math.Min(
-                Options.HorizonCells,
-                Options.ContendedHorizonCells);
-            _contendedHorizonTickCount = SaturatingAdd(
-                _contendedHorizonTickCount,
-                1);
-            if (_contendedHorizonStreakTicks < int.MaxValue)
+            _progressStalledRobots.Clear();
+            _horizonProgress.Clear();
+            _effectiveProgressStalledConflictRobotCount = 0;
+            bool hasActiveConflict =
+                Options.EnableContentionAdaptiveHorizon &&
+                _leaseConflictByRobot.Count > 0;
+            bool cooling =
+                _contendedHorizonCooldownRemaining > 0;
+            if (!hasActiveConflict)
             {
-                _contendedHorizonStreakTicks++;
+                if (_contendedHorizonStreakTicks > 0)
+                {
+                    _contendedHorizonCooldownRemaining =
+                        Options.ContendedHorizonCooldownTicks;
+                }
+                _contendedHorizonStreakTicks = 0;
+                _contendedHorizonBudgetExhausted = false;
+                _effectiveHorizonCells = Options.HorizonCells;
             }
-            if (Options.MaxContendedHorizonTicks > 0 &&
-                _contendedHorizonStreakTicks >=
-                    Options.MaxContendedHorizonTicks)
+            else if (_contendedHorizonBudgetExhausted || cooling)
             {
-                _contendedHorizonBudgetExhausted = true;
+                _effectiveHorizonCells = Options.HorizonCells;
+                if (cooling)
+                {
+                    _contendedHorizonCooldownBlockedTickCount =
+                        SaturatingAdd(
+                            _contendedHorizonCooldownBlockedTickCount,
+                            1);
+                }
             }
-        }
-        if (cooling && _contendedHorizonCooldownRemaining > 0)
-        {
-            _contendedHorizonCooldownRemaining--;
+            else
+            {
+                _effectiveHorizonCells = Math.Min(
+                    Options.HorizonCells,
+                    Options.ContendedHorizonCells);
+                _contendedHorizonTickCount = SaturatingAdd(
+                    _contendedHorizonTickCount,
+                    1);
+                if (_contendedHorizonStreakTicks < int.MaxValue)
+                {
+                    _contendedHorizonStreakTicks++;
+                }
+                if (Options.MaxContendedHorizonTicks > 0 &&
+                    _contendedHorizonStreakTicks >=
+                        Options.MaxContendedHorizonTicks)
+                {
+                    _contendedHorizonBudgetExhausted = true;
+                }
+            }
+            if (cooling && _contendedHorizonCooldownRemaining > 0)
+            {
+                _contendedHorizonCooldownRemaining--;
+            }
         }
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
@@ -2325,6 +2425,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _contendedHorizonBudgetExhausted = false;
         _contendedHorizonCooldownRemaining = 0;
         _contendedHorizonCooldownBlockedTickCount = 0;
+        _progressDrivenHorizonShrinkCount = 0;
+        _effectiveProgressStalledConflictRobotCount = 0;
+        _horizonProgress.Clear();
+        _progressStalledRobots.Clear();
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();
@@ -2360,7 +2464,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     waitingTicks / Options.AdaptiveTailDivisor);
         IReadOnlyList<GridPosition> cells =
             robot.RemainingPathCells.Skip(1)
-                .Take(_effectiveHorizonCells)
+                .Take(EffectiveHorizonCellsFor(robot))
                 .ToArray();
         var windows =
             new List<TimeWindowLeaseWindow>(cells.Count);

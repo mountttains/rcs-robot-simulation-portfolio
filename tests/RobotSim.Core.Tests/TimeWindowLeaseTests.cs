@@ -887,6 +887,43 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_ShrinksOnlyForStalledRobotWithActiveConflict()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                ContendedHorizonCells: 1,
+                EnableProgressDrivenHorizon: true));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        TrafficSchedulingRobotContext context =
+            Context("R01", current, next);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(tick: 0, context));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        scheduler.Schedule(Request(tick: 1, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(1, scheduler.ProgressDrivenHorizonShrinkCount);
+
+        scheduler.LeaseTable.RevokeRobot("R02");
+        scheduler.Schedule(Request(
+            tick: 2,
+            Context("R01", next, new GridPosition(0, 2))));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(1, scheduler.ProgressDrivenHorizonShrinkCount);
+    }
+
+    [Fact]
     public void Scheduler_AdmitsPathInstalledAfterMainScheduleInSameTick()
     {
         GridPosition[] route =
@@ -1296,6 +1333,12 @@ public sealed class TimeWindowLeaseTests
             0,
             TimeWindowLeaseOptions.Default
                 .ContendedHorizonCooldownTicks);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableProgressDrivenHorizon);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableProgressDrivenHorizon);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }
