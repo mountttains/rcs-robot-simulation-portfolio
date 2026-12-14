@@ -157,6 +157,7 @@ public sealed class MainForm : Form
     private readonly ToolStripStatusLabel _taskLabel = new();
     private readonly ToolStripStatusLabel _clockLabel = new();
     private readonly ToolStripStatusLabel _robotLabel = new();
+    private readonly ToolStripStatusLabel _leaseLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
 
@@ -1279,6 +1280,11 @@ public sealed class MainForm : Form
         _robotLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
         _robotLabel.BorderStyle = Border3DStyle.Etched;
 
+        ConfigureStatusLabel(_leaseLabel, UiTheme.TextMuted);
+        _leaseLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _leaseLabel.BorderStyle = Border3DStyle.Etched;
+        _leaseLabel.Visible = false;
+
         ConfigureStatusLabel(_zoomLabel, UiTheme.TextMuted);
         _zoomLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
 
@@ -1288,7 +1294,13 @@ public sealed class MainForm : Form
         _statusBar.Height = TextRenderer.MeasureText("监控", UiTheme.FontSmall).Height + UiTheme.Scale(14);
         _statusBar.Items.AddRange(new ToolStripItem[]
         {
-            _hintLabel, _taskLabel, _clockLabel, _robotLabel, _zoomLabel, _cursorLabel,
+            _hintLabel,
+            _taskLabel,
+            _clockLabel,
+            _robotLabel,
+            _leaseLabel,
+            _zoomLabel,
+            _cursorLabel,
         });
         _statusBar.Resize += (_, _) => UpdateHintText();
     }
@@ -7768,6 +7780,10 @@ public sealed class MainForm : Form
                         (_scenarioTuning.TimeWindowLease ??
                          TimeWindowLeaseOptions.Default)
                         .MaxAdaptiveTailTicks,
+                    UseDynamicEta:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Default)
+                        .UseDynamicEta,
                     MaxActiveLeases:
                         (_scenarioTuning.TimeWindowLease ??
                          TimeWindowLeaseOptions.Default)
@@ -9370,6 +9386,32 @@ public sealed class MainForm : Form
     private static string FormatRobotIds(IReadOnlyList<string> robotIds) =>
         robotIds.Count == 0 ? "无" : string.Join(", ", robotIds);
 
+    private void UpdateTimeWindowLeaseStatus(
+        TimeWindowLeaseRuntimeSnapshot? leases)
+    {
+        if (leases is not { Enabled: true })
+        {
+            _leaseLabel.Visible = false;
+            _leaseLabel.Text = string.Empty;
+            return;
+        }
+
+        string window = leases.EarliestWindowStartTick is { } start &&
+                        leases.LatestP95EndTick is { } end
+            ? $" · 窗口 {start}..{end}"
+            : " · 无活动窗口";
+        _leaseLabel.Text =
+            $"租约 {leases.ActiveLeaseCount} 活跃" +
+            $" · 续签 {leases.RenewedCount:N0}" +
+            $" · 冲突 {leases.ConflictRejectionCount:N0}" +
+            $" · 暂缓 {leases.DeferredConflictCount:N0}" +
+            window;
+        _leaseLabel.ToolTipText =
+            $"发放 {leases.IssuedCount:N0} · 撤销 {leases.RevokedCount:N0} · " +
+            $"过期 {leases.ExpiredCount:N0} · 最大版本 {leases.MaximumLeaseVersion}";
+        _leaseLabel.Visible = true;
+    }
+
     /// <summary>把当前快照刷到所有视图。切页不会中断刷新，因此在任务页也能看到任务推进。</summary>
     private void RefreshEverything(SortingRuntimeSnapshot runtimeSnapshot)
     {
@@ -9388,6 +9430,7 @@ public sealed class MainForm : Form
 
         RefreshSidePanel(snapshot, visualStates);
         RefreshStatus(snapshot, visualStates);
+        UpdateTimeWindowLeaseStatus(runtimeSnapshot.TimeWindowLeases);
         UpdateFleetNote();
         UpdatePathPlannerDisplay(runtimeSnapshot.PathPlannerId);
         UpdateCancelTaskState();

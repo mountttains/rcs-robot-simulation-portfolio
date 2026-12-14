@@ -9,6 +9,7 @@ public sealed record TimeWindowLeaseOptions(
     int ValidityTicks = 5,
     int AdaptiveTailDivisor = 2,
     int MaxAdaptiveTailTicks = 120,
+    bool UseDynamicEta = true,
     int MaxActiveLeases = 10_000)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
@@ -97,6 +98,24 @@ public sealed record TimeWindowLeaseDiagnostics(
     int RevokedCount,
     int ExpiredCount,
     int ConflictRejectionCount);
+
+public sealed record TimeWindowLeaseRuntimeSnapshot(
+    bool Enabled,
+    int ActiveLeaseCount,
+    int IssuedCount,
+    int RenewedCount,
+    int RevokedCount,
+    int ExpiredCount,
+    int ConflictRejectionCount,
+    int DeferredConflictCount,
+    long? EarliestWindowStartTick,
+    long? LatestP95EndTick,
+    long? NextExpiryTick,
+    long MaximumLeaseVersion)
+{
+    public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
+        new(false, 0, 0, 0, 0, 0, 0, 0, null, null, null, 0);
+}
 
 public sealed record TimeWindowLeaseCheckpoint
 {
@@ -690,7 +709,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
     public bool AllocatesRoutes => _inner.AllocatesRoutes;
 
     public int RequiredCellEstimateHorizon =>
-        Options.HorizonCells;
+        Options.UseDynamicEta
+            ? Options.HorizonCells
+            : 0;
 
     public bool RequiresDisjointActivePaths =>
         _inner is IFleetPlanContentOwnershipPolicy policy &&
@@ -701,6 +722,34 @@ public sealed class PersistentTimeWindowTrafficScheduler
     public TimeWindowLeaseTable LeaseTable => _leaseTable;
 
     public int DeferredConflictCount => _deferredConflictCount;
+
+    public TimeWindowLeaseRuntimeSnapshot CaptureRuntimeSnapshot()
+    {
+        TimeWindowLeaseDiagnostics diagnostics =
+            _leaseTable.CaptureDiagnostics();
+        TimeWindowLease[] leases = _leaseTable.CaptureLeases().ToArray();
+        return new TimeWindowLeaseRuntimeSnapshot(
+            Enabled: true,
+            diagnostics.ActiveLeaseCount,
+            diagnostics.IssuedCount,
+            diagnostics.RenewedCount,
+            diagnostics.RevokedCount,
+            diagnostics.ExpiredCount,
+            diagnostics.ConflictRejectionCount,
+            _deferredConflictCount,
+            leases.Length == 0
+                ? null
+                : leases.Min(lease => lease.StartTick),
+            leases.Length == 0
+                ? null
+                : leases.Max(lease => lease.EndTick),
+            leases.Length == 0
+                ? null
+                : leases.Min(lease => lease.ValidUntilTick),
+            leases.Length == 0
+                ? 0
+                : leases.Max(lease => lease.Version));
+    }
 
     public TrafficSchedulingPlan Schedule(TrafficSchedulingRequest request)
     {

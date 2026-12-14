@@ -1,4 +1,5 @@
 using RobotSim.Core.Algorithms;
+using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Persistence;
 using RobotSim.Core.Simulation;
@@ -294,6 +295,10 @@ public sealed class TimeWindowLeaseTests
         Assert.NotEmpty(
             scenario.TimeWindowLeaseScheduler!.LeaseTable
                 .CaptureLeases());
+        SortingRuntimeSnapshot runtime =
+            scenario.CaptureRuntimeSnapshot(version: 1);
+        Assert.True(runtime.TimeWindowLeases?.Enabled);
+        Assert.True(runtime.TimeWindowLeases?.ActiveLeaseCount > 0);
         Assert.True(
             scenario.Dispatcher.Tasks[0].State is
                 RobotSim.Core.Tasks.TaskState.ToPickup or

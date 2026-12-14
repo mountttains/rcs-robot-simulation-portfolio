@@ -1476,7 +1476,8 @@ public sealed class SortingScenario : IDisposable
             Fleet,
             _dispatcher,
             AutoIssueEnabled,
-            CaptureExecutionProfile());
+            CaptureExecutionProfile(),
+            TimeWindowLeaseScheduler);
 
     /// <summary>采集当前实际生效的配置，供实验记录与后续实验比较使用。</summary>
     private ExperimentExecutionProfile CaptureExecutionProfile()

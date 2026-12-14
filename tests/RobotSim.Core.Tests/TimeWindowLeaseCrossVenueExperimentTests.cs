@@ -63,10 +63,43 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         }
     }
 
+    [Fact]
+    public void SmallSample_ComparesDynamicAndFixedEtaWindows()
+    {
+        RunResult fixedWindow = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: false);
+        RunResult dynamicWindow = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true);
+
+        output.WriteLine(
+            $"TIME-WINDOW-ETA,{fixedWindow.Completed}," +
+            $"{fixedWindow.Throughput:0.###}," +
+            $"{fixedWindow.WaitingRobotTicks},{fixedWindow.Recoveries}," +
+            $"{fixedWindow.LeaseIssued},{fixedWindow.LeaseRenewed}," +
+            $"{fixedWindow.LeaseDeferred},{fixedWindow.Conflicts}");
+        output.WriteLine(
+            $"TIME-WINDOW-ETA,{dynamicWindow.Completed}," +
+            $"{dynamicWindow.Throughput:0.###}," +
+            $"{dynamicWindow.WaitingRobotTicks}," +
+            $"{dynamicWindow.Recoveries}," +
+            $"{dynamicWindow.LeaseIssued}," +
+            $"{dynamicWindow.LeaseRenewed}," +
+            $"{dynamicWindow.LeaseDeferred},{dynamicWindow.Conflicts}");
+        Assert.Equal(0, fixedWindow.Conflicts);
+        Assert.Equal(0, dynamicWindow.Conflicts);
+    }
+
     private static RunResult Run(
         ShowcaseVenue venue,
         int seed,
-        bool enabled)
+        bool enabled,
+        bool useDynamicEta = true)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -84,7 +117,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     TimeWindowLease: new TimeWindowLeaseOptions(
                         HorizonCells: 4,
                         SafetyBufferTicks: 2,
-                        ValidityTicks: 5)));
+                        ValidityTicks: 5,
+                        UseDynamicEta: useDynamicEta)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
