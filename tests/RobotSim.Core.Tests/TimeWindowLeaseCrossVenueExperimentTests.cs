@@ -629,6 +629,147 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_30And40Robots_ComparesBoundedFairnessLeaseModes()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] robotCounts = { 30, 40 };
+        var leaseModes = new[]
+        {
+            new
+            {
+                Name = "recommended",
+                PressureSuspension = false,
+            },
+            new
+            {
+                Name = "recommended-pressure",
+                PressureSuspension = true,
+            },
+        };
+        var assignmentModes = new[]
+        {
+            new { Name = "fairness-first", Bounded = false },
+            new { Name = "fairness-eta-5s", Bounded = true },
+        };
+        foreach (int robotCount in robotCounts)
+        {
+            foreach (int seed in seeds)
+            {
+                foreach (var leaseMode in leaseModes)
+                {
+                    foreach (var assignmentMode in assignmentModes)
+                    {
+                        ITaskAssignmentPolicy? assignmentPolicy =
+                            assignmentMode.Bounded
+                                ? new
+                                    FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                                        new
+                                            FairnessBoundedTrafficAwareAssignmentOptions(
+                                                MaxAssignmentCountLead: 1,
+                                                MinimumEtaSavingSeconds: 5.0))
+                                : null;
+                        RunResult result = Run(
+                            venue,
+                            seed,
+                            enabled: true,
+                            robotCount: robotCount,
+                            enableProgressDrivenHorizon: true,
+                            minProgressStalledConflictRobots: 3,
+                            enablePressureDrivenLeaseSuspension:
+                                leaseMode.PressureSuspension,
+                            minPressureLeaseDeferredRobots: 3,
+                            minPressureLeaseDeferredTicks: 1,
+                            pressureLeaseSuspensionTicks: 100,
+                            assignmentPolicy: assignmentPolicy);
+                        output.WriteLine(
+                            $"BOUNDED-FAIRNESS-SCALE,{venue.Id}," +
+                            $"robots={robotCount},{seed}," +
+                            $"{leaseMode.Name},{assignmentMode.Name}," +
+                            $"completed={result.Completed}," +
+                            $"{result.Failed}," +
+                            $"throughput={result.Throughput:0.###}," +
+                            $"wait={result.WaitingRobotTicks}," +
+                            $"recovery={result.Recoveries}," +
+                            $"plans={result.PathPlans}," +
+                            $"conflicts={result.Conflicts}");
+                        Assert.Equal(0, result.Conflicts);
+                        Assert.Equal(
+                            40,
+                            result.Completed + result.Failed);
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Warehouses_CompareBoundedFairnessWithVenueDefaultLease()
+    {
+        int[] seeds = { 20261214, 20261215 };
+        var assignmentModes = new[]
+        {
+            new { Name = "fairness-first", Bounded = false },
+            new { Name = "fairness-eta-5s", Bounded = true },
+        };
+        foreach (ShowcaseVenue venue in ShowcaseVenue.Selectable
+                     .Where(venue =>
+                         string.Equals(
+                             venue.Id,
+                             "warehouse-a",
+                             StringComparison.Ordinal) ||
+                         string.Equals(
+                             venue.Id,
+                             "warehouse-b",
+                             StringComparison.Ordinal) ||
+                         string.Equals(
+                             venue.Id,
+                             "warehouse-c",
+                             StringComparison.Ordinal)))
+        {
+            bool leaseRecommended =
+                venue.RecommendsTimeWindowLease &&
+                venue.RecommendedTimeWindowLeaseMaxRobotCount >= 20;
+            foreach (int seed in seeds)
+            {
+                foreach (var assignmentMode in assignmentModes)
+                {
+                    ITaskAssignmentPolicy? assignmentPolicy =
+                        assignmentMode.Bounded
+                            ? new
+                                FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                                    new
+                                        FairnessBoundedTrafficAwareAssignmentOptions(
+                                            MaxAssignmentCountLead: 1,
+                                            MinimumEtaSavingSeconds: 5.0))
+                            : null;
+                    RunResult result = Run(
+                        venue,
+                        seed,
+                        leaseRecommended,
+                        robotCount: 20,
+                        enableProgressDrivenHorizon:
+                            leaseRecommended,
+                        minProgressStalledConflictRobots: 3,
+                        assignmentPolicy: assignmentPolicy);
+                    output.WriteLine(
+                        $"BOUNDED-FAIRNESS-WAREHOUSE,{venue.Id},{seed}," +
+                        $"lease={(leaseRecommended ? "recommended" : "off")}," +
+                        $"{assignmentMode.Name}," +
+                        $"completed={result.Completed},{result.Failed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.InRange(result.Completed, 0, 40);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void SortingCenter_20Robots_TracesPressureSuspensionImpact()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;
