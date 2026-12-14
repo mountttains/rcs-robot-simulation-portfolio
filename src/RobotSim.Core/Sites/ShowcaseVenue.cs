@@ -995,9 +995,7 @@ public sealed class ShowcaseVenue
             ZoneMap.Empty,
             new[] { new ZoneRect(6, 1, 18, 28) },
             queueCells: layout.QueueCells,
-            recommendsTimeWindowLease: true,
-            recommendedTimeWindowLeaseMinRobotCount: 20,
-            recommendedTimeWindowLeaseMaxRobotCount: 20);
+            recommendsTimeWindowLease: false);
     }
 
     /// <summary>仓库 B：标准双深货架仓区，多排实体货架由横纵巷道分隔。</summary>

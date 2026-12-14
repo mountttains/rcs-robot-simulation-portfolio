@@ -124,20 +124,16 @@ public sealed class FleetScaleStrategyPresetTests
             ShowcaseVenue.Default
                 .RecommendedTimeWindowLeaseMinRobotCount);
         Assert.Equal(
-            20,
+            0,
             warehouseA.RecommendedTimeWindowLeaseMaxRobotCount);
         Assert.Equal(
-            20,
+            0,
             warehouseA.RecommendedTimeWindowLeaseMinRobotCount);
         Assert.False(
             FleetScaleStrategyPresets.RecommendsTimeWindowLease(
                 warehouseA,
-                robotCount: 30,
-                warehouseA.RecommendedTimeWindowLeaseMaxRobotCount));
-        Assert.True(
-            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
-                warehouseA,
                 robotCount: 20,
                 warehouseA.RecommendedTimeWindowLeaseMaxRobotCount));
+        Assert.False(warehouseA.RecommendsTimeWindowLease);
     }
 }

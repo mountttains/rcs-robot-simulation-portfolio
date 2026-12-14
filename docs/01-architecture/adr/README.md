@@ -40,7 +40,7 @@
 | ADR-0040 | 路线规划缓存 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0002、ADR-0008、ADR-0034、ADR-0037；A1、A2、A6、A9、A10 | 有界 LRU 与版本失效能力已实现；命中率不足 0.1%，默认关闭 |
 | ADR-0041 | 车队规模策略预设 | **Proposed** | SIM、TASK、PLAN、TRAF、VIEW、STAT | ADR-0034、ADR-0037；A1、A3、A6、A9、A10 | 类型化场地/规模预设与显式覆盖已实现；当前矩阵不优于均衡基线，默认关闭 |
 | ADR-0042 | 实时 ETA 只读影子层 | **Provisional** | SIM、PLAN、TRAF、TASK、STAT | ADR-0003、ADR-0004、ADR-0028、ADR-0031；A1、A2、A6、A9、A10 | 带版本、有效期和 P95 上界的短视窗影子预测；不授予租约或资源所有权 |
-| ADR-0043 | 跨拍时间窗租约准入 | **Provisional** | PLAN、TRAF、EXEC、SIM、STAT、VIEW | ADR-0003、ADR-0004、ADR-0028、ADR-0029、ADR-0034、ADR-0042；A1、A2、A6、A9、A10 | 令牌/版本/有效期/续签/撤销/抢占已实现；5种子后仅sorting-center 30车、warehouse-a 20车暂定推荐；压力/回滚默认关闭 |
+| ADR-0043 | 跨拍时间窗租约准入 | **Provisional** | PLAN、TRAF、EXEC、SIM、STAT、VIEW | ADR-0003、ADR-0004、ADR-0028、ADR-0029、ADR-0034、ADR-0042；A1、A2、A6、A9、A10 | 令牌/版本/有效期/续签/撤销/抢占已实现；5种子后仅sorting-center 30车暂定推荐，warehouse-a及20车分拣均撤销默认；压力/回滚默认关闭 |
 | ADR-0044 | 公平有界的 ETA 追赶派单 | **Proposed** | TASK、SIM、STAT、VIEW | ADR-0023、ADR-0043；A1、A3、A9、A10；M4、M6 | 有界次数领先+显著ETA优势候选已实现；20/30车局部改善，40车等待/恢复恶化、warehouse-c第二种40→38，默认未切换 |
 
 ## 编号规则
@@ -108,7 +108,7 @@
 | ADR-0040 | 路线规划缓存 | **Proposed** | PLAN、TRAF、EXEC、SIM、STAT | ADR-0002、ADR-0008、ADR-0034、ADR-0037；A1、A2、A6、A9、A10 | 完整上下文键、有界 LRU、交通/计划版本失效和路径不变跳过均实现；默认关闭 |
 | ADR-0041 | 车队规模策略预设 | **Proposed** | SIM、TASK、PLAN、TRAF、VIEW、STAT | ADR-0034、ADR-0037；A1、A3、A6、A9、A10 | 场地/车队密度预设可装配且显式开关优先；当前不设默认 |
 | ADR-0042 | 实时 ETA 只读影子层 | **Provisional** | SIM、PLAN、TRAF、TASK、STAT | ADR-0003、ADR-0004、ADR-0028、ADR-0031；A1、A2、A6、A9、A10 | 只读短视窗预测，带版本/有效期/P95 上界；时间窗租约仍待独立决策 |
-| ADR-0043 | 跨拍时间窗租约准入 | **Provisional** | PLAN、TRAF、EXEC、SIM、STAT、VIEW | ADR-0003、ADR-0004、ADR-0028、ADR-0029、ADR-0034、ADR-0042；A1、A2、A6、A9、A10 | 租约表拥有未来短视窗条件准入，TRAF 仍唯一写入；默认推荐收紧为已验证车队区间，20车分拣默认回纯空间调度 |
+| ADR-0043 | 跨拍时间窗租约准入 | **Provisional** | PLAN、TRAF、EXEC、SIM、STAT、VIEW | ADR-0003、ADR-0004、ADR-0028、ADR-0029、ADR-0034、ADR-0042；A1、A2、A6、A9、A10 | 租约表拥有未来短视窗条件准入，TRAF 仍唯一写入；仅sorting-center30车暂定默认，其余默认回纯空间调度 |
 | ADR-0044 | 公平有界的 ETA 追赶派单 | **Proposed** | TASK、SIM、STAT、VIEW | ADR-0023、ADR-0043；A1、A3、A9、A10；M4、M6 | 允许有限累计次数领先的空闲车凭显著ETA优势追赶；跨规模/仓库有反例，默认仍严格次数优先 |
 
 > **现有 Provisional 只表示当前采用，不表示最终最优。** ADR-0002 已把 A* 定为当前运行基线，但 Dijkstra 仍无替换收益、转向感知 A* 仍有反例，不能升级为最终选型。ADR-0003/0004/0007 仍缺可支持最终选择的对照实验；ADR-0005 只有有限动作一致性判据，ADR-0006 只有有限故障注入与开销数据，ADR-0010 只有 DevelopmentLoopback 证据，ADR-0011 的 EXP-0012 仍有 5 个完成数回退，ADR-0012 的 EXP-0023 最严格有界候选仍有 15 个总完成回退。ADR-0008 的 EXP-0009 存在完成数回退反例，已触发降级。ADR-0009 记录的是项目负责人确认的系统事实，不是算法效果实验。ADR-0034 已由 48 次生产矩阵和运行默认切换升级为 Accepted。ADR-0036 已完成定向 50/50 与 Core Fast 1122/1122，尚无吞吐与周期矩阵。

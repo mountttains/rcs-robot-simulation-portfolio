@@ -1556,7 +1556,7 @@ public sealed class TimeWindowLeaseTests
             venue => venue.Id == "warehouse-b");
         ShowcaseVenue warehouseC = ShowcaseVenue.Selectable.Single(
             venue => venue.Id == "warehouse-c");
-        Assert.True(warehouseA.RecommendsTimeWindowLease);
+        Assert.False(warehouseA.RecommendsTimeWindowLease);
         Assert.False(warehouseB.RecommendsTimeWindowLease);
         Assert.False(warehouseC.RecommendsTimeWindowLease);
         using SortingScenario belowRecommendedRange =

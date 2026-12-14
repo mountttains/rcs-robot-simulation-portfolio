@@ -9749,10 +9749,11 @@ Tooltip 内容通过代码与运行快照定向测试覆盖；本次 UI 自动�
 | 项目 | 实际命令/范围 | 结果 |
 |---|---|---|
 | 推荐租约补充种子 | Debug；sorting-center20/30车、新增20261216/17/18、关闭/推荐 | **12/12完成40/40、失败0、冲突0**；20车两种子回退13.8%/14.7%；30车平均吞吐+1.4%、等待5/5下降 |
+| warehouse-a补充种子 | Debug；warehouse-a20车、新增20261216/17/18、关闭/推荐 | **6/6完成40/40、失败0、冲突0**；5种子平均吞吐16.379→16.253，末种子回退12.1%；撤销仓库A默认 |
 | 推荐区间与显式覆盖定向 | FleetScaleStrategyPresetTests、租约场景推荐、有界覆盖、显式开启 | **13/13通过**；默认20车不推荐、30车推荐、40车不推荐；显式true仍可开启 |
 | 应用默认定向 | ApplicationDefaultsTests（在Core Fast内） | **通过**；默认20车调度器为`AcyclicTrafficScheduler`且无租约包装 |
 | Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -Configuration Debug -NoRestore` | **1189/1189通过，0失败、0跳过** |
 | 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0警告/0错误** |
 
-未执行：warehouse-a额外种子、31–39车、Release矩阵。当前结果支持撤销20车分拣
-默认为Provisional租约，仅保留sorting-center 30车与warehouse-a 20车暂定默认。
+未执行：31–39车、Release矩阵及更大种子集。当前仅sorting-center 30车保留
+Provisional默认推荐；20车分拣、warehouse-a及其他场地/规模均默认关闭。
