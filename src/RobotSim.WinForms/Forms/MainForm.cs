@@ -338,6 +338,8 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _leaseRerouteMaxInput = new();
     private readonly NumericUpDown _jointLeaseRouteRobotsInput = new();
     private readonly NumericUpDown _contendedHorizonInput = new();
+    private readonly NumericUpDown _contendedHorizonLimitInput = new();
+    private readonly NumericUpDown _contendedHorizonCooldownInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -981,6 +983,18 @@ public sealed class MainForm : Form
                 lease.HorizonCells,
                 lease.ContendedHorizonCells,
                 "租约拥塞前视格数");
+            ConfigureIntegerInput(
+                _contendedHorizonLimitInput,
+                0,
+                10_000,
+                lease.MaxContendedHorizonTicks,
+                "连续拥塞前视上限；0 表示不限");
+            ConfigureIntegerInput(
+                _contendedHorizonCooldownInput,
+                0,
+                10_000,
+                lease.ContendedHorizonCooldownTicks,
+                "拥塞前视冷却；0 表示不冷却");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
@@ -1026,6 +1040,12 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked &&
                 _jointLeaseRouteSelectionCheck.Checked;
             _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
@@ -4186,6 +4206,16 @@ public sealed class MainForm : Form
             17,
             "拥塞租约前视(格)",
             _contendedHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            18,
+            "拥塞前视上限(拍)",
+            _contendedHorizonLimitInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            19,
+            "拥塞前视冷却(拍)",
+            _contendedHorizonCooldownInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4946,6 +4976,12 @@ public sealed class MainForm : Form
             _contendedHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
         };
         _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
         {
@@ -4962,6 +4998,12 @@ public sealed class MainForm : Form
         _contentionAdaptiveHorizonCheck.CheckedChanged += (_, _) =>
         {
             _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
         };
@@ -8011,7 +8053,11 @@ public sealed class MainForm : Form
                     EnableContentionAdaptiveHorizon:
                         _contentionAdaptiveHorizonCheck.Checked,
                     ContendedHorizonCells:
-                        (int)_contendedHorizonInput.Value));
+                        (int)_contendedHorizonInput.Value,
+                    MaxContendedHorizonTicks:
+                        (int)_contendedHorizonLimitInput.Value,
+                    ContendedHorizonCooldownTicks:
+                        (int)_contendedHorizonCooldownInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9640,7 +9686,11 @@ public sealed class MainForm : Form
             $"选择性抢占 {leases.SelectivePriorityPreemptionCount:N0} · " +
             $"联合选路 {leases.JointLeaseAwareRouteSelectionCount:N0} · " +
             $"当前前视 {leases.CurrentEffectiveHorizonCells} · " +
-            $"拥塞拍 {leases.ContendedHorizonTickCount:N0}";
+            $"拥塞拍 {leases.ContendedHorizonTickCount:N0} · " +
+            $"连续 {leases.CurrentContendedHorizonStreakTicks} · " +
+            $"上限触发 {(leases.ContendedHorizonBudgetExhausted ? "是" : "否")} · " +
+            $"冷却 {leases.CurrentContendedHorizonCooldownTicks} · " +
+            $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =

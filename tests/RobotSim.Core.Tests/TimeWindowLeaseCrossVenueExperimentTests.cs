@@ -859,11 +859,15 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     {
         foreach (int seed in new[] { 20261214, 20261215 })
         {
-            foreach ((string label, bool enabled, bool adaptive) in new[]
+            foreach ((string label, bool enabled, bool adaptive,
+                      int maxAdaptiveTicks) in new[]
                      {
-                         ("off", false, false),
-                         ("fixed4", true, false),
-                         ("adaptive4to1", true, true),
+                         ("off", false, false, 0),
+                         ("fixed4", true, false, 0),
+                         ("adaptive-unlimited", true, true, 0),
+                         ("adaptive-max8", true, true, 8),
+                         ("adaptive-max24", true, true, 24),
+                         ("adaptive-max64", true, true, 64),
                      })
             {
                 RunResult result = Run(
@@ -874,7 +878,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     observedDelayGainPercent: 0,
                     horizonCells: 4,
                     enableContentionAdaptiveHorizon: adaptive,
-                    contendedHorizonCells: 1);
+                    contendedHorizonCells: 1,
+                    maxContendedHorizonTicks: maxAdaptiveTicks);
                 output.WriteLine(
                     $"LEASE-ADAPTIVE-HORIZON,{seed}:{label}," +
                     $"completed={result.Completed}," +
@@ -924,6 +929,42 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     $"plans={result.PathPlans}," +
                     $"deferred={result.LeaseDeferred}," +
                     $"contendedTicks={result.ContendedHorizonTicks}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_ComparesContentionHorizonCooldown()
+    {
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (int cooldown in new[] { 0, 8, 24, 64 })
+            {
+                RunResult result = Run(
+                    ShowcaseVenue.Default,
+                    seed: seed,
+                    enabled: true,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: 4,
+                    enableContentionAdaptiveHorizon:
+                        cooldown > 0,
+                    contendedHorizonCells: 1,
+                    contendedHorizonCooldownTicks: cooldown);
+                output.WriteLine(
+                    $"LEASE-ADAPTIVE-COOLDOWN,{seed}:{cooldown}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"contendedTicks={result.ContendedHorizonTicks}," +
+                    $"cooldownBlocked={result.ContendedCooldownBlockedTicks}," +
                     $"gateRejected={result.LeaseGateRejections}," +
                     $"conflicts={result.Conflicts}");
                 Assert.Equal(0, result.Conflicts);
@@ -1097,7 +1138,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int maxJointLeaseRouteRobots = 6,
         int horizonCells = 4,
         bool enableContentionAdaptiveHorizon = false,
-        int contendedHorizonCells = 1)
+        int contendedHorizonCells = 1,
+        int maxContendedHorizonTicks = 0,
+        int contendedHorizonCooldownTicks = 0)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1149,7 +1192,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         EnableContentionAdaptiveHorizon:
                             enableContentionAdaptiveHorizon,
                         ContendedHorizonCells:
-                            contendedHorizonCells)));
+                            contendedHorizonCells,
+                        MaxContendedHorizonTicks:
+                            maxContendedHorizonTicks,
+                        ContendedHorizonCooldownTicks:
+                            contendedHorizonCooldownTicks)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1279,6 +1326,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             scenario.TimeWindowLeaseScheduler?
                 .CaptureRuntimeSnapshot()
                 .ContendedHorizonTickCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .ContendedHorizonCooldownBlockedTickCount ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1324,6 +1373,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int MaxJointRouteRobotsEvaluated,
         long JointRouteCombinationsEvaluated,
         long ContendedHorizonTicks,
+        long ContendedCooldownBlockedTicks,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,

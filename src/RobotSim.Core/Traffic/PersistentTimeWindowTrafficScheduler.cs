@@ -21,7 +21,9 @@ public sealed record TimeWindowLeaseOptions(
     bool EnableJointLeaseAwareRouteSelection = false,
     int MaxJointLeaseRouteRobots = 6,
     bool EnableContentionAdaptiveHorizon = false,
-    int ContendedHorizonCells = 1)
+    int ContendedHorizonCells = 1,
+    int MaxContendedHorizonTicks = 0,
+    int ContendedHorizonCooldownTicks = 0)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -97,6 +99,20 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(ContendedHorizonCells),
                 ContendedHorizonCells,
                 "拥塞前视格数必须在 1..HorizonCells 内。");
+        }
+        if (MaxContendedHorizonTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxContendedHorizonTicks),
+                MaxContendedHorizonTicks,
+                "连续拥塞前视上限必须在 0..10000 tick 内；0 表示不限。");
+        }
+        if (ContendedHorizonCooldownTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ContendedHorizonCooldownTicks),
+                ContendedHorizonCooldownTicks,
+                "拥塞前视冷却必须在 0..10000 tick 内；0 表示不冷却。");
         }
     }
 }
@@ -266,6 +282,18 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>因检测到租约冲突而收缩前视的累计调度拍数。</summary>
     public long ContendedHorizonTickCount { get; init; }
+
+    /// <summary>当前连续收缩前视的拍数；冲突清除后归零。</summary>
+    public int CurrentContendedHorizonStreakTicks { get; init; }
+
+    /// <summary>连续收缩预算耗尽后是否已强制恢复正常前视。</summary>
+    public bool ContendedHorizonBudgetExhausted { get; init; }
+
+    /// <summary>当前仍需保持正常前视的冷却拍数。</summary>
+    public int CurrentContendedHorizonCooldownTicks { get; init; }
+
+    /// <summary>因冷却而未再次收缩前视的累计拍数。</summary>
+    public long ContendedHorizonCooldownBlockedTickCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1064,6 +1092,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private long _jointLeaseRouteCombinationEvaluationCount;
     private int _effectiveHorizonCells;
     private long _contendedHorizonTickCount;
+    private int _contendedHorizonStreakTicks;
+    private bool _contendedHorizonBudgetExhausted;
+    private int _contendedHorizonCooldownRemaining;
+    private long _contendedHorizonCooldownBlockedTickCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1141,6 +1173,18 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public long ContendedHorizonTickCount =>
         _contendedHorizonTickCount;
+
+    public int CurrentContendedHorizonStreakTicks =>
+        _contendedHorizonStreakTicks;
+
+    public bool ContendedHorizonBudgetExhausted =>
+        _contendedHorizonBudgetExhausted;
+
+    public int CurrentContendedHorizonCooldownTicks =>
+        _contendedHorizonCooldownRemaining;
+
+    public long ContendedHorizonCooldownBlockedTickCount =>
+        _contendedHorizonCooldownBlockedTickCount;
 
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
@@ -1310,6 +1354,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _effectiveHorizonCells,
             ContendedHorizonTickCount =
                 _contendedHorizonTickCount,
+            CurrentContendedHorizonStreakTicks =
+                _contendedHorizonStreakTicks,
+            ContendedHorizonBudgetExhausted =
+                _contendedHorizonBudgetExhausted,
+            CurrentContendedHorizonCooldownTicks =
+                _contendedHorizonCooldownRemaining,
+            ContendedHorizonCooldownBlockedTickCount =
+                _contendedHorizonCooldownBlockedTickCount,
         };
     }
 
@@ -1409,18 +1461,55 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             _leaseConflictByRobot.Remove(robotId);
         }
-        _effectiveHorizonCells =
+        bool hasActiveConflict =
             Options.EnableContentionAdaptiveHorizon &&
-            _leaseConflictByRobot.Count > 0
-                ? Math.Min(
-                    Options.HorizonCells,
-                    Options.ContendedHorizonCells)
-                : Options.HorizonCells;
-        if (_effectiveHorizonCells < Options.HorizonCells)
+            _leaseConflictByRobot.Count > 0;
+        bool cooling =
+            _contendedHorizonCooldownRemaining > 0;
+        if (!hasActiveConflict)
         {
+            if (_contendedHorizonStreakTicks > 0)
+            {
+                _contendedHorizonCooldownRemaining =
+                    Options.ContendedHorizonCooldownTicks;
+            }
+            _contendedHorizonStreakTicks = 0;
+            _contendedHorizonBudgetExhausted = false;
+            _effectiveHorizonCells = Options.HorizonCells;
+        }
+        else if (_contendedHorizonBudgetExhausted || cooling)
+        {
+            _effectiveHorizonCells = Options.HorizonCells;
+            if (cooling)
+            {
+                _contendedHorizonCooldownBlockedTickCount =
+                    SaturatingAdd(
+                        _contendedHorizonCooldownBlockedTickCount,
+                        1);
+            }
+        }
+        else
+        {
+            _effectiveHorizonCells = Math.Min(
+                Options.HorizonCells,
+                Options.ContendedHorizonCells);
             _contendedHorizonTickCount = SaturatingAdd(
                 _contendedHorizonTickCount,
                 1);
+            if (_contendedHorizonStreakTicks < int.MaxValue)
+            {
+                _contendedHorizonStreakTicks++;
+            }
+            if (Options.MaxContendedHorizonTicks > 0 &&
+                _contendedHorizonStreakTicks >=
+                    Options.MaxContendedHorizonTicks)
+            {
+                _contendedHorizonBudgetExhausted = true;
+            }
+        }
+        if (cooling && _contendedHorizonCooldownRemaining > 0)
+        {
+            _contendedHorizonCooldownRemaining--;
         }
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
@@ -2232,6 +2321,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _jointLeaseRouteCombinationEvaluationCount = 0;
         _effectiveHorizonCells = Options.HorizonCells;
         _contendedHorizonTickCount = 0;
+        _contendedHorizonStreakTicks = 0;
+        _contendedHorizonBudgetExhausted = false;
+        _contendedHorizonCooldownRemaining = 0;
+        _contendedHorizonCooldownBlockedTickCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

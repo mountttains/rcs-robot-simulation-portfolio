@@ -776,6 +776,117 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_ContentionHorizonBudgetForcesRestoreUntilConflictClears()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableContentionAdaptiveHorizon: true,
+                ContendedHorizonCells: 1,
+                MaxContendedHorizonTicks: 2));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        TrafficSchedulingRobotContext context =
+            Context("R01", current, next);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(tick: 0, context));
+        scheduler.Schedule(Request(tick: 1, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(1, scheduler.CurrentContendedHorizonStreakTicks);
+        Assert.False(scheduler.ContendedHorizonBudgetExhausted);
+
+        scheduler.Schedule(Request(tick: 2, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(2, scheduler.CurrentContendedHorizonStreakTicks);
+        Assert.True(scheduler.ContendedHorizonBudgetExhausted);
+
+        scheduler.Schedule(Request(tick: 3, context));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        Assert.True(scheduler.ContendedHorizonBudgetExhausted);
+
+        scheduler.LeaseTable.RevokeRobot("R02");
+        TrafficSchedulingPlan admitted =
+            scheduler.Schedule(Request(tick: 4, context));
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(admitted, "R01").Action);
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+
+        scheduler.Schedule(Request(tick: 5, context));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(0, scheduler.CurrentContendedHorizonStreakTicks);
+        Assert.False(scheduler.ContendedHorizonBudgetExhausted);
+    }
+
+    [Fact]
+    public void Scheduler_ContentionHorizonCooldownBlocksRepeatedShrink()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableContentionAdaptiveHorizon: true,
+                ContendedHorizonCells: 1,
+                ContendedHorizonCooldownTicks: 3));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        TrafficSchedulingRobotContext context =
+            Context("R01", current, next);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        scheduler.Schedule(Request(tick: 0, context));
+        scheduler.Schedule(Request(tick: 1, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(1, scheduler.ContendedHorizonTickCount);
+
+        scheduler.LeaseTable.RevokeRobot("R02");
+        scheduler.Schedule(Request(tick: 2, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        scheduler.Schedule(Request(tick: 3, context));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(3, scheduler.CurrentContendedHorizonCooldownTicks);
+
+        scheduler.LeaseTable.RevokeRobot("R01");
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 4, 100),
+                currentTick: 4,
+                validUntilTick: 100).Granted);
+        for (int tick = 4; tick <= 6; tick++)
+        {
+            scheduler.Schedule(Request(tick, context));
+            Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        }
+        Assert.Equal(0, scheduler.CurrentContendedHorizonCooldownTicks);
+        Assert.Equal(
+            2,
+            scheduler.ContendedHorizonCooldownBlockedTickCount);
+
+        scheduler.Schedule(Request(tick: 7, context));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(3, scheduler.ContendedHorizonTickCount);
+    }
+
+    [Fact]
     public void Scheduler_AdmitsPathInstalledAfterMainScheduleInSameTick()
     {
         GridPosition[] route =
@@ -1177,6 +1288,14 @@ public sealed class TimeWindowLeaseTests
             1,
             TimeWindowLeaseOptions.Default
                 .ContendedHorizonCells);
+        Assert.Equal(
+            0,
+            TimeWindowLeaseOptions.Default
+                .MaxContendedHorizonTicks);
+        Assert.Equal(
+            0,
+            TimeWindowLeaseOptions.Default
+                .ContendedHorizonCooldownTicks);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }
