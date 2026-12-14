@@ -254,6 +254,109 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_20And30Robots_ComparesPressureSuspension()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] robotCounts = { 20, 30 };
+        var arms = new[]
+        {
+            new
+            {
+                Name = "off",
+                Enabled = false,
+                PressureSuspension = false,
+            },
+            new
+            {
+                Name = "recommended",
+                Enabled = true,
+                PressureSuspension = false,
+            },
+            new
+            {
+                Name = "pressure-suspension",
+                Enabled = true,
+                PressureSuspension = true,
+            },
+        };
+        foreach (int robotCount in robotCounts)
+        {
+            foreach (int seed in seeds)
+            {
+                foreach (var arm in arms)
+                {
+                    RunResult result = Run(
+                        venue,
+                        seed,
+                        arm.Enabled,
+                        robotCount: robotCount,
+                        enableProgressDrivenHorizon: arm.Enabled,
+                        minProgressStalledConflictRobots: 3,
+                        enablePressureDrivenLeaseSuspension:
+                            arm.PressureSuspension,
+                        minPressureLeaseDeferredRobots: 3,
+                        minPressureLeaseDeferredTicks: 1,
+                        pressureLeaseSuspensionTicks: 100);
+                    output.WriteLine(
+                        $"PRESSURE-SUSPENSION-SCALE,{venue.Id}," +
+                        $"robots={robotCount},{seed},{arm.Name}," +
+                        $"completed={result.Completed},{result.Failed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"deferred={result.LeaseDeferred}," +
+                        $"suspensions={result.LeaseSuspensionActivations}," +
+                        $"reentries={result.LeaseSuspensionReentries}," +
+                        $"bypasses={result.LeaseSuspensionBypasses}," +
+                        $"maxPressure={result.MaxPressureDeferredRobots}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.Equal(0, result.Failed);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_20Robots_IsolatesPressureFromProgressHorizon()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        foreach (int seed in seeds)
+        {
+            foreach (bool progressDriven in new[] { true, false })
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 20,
+                    enableProgressDrivenHorizon: progressDriven,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: 100);
+                output.WriteLine(
+                    $"PRESSURE-PROGRESS-ISOLATION,{venue.Id},robots=20," +
+                    $"{seed},progress={(progressDriven ? "on" : "off")}," +
+                    $"completed={result.Completed},{result.Failed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(0, result.Failed);
+            }
+        }
+    }
+
+    [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
     {
         int[] seeds = { 20261214, 20261215, 20261216 };
