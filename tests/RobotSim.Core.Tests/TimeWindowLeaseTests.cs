@@ -589,7 +589,7 @@ public sealed class TimeWindowLeaseTests
             turnCount: 0,
             estimatedTravelSeconds: 1.0);
         var a1 = new TrafficRouteCandidate(
-            "a1",
+            "lease-avoiding",
             "test",
             new[]
             {
@@ -600,6 +600,12 @@ public sealed class TimeWindowLeaseTests
             },
             turnCount: 1,
             estimatedTravelSeconds: 1.5);
+        var noise = new TrafficRouteCandidate(
+            "noise",
+            "test",
+            a0.Cells,
+            turnCount: 0,
+            estimatedTravelSeconds: 1.0);
         GridPosition bCurrent = new(2, 3);
         var b0 = new TrafficRouteCandidate(
             "b0",
@@ -635,7 +641,7 @@ public sealed class TimeWindowLeaseTests
             schedulingWaitSinceTick: -1,
             taskPriority: 2,
             remainingPathCellCount: 0,
-            routeCandidates: new[] { a0, a1 },
+            routeCandidates: new[] { a0, noise, a1 },
             pathRevision: 0);
         var contextB = new TrafficSchedulingRobotContext(
             "R02",
@@ -654,7 +660,7 @@ public sealed class TimeWindowLeaseTests
         TrafficSchedulingPlan plan = scheduler.Schedule(
             Request(tick: 0, contextA, contextB));
 
-        Assert.Equal(1, Decision(plan, "R01").SelectedRouteIndex);
+        Assert.Equal(2, Decision(plan, "R01").SelectedRouteIndex);
         Assert.Equal(1, Decision(plan, "R02").SelectedRouteIndex);
         Assert.Equal(
             "time-window-joint-lease-route-admitted",

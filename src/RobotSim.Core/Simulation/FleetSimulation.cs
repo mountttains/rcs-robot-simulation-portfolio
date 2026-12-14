@@ -4591,6 +4591,48 @@ public sealed class FleetSimulation : IDisposable
                     "traffic-route-load-balancing",
                     balanced));
             }
+            if (_leaseRoutingSignal is
+                {
+                    LeaseAwareRouteCandidateGenerationEnabled: true,
+                } leaseSignal)
+            {
+                GridPosition[] leasedCells = leaseSignal
+                    .CaptureActiveLeases(
+                        entry.Robot.RobotId,
+                        _tickCount)
+                    .Select(lease => lease.Cell)
+                    .Distinct()
+                    .ToArray();
+                if (leasedCells.Length > 0)
+                {
+                    int leasePenalty = (int)Math.Min(
+                        int.MaxValue / 4L,
+                        (long)PathCostModel.StepWeight *
+                            (leaseSignal.RoutingHorizonCells + 1));
+                    var leasePenalties = leasedCells.ToDictionary(
+                        cell => cell,
+                        _ => leasePenalty);
+                    PathResult leaseAvoiding = PlanPath(
+                        entry.Robot,
+                        entry.CurrentCell,
+                        entry.Goal,
+                        leaseSignal.RoutingHorizonCells,
+                        leasePenalties);
+                    _trafficRouteCandidatePlanningCount =
+                        SaturatingIncrement(
+                            _trafficRouteCandidatePlanningCount);
+                    if (leaseAvoiding.Success &&
+                        !candidates.Any(candidate =>
+                            candidate.Cells.SequenceEqual(
+                                leaseAvoiding.Cells)))
+                    {
+                        candidates.Add(CreateTrafficRouteCandidate(
+                            "lease-avoiding",
+                            "time-window-lease-avoiding",
+                            leaseAvoiding));
+                    }
+                }
+            }
 
             _trafficRouteCandidates[entry.Robot.RobotId] =
                 Array.AsReadOnly(candidates.ToArray());

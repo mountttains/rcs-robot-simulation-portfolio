@@ -149,6 +149,8 @@ public interface ITimeWindowLeaseRoutingSignal
 {
     bool ConflictAwareReroutingEnabled { get; }
 
+    bool LeaseAwareRouteCandidateGenerationEnabled { get; }
+
     int RoutingHorizonCells { get; }
 
     int MaxConflictReroutesPerGoal { get; }
@@ -1097,6 +1099,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
     public bool ConflictAwareReroutingEnabled =>
         Options.EnableConflictAwareRerouting;
 
+    public bool LeaseAwareRouteCandidateGenerationEnabled =>
+        Options.EnableJointLeaseAwareRouteSelection;
+
     public int RoutingHorizonCells =>
         Options.HorizonCells;
 
@@ -1561,11 +1566,29 @@ public sealed class PersistentTimeWindowTrafficScheduler
             routeRobots.Add((
                 robot,
                 decision.SelectedRouteIndex));
-            int alternativeIndex = Enumerable
-                .Range(0, robot.RouteCandidates.Count)
-                .FirstOrDefault(index =>
-                    index != decision.SelectedRouteIndex,
-                    defaultValue: -1);
+            int alternativeIndex = -1;
+            for (int index = 0;
+                 index < robot.RouteCandidates.Count;
+                 index++)
+            {
+                if (index != decision.SelectedRouteIndex &&
+                    string.Equals(
+                        robot.RouteCandidates[index].CandidateId,
+                        "lease-avoiding",
+                        StringComparison.Ordinal))
+                {
+                    alternativeIndex = index;
+                    break;
+                }
+            }
+            if (alternativeIndex < 0)
+            {
+                alternativeIndex = Enumerable
+                    .Range(0, robot.RouteCandidates.Count)
+                    .FirstOrDefault(index =>
+                        index != decision.SelectedRouteIndex,
+                        defaultValue: -1);
+            }
             if (alternativeIndex >= 0 &&
                 variableRobots.Count <
                     Math.Min(
