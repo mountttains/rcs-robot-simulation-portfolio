@@ -9844,7 +9844,8 @@ public sealed class MainForm : Form
             $"{leases.LeaseSuspensionActivationCount:N0} 次 · " +
             $"重入 {leases.LeaseSuspensionReentryCount:N0} · " +
             $"门禁退场放行 {leases.LeaseSuspensionAdmissionBypassCount:N0} · " +
-            $"压力暂缓峰值 {leases.MaxPressureLeaseDeferredRobotsObserved}";
+            $"压力暂缓 {leases.CurrentPressureLeaseDeferredRobotCount} 当前/" +
+            $"{leases.MaxPressureLeaseDeferredRobotsObserved} 峰值";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =

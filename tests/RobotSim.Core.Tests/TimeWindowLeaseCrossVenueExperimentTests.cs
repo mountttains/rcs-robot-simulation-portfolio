@@ -357,6 +357,164 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_20Robots_TracesPressureSuspensionImpact()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int seed = 20261214;
+        var recommendedTrace = new List<RunTickObservation>();
+        var pressureTrace = new List<RunTickObservation>();
+        RunResult recommended = Run(
+            venue,
+            seed,
+            enabled: true,
+            robotCount: 20,
+            enableProgressDrivenHorizon: true,
+            minProgressStalledConflictRobots: 3,
+            observations: recommendedTrace);
+        RunResult pressure = Run(
+            venue,
+            seed,
+            enabled: true,
+            robotCount: 20,
+            enableProgressDrivenHorizon: true,
+            minProgressStalledConflictRobots: 3,
+            enablePressureDrivenLeaseSuspension: true,
+            minPressureLeaseDeferredRobots: 3,
+            minPressureLeaseDeferredTicks: 1,
+            pressureLeaseSuspensionTicks: 100,
+            observations: pressureTrace);
+
+        int firstEventIndex = pressureTrace.FindIndex(
+            observation => observation.SuspensionActivations > 0);
+        Assert.True(firstEventIndex >= 0);
+        int activationTick =
+            pressureTrace[firstEventIndex].Tick;
+        long previousActivations = 0;
+        foreach (RunTickObservation observation in pressureTrace)
+        {
+            if (observation.SuspensionActivations ==
+                previousActivations)
+            {
+                continue;
+            }
+
+            output.WriteLine(
+                $"PRESSURE-TRACE-ACTIVATION,{observation.Tick}," +
+                $"new={observation.SuspensionActivations - previousActivations}," +
+                $"total={observation.SuspensionActivations}," +
+                $"pressureCandidates={observation.CurrentPressureCandidates}," +
+                $"suspended={observation.CurrentSuspendedRobots}");
+            previousActivations =
+                observation.SuspensionActivations;
+        }
+
+        int[] relativeTicks =
+        {
+            -10,
+            0,
+            10,
+            25,
+            50,
+            100,
+            200,
+            500,
+            1_000,
+            2_000,
+            4_000,
+        };
+        foreach (int relativeTick in relativeTicks)
+        {
+            int targetTick = Math.Max(0, activationTick + relativeTick);
+            RunTickObservation recommendedAt =
+                LastAtOrBefore(recommendedTrace, targetTick);
+            RunTickObservation pressureAt =
+                LastAtOrBefore(pressureTrace, targetTick);
+            output.WriteLine(
+                $"PRESSURE-TRACE-SAMPLE,{relativeTick}," +
+                $"tick={targetTick}," +
+                $"recommended=completed:{recommendedAt.Completed}," +
+                $"wait:{recommendedAt.WaitingRobotTicks}," +
+                $"plans:{recommendedAt.PathPlans}," +
+                $"recovery:{recommendedAt.Recoveries}," +
+                $"deferred:{recommendedAt.Deferred}," +
+                $"gate:{recommendedAt.GateRejections};" +
+                $"pressure=completed:{pressureAt.Completed}," +
+                $"wait:{pressureAt.WaitingRobotTicks}," +
+                $"plans:{pressureAt.PathPlans}," +
+                $"recovery:{pressureAt.Recoveries}," +
+                $"deferred:{pressureAt.Deferred}," +
+                $"gate:{pressureAt.GateRejections}," +
+                $"suspended:{pressureAt.CurrentSuspendedRobots}");
+        }
+
+        RunTickObservation pressureStart =
+            LastAtOrBefore(pressureTrace, activationTick);
+        RunTickObservation pressureAfter100 =
+            LastAtOrBefore(pressureTrace, activationTick + 100);
+        RunTickObservation recommendedStart =
+            LastAtOrBefore(recommendedTrace, activationTick);
+        RunTickObservation recommendedAfter100 =
+            LastAtOrBefore(recommendedTrace, activationTick + 100);
+        output.WriteLine(
+            $"PRESSURE-TRACE-DELTA-100," +
+            $"pressure=completed:{pressureAfter100.Completed - pressureStart.Completed}," +
+            $"wait:{pressureAfter100.WaitingRobotTicks - pressureStart.WaitingRobotTicks}," +
+            $"plans:{pressureAfter100.PathPlans - pressureStart.PathPlans}," +
+            $"recovery:{pressureAfter100.Recoveries - pressureStart.Recoveries}," +
+            $"deferred:{pressureAfter100.Deferred - pressureStart.Deferred}," +
+            $"gate:{pressureAfter100.GateRejections - pressureStart.GateRejections};" +
+            $"recommended=completed:{recommendedAfter100.Completed - recommendedStart.Completed}," +
+            $"wait:{recommendedAfter100.WaitingRobotTicks - recommendedStart.WaitingRobotTicks}," +
+            $"plans:{recommendedAfter100.PathPlans - recommendedStart.PathPlans}," +
+            $"recovery:{recommendedAfter100.Recoveries - recommendedStart.Recoveries}," +
+            $"deferred:{recommendedAfter100.Deferred - recommendedStart.Deferred}," +
+            $"gate:{recommendedAfter100.GateRejections - recommendedStart.GateRejections}");
+        RunTickObservation recommendedFinish =
+            recommendedTrace.First(observation =>
+                observation.Completed == 40);
+        RunTickObservation pressureAtRecommendedFinish =
+            LastAtOrBefore(
+                pressureTrace,
+                recommendedFinish.Tick);
+        RunTickObservation pressureFinish =
+            pressureTrace.First(observation =>
+                observation.Completed == 40);
+        output.WriteLine(
+            $"PRESSURE-TRACE-FINISH," +
+            $"recommendedTick={recommendedFinish.Tick}," +
+            $"pressureCompletedAtThatTick={pressureAtRecommendedFinish.Completed}," +
+            $"pressureTick={pressureFinish.Tick}," +
+            $"tailTicks={pressureFinish.Tick - recommendedFinish.Tick}," +
+            $"tailPlans={pressureFinish.PathPlans - pressureAtRecommendedFinish.PathPlans}," +
+            $"tailGateRejections={pressureFinish.GateRejections - pressureAtRecommendedFinish.GateRejections}," +
+            $"tailDeferred={pressureFinish.Deferred - pressureAtRecommendedFinish.Deferred}");
+        Assert.Equal(40, recommended.Completed);
+        Assert.Equal(40, pressure.Completed);
+        Assert.Equal(0, recommended.Conflicts);
+        Assert.Equal(0, pressure.Conflicts);
+    }
+
+    private static RunTickObservation LastAtOrBefore(
+        IReadOnlyList<RunTickObservation> observations,
+        int tick)
+    {
+        RunTickObservation? result = null;
+        foreach (RunTickObservation observation in observations)
+        {
+            if (observation.Tick > tick)
+            {
+                break;
+            }
+
+            result = observation;
+        }
+
+        return result ??
+            throw new InvalidOperationException(
+                $"Tick {tick} 前没有轨迹样本。");
+    }
+
+    [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
     {
         int[] seeds = { 20261214, 20261215, 20261216 };
@@ -1611,7 +1769,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int minPressureLeaseDeferredRobots = 3,
         int minPressureLeaseDeferredTicks = 1,
         int pressureLeaseSuspensionTicks = 100,
-        int robotCount = 20)
+        int robotCount = 20,
+        List<RunTickObservation>? observations = null)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1712,6 +1871,30 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     .ToArray()
                 ?? Array.Empty<TimeWindowLease>();
             scenario.Step();
+            if (observations is not null)
+            {
+                FleetRuntimeMetrics tickMetrics =
+                    scenario.Fleet.GetRuntimeMetrics();
+                TimeWindowLeaseRuntimeSnapshot? leaseSnapshot =
+                    scenario.TimeWindowLeaseScheduler?
+                        .CaptureRuntimeSnapshot();
+                observations.Add(new RunTickObservation(
+                    tick,
+                    tasks.Count(task =>
+                        task.State == TaskState.Completed),
+                    tasks.Count(task =>
+                        task.State == TaskState.Failed),
+                    tickMetrics.WaitingRobotTicks,
+                    tickMetrics.PathPlanningCount,
+                    tickMetrics.DeadlockRecoveryCount,
+                    leaseSnapshot?.DeferredConflictCount ?? 0,
+                    leaseSnapshot?.ReservationGateRejectionCount ?? 0,
+                    leaseSnapshot?.LeaseSuspensionActivationCount ?? 0,
+                    leaseSnapshot?.LeaseSuspensionReentryCount ?? 0,
+                    leaseSnapshot?
+                        .CurrentPressureLeaseDeferredRobotCount ?? 0,
+                    leaseSnapshot?.CurrentLeaseSuspendedRobotCount ?? 0));
+            }
             if (firstGateRejection is null &&
                 scenario.TimeWindowLeaseScheduler is { } scheduler &&
                 scheduler.ReservationGateRejectionCount >
@@ -1889,4 +2072,18 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         IReadOnlyList<string> RecoveryEvents,
         int Conflicts,
         string? FirstConflict);
+
+    private sealed record RunTickObservation(
+        int Tick,
+        int Completed,
+        int Failed,
+        long WaitingRobotTicks,
+        int PathPlans,
+        int Recoveries,
+        int Deferred,
+        int GateRejections,
+        long SuspensionActivations,
+        long ReentryCount,
+        int CurrentPressureCandidates,
+        int CurrentSuspendedRobots);
 }

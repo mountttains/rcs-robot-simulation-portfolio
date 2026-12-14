@@ -364,6 +364,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     /// <summary>观察到的最大并发“无进展、带租约冲突且持续暂缓”车辆数。</summary>
     public int MaxPressureLeaseDeferredRobotsObserved { get; init; }
 
+    /// <summary>当前拍满足压力退场条件、尚未退场的候选车辆数。</summary>
+    public int CurrentPressureLeaseDeferredRobotCount { get; init; }
+
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
             false,
@@ -1176,6 +1179,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private long _leaseSuspensionReentryCount;
     private long _leaseSuspensionAdmissionBypassCount;
     private int _maxPressureLeaseDeferredRobotsObserved;
+    private int _currentPressureLeaseDeferredRobotCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1299,6 +1303,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int MaxPressureLeaseDeferredRobotsObserved =>
         _maxPressureLeaseDeferredRobotsObserved;
+
+    public int CurrentPressureLeaseDeferredRobotCount =>
+        _currentPressureLeaseDeferredRobotCount;
 
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
@@ -1528,6 +1535,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _leaseSuspensionAdmissionBypassCount,
             MaxPressureLeaseDeferredRobotsObserved =
                 _maxPressureLeaseDeferredRobotsObserved,
+            CurrentPressureLeaseDeferredRobotCount =
+                _currentPressureLeaseDeferredRobotCount,
         };
     }
 
@@ -1658,6 +1667,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _maxPressureLeaseDeferredRobotsObserved = Math.Max(
             _maxPressureLeaseDeferredRobotsObserved,
             candidates.Length);
+        _currentPressureLeaseDeferredRobotCount = candidates.Length;
         if (candidates.Length <
             Options.MinPressureLeaseDeferredRobots)
         {
@@ -2696,6 +2706,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _leaseSuspensionReentryCount = 0;
         _leaseSuspensionAdmissionBypassCount = 0;
         _maxPressureLeaseDeferredRobotsObserved = 0;
+        _currentPressureLeaseDeferredRobotCount = 0;
         _horizonProgress.Clear();
         _progressStalledRobots.Clear();
         _leaseSuspendedUntilByRobot.Clear();

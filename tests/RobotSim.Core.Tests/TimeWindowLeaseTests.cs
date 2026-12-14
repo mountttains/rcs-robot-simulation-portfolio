@@ -1040,6 +1040,9 @@ public sealed class TimeWindowLeaseTests
         TimeWindowLeaseRuntimeSnapshot snapshot =
             scheduler.CaptureRuntimeSnapshot();
         Assert.Equal(1, snapshot.CurrentLeaseSuspendedRobotCount);
+        Assert.Equal(
+            1,
+            snapshot.CurrentPressureLeaseDeferredRobotCount);
         Assert.Contains(
             snapshot.Robots,
             robot =>
