@@ -24,7 +24,8 @@ public sealed record TimeWindowLeaseOptions(
     int ContendedHorizonCells = 1,
     int MaxContendedHorizonTicks = 0,
     int ContendedHorizonCooldownTicks = 0,
-    bool EnableProgressDrivenHorizon = false)
+    bool EnableProgressDrivenHorizon = false,
+    int MinProgressStalledConflictRobots = 3)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -114,6 +115,13 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(ContendedHorizonCooldownTicks),
                 ContendedHorizonCooldownTicks,
                 "拥塞前视冷却必须在 0..10000 tick 内；0 表示不冷却。");
+        }
+        if (MinProgressStalledConflictRobots is < 1 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MinProgressStalledConflictRobots),
+                MinProgressStalledConflictRobots,
+                "进展收缩所需的最小并发冲突车辆数必须在 1..100 内。");
         }
     }
 }
@@ -301,6 +309,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>当前同时满足无进展且带租约冲突的候选车辆数。</summary>
     public int CurrentStalledConflictRobotCount { get; init; }
+
+    /// <summary>进展驱动前视运行中观察到的最大并发无进展冲突车辆数。</summary>
+    public int MaxProgressStalledConflictRobotsObserved { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1105,6 +1116,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private long _contendedHorizonCooldownBlockedTickCount;
     private long _progressDrivenHorizonShrinkCount;
     private int _effectiveProgressStalledConflictRobotCount;
+    private bool _progressDrivenHorizonActive;
+    private int _maxProgressStalledConflictRobotsObserved;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1207,6 +1220,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int CurrentStalledConflictRobotCount =>
         _effectiveProgressStalledConflictRobotCount;
+
+    public int MaxProgressStalledConflictRobotsObserved =>
+        _maxProgressStalledConflictRobotsObserved;
 
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
@@ -1388,6 +1404,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _progressDrivenHorizonShrinkCount,
             CurrentStalledConflictRobotCount =
                 _effectiveProgressStalledConflictRobotCount,
+            MaxProgressStalledConflictRobotsObserved =
+                _maxProgressStalledConflictRobotsObserved,
         };
     }
 
@@ -1494,7 +1512,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                         long PathRevision) previous) &&
                 current.Cell == previous.Cell &&
                 current.RemainingCells >= previous.RemainingCells &&
-                current.PathRevision == previous.PathRevision)
+                current.PathRevision == previous.PathRevision &&
+                robot.SchedulingWaitSinceTick >= 0)
             {
                 _progressStalledRobots.Add(robot.RobotId);
             }
@@ -1503,11 +1522,21 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
         int stalledConflicts = _progressStalledRobots.Count(robotId =>
             _leaseConflictByRobot.ContainsKey(robotId));
-        _effectiveProgressStalledConflictRobotCount = stalledConflicts;
-        _progressDrivenHorizonShrinkCount = SaturatingAdd(
-            _progressDrivenHorizonShrinkCount,
+        _maxProgressStalledConflictRobotsObserved = Math.Max(
+            _maxProgressStalledConflictRobotsObserved,
             stalledConflicts);
-        _effectiveHorizonCells = stalledConflicts > 0
+        _progressDrivenHorizonActive =
+            stalledConflicts >=
+                Options.MinProgressStalledConflictRobots;
+        _effectiveProgressStalledConflictRobotCount =
+            _progressDrivenHorizonActive ? stalledConflicts : 0;
+        if (_progressDrivenHorizonActive)
+        {
+            _progressDrivenHorizonShrinkCount = SaturatingAdd(
+                _progressDrivenHorizonShrinkCount,
+                stalledConflicts);
+        }
+        _effectiveHorizonCells = _progressDrivenHorizonActive
             ? Math.Min(
                 Options.HorizonCells,
                 Options.ContendedHorizonCells)
@@ -1517,7 +1546,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int EffectiveHorizonCellsFor(
         TrafficSchedulingRobotContext robot) =>
         Options.EnableProgressDrivenHorizon
-            ? _progressStalledRobots.Contains(robot.RobotId) &&
+            ? _progressDrivenHorizonActive &&
+              _progressStalledRobots.Contains(robot.RobotId) &&
               _leaseConflictByRobot.ContainsKey(robot.RobotId)
                 ? Math.Min(
                     Options.HorizonCells,
@@ -1560,6 +1590,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
             _progressStalledRobots.Clear();
             _horizonProgress.Clear();
             _effectiveProgressStalledConflictRobotCount = 0;
+            _progressDrivenHorizonActive = false;
             bool hasActiveConflict =
                 Options.EnableContentionAdaptiveHorizon &&
                 _leaseConflictByRobot.Count > 0;
@@ -2427,6 +2458,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _contendedHorizonCooldownBlockedTickCount = 0;
         _progressDrivenHorizonShrinkCount = 0;
         _effectiveProgressStalledConflictRobotCount = 0;
+        _progressDrivenHorizonActive = false;
+        _maxProgressStalledConflictRobotsObserved = 0;
         _horizonProgress.Clear();
         _progressStalledRobots.Clear();
         _lastReservationGateRejection = null;

@@ -896,7 +896,8 @@ public sealed class TimeWindowLeaseTests
                 SafetyBufferTicks: 0,
                 ValidityTicks: 100,
                 ContendedHorizonCells: 1,
-                EnableProgressDrivenHorizon: true));
+                EnableProgressDrivenHorizon: true,
+                MinProgressStalledConflictRobots: 1));
         GridPosition current = new(0, 0);
         GridPosition next = new(0, 1);
         TrafficSchedulingRobotContext context =
@@ -911,7 +912,13 @@ public sealed class TimeWindowLeaseTests
 
         scheduler.Schedule(Request(tick: 0, context));
         Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
-        scheduler.Schedule(Request(tick: 1, context));
+        scheduler.Schedule(Request(
+            tick: 1,
+            Context(
+                "R01",
+                current,
+                next,
+                schedulingWaitSinceTick: 0)));
         Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
         Assert.Equal(1, scheduler.ProgressDrivenHorizonShrinkCount);
 
@@ -921,6 +928,62 @@ public sealed class TimeWindowLeaseTests
             Context("R01", next, new GridPosition(0, 2))));
         Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
         Assert.Equal(1, scheduler.ProgressDrivenHorizonShrinkCount);
+    }
+
+    [Fact]
+    public void Scheduler_ProgressHorizonRequiresConfiguredConflictDensity()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                ValidityTicks: 100,
+                ContendedHorizonCells: 1,
+                EnableProgressDrivenHorizon: true,
+                MinProgressStalledConflictRobots: 2));
+        GridPosition aCurrent = new(0, 0);
+        GridPosition aNext = new(0, 1);
+        GridPosition bCurrent = new(2, 0);
+        GridPosition bNext = new(2, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(aNext, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R04",
+                pathRevision: 1,
+                Window(bNext, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(
+            tick: 0,
+            Context("R01", aCurrent, aNext),
+            Context("R03", bCurrent, bNext)));
+        Assert.Equal(4, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(0, scheduler.ProgressDrivenHorizonShrinkCount);
+
+        scheduler.Schedule(Request(
+            tick: 1,
+            Context(
+                "R01",
+                aCurrent,
+                aNext,
+                schedulingWaitSinceTick: 0),
+            Context(
+                "R03",
+                bCurrent,
+                bNext,
+                schedulingWaitSinceTick: 0)));
+        Assert.Equal(1, scheduler.CurrentEffectiveHorizonCells);
+        Assert.Equal(2, scheduler.ProgressDrivenHorizonShrinkCount);
+        Assert.Equal(
+            2,
+            scheduler.MaxProgressStalledConflictRobotsObserved);
     }
 
     [Fact]
@@ -1336,6 +1399,10 @@ public sealed class TimeWindowLeaseTests
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableProgressDrivenHorizon);
+        Assert.Equal(
+            3,
+            TimeWindowLeaseOptions.Default
+                .MinProgressStalledConflictRobots);
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableProgressDrivenHorizon);

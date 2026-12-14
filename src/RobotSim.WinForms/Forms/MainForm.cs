@@ -340,6 +340,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _contendedHorizonInput = new();
     private readonly NumericUpDown _contendedHorizonLimitInput = new();
     private readonly NumericUpDown _contendedHorizonCooldownInput = new();
+    private readonly NumericUpDown _minProgressConflictInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -996,6 +997,12 @@ public sealed class MainForm : Form
                 10_000,
                 lease.ContendedHorizonCooldownTicks,
                 "拥塞前视冷却；0 表示不冷却");
+            ConfigureIntegerInput(
+                _minProgressConflictInput,
+                1,
+                100,
+                lease.MinProgressStalledConflictRobots,
+                "进展收缩所需最小并发冲突车辆数");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
@@ -1056,6 +1063,9 @@ public sealed class MainForm : Form
             _contendedHorizonCooldownInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -4224,6 +4234,11 @@ public sealed class MainForm : Form
             19,
             "拥塞前视冷却(拍)",
             _contendedHorizonCooldownInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            20,
+            "进展收缩最少冲突车",
+            _minProgressConflictInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4993,6 +5008,9 @@ public sealed class MainForm : Form
             _contendedHorizonCooldownInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _contentionAdaptiveHorizonCheck.Checked;
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
         };
         _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
         {
@@ -5025,6 +5043,9 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked &&
                 (_contentionAdaptiveHorizonCheck.Checked ||
                  _progressDrivenHorizonCheck.Checked);
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -8078,7 +8099,9 @@ public sealed class MainForm : Form
                     ContendedHorizonCooldownTicks:
                         (int)_contendedHorizonCooldownInput.Value,
                     EnableProgressDrivenHorizon:
-                        _progressDrivenHorizonCheck.Checked));
+                        _progressDrivenHorizonCheck.Checked,
+                    MinProgressStalledConflictRobots:
+                        (int)_minProgressConflictInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9712,7 +9735,8 @@ public sealed class MainForm : Form
             $"上限触发 {(leases.ContendedHorizonBudgetExhausted ? "是" : "否")} · " +
             $"冷却 {leases.CurrentContendedHorizonCooldownTicks} · " +
             $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0} · " +
-            $"进展收缩 {leases.ProgressDrivenHorizonShrinkCount:N0}";
+            $"进展收缩 {leases.ProgressDrivenHorizonShrinkCount:N0} · " +
+            $"进展冲突峰值 {leases.MaxProgressStalledConflictRobotsObserved}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =

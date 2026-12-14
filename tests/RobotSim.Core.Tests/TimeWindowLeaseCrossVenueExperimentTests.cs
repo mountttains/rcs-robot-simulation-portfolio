@@ -996,7 +996,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     horizonCells: 4,
                     enableContentionAdaptiveHorizon: global,
                     contendedHorizonCells: 1,
-                    enableProgressDrivenHorizon: progressDriven);
+                    enableProgressDrivenHorizon: progressDriven,
+                    minProgressStalledConflictRobots: 1);
                 output.WriteLine(
                     $"LEASE-PROGRESS-HORIZON,{seed}:{label}," +
                     $"completed={result.Completed}," +
@@ -1007,6 +1008,83 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     $"deferred={result.LeaseDeferred}," +
                     $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
                     $"gateRejected={result.LeaseGateRejections}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_ComparesProgressConflictDensityThresholds()
+    {
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (int threshold in new[] { 0, 1, 2, 3, 4 })
+            {
+                RunResult result = Run(
+                    ShowcaseVenue.Default,
+                    seed: seed,
+                    enabled: true,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: 4,
+                    contendedHorizonCells: 1,
+                    enableProgressDrivenHorizon: threshold > 0,
+                    minProgressStalledConflictRobots:
+                        threshold > 0 ? threshold : 1);
+                output.WriteLine(
+                    $"LEASE-PROGRESS-DENSITY,{seed}:" +
+                    $"{(threshold == 0 ? "fixed4" : threshold)}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                    $"maxObserved={result.MaxProgressStalledConflictRobots}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.True(result.Completed > 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void Warehouses_CompareProgressHorizonThreshold3()
+    {
+        foreach (string venueId in new[]
+                 {
+                     "warehouse-a",
+                     "warehouse-b",
+                     "warehouse-c",
+                 })
+        {
+            ShowcaseVenue venue = FindSelectableVenue(venueId);
+            foreach (bool enabled in new[] { false, true })
+            {
+                RunResult result = Run(
+                    venue,
+                    seed: 20261215,
+                    enabled: enabled,
+                    useDynamicEta: true,
+                    observedDelayGainPercent: 0,
+                    horizonCells: 4,
+                    contendedHorizonCells: 1,
+                    enableProgressDrivenHorizon: enabled,
+                    minProgressStalledConflictRobots: 3);
+                output.WriteLine(
+                    $"WAREHOUSE-PROGRESS-H3,{venueId}:" +
+                    $"{(enabled ? "progress-h3" : "off")}," +
+                    $"completed={result.Completed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                    $"maxObserved={result.MaxProgressStalledConflictRobots}," +
                     $"conflicts={result.Conflicts}");
                 Assert.Equal(0, result.Conflicts);
                 Assert.True(result.Completed > 0);
@@ -1182,7 +1260,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int contendedHorizonCells = 1,
         int maxContendedHorizonTicks = 0,
         int contendedHorizonCooldownTicks = 0,
-        bool enableProgressDrivenHorizon = false)
+        bool enableProgressDrivenHorizon = false,
+        int minProgressStalledConflictRobots = 3)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1240,7 +1319,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         ContendedHorizonCooldownTicks:
                             contendedHorizonCooldownTicks,
                         EnableProgressDrivenHorizon:
-                            enableProgressDrivenHorizon)));
+                            enableProgressDrivenHorizon,
+                        MinProgressStalledConflictRobots:
+                            minProgressStalledConflictRobots)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1374,6 +1455,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .ContendedHorizonCooldownBlockedTickCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .ProgressDrivenHorizonShrinkCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .MaxProgressStalledConflictRobotsObserved ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1421,6 +1504,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long ContendedHorizonTicks,
         long ContendedCooldownBlockedTicks,
         long ProgressDrivenHorizonShrinks,
+        int MaxProgressStalledConflictRobots,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,
