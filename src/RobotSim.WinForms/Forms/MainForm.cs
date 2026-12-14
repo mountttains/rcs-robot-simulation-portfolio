@@ -342,6 +342,9 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _contendedHorizonLimitInput = new();
     private readonly NumericUpDown _contendedHorizonCooldownInput = new();
     private readonly NumericUpDown _minProgressConflictInput = new();
+    private readonly NumericUpDown _minPressureDeferredRobotsInput = new();
+    private readonly NumericUpDown _minPressureDeferredTicksInput = new();
+    private readonly NumericUpDown _pressureLeaseSuspensionTicksInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -365,6 +368,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _jointLeaseRouteSelectionCheck = new();
     private readonly UiSwitch _contentionAdaptiveHorizonCheck = new();
     private readonly UiSwitch _progressDrivenHorizonCheck = new();
+    private readonly UiSwitch _pressureLeaseSuspensionCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -1011,6 +1015,24 @@ public sealed class MainForm : Form
                 100,
                 lease.MinProgressStalledConflictRobots,
                 "进展收缩所需最小并发冲突车辆数");
+            ConfigureIntegerInput(
+                _minPressureDeferredRobotsInput,
+                1,
+                1_000,
+                lease.MinPressureLeaseDeferredRobots,
+                "压力退场所需最小并发租约暂缓车辆数");
+            ConfigureIntegerInput(
+                _minPressureDeferredTicksInput,
+                1,
+                10_000,
+                lease.MinPressureLeaseDeferredTicks,
+                "压力退场前最小连续暂缓拍数");
+            ConfigureIntegerInput(
+                _pressureLeaseSuspensionTicksInput,
+                1,
+                100_000,
+                lease.PressureLeaseSuspensionTicks,
+                "压力触发租约退场持续拍数");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease ??
                 FleetScaleStrategyPresets.RecommendsTimeWindowLease(
@@ -1034,6 +1056,8 @@ public sealed class MainForm : Form
                 lease.EnableContentionAdaptiveHorizon;
             _progressDrivenHorizonCheck.Checked =
                 lease.EnableProgressDrivenHorizon;
+            _pressureLeaseSuspensionCheck.Checked =
+                lease.EnablePressureDrivenLeaseSuspension;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -1056,7 +1080,7 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _contentionAdaptiveHorizonCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
-            _progressDrivenHorizonCheck.Enabled =
+            _pressureLeaseSuspensionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _progressDrivenHorizonCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
@@ -1079,6 +1103,15 @@ public sealed class MainForm : Form
             _minProgressConflictInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _progressDrivenHorizonCheck.Checked;
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -4257,6 +4290,21 @@ public sealed class MainForm : Form
             21,
             "进展收缩最少冲突车",
             _minProgressConflictInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            22,
+            "压力退场最少暂缓车",
+            _minPressureDeferredRobotsInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            23,
+            "压力退场暂缓拍数",
+            _minPressureDeferredTicksInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            24,
+            "租约退场持续(拍)",
+            _pressureLeaseSuspensionTicksInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4291,6 +4339,7 @@ public sealed class MainForm : Form
             _jointLeaseRouteSelectionCheck,
             _contentionAdaptiveHorizonCheck,
             _progressDrivenHorizonCheck,
+            _pressureLeaseSuspensionCheck,
         ];
         string[] strategyLabels =
         [
@@ -4316,6 +4365,7 @@ public sealed class MainForm : Form
             "租约感知车队联合选路",
             "租约拥塞自适应前视",
             "租约进展驱动前视",
+            "租约压力驱动退场/重入",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -5010,6 +5060,10 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _contentionAdaptiveHorizonCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _progressDrivenHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _pressureLeaseSuspensionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
             _leaseRerouteMaxInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _leaseConflictRerouteCheck.Checked;
@@ -5029,6 +5083,15 @@ public sealed class MainForm : Form
             _minProgressConflictInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _progressDrivenHorizonCheck.Checked;
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
         };
         _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
         {
@@ -5064,6 +5127,18 @@ public sealed class MainForm : Form
             _minProgressConflictInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _progressDrivenHorizonCheck.Checked;
+        };
+        _pressureLeaseSuspensionCheck.CheckedChanged += (_, _) =>
+        {
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -8121,7 +8196,15 @@ public sealed class MainForm : Form
                     EnableProgressDrivenHorizon:
                         _progressDrivenHorizonCheck.Checked,
                     MinProgressStalledConflictRobots:
-                        (int)_minProgressConflictInput.Value));
+                        (int)_minProgressConflictInput.Value,
+                    EnablePressureDrivenLeaseSuspension:
+                        _pressureLeaseSuspensionCheck.Checked,
+                    MinPressureLeaseDeferredRobots:
+                        (int)_minPressureDeferredRobotsInput.Value,
+                    MinPressureLeaseDeferredTicks:
+                        (int)_minPressureDeferredTicksInput.Value,
+                    PressureLeaseSuspensionTicks:
+                        (int)_pressureLeaseSuspensionTicksInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9756,7 +9839,12 @@ public sealed class MainForm : Form
             $"冷却 {leases.CurrentContendedHorizonCooldownTicks} · " +
             $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0} · " +
             $"进展收缩 {leases.ProgressDrivenHorizonShrinkCount:N0} · " +
-            $"进展冲突峰值 {leases.MaxProgressStalledConflictRobotsObserved}";
+            $"进展冲突峰值 {leases.MaxProgressStalledConflictRobotsObserved} · " +
+            $"压力退场 {leases.CurrentLeaseSuspendedRobotCount} 当前/" +
+            $"{leases.LeaseSuspensionActivationCount:N0} 次 · " +
+            $"重入 {leases.LeaseSuspensionReentryCount:N0} · " +
+            $"门禁退场放行 {leases.LeaseSuspensionAdmissionBypassCount:N0} · " +
+            $"压力暂缓峰值 {leases.MaxPressureLeaseDeferredRobotsObserved}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =
@@ -9771,6 +9859,11 @@ public sealed class MainForm : Form
                     $"{robot.RobotId}：租约 {robot.ActiveLeaseCount} · " +
                     $"暂缓累计 {robot.DeferredConflictCount} · " +
                     $"连续等待 {robot.CurrentDeferralTicks} tick";
+                if (robot.LeaseSuspendedUntilTick is { } suspendedUntil)
+                {
+                    tooltip += Environment.NewLine +
+                        $"压力退场至 Tick {suspendedUntil}";
+                }
                 if (robot.ActiveConflict is { } conflict)
                 {
                     tooltip += Environment.NewLine +

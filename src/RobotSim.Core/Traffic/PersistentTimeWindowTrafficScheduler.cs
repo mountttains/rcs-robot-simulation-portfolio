@@ -25,13 +25,18 @@ public sealed record TimeWindowLeaseOptions(
     int MaxContendedHorizonTicks = 0,
     int ContendedHorizonCooldownTicks = 0,
     bool EnableProgressDrivenHorizon = false,
-    int MinProgressStalledConflictRobots = 3)
+    int MinProgressStalledConflictRobots = 3,
+    bool EnablePressureDrivenLeaseSuspension = false,
+    int MinPressureLeaseDeferredRobots = 3,
+    int MinPressureLeaseDeferredTicks = 1,
+    int PressureLeaseSuspensionTicks = 100)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
     /// <summary>
     /// 租约被显式启用且未覆盖参数时使用的候选配置：并发无进展冲突车达到 3 时
-    /// 才对该车启用拥塞短窗。该配置不改变租约功能本身的应用默认关闭状态。
+    /// 才对该车启用拥塞短窗。该配置本身不启用租约；是否装配由场地/车队推荐
+    /// 或显式开关决定。压力驱动退场保持默认关闭。
     /// </summary>
     public static TimeWindowLeaseOptions Recommended { get; } =
         Default with
@@ -132,6 +137,27 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(MinProgressStalledConflictRobots),
                 MinProgressStalledConflictRobots,
                 "进展收缩所需的最小并发冲突车辆数必须在 1..100 内。");
+        }
+        if (MinPressureLeaseDeferredRobots is < 1 or > 1_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MinPressureLeaseDeferredRobots),
+                MinPressureLeaseDeferredRobots,
+                "压力退场所需的最小并发租约暂缓车辆数必须在 1..1000 内。");
+        }
+        if (MinPressureLeaseDeferredTicks is < 1 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MinPressureLeaseDeferredTicks),
+                MinPressureLeaseDeferredTicks,
+                "压力退场前的最小连续暂缓拍数必须在 1..10000 内。");
+        }
+        if (PressureLeaseSuspensionTicks is < 1 or > 100_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PressureLeaseSuspensionTicks),
+                PressureLeaseSuspensionTicks,
+                "压力触发租约退场的持续拍数必须在 1..100000 内。");
         }
     }
 }
@@ -323,6 +349,21 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     /// <summary>进展驱动前视运行中观察到的最大并发无进展冲突车辆数。</summary>
     public int MaxProgressStalledConflictRobotsObserved { get; init; }
 
+    /// <summary>当前因持续租约冲突压力而暂时退出租约准入的车辆数。</summary>
+    public int CurrentLeaseSuspendedRobotCount { get; init; }
+
+    /// <summary>累计触发的车辆租约退场次数。</summary>
+    public long LeaseSuspensionActivationCount { get; init; }
+
+    /// <summary>累计租约退场到期后重新恢复租约准入的次数。</summary>
+    public long LeaseSuspensionReentryCount { get; init; }
+
+    /// <summary>租约退场期间自动预约通过硬门禁时未使用租约令牌的累计次数。</summary>
+    public long LeaseSuspensionAdmissionBypassCount { get; init; }
+
+    /// <summary>观察到的最大并发“无进展、带租约冲突且持续暂缓”车辆数。</summary>
+    public int MaxPressureLeaseDeferredRobotsObserved { get; init; }
+
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
             false,
@@ -355,6 +396,9 @@ public sealed record RobotTimeWindowLeaseRuntimeSnapshot(
 {
     /// <summary>该车当前活动租约冲突；无冲突或已准入时为 null。</summary>
     public TimeWindowLeaseConflictObservation? ActiveConflict { get; init; }
+
+    /// <summary>该车因压力退场时允许绕过租约门禁的截止拍；未退场为 null。</summary>
+    public long? LeaseSuspendedUntilTick { get; init; }
 }
 
 public sealed record TimeWindowLeaseCheckpoint
@@ -1128,6 +1172,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _effectiveProgressStalledConflictRobotCount;
     private bool _progressDrivenHorizonActive;
     private int _maxProgressStalledConflictRobotsObserved;
+    private long _leaseSuspensionActivationCount;
+    private long _leaseSuspensionReentryCount;
+    private long _leaseSuspensionAdmissionBypassCount;
+    private int _maxPressureLeaseDeferredRobotsObserved;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1140,6 +1188,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         GridPosition Cell,
         int RemainingCells,
         long PathRevision)> _horizonProgress =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _leaseSuspendedUntilByRobot =
         new(StringComparer.Ordinal);
     private readonly HashSet<string> _progressStalledRobots =
         new(StringComparer.Ordinal);
@@ -1234,6 +1284,22 @@ public sealed class PersistentTimeWindowTrafficScheduler
     public int MaxProgressStalledConflictRobotsObserved =>
         _maxProgressStalledConflictRobotsObserved;
 
+    public int CurrentLeaseSuspendedRobotCount =>
+        _leaseSuspendedUntilByRobot.Count(pair =>
+            pair.Value > _lastScheduleTick);
+
+    public long LeaseSuspensionActivationCount =>
+        _leaseSuspensionActivationCount;
+
+    public long LeaseSuspensionReentryCount =>
+        _leaseSuspensionReentryCount;
+
+    public long LeaseSuspensionAdmissionBypassCount =>
+        _leaseSuspensionAdmissionBypassCount;
+
+    public int MaxPressureLeaseDeferredRobotsObserved =>
+        _maxPressureLeaseDeferredRobotsObserved;
+
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
 
@@ -1314,6 +1380,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     ActiveConflict =
                         _leaseConflictByRobot.GetValueOrDefault(
                             robotId),
+                    LeaseSuspendedUntilTick =
+                        _leaseSuspendedUntilByRobot.TryGetValue(
+                            robotId,
+                            out long suspendedUntil)
+                            ? suspendedUntil
+                            : null,
                 };
             })
             .Concat(_deferredCountByRobot
@@ -1351,8 +1423,38 @@ public sealed class PersistentTimeWindowTrafficScheduler
                         ActiveConflict =
                             _leaseConflictByRobot.GetValueOrDefault(
                                 pair.Key),
+                        LeaseSuspendedUntilTick =
+                            _leaseSuspendedUntilByRobot.TryGetValue(
+                                pair.Key,
+                                out long suspendedUntil)
+                                ? suspendedUntil
+                                : null,
                     };
                 }))
+            .Concat(_leaseSuspendedUntilByRobot
+                .Where(pair =>
+                    pair.Value > _lastScheduleTick &&
+                    (_deferredCountByRobot.GetValueOrDefault(
+                        pair.Key) == 0) &&
+                    !leases.Any(lease =>
+                        string.Equals(
+                            lease.RobotId,
+                            pair.Key,
+                            StringComparison.Ordinal)))
+                .Select(pair =>
+                    new RobotTimeWindowLeaseRuntimeSnapshot(
+                        pair.Key,
+                        0,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0,
+                        null,
+                        0)
+                    {
+                        LeaseSuspendedUntilTick = pair.Value,
+                    }))
             .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
             .ToArray();
         return new TimeWindowLeaseRuntimeSnapshot(
@@ -1416,6 +1518,16 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _effectiveProgressStalledConflictRobotCount,
             MaxProgressStalledConflictRobotsObserved =
                 _maxProgressStalledConflictRobotsObserved,
+            CurrentLeaseSuspendedRobotCount =
+                CurrentLeaseSuspendedRobotCount,
+            LeaseSuspensionActivationCount =
+                _leaseSuspensionActivationCount,
+            LeaseSuspensionReentryCount =
+                _leaseSuspensionReentryCount,
+            LeaseSuspensionAdmissionBypassCount =
+                _leaseSuspensionAdmissionBypassCount,
+            MaxPressureLeaseDeferredRobotsObserved =
+                _maxPressureLeaseDeferredRobotsObserved,
         };
     }
 
@@ -1447,6 +1559,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
         if (tick < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+        if (IsLeaseSuspended(robotId, tick))
+        {
+            _leaseSuspensionAdmissionBypassCount = SaturatingAdd(
+                _leaseSuspensionAdmissionBypassCount,
+                1);
+            leaseTokens = Array.Empty<string>();
+            return true;
         }
 
         var matchedTokens = new List<string>(
@@ -1494,9 +1614,76 @@ public sealed class PersistentTimeWindowTrafficScheduler
         return true;
     }
 
+    private bool IsLeaseSuspended(string robotId, long tick) =>
+        _leaseSuspendedUntilByRobot.TryGetValue(
+            robotId,
+            out long suspendedUntilTick) &&
+        suspendedUntilTick > tick;
+
+    private void ExpireLeaseSuspensions(long tick)
+    {
+        foreach ((string robotId, long suspendedUntilTick) in
+                 _leaseSuspendedUntilByRobot.ToArray())
+        {
+            if (suspendedUntilTick > tick)
+            {
+                continue;
+            }
+
+            _leaseSuspendedUntilByRobot.Remove(robotId);
+            _leaseSuspensionReentryCount = SaturatingAdd(
+                _leaseSuspensionReentryCount,
+                1);
+        }
+    }
+
+    private void UpdatePressureDrivenLeaseSuspensions(long tick)
+    {
+        if (!Options.EnablePressureDrivenLeaseSuspension)
+        {
+            return;
+        }
+
+        string[] candidates = _progressStalledRobots
+            .Where(robotId =>
+                _leaseConflictByRobot.ContainsKey(robotId) &&
+                _deferralSinceByRobot.TryGetValue(
+                    robotId,
+                    out long deferredSinceTick) &&
+                tick - deferredSinceTick >=
+                    Options.MinPressureLeaseDeferredTicks &&
+                !IsLeaseSuspended(robotId, tick))
+            .OrderBy(robotId => robotId, StringComparer.Ordinal)
+            .ToArray();
+        _maxPressureLeaseDeferredRobotsObserved = Math.Max(
+            _maxPressureLeaseDeferredRobotsObserved,
+            candidates.Length);
+        if (candidates.Length <
+            Options.MinPressureLeaseDeferredRobots)
+        {
+            return;
+        }
+
+        long suspendedUntilTick = SaturatingAdd(
+            tick,
+            Options.PressureLeaseSuspensionTicks);
+        foreach (string robotId in candidates)
+        {
+            _leaseSuspendedUntilByRobot[robotId] =
+                suspendedUntilTick;
+            _leaseSuspensionActivationCount = SaturatingAdd(
+                _leaseSuspensionActivationCount,
+                1);
+            _leaseTable.RevokeRobot(robotId);
+            _leaseConflictByRobot.Remove(robotId);
+            _deferralSinceByRobot.Remove(robotId);
+        }
+    }
+
     private void UpdateProgressDrivenHorizonState(
         TrafficSchedulingRequest request,
-        IReadOnlySet<string> presentRobotIds)
+        IReadOnlySet<string> presentRobotIds,
+        bool applyHorizonShrink)
     {
         foreach (string robotId in _horizonProgress.Keys
                      .Where(robotId =>
@@ -1535,6 +1722,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _maxProgressStalledConflictRobotsObserved = Math.Max(
             _maxProgressStalledConflictRobotsObserved,
             stalledConflicts);
+        if (!applyHorizonShrink)
+        {
+            _progressDrivenHorizonActive = false;
+            _effectiveProgressStalledConflictRobotCount = 0;
+            _effectiveHorizonCells = Options.HorizonCells;
+            return;
+        }
+
         _progressDrivenHorizonActive =
             stalledConflicts >=
                 Options.MinProgressStalledConflictRobots;
@@ -1572,6 +1767,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
         HashSet<string> presentRobotIds = request.Robots
             .Select(robot => robot.RobotId)
             .ToHashSet(StringComparer.Ordinal);
+        foreach (string robotId in _leaseSuspendedUntilByRobot.Keys
+                     .Where(robotId =>
+                         !presentRobotIds.Contains(robotId))
+                     .ToArray())
+        {
+            _leaseSuspendedUntilByRobot.Remove(robotId);
+        }
+        ExpireLeaseSuspensions(request.Tick);
         foreach (string robotId in _deferralSinceByRobot.Keys
                      .Where(robotId =>
                          !presentRobotIds.Contains(robotId))
@@ -1586,14 +1789,19 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             _leaseConflictByRobot.Remove(robotId);
         }
-        if (Options.EnableProgressDrivenHorizon)
+        if (Options.EnableProgressDrivenHorizon ||
+            Options.EnablePressureDrivenLeaseSuspension)
         {
             UpdateProgressDrivenHorizonState(
                 request,
-                presentRobotIds);
-            _contendedHorizonStreakTicks = 0;
-            _contendedHorizonBudgetExhausted = false;
-            _contendedHorizonCooldownRemaining = 0;
+                presentRobotIds,
+                Options.EnableProgressDrivenHorizon);
+            if (Options.EnableProgressDrivenHorizon)
+            {
+                _contendedHorizonStreakTicks = 0;
+                _contendedHorizonBudgetExhausted = false;
+                _contendedHorizonCooldownRemaining = 0;
+            }
         }
         else
         {
@@ -1601,6 +1809,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
             _horizonProgress.Clear();
             _effectiveProgressStalledConflictRobotCount = 0;
             _progressDrivenHorizonActive = false;
+        }
+        if (!Options.EnableProgressDrivenHorizon)
+        {
             bool hasActiveConflict =
                 Options.EnableContentionAdaptiveHorizon &&
                 _leaseConflictByRobot.Count > 0;
@@ -1652,6 +1863,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _contendedHorizonCooldownRemaining--;
             }
         }
+        UpdatePressureDrivenLeaseSuspensions(request.Tick);
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
         innerPlan.ValidateFor(request);
@@ -1694,7 +1906,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         TrafficSchedulingDecision innerDecision,
         long tick)
     {
-        if (!Options.EnableInitialLeaseAwareRouteSelection ||
+        if (IsLeaseSuspended(robot.RobotId, tick) ||
+            !Options.EnableInitialLeaseAwareRouteSelection ||
             innerDecision.Action !=
                 TrafficSchedulingAction.Proceed ||
             robot.HasActivePath ||
@@ -1886,7 +2099,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
             int AlternativeIndex)>();
         foreach (TrafficSchedulingRobotContext robot in request.Robots
                      .Where(robot =>
-                         !robot.HasActivePath)
+                         !robot.HasActivePath &&
+                         !IsLeaseSuspended(robot.RobotId, tick))
                      .OrderBy(robot => priority[robot.RobotId])
                      .ThenBy(robot => robot.RobotId, StringComparer.Ordinal))
         {
@@ -2198,6 +2412,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
         IReadOnlyDictionary<string, int> priority,
         TrafficSchedulingDecision innerDecision)
     {
+        if (IsLeaseSuspended(robot.RobotId, tick))
+        {
+            _leaseTable.RevokeRobot(robot.RobotId);
+            _deferralSinceByRobot.Remove(robot.RobotId);
+            _leaseConflictByRobot.Remove(robot.RobotId);
+            return innerDecision;
+        }
+
         _leaseTable.TryConsume(
             robot.RobotId,
             robot.CurrentCell,
@@ -2470,8 +2692,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _effectiveProgressStalledConflictRobotCount = 0;
         _progressDrivenHorizonActive = false;
         _maxProgressStalledConflictRobotsObserved = 0;
+        _leaseSuspensionActivationCount = 0;
+        _leaseSuspensionReentryCount = 0;
+        _leaseSuspensionAdmissionBypassCount = 0;
+        _maxPressureLeaseDeferredRobotsObserved = 0;
         _horizonProgress.Clear();
         _progressStalledRobots.Clear();
+        _leaseSuspendedUntilByRobot.Clear();
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

@@ -987,6 +987,130 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_PressureSuspendsLeaseThenReentersWithBoundedWindow()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnablePressureDrivenLeaseSuspension: true,
+                MinPressureLeaseDeferredRobots: 1,
+                MinPressureLeaseDeferredTicks: 1,
+                PressureLeaseSuspensionTicks: 3));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(
+            tick: 0,
+            Context("R01", current, next)));
+        Assert.Equal(0, scheduler.LeaseSuspensionActivationCount);
+
+        scheduler.Schedule(Request(
+            tick: 1,
+            Context(
+                "R01",
+                current,
+                next,
+                schedulingWaitSinceTick: 0)));
+        Assert.Equal(1, scheduler.LeaseSuspensionActivationCount);
+        Assert.Equal(1, scheduler.CurrentLeaseSuspendedRobotCount);
+        Assert.DoesNotContain(
+            scheduler.LeaseTable.CaptureLeases(),
+            lease => lease.RobotId == "R01");
+        Assert.True(scheduler.TryValidateReservation(
+            "R01",
+            current,
+            new[] { current, next },
+            pathRevision: 0,
+            tick: 1,
+            out IReadOnlyList<string> leaseTokens));
+        Assert.Empty(leaseTokens);
+        Assert.Equal(
+            1,
+            scheduler.LeaseSuspensionAdmissionBypassCount);
+        TimeWindowLeaseRuntimeSnapshot snapshot =
+            scheduler.CaptureRuntimeSnapshot();
+        Assert.Equal(1, snapshot.CurrentLeaseSuspendedRobotCount);
+        Assert.Contains(
+            snapshot.Robots,
+            robot =>
+                robot.RobotId == "R01" &&
+                robot.LeaseSuspendedUntilTick == 4);
+
+        scheduler.LeaseTable.RevokeRobot("R02");
+        scheduler.Schedule(Request(
+            tick: 4,
+            Context("R01", current, next)));
+        Assert.Equal(1, scheduler.LeaseSuspensionReentryCount);
+        Assert.Equal(0, scheduler.CurrentLeaseSuspendedRobotCount);
+        Assert.Contains(
+            scheduler.LeaseTable.CaptureLeases(),
+            lease => lease.RobotId == "R01");
+    }
+
+    [Fact]
+    public void Scheduler_PressureSuspensionRequiresConfiguredDensity()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnablePressureDrivenLeaseSuspension: true,
+                MinPressureLeaseDeferredRobots: 3,
+                MinPressureLeaseDeferredTicks: 1,
+                PressureLeaseSuspensionTicks: 10));
+        GridPosition aCurrent = new(0, 0);
+        GridPosition aNext = new(0, 1);
+        GridPosition bCurrent = new(2, 0);
+        GridPosition bNext = new(2, 1);
+        Assert.True(scheduler.LeaseTable.ReplaceRobotLeases(
+            "R02",
+            pathRevision: 1,
+            Window(aNext, 0, 100),
+            currentTick: 0,
+            validUntilTick: 100).Granted);
+        Assert.True(scheduler.LeaseTable.ReplaceRobotLeases(
+            "R04",
+            pathRevision: 1,
+            Window(bNext, 0, 100),
+            currentTick: 0,
+            validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(
+            tick: 0,
+            Context("R01", aCurrent, aNext),
+            Context("R03", bCurrent, bNext)));
+        scheduler.Schedule(Request(
+            tick: 1,
+            Context(
+                "R01",
+                aCurrent,
+                aNext,
+                schedulingWaitSinceTick: 0),
+            Context(
+                "R03",
+                bCurrent,
+                bNext,
+                schedulingWaitSinceTick: 0)));
+
+        Assert.Equal(0, scheduler.LeaseSuspensionActivationCount);
+        Assert.Equal(
+            2,
+            scheduler.MaxPressureLeaseDeferredRobotsObserved);
+    }
+
+    [Fact]
     public void Scheduler_AdmitsPathInstalledAfterMainScheduleInSameTick()
     {
         GridPosition[] route =
@@ -1447,6 +1571,21 @@ public sealed class TimeWindowLeaseTests
             3,
             TimeWindowLeaseOptions.Default
                 .MinProgressStalledConflictRobots);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnablePressureDrivenLeaseSuspension);
+        Assert.Equal(
+            3,
+            TimeWindowLeaseOptions.Default
+                .MinPressureLeaseDeferredRobots);
+        Assert.Equal(
+            1,
+            TimeWindowLeaseOptions.Default
+                .MinPressureLeaseDeferredTicks);
+        Assert.Equal(
+            100,
+            TimeWindowLeaseOptions.Default
+                .PressureLeaseSuspensionTicks);
         Assert.True(
             TimeWindowLeaseOptions.Recommended
                 .EnableProgressDrivenHorizon);

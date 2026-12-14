@@ -120,6 +120,140 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_40Robots_ComparesPressureDrivenLeaseSuspension()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        var arms = new[]
+        {
+            new
+            {
+                Name = "off",
+                Enabled = false,
+                PressureSuspension = false,
+                MinRobots = 3,
+                MinTicks = 5,
+            },
+            new
+            {
+                Name = "recommended",
+                Enabled = true,
+                PressureSuspension = false,
+                MinRobots = 3,
+                MinTicks = 5,
+            },
+            new
+            {
+                Name = "pressure-3-5",
+                Enabled = true,
+                PressureSuspension = true,
+                MinRobots = 3,
+                MinTicks = 5,
+            },
+            new
+            {
+                Name = "pressure-2-5",
+                Enabled = true,
+                PressureSuspension = true,
+                MinRobots = 2,
+                MinTicks = 5,
+            },
+            new
+            {
+                Name = "pressure-3-1",
+                Enabled = true,
+                PressureSuspension = true,
+                MinRobots = 3,
+                MinTicks = 1,
+            },
+        };
+        foreach (int seed in seeds)
+        {
+            foreach (var arm in arms)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    arm.Enabled,
+                    robotCount: 40,
+                    enableProgressDrivenHorizon: arm.Enabled,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension:
+                        arm.PressureSuspension,
+                    minPressureLeaseDeferredRobots: arm.MinRobots,
+                    minPressureLeaseDeferredTicks: arm.MinTicks,
+                    pressureLeaseSuspensionTicks: 100);
+                output.WriteLine(
+                    $"PRESSURE-LEASE-SUSPENSION,{venue.Id},robots=40,{seed}," +
+                    $"{arm.Name},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"reentries={result.LeaseSuspensionReentries}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"maxPressure={result.MaxPressureDeferredRobots}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(0, result.Failed);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_40Robots_ComparesPressureSuspensionDurations()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] durations = { 50, 100, 200 };
+        foreach (int seed in seeds)
+        {
+            RunResult off = Run(
+                venue,
+                seed,
+                enabled: false,
+                robotCount: 40);
+            output.WriteLine(
+                $"PRESSURE-SUSPENSION-DURATION,{venue.Id},robots=40,{seed}," +
+                $"off,throughput={off.Throughput:0.###}," +
+                $"wait={off.WaitingRobotTicks}," +
+                $"recovery={off.Recoveries}," +
+                $"plans={off.PathPlans}," +
+                $"conflicts={off.Conflicts}");
+            Assert.Equal(0, off.Conflicts);
+            foreach (int duration in durations)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 40,
+                    enableProgressDrivenHorizon: true,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: duration);
+                output.WriteLine(
+                    $"PRESSURE-SUSPENSION-DURATION,{venue.Id},robots=40,{seed}," +
+                    $"duration={duration},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"reentries={result.LeaseSuspensionReentries}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(0, result.Failed);
+            }
+        }
+    }
+
+    [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
     {
         int[] seeds = { 20261214, 20261215, 20261216 };
@@ -1370,6 +1504,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int contendedHorizonCooldownTicks = 0,
         bool enableProgressDrivenHorizon = false,
         int minProgressStalledConflictRobots = 3,
+        bool enablePressureDrivenLeaseSuspension = false,
+        int minPressureLeaseDeferredRobots = 3,
+        int minPressureLeaseDeferredTicks = 1,
+        int pressureLeaseSuspensionTicks = 100,
         int robotCount = 20)
     {
         using SortingScenario scenario =
@@ -1430,7 +1568,15 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         EnableProgressDrivenHorizon:
                             enableProgressDrivenHorizon,
                         MinProgressStalledConflictRobots:
-                            minProgressStalledConflictRobots)));
+                            minProgressStalledConflictRobots,
+                        EnablePressureDrivenLeaseSuspension:
+                            enablePressureDrivenLeaseSuspension,
+                        MinPressureLeaseDeferredRobots:
+                            minPressureLeaseDeferredRobots,
+                        MinPressureLeaseDeferredTicks:
+                            minPressureLeaseDeferredTicks,
+                        PressureLeaseSuspensionTicks:
+                            pressureLeaseSuspensionTicks)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1566,6 +1712,16 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .ProgressDrivenHorizonShrinkCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .MaxProgressStalledConflictRobotsObserved ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .LeaseSuspensionActivationCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .LeaseSuspensionReentryCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .LeaseSuspensionAdmissionBypassCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .MaxPressureLeaseDeferredRobotsObserved ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .CurrentLeaseSuspendedRobotCount ?? 0,
             firstGateRejection,
             firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
@@ -1614,6 +1770,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long ContendedCooldownBlockedTicks,
         long ProgressDrivenHorizonShrinks,
         int MaxProgressStalledConflictRobots,
+        long LeaseSuspensionActivations,
+        long LeaseSuspensionReentries,
+        long LeaseSuspensionBypasses,
+        int MaxPressureDeferredRobots,
+        int CurrentSuspendedRobots,
         TimeWindowLeaseGateRejection? FirstGateRejection,
         string? FirstGateEvidence,
         long MaximumObservedDelayTicks,
