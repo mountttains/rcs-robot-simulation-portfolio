@@ -1,0 +1,318 @@
+using RobotSim.Core.Algorithms;
+using RobotSim.Core.Map;
+using RobotSim.Core.Simulation;
+using RobotSim.Core.Sites;
+using RobotSim.Core.Traffic;
+
+namespace RobotSim.Core.Tests;
+
+public sealed class TimeWindowLeaseTests
+{
+    [Fact]
+    public void LeaseTable_RejectsOverlapButAllowsDisjointWindow()
+    {
+        var table = new TimeWindowLeaseTable();
+        TimeWindowLeaseResult first = table.ReplaceRobotLeases(
+            "R01",
+            pathRevision: 1,
+            Window(new GridPosition(5, 5), 10, 20),
+            currentTick: 0,
+            validUntilTick: 50);
+        TimeWindowLeaseResult overlap = table.ReplaceRobotLeases(
+            "R02",
+            pathRevision: 1,
+            Window(new GridPosition(5, 5), 15, 25),
+            currentTick: 0,
+            validUntilTick: 50);
+        TimeWindowLeaseResult disjoint = table.ReplaceRobotLeases(
+            "R02",
+            pathRevision: 1,
+            Window(new GridPosition(5, 5), 20, 25),
+            currentTick: 0,
+            validUntilTick: 50);
+
+        Assert.True(first.Granted);
+        Assert.False(overlap.Granted);
+        Assert.Equal("R01", overlap.BlockingRobotId);
+        Assert.True(disjoint.Granted);
+        Assert.True(table.TryUse("R01", new GridPosition(5, 5), 12));
+        Assert.False(table.TryUse("R02", new GridPosition(5, 5), 12));
+    }
+
+    [Fact]
+    public void LeaseTable_RenewsVersionAndExpiresPastValidity()
+    {
+        var table = new TimeWindowLeaseTable();
+        TimeWindowLease origin = Assert.Single(
+            table.ReplaceRobotLeases(
+                "R01",
+                pathRevision: 1,
+                Window(new GridPosition(5, 5), 10, 20),
+                currentTick: 0,
+                validUntilTick: 8).Leases!);
+
+        bool renewed = table.TryRenew(
+            origin.Token,
+            pathRevision: 2,
+            origin.Cell,
+            startTick: 12,
+            endTick: 24,
+            currentTick: 5,
+            validUntilTick: 12,
+            out TimeWindowLease updated,
+            out string? blockingRobotId);
+
+        Assert.True(renewed);
+        Assert.Null(blockingRobotId);
+        Assert.Equal(origin.Token, updated.Token);
+        Assert.Equal(2, updated.Version);
+        Assert.Equal(2, updated.PathRevision);
+        Assert.Equal(24, updated.EndTick);
+        Assert.Equal(1, table.Expire(13));
+        Assert.Empty(table.CaptureLeases());
+    }
+
+    [Fact]
+    public void LeaseTable_PathRevisionChangeRevokesObsoleteCells()
+    {
+        var table = new TimeWindowLeaseTable();
+        table.ReplaceRobotLeases(
+            "R01",
+            pathRevision: 1,
+            new[]
+            {
+                new TimeWindowLeaseWindow(
+                    new GridPosition(5, 5),
+                    10,
+                    20),
+                new TimeWindowLeaseWindow(
+                    new GridPosition(5, 6),
+                    20,
+                    30),
+            },
+            currentTick: 0,
+            validUntilTick: 50);
+
+        int revoked = table.RevokeRobotExceptPath(
+            "R01",
+            pathRevision: 2,
+            new HashSet<GridPosition>
+            {
+                new(5, 6),
+            },
+            currentTick: 1);
+
+        Assert.Equal(2, revoked);
+        Assert.Empty(table.CaptureLeases());
+    }
+
+    [Fact]
+    public void Scheduler_DefersLowerPriorityRobotOnFutureOverlap()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 5));
+        TrafficSchedulingRequest request = Request(
+            tick: 0,
+            Context(
+                "R01",
+                new GridPosition(0, 0),
+                new GridPosition(1, 0),
+                taskPriority: 9),
+            Context(
+                "R02",
+                new GridPosition(0, 1),
+                new GridPosition(1, 0),
+                taskPriority: 1));
+
+        TrafficSchedulingPlan plan = scheduler.Schedule(request);
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(plan, "R01").Action);
+        Assert.Equal(
+            TrafficSchedulingAction.DeferReservation,
+            Decision(plan, "R02").Action);
+        Assert.Equal(
+            "time-window-lease-conflict",
+            Decision(plan, "R02").Reason);
+        Assert.Equal(1, scheduler.DeferredConflictCount);
+        Assert.NotEmpty(scheduler.LeaseTable.CaptureLeases());
+    }
+
+    [Fact]
+    public void Scheduler_RenewsStablePathAcrossTicks()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                ValidityTicks: 5));
+        TrafficSchedulingRobotContext context = Context(
+            "R01",
+            new GridPosition(0, 0),
+            new GridPosition(1, 0));
+
+        scheduler.Schedule(Request(tick: 0, context));
+        TimeWindowLease first = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+        scheduler.Schedule(Request(tick: 1, context));
+        TimeWindowLease renewed = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+
+        Assert.Equal(first.Token, renewed.Token);
+        Assert.True(renewed.Version > first.Version);
+        Assert.Equal(6, renewed.ValidUntilTick);
+        Assert.True(
+            scheduler.LeaseTable.CaptureDiagnostics()
+                .RenewedCount > 0);
+    }
+
+    [Fact]
+    public void Scheduler_UsesDynamicEtaAsLeaseStart()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                ValidityTicks: 100));
+        TrafficSchedulingRobotContext context = Context(
+            "R01",
+            new GridPosition(0, 0),
+            new GridPosition(1, 0),
+            timeEstimates: new[]
+            {
+                new TrafficCellTimeEstimate(
+                    new GridPosition(1, 0),
+                    PredictedEntryTick: 50,
+                    PathOffset: 1),
+            });
+
+        scheduler.Schedule(Request(tick: 0, context));
+
+        TimeWindowLease lease = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+        Assert.Equal(50, lease.StartTick);
+    }
+
+    [Fact]
+    public void WaitingAge_ExtendsAdaptiveTailOfLeaseWindow()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                AdaptiveTailDivisor: 2,
+                MaxAdaptiveTailTicks: 120));
+        TrafficSchedulingRobotContext context = Context(
+            "R01",
+            new GridPosition(0, 0),
+            new GridPosition(1, 0),
+            schedulingWaitSinceTick: 1);
+
+        scheduler.Schedule(Request(tick: 101, context));
+
+        TimeWindowLease lease = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+        // start=106, base=5, adaptive waiting tail=min(120, 100/2)=50
+        Assert.Equal(161, lease.EndTick);
+    }
+
+    [Fact]
+    public void SortingScenario_CanEnableLeaseSchedulerAndRunTasks()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true,
+                    TimeWindowLease: new TimeWindowLeaseOptions(
+                        HorizonCells: 3,
+                        ValidityTicks: 5)));
+        scenario.ConfigureAutoIssue(false);
+        scenario.Dispatcher.CreateTask(
+            scenario.Stations.GetByKind(StationKind.Pickup)[0].Id,
+            scenario.Stations.GetByKind(StationKind.Drop)[0].Id,
+            0.0);
+
+        for (int tick = 0; tick < 120; tick++)
+        {
+            scenario.Step();
+        }
+
+        Assert.NotNull(scenario.TimeWindowLeaseScheduler);
+        Assert.NotEmpty(
+            scenario.TimeWindowLeaseScheduler!.LeaseTable
+                .CaptureLeases());
+        Assert.True(
+            scenario.Dispatcher.Tasks[0].State is
+                RobotSim.Core.Tasks.TaskState.ToPickup or
+                RobotSim.Core.Tasks.TaskState.Picking or
+                RobotSim.Core.Tasks.TaskState.ToDrop);
+    }
+
+    [Fact]
+    public void ApplicationDefault_DoesNotEnableTimeWindowLease()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+
+        Assert.Null(scenario.TimeWindowLeaseScheduler);
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
+    }
+
+    private static IReadOnlyList<TimeWindowLeaseWindow> Window(
+        GridPosition cell,
+        long start,
+        long end) =>
+        new[] { new TimeWindowLeaseWindow(cell, start, end) };
+
+    private static TrafficSchedulingRequest Request(
+        long tick,
+        params TrafficSchedulingRobotContext[] robots) =>
+        new(tick, robots, "test-map", trafficRevision: tick);
+
+    private static TrafficSchedulingRobotContext Context(
+        string robotId,
+        GridPosition current,
+        GridPosition next,
+        int taskPriority = 1,
+        IReadOnlyList<TrafficCellTimeEstimate>? timeEstimates = null,
+        long schedulingWaitSinceTick = -1) =>
+        new(
+            robotId,
+            current,
+            isTrafficDecisionCandidate: true,
+            hasActivePath: true,
+            needsReservationRequest: true,
+            requestedSegment: new[] { current, next },
+            heldCells: new[] { current },
+            schedulingWaitSinceTick,
+            taskPriority,
+            remainingPathCellCount: 1,
+            remainingPathCells: new[] { current, next },
+            estimatedTicksPerCell: 5,
+            pathRevision: 1,
+            cellTimeEstimates: timeEstimates);
+
+    private static TrafficSchedulingDecision Decision(
+        TrafficSchedulingPlan plan,
+        string robotId) =>
+        plan.Decisions.Single(decision =>
+            decision.RobotId == robotId);
+}
