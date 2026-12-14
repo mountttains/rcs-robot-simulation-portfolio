@@ -228,7 +228,9 @@ public readonly record struct FleetRuntimeMetrics(
     int PathCacheMissCount = 0,
     int PathCacheInvalidatedEntryCount = 0,
     int UnchangedPathInstallSkippedCount = 0,
-    int PathCacheEntryCount = 0)
+    int PathCacheEntryCount = 0,
+    int ObservedDelayInformedWaitDecisionCount = 0,
+    long ObservedDelayInformedWaitTicks = 0)
 {
     public double AveragePathPlanningMilliseconds =>
         PathPlanningCount > 0
@@ -444,6 +446,8 @@ public sealed class FleetSimulation : IDisposable
     private int _pathCacheMissCount;
     private int _pathCacheInvalidatedEntryCount;
     private int _unchangedPathInstallSkippedCount;
+    private int _observedDelayInformedWaitDecisionCount;
+    private long _observedDelayInformedWaitTicks;
     private readonly List<DeadlockCycleRecoveryObservation>
         _deadlockCycleRecoveryObservations = new();
     private double _totalPathPlanningMilliseconds;
@@ -1137,7 +1141,9 @@ public sealed class FleetSimulation : IDisposable
             _pathCacheMissCount,
             _pathCacheInvalidatedEntryCount,
             _unchangedPathInstallSkippedCount,
-            _routePlanningCache.Count);
+            _routePlanningCache.Count,
+            _observedDelayInformedWaitDecisionCount,
+            _observedDelayInformedWaitTicks);
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -7986,8 +7992,27 @@ public sealed class FleetSimulation : IDisposable
             return false;
         }
 
+        long observedDelayBiasTicks =
+            _realtimeEtaOptions.UseObservedDelayInWaitDecision
+                ? _observedEtaDelayTracker.GetDelayBiasTicks(
+                    blockerId)
+                : 0;
         releaseSeconds =
             (release.PredictedEnterTick - _tickCount) * StepSeconds;
+        if (observedDelayBiasTicks > 0)
+        {
+            releaseSeconds +=
+                observedDelayBiasTicks * StepSeconds;
+            _observedDelayInformedWaitDecisionCount =
+                SaturatingIncrement(
+                    _observedDelayInformedWaitDecisionCount);
+            _observedDelayInformedWaitTicks =
+                observedDelayBiasTicks >
+                long.MaxValue - _observedDelayInformedWaitTicks
+                    ? long.MaxValue
+                    : _observedDelayInformedWaitTicks +
+                        observedDelayBiasTicks;
+        }
         return double.IsFinite(releaseSeconds) && releaseSeconds >= 0.0;
     }
 

@@ -17,7 +17,8 @@ public sealed record RealtimeEtaShadowOptions(
     int ObservedDelayLowGainPercent = 0,
     int ObservedDelayAdaptiveThresholdTicks = 10,
     int ObservedDelayDecayPercent = 25,
-    int MaxObservedDelayTicks = 120)
+    int MaxObservedDelayTicks = 120,
+    bool UseObservedDelayInWaitDecision = false)
 {
     public static RealtimeEtaShadowOptions Default { get; } = new();
 

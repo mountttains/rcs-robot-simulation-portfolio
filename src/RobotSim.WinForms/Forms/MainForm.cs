@@ -7813,7 +7813,11 @@ public sealed class MainForm : Form
                     ObservedDelayAdaptiveThresholdTicks:
                         (_scenarioTuning.RealtimeEtaShadow ??
                          RealtimeEtaShadowOptions.Default)
-                        .ObservedDelayAdaptiveThresholdTicks),
+                        .ObservedDelayAdaptiveThresholdTicks,
+                    UseObservedDelayInWaitDecision:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .UseObservedDelayInWaitDecision),
             EnableTimeWindowLease:
                 _timeWindowLeaseCheck.Checked,
             TimeWindowLease:
