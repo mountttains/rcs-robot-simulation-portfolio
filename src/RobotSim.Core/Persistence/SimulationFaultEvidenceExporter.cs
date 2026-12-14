@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Persistence;
 
@@ -154,7 +155,9 @@ public sealed record SimulationFaultReplayContextDocument(
     string? TrafficSchedulerPolicy = null,
     bool EnableIdleEvacuation = true,
     int IdleEvacuationDelayTicks = 100,
-    int IdleEvacuationBufferRadiusCells = 12);
+    int IdleEvacuationBufferRadiusCells = 12,
+    bool TimeWindowLeaseEnabled = false,
+    TimeWindowLeaseOptions? TimeWindowLease = null);
 
 public sealed record SimulationFaultTaskPolicyProfileDocument(
     string AssignmentPolicy,
@@ -557,7 +560,11 @@ public static class SimulationFaultEvidenceExporter
             IdleEvacuationDelayTicks:
                 context.IdleEvacuationDelayTicks,
             IdleEvacuationBufferRadiusCells:
-                context.IdleEvacuationBufferRadiusCells);
+                context.IdleEvacuationBufferRadiusCells,
+            TimeWindowLeaseEnabled:
+                context.TimeWindowLeaseEnabled,
+            TimeWindowLease:
+                context.TimeWindowLease);
         if (document.TaskRepositoryState is not null)
         {
             if (evidence.SnapshotCapturedLive is not true

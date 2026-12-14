@@ -309,6 +309,14 @@ public static class SimulationFaultReplayCompatibility
             $"{current.IdleEvacuationDelayTicks}:" +
             $"{current.IdleEvacuationBufferRadiusCells}",
             "任务后空闲离场");
+        CompareWarning(
+            differences,
+            "TIME_WINDOW_LEASE",
+            $"{expected.TimeWindowLeaseEnabled}:" +
+            $"{expected.TimeWindowLease?.ToString() ?? "-"}",
+            $"{current.TimeWindowLeaseEnabled}:" +
+            $"{current.TimeWindowLease?.ToString() ?? "-"}",
+            "跨拍时间窗租约");
 
         return new SimulationFaultReplayCompatibilityResult(
             differences.All(difference =>

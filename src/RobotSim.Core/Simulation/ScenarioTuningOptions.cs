@@ -1,4 +1,5 @@
 using RobotSim.Core.Pathfinding;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Simulation;
 
@@ -27,7 +28,9 @@ public sealed record ScenarioTuningOptions(
     int RoutePlanningCacheCapacity = 512,
     bool EnableFleetScaleStrategyPreset = false,
     int DenseFleetThreshold = 30,
-    RealtimeEtaShadowOptions? RealtimeEtaShadow = null)
+    RealtimeEtaShadowOptions? RealtimeEtaShadow = null,
+    bool EnableTimeWindowLease = false,
+    TimeWindowLeaseOptions? TimeWindowLease = null)
 {
     public static ScenarioTuningOptions Default { get; } = new();
 
@@ -74,6 +77,8 @@ public sealed record ScenarioTuningOptions(
                 DenseFleetThreshold,
                 "密集车队规模阈值必须在 1..10000 内。");
         }
+
+        TimeWindowLease?.Validate();
 
         if (EnablePathSmoothing is { } enabled &&
             PathSmoothingMode is { } mode &&

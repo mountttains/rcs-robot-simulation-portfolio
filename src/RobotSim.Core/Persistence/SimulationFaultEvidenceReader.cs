@@ -1878,6 +1878,24 @@ public static class SimulationFaultEvidenceReader
             errors.Add(
                 "replayContext.idleEvacuationBufferRadiusCells 必须在 1..100 内。");
         }
+        if (context.TimeWindowLeaseEnabled !=
+            (context.TimeWindowLease is not null))
+        {
+            errors.Add(
+                "replayContext 时间窗租约开关与配置必须同时存在或同时省略。");
+        }
+        if (context.TimeWindowLease is { } leaseOptions)
+        {
+            try
+            {
+                leaseOptions.Validate();
+            }
+            catch (ArgumentException exception)
+            {
+                errors.Add(
+                    $"replayContext.timeWindowLease 无效：{exception.Message}");
+            }
+        }
 
         ValidateRobotIds(
             errors,

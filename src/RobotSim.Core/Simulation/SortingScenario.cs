@@ -191,6 +191,21 @@ public sealed class SortingScenario : IDisposable
         _maxOpenTasksOverride = maxOpenTasks;
         _usesGlobalTrafficPlanning =
             trafficScheduler is AcyclicTrafficScheduler;
+        ITrafficScheduler resolvedTrafficScheduler =
+            trafficScheduler ?? new SequentialTrafficScheduler();
+        if (resolvedTuning.EnableTimeWindowLease &&
+            resolvedTrafficScheduler is not
+                PersistentTimeWindowTrafficScheduler)
+        {
+            resolvedTrafficScheduler =
+                new PersistentTimeWindowTrafficScheduler(
+                    resolvedTrafficScheduler,
+                    resolvedTuning.TimeWindowLease ??
+                    TimeWindowLeaseOptions.Default);
+        }
+        TimeWindowLeaseScheduler =
+            resolvedTrafficScheduler as
+                PersistentTimeWindowTrafficScheduler;
         _algorithmProfileId = PolicyIdentityText.Normalize(
             algorithmProfileId,
             nameof(algorithmProfileId));
@@ -318,7 +333,7 @@ public sealed class SortingScenario : IDisposable
             devicePortFactory: devicePortFactory,
             executionPreparationFrontierPolicy:
                 executionPreparationFrontierPolicy,
-            trafficScheduler: trafficScheduler,
+            trafficScheduler: resolvedTrafficScheduler,
             pathSmoothingMode:
                 resolvedTuning.PathSmoothingMode ??
                 (resolvedTuning.EnablePathSmoothing == false
@@ -367,6 +382,10 @@ public sealed class SortingScenario : IDisposable
     public string FleetScaleStrategyPresetId { get; }
 
     public string FleetScaleStrategyPresetExplanation { get; }
+
+    /// <summary>启用的跨拍时间窗租约调度器；未启用时为 null。</summary>
+    public PersistentTimeWindowTrafficScheduler?
+        TimeWindowLeaseScheduler { get; }
 
     /// <summary>只读实时 ETA 影子层；不参与授权、预约或任务控制。</summary>
     public RealtimeEtaShadowTracker RealtimeEtaShadow { get; }
@@ -528,7 +547,11 @@ public sealed class SortingScenario : IDisposable
             IdleEvacuationDelayTicks:
                 _dispatchOptions.IdleEvacuationDelayTicks,
             IdleEvacuationBufferRadiusCells:
-                _dispatchOptions.IdleEvacuationBufferRadiusCells);
+                _dispatchOptions.IdleEvacuationBufferRadiusCells,
+            TimeWindowLeaseEnabled:
+                TimeWindowLeaseScheduler is not null,
+            TimeWindowLease:
+                TimeWindowLeaseScheduler?.Options);
     }
 
     /// <summary>采集当前 TASK 任务与有界事件轨迹的持久化快照。</summary>
@@ -1521,7 +1544,11 @@ public sealed class SortingScenario : IDisposable
             IdleEvacuationBufferRadiusCells:
                 _dispatchOptions.IdleEvacuationBufferRadiusCells,
             RealtimeEtaShadow:
-                RealtimeEtaShadow.Options);
+                RealtimeEtaShadow.Options,
+            TimeWindowLeaseEnabled:
+                TimeWindowLeaseScheduler is not null,
+            TimeWindowLease:
+                TimeWindowLeaseScheduler?.Options);
         TaskPolicyProfile taskPolicies = CaptureTaskPolicyProfile();
 
         return new ExperimentExecutionProfile(

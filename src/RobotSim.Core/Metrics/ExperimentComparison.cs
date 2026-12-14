@@ -696,6 +696,13 @@ public static class ExperimentComparisonEvaluator
                 "unspecified");
         AddIfDifferent(
             configuration,
+            "timeWindowLease",
+            $"{baselineExecution.Task.TimeWindowLeaseEnabled?.ToString() ?? "unspecified"}:" +
+            $"{baselineExecution.Task.TimeWindowLease?.ToString() ?? "unspecified"}",
+            $"{variantExecution.Task.TimeWindowLeaseEnabled?.ToString() ?? "unspecified"}:" +
+            $"{variantExecution.Task.TimeWindowLease?.ToString() ?? "unspecified"}");
+        AddIfDifferent(
+            configuration,
             "fleetScaleStrategyPreset",
             baselineExecution.FleetScaleStrategyPresetId ?? "unspecified",
             variantExecution.FleetScaleStrategyPresetId ?? "unspecified");

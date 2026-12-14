@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Persistence;
 using RobotSim.Core.Simulation;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Metrics;
 
@@ -151,7 +152,11 @@ public sealed record ExperimentTaskProfile(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? IdleEvacuationBufferRadiusCells = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    RealtimeEtaShadowOptions? RealtimeEtaShadow = null)
+    RealtimeEtaShadowOptions? RealtimeEtaShadow = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? TimeWindowLeaseEnabled = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    TimeWindowLeaseOptions? TimeWindowLease = null)
 {
     internal void Validate()
     {
@@ -169,6 +174,7 @@ public sealed record ExperimentTaskProfile(
         }
 
         RealtimeEtaShadow?.Validate();
+        TimeWindowLease?.Validate();
     }
 }
 

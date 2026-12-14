@@ -897,6 +897,10 @@ public sealed class FleetSimulation : IDisposable
         }
 
         checkpointTraffic.RestoreCheckpoint(checkpoint.Traffic);
+        if (_trafficScheduler is ITrafficSchedulerReset resettable)
+        {
+            resettable.Reset();
+        }
         foreach (AgvRobot robot in _robots)
         {
             RobotExecutionCheckpoint checkpointRobot =
@@ -1309,6 +1313,10 @@ public sealed class FleetSimulation : IDisposable
     public void StopAll()
     {
         InvalidateRoutePlanningCache();
+        if (_trafficScheduler is ITrafficSchedulerReset resetScheduler)
+        {
+            resetScheduler.Reset();
+        }
         foreach (AgvRobot robot in _robots)
         {
             RobotPlan plan = _plans[robot.RobotId];
@@ -4918,6 +4926,17 @@ public sealed class FleetSimulation : IDisposable
                 hasActivePath
                     ? plan.Execution.GetRemainingPathCopy()
                     : Array.Empty<GridPosition>();
+            int estimateHorizon =
+                (_trafficScheduler as ITrafficCellEstimateConsumer)?
+                    .RequiredCellEstimateHorizon ?? 0;
+            IReadOnlyList<TrafficCellTimeEstimate> cellTimeEstimates =
+                estimateHorizon > 0 && hasActivePath
+                    ? CreateDynamicCellTimeEstimates(
+                        robot,
+                        activePath,
+                        pathIndex,
+                        estimateHorizon)
+                    : Array.Empty<TrafficCellTimeEstimate>();
             bool hasManualIntent =
                 plan.Execution.HasManualForwardRun ||
                 plan.Execution.HasDeadlockRetreat ||
@@ -4990,7 +5009,10 @@ public sealed class FleetSimulation : IDisposable
                     robot.RobotId,
                     out IReadOnlyList<string>? waitEdges)
                     ? waitEdges
-                    : null));
+                    : null,
+                pathRevision:
+                    plan.Execution.PathRevision,
+                cellTimeEstimates: cellTimeEstimates));
         }
 
         return new TrafficSchedulingRequest(
@@ -5007,6 +5029,49 @@ public sealed class FleetSimulation : IDisposable
         return Math.Max(
             1,
             (int)Math.Ceiling(secondsPerCell / StepSeconds));
+    }
+
+    private IReadOnlyList<TrafficCellTimeEstimate>
+        CreateDynamicCellTimeEstimates(
+            AgvRobot robot,
+            IReadOnlyList<GridPosition> activePath,
+            int pathIndex,
+            int horizonCells)
+    {
+        if (pathIndex < 0 ||
+            pathIndex >= activePath.Count ||
+            horizonCells < 1)
+        {
+            return Array.Empty<TrafficCellTimeEstimate>();
+        }
+
+        GridPosition[] bounded = activePath
+            .Skip(pathIndex)
+            .Take(horizonCells + 1)
+            .ToArray();
+        if (!ArrivalPredictionTimeModel.TryPredict(
+                _map,
+                bounded,
+                startIndex: 0,
+                TrackedPoseOf(robot).ThetaRadians,
+                new PathMotionParameters(
+                    robot.LinearMotion.MaxSpeedMps,
+                    robot.LinearMotion.AccelerationMps2,
+                    robot.Rotation.AngularSpeedDegPerSec),
+                _tickCount,
+                StepSeconds,
+                out IReadOnlyList<ArrivalPredictionCellTiming> timings))
+        {
+            return Array.Empty<TrafficCellTimeEstimate>();
+        }
+
+        return Array.AsReadOnly(timings
+            .Skip(1)
+            .Select(timing => new TrafficCellTimeEstimate(
+                timing.Cell,
+                timing.PredictedEnterTick,
+                timing.PathIndex))
+            .ToArray());
     }
 
     /// <summary>

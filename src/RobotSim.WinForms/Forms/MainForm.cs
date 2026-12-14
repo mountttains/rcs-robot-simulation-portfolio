@@ -11,6 +11,7 @@ using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 using RobotSim.WinForms.Controls;
 using RobotSim.WinForms.Rendering;
 using RobotSim.WinForms.Simulation;
@@ -328,6 +329,9 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _etaHorizonInput = new();
     private readonly NumericUpDown _etaValidityInput = new();
     private readonly NumericUpDown _etaSafetyBufferInput = new();
+    private readonly NumericUpDown _leaseHorizonInput = new();
+    private readonly NumericUpDown _leaseValidityInput = new();
+    private readonly NumericUpDown _leaseSafetyBufferInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
     private readonly UiSwitch _retreatIntoPeersPathCheck = new();
@@ -341,6 +345,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _routePlanningCacheCheck = new();
     private readonly UiSwitch _fleetScalePresetCheck = new();
     private readonly UiSwitch _realtimeEtaShadowCheck = new();
+    private readonly UiSwitch _timeWindowLeaseCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -917,6 +922,35 @@ public sealed class MainForm : Form
             _etaHorizonInput.Enabled = eta.Enabled;
             _etaValidityInput.Enabled = eta.Enabled;
             _etaSafetyBufferInput.Enabled = eta.Enabled;
+            TimeWindowLeaseOptions lease =
+                _scenarioTuning.TimeWindowLease ??
+                TimeWindowLeaseOptions.Default;
+            ConfigureIntegerInput(
+                _leaseHorizonInput,
+                1,
+                64,
+                lease.HorizonCells,
+                "时间窗租约前视格数");
+            ConfigureIntegerInput(
+                _leaseValidityInput,
+                1,
+                600,
+                lease.ValidityTicks,
+                "时间窗租约有效期");
+            ConfigureIntegerInput(
+                _leaseSafetyBufferInput,
+                0,
+                600,
+                lease.SafetyBufferTicks,
+                "时间窗租约安全缓冲");
+            _timeWindowLeaseCheck.Checked =
+                _scenarioTuning.EnableTimeWindowLease;
+            _leaseHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseValidityInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
             _scenarioTuningNote.Text =
                 $"当前地图可配置上料 1..{pickupMaximum}、格口 1..{dropMaximum}；" +
                 "值受服务格与队列格总数约束。";
@@ -1957,7 +1991,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 10,
+            RowCount = 13,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -4008,6 +4042,21 @@ public sealed class MainForm : Form
             9,
             "ETA 安全缓冲(拍)",
             _etaSafetyBufferInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            10,
+            "租约短视窗(格)",
+            _leaseHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            11,
+            "租约有效期(拍)",
+            _leaseValidityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            12,
+            "租约安全缓冲(拍)",
+            _leaseSafetyBufferInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4033,6 +4082,7 @@ public sealed class MainForm : Form
             _routePlanningCacheCheck,
             _fleetScalePresetCheck,
             _realtimeEtaShadowCheck,
+            _timeWindowLeaseCheck,
         ];
         string[] strategyLabels =
         [
@@ -4049,6 +4099,7 @@ public sealed class MainForm : Form
             "路径规划缓存",
             "按车队规模自动装配",
             "实时 ETA 只读影子层",
+            "跨拍时间窗租约",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4716,6 +4767,15 @@ public sealed class MainForm : Form
                 _realtimeEtaShadowCheck.Checked;
             _etaSafetyBufferInput.Enabled =
                 _realtimeEtaShadowCheck.Checked;
+        };
+        _timeWindowLeaseCheck.CheckedChanged += (_, _) =>
+        {
+            _leaseHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseValidityInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -7689,7 +7749,29 @@ public sealed class MainForm : Form
                     MaxUncertaintyTicks:
                         (_scenarioTuning.RealtimeEtaShadow ??
                          RealtimeEtaShadowOptions.Default)
-                        .MaxUncertaintyTicks));
+                        .MaxUncertaintyTicks),
+            EnableTimeWindowLease:
+                _timeWindowLeaseCheck.Checked,
+            TimeWindowLease:
+                new TimeWindowLeaseOptions(
+                    HorizonCells:
+                        (int)_leaseHorizonInput.Value,
+                    SafetyBufferTicks:
+                        (int)_leaseSafetyBufferInput.Value,
+                    ValidityTicks:
+                        (int)_leaseValidityInput.Value,
+                    AdaptiveTailDivisor:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Default)
+                        .AdaptiveTailDivisor,
+                    MaxAdaptiveTailTicks:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Default)
+                        .MaxAdaptiveTailTicks,
+                    MaxActiveLeases:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Default)
+                        .MaxActiveLeases));
         if (next == _scenarioTuning)
         {
             return;

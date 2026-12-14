@@ -1,6 +1,7 @@
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Simulation;
 
@@ -88,7 +89,9 @@ public sealed record SimulationFaultReplayContext(
     string? TrafficSchedulerPolicy = null,
     bool EnableIdleEvacuation = true,
     int IdleEvacuationDelayTicks = 100,
-    int IdleEvacuationBufferRadiusCells = 12);
+    int IdleEvacuationBufferRadiusCells = 12,
+    bool TimeWindowLeaseEnabled = false,
+    TimeWindowLeaseOptions? TimeWindowLease = null);
 
 /// <summary>
 /// 一次系统级故障及人工复位过程的不可变审计证据。

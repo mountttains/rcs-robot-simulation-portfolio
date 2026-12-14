@@ -1,0 +1,745 @@
+using RobotSim.Core.Map;
+
+namespace RobotSim.Core.Traffic;
+
+/// <summary>跨拍时间窗租约的可配置边界。</summary>
+public sealed record TimeWindowLeaseOptions(
+    int HorizonCells = 4,
+    int SafetyBufferTicks = 2,
+    int ValidityTicks = 5,
+    int AdaptiveTailDivisor = 2,
+    int MaxAdaptiveTailTicks = 120,
+    int MaxActiveLeases = 10_000)
+{
+    public static TimeWindowLeaseOptions Default { get; } = new();
+
+    public void Validate()
+    {
+        if (HorizonCells is < 1 or > 64)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(HorizonCells),
+                HorizonCells,
+                "时间窗租约前视格数必须在 1..64 内。");
+        }
+        if (SafetyBufferTicks is < 0 or > 600)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(SafetyBufferTicks),
+                SafetyBufferTicks,
+                "时间窗安全缓冲必须在 0..600 tick 内。");
+        }
+        if (ValidityTicks is < 1 or > 600)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ValidityTicks),
+                ValidityTicks,
+                "时间窗租约有效期必须在 1..600 tick 内。");
+        }
+        if (AdaptiveTailDivisor is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AdaptiveTailDivisor),
+                AdaptiveTailDivisor,
+                "等待龄尾部折算除数必须在 0..100 内；0 表示关闭。");
+        }
+        if (MaxAdaptiveTailTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxAdaptiveTailTicks),
+                MaxAdaptiveTailTicks,
+                "自适应尾部缓冲上限必须在 0..10000 tick 内。");
+        }
+        if (MaxActiveLeases is < 1 or > 1_000_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxActiveLeases),
+                MaxActiveLeases,
+                "时间窗租约容量必须在 1..1000000 内。");
+        }
+    }
+}
+
+public readonly record struct TimeWindowLeaseWindow(
+    GridPosition Cell,
+    long StartTick,
+    long EndTick);
+
+public sealed record TimeWindowLease(
+    string Token,
+    string RobotId,
+    GridPosition Cell,
+    long StartTick,
+    long EndTick,
+    long IssuedTick,
+    long ValidUntilTick,
+    long PathRevision,
+    long Version);
+
+public readonly record struct TimeWindowLeaseResult(
+    bool Granted,
+    string Code,
+    string? BlockingRobotId = null,
+    GridPosition? BlockingCell = null,
+    IReadOnlyList<TimeWindowLease>? Leases = null)
+{
+    public static TimeWindowLeaseResult Rejected(
+        string code,
+        string? blockingRobotId = null,
+        GridPosition? blockingCell = null) =>
+        new(false, code, blockingRobotId, blockingCell);
+}
+
+public sealed record TimeWindowLeaseDiagnostics(
+    int ActiveLeaseCount,
+    int IssuedCount,
+    int RenewedCount,
+    int RevokedCount,
+    int ExpiredCount,
+    int ConflictRejectionCount);
+
+/// <summary>
+/// 跨拍、带令牌和版本的未来格时间窗租约表。
+/// </summary>
+/// <remarks>
+/// 租约只负责未来 `(格, 时间区间)` 的互斥准入；车辆真正进入格时仍必须通过
+/// TRAF 的原子空间预约。租约过期、路线版本变化或显式撤销后不能继续放行。
+/// </remarks>
+public sealed class TimeWindowLeaseTable
+{
+    private readonly Dictionary<string, TimeWindowLease> _leases =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<string>> _tokensByRobot =
+        new(StringComparer.Ordinal);
+    private readonly int _maxActiveLeases;
+    private long _nextTokenSequence;
+    private int _issuedCount;
+    private int _renewedCount;
+    private int _revokedCount;
+    private int _expiredCount;
+    private int _conflictRejectionCount;
+
+    public TimeWindowLeaseTable(int maxActiveLeases = 10_000)
+    {
+        if (maxActiveLeases < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxActiveLeases));
+        }
+
+        _maxActiveLeases = maxActiveLeases;
+    }
+
+    public IReadOnlyList<TimeWindowLease> CaptureLeases() =>
+        Array.AsReadOnly(_leases.Values
+            .OrderBy(lease => lease.StartTick)
+            .ThenBy(lease => lease.Cell.Row)
+            .ThenBy(lease => lease.Cell.Column)
+            .ThenBy(lease => lease.RobotId, StringComparer.Ordinal)
+            .ToArray());
+
+    public TimeWindowLeaseDiagnostics CaptureDiagnostics() =>
+        new(
+            _leases.Count,
+            _issuedCount,
+            _renewedCount,
+            _revokedCount,
+            _expiredCount,
+            _conflictRejectionCount);
+
+    /// <summary>原子替换某机器人当前路径对应的全部租约。</summary>
+    public TimeWindowLeaseResult ReplaceRobotLeases(
+        string robotId,
+        long pathRevision,
+        IReadOnlyList<TimeWindowLeaseWindow> windows,
+        long currentTick,
+        long validUntilTick)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(windows);
+        if (pathRevision < 0 ||
+            currentTick < 0 ||
+            validUntilTick < currentTick)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pathRevision));
+        }
+        TimeWindowLeaseWindow[] requested = windows.ToArray();
+        if (requested.Any(window =>
+                window.Cell.Row < 0 ||
+                window.Cell.Column < 0 ||
+                window.StartTick < currentTick ||
+                window.EndTick <= window.StartTick))
+        {
+            throw new ArgumentException(
+                "时间窗必须包含非负格、起点不早于当前拍且结束晚于开始。",
+                nameof(windows));
+        }
+
+        Expire(currentTick);
+        var replacement = new List<TimeWindowLease>(
+            requested.Length);
+        var availableForRenewal = _tokensByRobot.TryGetValue(
+                robotId,
+                out HashSet<string>? existingTokens)
+            ? existingTokens
+                .Select(token => _leases[token])
+                .OrderBy(lease => lease.StartTick)
+                .ThenBy(lease => lease.Cell.Row)
+                .ThenBy(lease => lease.Cell.Column)
+                .ToList()
+            : new List<TimeWindowLease>();
+        var otherLeases = _leases.Values
+            .Where(lease => !string.Equals(
+                lease.RobotId,
+                robotId,
+                StringComparison.Ordinal))
+            .ToArray();
+
+        foreach (TimeWindowLeaseWindow window in requested)
+        {
+            TimeWindowLease? blocking = otherLeases
+                .Where(lease =>
+                    lease.Cell == window.Cell &&
+                    Overlaps(
+                        window.StartTick,
+                        window.EndTick,
+                        lease.StartTick,
+                        lease.EndTick))
+                .OrderBy(lease => lease.StartTick)
+                .ThenBy(lease => lease.RobotId, StringComparer.Ordinal)
+                .FirstOrDefault();
+            if (blocking is not null)
+            {
+                _conflictRejectionCount =
+                    SaturatingIncrement(_conflictRejectionCount);
+                return TimeWindowLeaseResult.Rejected(
+                    "TIME_WINDOW_CONFLICT",
+                    blocking.RobotId,
+                    blocking.Cell);
+            }
+
+            TimeWindowLease? renewal = availableForRenewal
+                .FirstOrDefault(lease =>
+                    lease.Cell == window.Cell &&
+                    Overlaps(
+                        window.StartTick,
+                        window.EndTick,
+                        lease.StartTick,
+                        lease.EndTick));
+            if (renewal is null)
+            {
+                renewal = new TimeWindowLease(
+                    CreateToken(),
+                    robotId,
+                    window.Cell,
+                    window.StartTick,
+                    window.EndTick,
+                    currentTick,
+                    validUntilTick,
+                    pathRevision,
+                    Version: 1);
+            }
+            else
+            {
+                availableForRenewal.Remove(renewal);
+                long nextVersion = renewal.Version == long.MaxValue
+                    ? throw new InvalidOperationException(
+                        "时间窗租约版本已达到可表示上限。")
+                    : renewal.Version + 1;
+                renewal = renewal with
+                {
+                    PathRevision = pathRevision,
+                    ValidUntilTick = validUntilTick,
+                    Version = nextVersion,
+                };
+            }
+
+            replacement.Add(renewal);
+        }
+
+        if (_leases.Count - (existingTokens?.Count ?? 0) +
+            replacement.Count > _maxActiveLeases)
+        {
+            return TimeWindowLeaseResult.Rejected(
+                "TIME_WINDOW_CAPACITY_EXCEEDED");
+        }
+
+        HashSet<string> renewingTokens = replacement
+            .Where(lease => _leases.ContainsKey(lease.Token))
+            .Select(lease => lease.Token)
+            .ToHashSet(StringComparer.Ordinal);
+        RevokeRobot(robotId);
+        foreach (TimeWindowLease lease in replacement)
+        {
+            _leases[lease.Token] = lease;
+            if (!_tokensByRobot.TryGetValue(
+                    robotId,
+                    out HashSet<string>? tokens))
+            {
+                tokens = new HashSet<string>(StringComparer.Ordinal);
+                _tokensByRobot[robotId] = tokens;
+            }
+            tokens.Add(lease.Token);
+            if (renewingTokens.Contains(lease.Token))
+            {
+                _renewedCount = SaturatingIncrement(_renewedCount);
+            }
+            else
+            {
+                _issuedCount = SaturatingIncrement(_issuedCount);
+            }
+        }
+
+        return new TimeWindowLeaseResult(
+            true,
+            replacement.Count == 0
+                ? "TIME_WINDOW_EMPTY"
+                : "TIME_WINDOW_GRANTED",
+            Leases: Array.AsReadOnly(replacement.ToArray()));
+    }
+
+    public bool TryRenew(
+        string token,
+        long pathRevision,
+        GridPosition cell,
+        long startTick,
+        long endTick,
+        long currentTick,
+        long validUntilTick,
+        out TimeWindowLease renewed,
+        out string? blockingRobotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(token);
+        blockingRobotId = null;
+        renewed = null!;
+        if (!_leases.TryGetValue(token, out TimeWindowLease? existing) ||
+            currentTick > existing.ValidUntilTick ||
+            pathRevision < existing.PathRevision ||
+            cell != existing.Cell ||
+            startTick < currentTick ||
+            endTick <= startTick ||
+            validUntilTick < currentTick)
+        {
+            return false;
+        }
+
+        TimeWindowLease? blocking = _leases.Values
+            .Where(lease =>
+                !string.Equals(
+                    lease.Token,
+                    token,
+                    StringComparison.Ordinal) &&
+                lease.Cell == cell &&
+                Overlaps(
+                    startTick,
+                    endTick,
+                    lease.StartTick,
+                    lease.EndTick))
+            .OrderBy(lease => lease.StartTick)
+            .FirstOrDefault();
+        if (blocking is not null)
+        {
+            blockingRobotId = blocking.RobotId;
+            return false;
+        }
+
+        long version = existing.Version == long.MaxValue
+            ? throw new InvalidOperationException(
+                "时间窗租约版本已达到可表示上限。")
+            : existing.Version + 1;
+        renewed = existing with
+        {
+            PathRevision = pathRevision,
+            StartTick = startTick,
+            EndTick = endTick,
+            IssuedTick = currentTick,
+            ValidUntilTick = validUntilTick,
+            Version = version,
+        };
+        _leases[token] = renewed;
+        _renewedCount = SaturatingIncrement(_renewedCount);
+        return true;
+    }
+
+    public bool TryUse(
+        string robotId,
+        GridPosition cell,
+        long tick)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        return _leases.Values.Any(lease =>
+            string.Equals(
+                lease.RobotId,
+                robotId,
+                StringComparison.Ordinal) &&
+            lease.Cell == cell &&
+            tick >= lease.StartTick &&
+            tick < lease.EndTick &&
+            tick <= lease.ValidUntilTick);
+    }
+
+    public bool Revoke(string token)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(token);
+        if (!_leases.Remove(token, out TimeWindowLease? lease))
+        {
+            return false;
+        }
+        RemoveTokenIndex(lease.RobotId, token);
+        _revokedCount = SaturatingIncrement(_revokedCount);
+        return true;
+    }
+
+    public int RevokeRobot(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!_tokensByRobot.Remove(
+                robotId,
+                out HashSet<string>? tokens))
+        {
+            return 0;
+        }
+        foreach (string token in tokens)
+        {
+            _leases.Remove(token);
+        }
+        _revokedCount = SaturatingIncrement(_revokedCount);
+        return tokens.Count;
+    }
+
+    public int Expire(long currentTick)
+    {
+        if (currentTick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(currentTick));
+        }
+        string[] expired = _leases
+            .Where(pair => currentTick > pair.Value.ValidUntilTick)
+            .Select(pair => pair.Key)
+            .ToArray();
+        foreach (string token in expired)
+        {
+            TimeWindowLease lease = _leases[token];
+            _leases.Remove(token);
+            RemoveTokenIndex(lease.RobotId, token);
+        }
+        if (expired.Length > 0)
+        {
+            _expiredCount += expired.Length;
+        }
+        return expired.Length;
+    }
+
+    public int RevokeRobotExceptPath(
+        string robotId,
+        long pathRevision,
+        IReadOnlySet<GridPosition> desiredCells,
+        long currentTick)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(desiredCells);
+        Expire(currentTick);
+        if (!_tokensByRobot.TryGetValue(
+                robotId,
+                out HashSet<string>? tokens))
+        {
+            return 0;
+        }
+        string[] obsolete = tokens
+            .Where(token =>
+            {
+                TimeWindowLease lease = _leases[token];
+                return lease.PathRevision != pathRevision ||
+                    !desiredCells.Contains(lease.Cell);
+            })
+            .ToArray();
+        foreach (string token in obsolete)
+        {
+            Revoke(token);
+        }
+        return obsolete.Length;
+    }
+
+    public void Clear()
+    {
+        _leases.Clear();
+        _tokensByRobot.Clear();
+        _nextTokenSequence = 0;
+        _issuedCount = 0;
+        _renewedCount = 0;
+        _revokedCount = 0;
+        _expiredCount = 0;
+        _conflictRejectionCount = 0;
+    }
+
+    private void RemoveTokenIndex(string robotId, string token)
+    {
+        if (!_tokensByRobot.TryGetValue(
+                robotId,
+                out HashSet<string>? tokens))
+        {
+            return;
+        }
+        tokens.Remove(token);
+        if (tokens.Count == 0)
+        {
+            _tokensByRobot.Remove(robotId);
+        }
+    }
+
+    private string CreateToken()
+    {
+        if (_nextTokenSequence == long.MaxValue)
+        {
+            throw new InvalidOperationException(
+                "时间窗租约令牌序列已达到上限。");
+        }
+        _nextTokenSequence++;
+        return $"lease-{_nextTokenSequence:D12}";
+    }
+
+    private static bool Overlaps(
+        long firstStart,
+        long firstEnd,
+        long secondStart,
+        long secondEnd) =>
+        firstStart < secondEnd && firstEnd > secondStart;
+
+    private static int SaturatingIncrement(int value) =>
+        value == int.MaxValue ? int.MaxValue : value + 1;
+}
+
+/// <summary>
+/// 在原有全局调度结果上增加跨拍时间窗租约准入。
+/// </summary>
+/// <remarks>
+/// 仅用于自动路径机器人。人工键控、退让和失败恢复不属于本调度候选；
+/// 自动车辆必须取得未来短视窗的全部租约后才能提交当前段预约。
+/// </remarks>
+public sealed class PersistentTimeWindowTrafficScheduler
+    : ITrafficScheduler,
+      ITrafficSchedulerIdentity,
+      ITrafficCellEstimateConsumer,
+      IFleetPlanContentOwnershipPolicy,
+      ITrafficSchedulerReset
+{
+    private readonly ITrafficScheduler _inner;
+    private readonly TimeWindowLeaseTable _leaseTable;
+    private int _deferredConflictCount;
+
+    public PersistentTimeWindowTrafficScheduler(
+        ITrafficScheduler inner,
+        TimeWindowLeaseOptions? options = null)
+    {
+        _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        Options = options ?? TimeWindowLeaseOptions.Default;
+        Options.Validate();
+        _leaseTable = new TimeWindowLeaseTable(
+            Options.MaxActiveLeases);
+    }
+
+    public string PolicyId =>
+        nameof(PersistentTimeWindowTrafficScheduler);
+
+    public bool AllocatesRoutes => _inner.AllocatesRoutes;
+
+    public int RequiredCellEstimateHorizon =>
+        Options.HorizonCells;
+
+    public bool RequiresDisjointActivePaths =>
+        _inner is IFleetPlanContentOwnershipPolicy policy &&
+        policy.RequiresDisjointActivePaths;
+
+    public TimeWindowLeaseOptions Options { get; }
+
+    public TimeWindowLeaseTable LeaseTable => _leaseTable;
+
+    public int DeferredConflictCount => _deferredConflictCount;
+
+    public TrafficSchedulingPlan Schedule(TrafficSchedulingRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        TrafficSchedulingPlan innerPlan =
+            _inner.Schedule(request);
+        innerPlan.ValidateFor(request);
+        _leaseTable.Expire(request.Tick);
+        Dictionary<string, int> priority = BuildPriority(request);
+        var decisions = innerPlan.Decisions.ToDictionary(
+            decision => decision.RobotId,
+            StringComparer.Ordinal);
+
+        foreach (TrafficSchedulingRobotContext robot in request.Robots
+                     .Where(robot =>
+                         robot.IsTrafficDecisionCandidate)
+                     .OrderBy(robot => priority[robot.RobotId])
+                     .ThenBy(robot => robot.RobotId, StringComparer.Ordinal))
+        {
+            IReadOnlyList<TimeWindowLeaseWindow> windows =
+                BuildWindows(robot, request.Tick);
+            var desiredCells = windows
+                .Select(window => window.Cell)
+                .ToHashSet();
+            _leaseTable.RevokeRobotExceptPath(
+                robot.RobotId,
+                Math.Max(0, robot.PathRevision),
+                desiredCells,
+                request.Tick);
+            TimeWindowLeaseResult leaseResult =
+                _leaseTable.ReplaceRobotLeases(
+                    robot.RobotId,
+                    Math.Max(0, robot.PathRevision),
+                    windows,
+                    request.Tick,
+                    SaturatingAdd(
+                        request.Tick,
+                        Options.ValidityTicks));
+            if (!leaseResult.Granted &&
+                leaseResult.BlockingRobotId is { } blocker &&
+                priority.TryGetValue(blocker, out int blockerPriority) &&
+                blockerPriority > priority[robot.RobotId])
+            {
+                _leaseTable.RevokeRobot(blocker);
+                leaseResult = _leaseTable.ReplaceRobotLeases(
+                    robot.RobotId,
+                    Math.Max(0, robot.PathRevision),
+                    windows,
+                    request.Tick,
+                    SaturatingAdd(
+                        request.Tick,
+                        Options.ValidityTicks));
+            }
+
+            TrafficSchedulingDecision innerDecision =
+                decisions[robot.RobotId];
+            if (innerDecision.Action ==
+                    TrafficSchedulingAction.DeferReservation &&
+                innerDecision.Reason !=
+                    "local-time-window-overlap")
+            {
+                continue;
+            }
+
+            if (!leaseResult.Granted)
+            {
+                if (robot.NeedsReservationRequest)
+                {
+                    decisions[robot.RobotId] =
+                        new TrafficSchedulingDecision(
+                            robot.RobotId,
+                            TrafficSchedulingAction.DeferReservation,
+                            "time-window-lease-conflict",
+                            innerDecision.SelectedRouteIndex);
+                    _deferredConflictCount =
+                        SaturatingIncrement(_deferredConflictCount);
+                }
+                continue;
+            }
+
+            decisions[robot.RobotId] =
+                new TrafficSchedulingDecision(
+                    robot.RobotId,
+                    innerDecision.Action,
+                    innerDecision.Action ==
+                        TrafficSchedulingAction.Proceed
+                        ? "time-window-lease-admitted"
+                        : innerDecision.Reason,
+                    innerDecision.SelectedRouteIndex);
+        }
+
+        return new TrafficSchedulingPlan(
+            request.Robots
+                .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
+                .Select(robot => decisions[robot.RobotId])
+                .ToArray());
+    }
+
+    public void Reset()
+    {
+        _leaseTable.Clear();
+        _deferredConflictCount = 0;
+    }
+
+    private IReadOnlyList<TimeWindowLeaseWindow> BuildWindows(
+        TrafficSchedulingRobotContext robot,
+        long tick)
+    {
+        int ticksPerCell =
+            Math.Max(1, robot.EstimatedTicksPerCell);
+        long waitingTicks =
+            robot.SchedulingWaitSinceTick >= 0
+                ? Math.Max(
+                    0,
+                    tick - robot.SchedulingWaitSinceTick)
+                : 0;
+        long adaptiveTailTicks =
+            Options.AdaptiveTailDivisor == 0
+                ? 0
+                : Math.Min(
+                    Options.MaxAdaptiveTailTicks,
+                    waitingTicks / Options.AdaptiveTailDivisor);
+        IReadOnlyList<GridPosition> cells =
+            robot.RemainingPathCells.Skip(1)
+                .Take(Options.HorizonCells)
+                .ToArray();
+        var windows =
+            new List<TimeWindowLeaseWindow>(cells.Count);
+        for (int index = 0; index < cells.Count; index++)
+        {
+            TrafficCellTimeEstimate? estimate =
+                robot.CellTimeEstimates
+                    .Where(candidate =>
+                        candidate.PathOffset == index + 1 &&
+                        candidate.Cell == cells[index])
+                    .Select(candidate =>
+                        (TrafficCellTimeEstimate?)candidate)
+                    .FirstOrDefault();
+            long start = estimate is { } predicted
+                ? Math.Max(tick, predicted.PredictedEntryTick)
+                : SaturatingAdd(
+                    tick,
+                    (long)(index + 1) * ticksPerCell);
+            long end = SaturatingAdd(
+                start,
+                ticksPerCell +
+                Options.SafetyBufferTicks +
+                adaptiveTailTicks);
+            windows.Add(new TimeWindowLeaseWindow(
+                cells[index],
+                start,
+                end));
+        }
+        return windows.AsReadOnly();
+    }
+
+    private static Dictionary<string, int> BuildPriority(
+        TrafficSchedulingRequest request)
+    {
+        TrafficSchedulingRobotContext[] ordered = request.Robots
+            .OrderByDescending(robot =>
+                robot.SchedulingWaitSinceTick >= 0
+                    ? request.Tick - robot.SchedulingWaitSinceTick
+                    : 0)
+            .ThenByDescending(robot => robot.TaskPriority)
+            .ThenBy(robot => robot.RemainingPathCellCount)
+            .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
+            .ToArray();
+        return ordered
+            .Select((robot, index) => (robot.RobotId, index))
+            .ToDictionary(
+                pair => pair.RobotId,
+                pair => pair.index,
+                StringComparer.Ordinal);
+    }
+
+    private static long SaturatingAdd(long left, long right) =>
+        left > long.MaxValue - right ? long.MaxValue : left + right;
+
+    private static int SaturatingIncrement(int value) =>
+        value == int.MaxValue ? int.MaxValue : value + 1;
+}
+
+/// <summary>可复位调度器端口，用于执行检查点恢复。</summary>
+public interface ITrafficSchedulerReset
+{
+    void Reset();
+}

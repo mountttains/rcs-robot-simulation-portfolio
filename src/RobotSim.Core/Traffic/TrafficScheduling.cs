@@ -86,6 +86,18 @@ public sealed record TrafficRouteCandidate
     public double? EstimatedTravelSeconds { get; }
 }
 
+/// <summary>动态 ETA 模型为未来路径格提供的预计进入时刻。</summary>
+public readonly record struct TrafficCellTimeEstimate(
+    GridPosition Cell,
+    long PredictedEntryTick,
+    int PathOffset);
+
+/// <summary>需要 Fleet 提供动态未来格 ETA 的调度器端口。</summary>
+public interface ITrafficCellEstimateConsumer
+{
+    int RequiredCellEstimateHorizon { get; }
+}
+
 /// <summary>
 /// 全局交通调度所需的单台机器人只读上下文。
 /// </summary>
@@ -107,7 +119,9 @@ public sealed record TrafficSchedulingRobotContext
         IReadOnlyList<TrafficRouteCandidate>? routeCandidates = null,
         int estimatedTicksPerCell = 0,
         string? waitForRobotId = null,
-        IReadOnlyList<string>? waitForRobotIds = null)
+        IReadOnlyList<string>? waitForRobotIds = null,
+        long pathRevision = -1,
+        IReadOnlyList<TrafficCellTimeEstimate>? cellTimeEstimates = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         if (robotId.Length > 128
@@ -186,6 +200,29 @@ public sealed record TrafficSchedulingRobotContext
             throw new ArgumentOutOfRangeException(
                 nameof(estimatedTicksPerCell),
                 "单格预计 tick 数不能为负。");
+        }
+        if (pathRevision < -1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(pathRevision),
+                pathRevision,
+                "交通调度路径版本只能为 -1 或非负整数。");
+        }
+        TrafficCellTimeEstimate[]? estimateSnapshot =
+            cellTimeEstimates?.ToArray();
+        if (estimateSnapshot is not null &&
+            estimateSnapshot.Any(estimate =>
+                estimate.Cell.Row < 0 ||
+                estimate.Cell.Column < 0 ||
+                estimate.PredictedEntryTick < 0 ||
+                estimate.PathOffset < 1) ||
+            estimateSnapshot
+                ?.GroupBy(estimate => estimate.PathOffset)
+                .Any(group => group.Count() > 1) == true)
+        {
+            throw new ArgumentException(
+                "动态格 ETA 必须包含非负格、非负 Tick 和唯一正整数路径偏移。",
+                nameof(cellTimeEstimates));
         }
 
         if (waitForRobotId is { } blocker
@@ -286,6 +323,10 @@ public sealed record TrafficSchedulingRobotContext
             : waitForRobotId is not null
                 ? Array.AsReadOnly(new[] { waitForRobotId })
                 : Array.Empty<string>();
+        PathRevision = pathRevision;
+        CellTimeEstimates = estimateSnapshot is null
+            ? Array.Empty<TrafficCellTimeEstimate>()
+            : Array.AsReadOnly(estimateSnapshot);
     }
 
     public string RobotId { get; }
@@ -329,6 +370,12 @@ public sealed record TrafficSchedulingRobotContext
     /// 当前交通等待图中的全部直接阻塞方；用于在预约前检测多边等待环。
     /// </summary>
     public IReadOnlyList<string> WaitForRobotIds { get; }
+
+    /// <summary>当前活动路径版本；-1 表示调用方未提供。</summary>
+    public long PathRevision { get; }
+
+    /// <summary>当前拍动态预测的未来格进入时刻；为空表示未提供。</summary>
+    public IReadOnlyList<TrafficCellTimeEstimate> CellTimeEstimates { get; }
 
     /// <summary>
     /// 当前尚无活动路径时，由现有规划器生成、等待全局交通调度选择的路线。
