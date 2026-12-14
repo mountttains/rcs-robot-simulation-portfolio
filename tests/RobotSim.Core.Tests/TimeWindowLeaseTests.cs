@@ -117,18 +117,20 @@ public sealed class TimeWindowLeaseTests
                 HorizonCells: 2,
                 SafetyBufferTicks: 0,
                 ValidityTicks: 5));
+        TrafficSchedulingRobotContext high = Context(
+            "R01",
+            new GridPosition(0, 0),
+            new GridPosition(1, 0),
+            taskPriority: 9);
+        TrafficSchedulingRobotContext low = Context(
+            "R02",
+            new GridPosition(0, 1),
+            new GridPosition(1, 0),
+            taskPriority: 1);
         TrafficSchedulingRequest request = Request(
             tick: 0,
-            Context(
-                "R01",
-                new GridPosition(0, 0),
-                new GridPosition(1, 0),
-                taskPriority: 9),
-            Context(
-                "R02",
-                new GridPosition(0, 1),
-                new GridPosition(1, 0),
-                taskPriority: 1));
+            high,
+            low);
 
         TrafficSchedulingPlan plan = scheduler.Schedule(request);
 
@@ -143,6 +145,20 @@ public sealed class TimeWindowLeaseTests
             Decision(plan, "R02").Reason);
         Assert.Equal(1, scheduler.DeferredConflictCount);
         Assert.NotEmpty(scheduler.LeaseTable.CaptureLeases());
+        TimeWindowLeaseRuntimeSnapshot runtime =
+            scheduler.CaptureRuntimeSnapshot();
+        RobotTimeWindowLeaseRuntimeSnapshot deferred =
+            Assert.Single(
+                runtime.Robots,
+                robot => robot.RobotId == "R02");
+        Assert.Equal(1, deferred.DeferredConflictCount);
+        Assert.Equal(0, deferred.DeferredSinceTick);
+        Assert.Equal(0, deferred.CurrentDeferralTicks);
+        scheduler.Schedule(Request(tick: 1, high, low));
+        deferred = Assert.Single(
+            scheduler.CaptureRuntimeSnapshot().Robots,
+            robot => robot.RobotId == "R02");
+        Assert.Equal(1, deferred.CurrentDeferralTicks);
     }
 
     [Fact]

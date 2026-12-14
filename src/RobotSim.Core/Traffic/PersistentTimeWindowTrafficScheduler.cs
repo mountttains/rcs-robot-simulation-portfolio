@@ -111,11 +111,38 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
     long? EarliestWindowStartTick,
     long? LatestP95EndTick,
     long? NextExpiryTick,
-    long MaximumLeaseVersion)
+    long MaximumLeaseVersion,
+    int MaximumDeferralTicks,
+    IReadOnlyList<RobotTimeWindowLeaseRuntimeSnapshot> Robots)
 {
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
-        new(false, 0, 0, 0, 0, 0, 0, 0, null, null, null, 0);
+        new(
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            null,
+            null,
+            null,
+            0,
+            0,
+            Array.Empty<RobotTimeWindowLeaseRuntimeSnapshot>());
 }
+
+public sealed record RobotTimeWindowLeaseRuntimeSnapshot(
+    string RobotId,
+    int ActiveLeaseCount,
+    long? EarliestWindowStartTick,
+    long? LatestP95EndTick,
+    long? NextExpiryTick,
+    long MaximumLeaseVersion,
+    int DeferredConflictCount,
+    long? DeferredSinceTick,
+    int CurrentDeferralTicks);
 
 public sealed record TimeWindowLeaseCheckpoint
 {
@@ -691,6 +718,11 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private readonly ITrafficScheduler _inner;
     private readonly TimeWindowLeaseTable _leaseTable;
     private int _deferredConflictCount;
+    private readonly Dictionary<string, int> _deferredCountByRobot =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _deferralSinceByRobot =
+        new(StringComparer.Ordinal);
+    private long _lastScheduleTick;
 
     public PersistentTimeWindowTrafficScheduler(
         ITrafficScheduler inner,
@@ -728,6 +760,67 @@ public sealed class PersistentTimeWindowTrafficScheduler
         TimeWindowLeaseDiagnostics diagnostics =
             _leaseTable.CaptureDiagnostics();
         TimeWindowLease[] leases = _leaseTable.CaptureLeases().ToArray();
+        RobotTimeWindowLeaseRuntimeSnapshot[] robots = leases
+            .GroupBy(lease => lease.RobotId, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                string robotId = group.Key;
+                long? deferredSince =
+                    _deferralSinceByRobot.TryGetValue(
+                        robotId,
+                        out long since)
+                        ? since
+                        : null;
+                return new RobotTimeWindowLeaseRuntimeSnapshot(
+                    robotId,
+                    group.Count(),
+                    group.Min(lease => lease.StartTick),
+                    group.Max(lease => lease.EndTick),
+                    group.Min(lease => lease.ValidUntilTick),
+                    group.Max(lease => lease.Version),
+                    _deferredCountByRobot.GetValueOrDefault(robotId),
+                    deferredSince,
+                    deferredSince is { } start
+                        ? (int)Math.Clamp(
+                            _lastScheduleTick - start,
+                            0,
+                            int.MaxValue)
+                        : 0);
+            })
+            .Concat(_deferredCountByRobot
+                .Where(pair =>
+                    pair.Value > 0 &&
+                    !leases.Any(lease =>
+                        string.Equals(
+                            lease.RobotId,
+                            pair.Key,
+                            StringComparison.Ordinal)))
+                .Select(pair =>
+                {
+                    long? deferredSince =
+                        _deferralSinceByRobot.TryGetValue(
+                            pair.Key,
+                            out long since)
+                            ? since
+                            : null;
+                    return new RobotTimeWindowLeaseRuntimeSnapshot(
+                        pair.Key,
+                        0,
+                        null,
+                        null,
+                        null,
+                        0,
+                        pair.Value,
+                        deferredSince,
+                        deferredSince is { } start
+                            ? (int)Math.Clamp(
+                                _lastScheduleTick - start,
+                                0,
+                                int.MaxValue)
+                            : 0);
+                }))
+            .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
+            .ToArray();
         return new TimeWindowLeaseRuntimeSnapshot(
             Enabled: true,
             diagnostics.ActiveLeaseCount,
@@ -748,12 +841,27 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 : leases.Min(lease => lease.ValidUntilTick),
             leases.Length == 0
                 ? 0
-                : leases.Max(lease => lease.Version));
+                : leases.Max(lease => lease.Version),
+            robots.Length == 0
+                ? 0
+                : robots.Max(robot => robot.CurrentDeferralTicks),
+            Array.AsReadOnly(robots));
     }
 
     public TrafficSchedulingPlan Schedule(TrafficSchedulingRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
+        _lastScheduleTick = request.Tick;
+        HashSet<string> presentRobotIds = request.Robots
+            .Select(robot => robot.RobotId)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (string robotId in _deferralSinceByRobot.Keys
+                     .Where(robotId =>
+                         !presentRobotIds.Contains(robotId))
+                     .ToArray())
+        {
+            _deferralSinceByRobot.Remove(robotId);
+        }
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
         innerPlan.ValidateFor(request);
@@ -811,6 +919,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 innerDecision.Reason !=
                     "local-time-window-overlap")
             {
+                _deferralSinceByRobot.Remove(robot.RobotId);
                 continue;
             }
 
@@ -826,10 +935,18 @@ public sealed class PersistentTimeWindowTrafficScheduler
                             innerDecision.SelectedRouteIndex);
                     _deferredConflictCount =
                         SaturatingIncrement(_deferredConflictCount);
+                    _deferredCountByRobot[robot.RobotId] =
+                        SaturatingIncrement(
+                            _deferredCountByRobot.GetValueOrDefault(
+                                robot.RobotId));
+                    _deferralSinceByRobot.TryAdd(
+                        robot.RobotId,
+                        request.Tick);
                 }
                 continue;
             }
 
+            _deferralSinceByRobot.Remove(robot.RobotId);
             decisions[robot.RobotId] =
                 new TrafficSchedulingDecision(
                     robot.RobotId,
@@ -852,6 +969,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
     {
         _leaseTable.Clear();
         _deferredConflictCount = 0;
+        _deferredCountByRobot.Clear();
+        _deferralSinceByRobot.Clear();
+        _lastScheduleTick = 0;
     }
 
     public TimeWindowLeaseCheckpoint CaptureCheckpoint() =>

@@ -9405,10 +9405,28 @@ public sealed class MainForm : Form
             $" · 续签 {leases.RenewedCount:N0}" +
             $" · 冲突 {leases.ConflictRejectionCount:N0}" +
             $" · 暂缓 {leases.DeferredConflictCount:N0}" +
+            $" · 最长等待 {leases.MaximumDeferralTicks} tick" +
             window;
-        _leaseLabel.ToolTipText =
+        string tooltip =
             $"发放 {leases.IssuedCount:N0} · 撤销 {leases.RevokedCount:N0} · " +
             $"过期 {leases.ExpiredCount:N0} · 最大版本 {leases.MaximumLeaseVersion}";
+        if (ActiveRobotId is { } robotId)
+        {
+            RobotTimeWindowLeaseRuntimeSnapshot? robot =
+                leases.Robots.FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+            if (robot is not null)
+            {
+                tooltip += Environment.NewLine +
+                    $"{robot.RobotId}：租约 {robot.ActiveLeaseCount} · " +
+                    $"暂缓累计 {robot.DeferredConflictCount} · " +
+                    $"连续等待 {robot.CurrentDeferralTicks} tick";
+            }
+        }
+        _leaseLabel.ToolTipText = tooltip;
         _leaseLabel.Visible = true;
     }
 
