@@ -382,6 +382,53 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void AdaptiveConflictResolution_UsesSelectiveAndWholePreemptionByWaitState()
+    {
+        GridPosition[] highPath =
+        {
+            new(0, 0),
+            new(0, 1),
+            new(0, 2),
+        };
+        GridPosition lowNear = new(1, 1);
+        var priority = new Dictionary<string, int>
+        {
+            ["R01"] = 0,
+            ["R02"] = 1,
+        };
+
+        var selective = CreateAdaptiveLeaseScheduler();
+        SeedNearConflict(selective, highPath[1], lowNear);
+        selective.Schedule(Request(tick: 0));
+        selective.AdmitInstalledPath(
+            HighPriorityContext(highPath),
+            tick: 0,
+            priority);
+
+        Assert.Equal(1, selective.SelectivePriorityPreemptionCount);
+        Assert.Contains(
+            selective.LeaseTable.CaptureLeases(),
+            lease =>
+                lease.RobotId == "R02" &&
+                lease.Cell == lowNear);
+
+        var aggressive = CreateAdaptiveLeaseScheduler();
+        SeedNearConflict(aggressive, highPath[1], lowNear);
+        aggressive.Schedule(Request(tick: 0));
+        aggressive.AdmitInstalledPath(
+            HighPriorityContext(
+                highPath,
+                schedulingWaitSinceTick: 0),
+            tick: 0,
+            priority);
+
+        Assert.Equal(0, aggressive.SelectivePriorityPreemptionCount);
+        Assert.DoesNotContain(
+            aggressive.LeaseTable.CaptureLeases(),
+            lease => lease.RobotId == "R02");
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -785,6 +832,9 @@ public sealed class TimeWindowLeaseTests
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableSelectivePriorityPreemption);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableAdaptiveLeaseConflictResolution);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }
@@ -845,6 +895,59 @@ public sealed class TimeWindowLeaseTests
         long start,
         long end) =>
         new[] { new TimeWindowLeaseWindow(cell, start, end) };
+
+    private static PersistentTimeWindowTrafficScheduler
+        CreateAdaptiveLeaseScheduler() =>
+        new(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableAdaptiveLeaseConflictResolution: true));
+
+    private static void SeedNearConflict(
+        PersistentTimeWindowTrafficScheduler scheduler,
+        GridPosition conflictCell,
+        GridPosition nonConflictCell)
+    {
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                new[]
+                {
+                    new TimeWindowLeaseWindow(
+                        nonConflictCell,
+                        0,
+                        100),
+                    new TimeWindowLeaseWindow(
+                        conflictCell,
+                        0,
+                        100),
+                },
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+    }
+
+    private static TrafficSchedulingRobotContext
+        HighPriorityContext(
+            GridPosition[] path,
+            long schedulingWaitSinceTick = -1) =>
+        new(
+            "R01",
+            path[0],
+            isTrafficDecisionCandidate: true,
+            hasActivePath: true,
+            needsReservationRequest: true,
+            requestedSegment: new[] { path[0], path[1] },
+            heldCells: new[] { path[0] },
+            schedulingWaitSinceTick,
+            taskPriority: 9,
+            remainingPathCellCount: path.Length - 1,
+            remainingPathCells: path,
+            estimatedTicksPerCell: 5,
+            pathRevision: 1);
 
     private static TrafficSchedulingRequest Request(
         long tick,

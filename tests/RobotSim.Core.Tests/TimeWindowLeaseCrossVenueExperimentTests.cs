@@ -587,6 +587,86 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesCombinedLeaseConflictCandidates()
+    {
+        var samples = new List<(string Label, RunResult Result)>();
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (bool combined in new[] { false, true })
+            {
+                samples.Add((
+                    $"{seed}:{(combined ? "combined-on" : "baseline")}",
+                    Run(
+                        ShowcaseVenue.Default,
+                        seed: seed,
+                        enabled: true,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        enableFarConflictPrefixAdmission: combined,
+                        enableSelectivePriorityPreemption: combined)));
+            }
+        }
+
+        foreach ((string label, RunResult result) in samples)
+        {
+            output.WriteLine(
+                $"LEASE-COMBINED-CANDIDATES,{label}," +
+                $"completed={result.Completed}," +
+                $"throughput={result.Throughput:0.###}," +
+                $"wait={result.WaitingRobotTicks}," +
+                $"recovery={result.Recoveries}," +
+                $"plans={result.PathPlans}," +
+                $"deferred={result.LeaseDeferred}," +
+                $"gateRejected={result.LeaseGateRejections}," +
+                $"prefixTruncated={result.LeasePrefixTruncations}," +
+                $"selectivePreemptions={result.SelectivePreemptions}," +
+                $"conflicts={result.Conflicts}");
+            Assert.Equal(0, result.Conflicts);
+            Assert.True(result.Completed > 0);
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_ComparesAdaptiveLeaseConflictResolution()
+    {
+        var samples = new List<(string Label, RunResult Result)>();
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (bool adaptive in new[] { false, true })
+            {
+                samples.Add((
+                    $"{seed}:{(adaptive ? "adaptive-on" : "baseline")}",
+                    Run(
+                        ShowcaseVenue.Default,
+                        seed: seed,
+                        enabled: true,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        enableAdaptiveLeaseConflictResolution:
+                            adaptive)));
+            }
+        }
+
+        foreach ((string label, RunResult result) in samples)
+        {
+            output.WriteLine(
+                $"LEASE-ADAPTIVE-CONFLICT,{label}," +
+                $"completed={result.Completed}," +
+                $"throughput={result.Throughput:0.###}," +
+                $"wait={result.WaitingRobotTicks}," +
+                $"recovery={result.Recoveries}," +
+                $"plans={result.PathPlans}," +
+                $"deferred={result.LeaseDeferred}," +
+                $"gateRejected={result.LeaseGateRejections}," +
+                $"prefixTruncated={result.LeasePrefixTruncations}," +
+                $"selectivePreemptions={result.SelectivePreemptions}," +
+                $"conflicts={result.Conflicts}");
+            Assert.Equal(0, result.Conflicts);
+            Assert.True(result.Completed > 0);
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -742,7 +822,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool useObservedDelayInWaitDecision = false,
         bool useObservedDelayInIdealEta = false,
         bool enableFarConflictPrefixAdmission = false,
-        bool enableSelectivePriorityPreemption = false)
+        bool enableSelectivePriorityPreemption = false,
+        bool enableAdaptiveLeaseConflictResolution = false)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -778,7 +859,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         EnableFarConflictPrefixAdmission:
                             enableFarConflictPrefixAdmission,
                         EnableSelectivePriorityPreemption:
-                            enableSelectivePriorityPreemption)));
+                            enableSelectivePriorityPreemption,
+                        EnableAdaptiveLeaseConflictResolution:
+                            enableAdaptiveLeaseConflictResolution)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);

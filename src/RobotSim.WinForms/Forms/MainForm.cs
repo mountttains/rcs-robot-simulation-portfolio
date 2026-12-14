@@ -352,6 +352,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _timeWindowLeaseCheck = new();
     private readonly UiSwitch _leasePrefixAdmissionCheck = new();
     private readonly UiSwitch _selectiveLeasePreemptionCheck = new();
+    private readonly UiSwitch _adaptiveLeaseConflictCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -961,6 +962,8 @@ public sealed class MainForm : Form
                 lease.EnableFarConflictPrefixAdmission;
             _selectiveLeasePreemptionCheck.Checked =
                 lease.EnableSelectivePriorityPreemption;
+            _adaptiveLeaseConflictCheck.Checked =
+                lease.EnableAdaptiveLeaseConflictResolution;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -972,6 +975,8 @@ public sealed class MainForm : Form
             _leasePrefixAdmissionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _selectiveLeasePreemptionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
@@ -4144,6 +4149,7 @@ public sealed class MainForm : Form
             _timeWindowLeaseCheck,
             _leasePrefixAdmissionCheck,
             _selectiveLeasePreemptionCheck,
+            _adaptiveLeaseConflictCheck,
         ];
         string[] strategyLabels =
         [
@@ -4163,6 +4169,7 @@ public sealed class MainForm : Form
             "跨拍时间窗租约",
             "租约远期冲突前缀准入",
             "租约选择性优先级抢占",
+            "租约自适应冲突治理",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4846,6 +4853,8 @@ public sealed class MainForm : Form
             _leasePrefixAdmissionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _selectiveLeasePreemptionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
         };
 
@@ -7878,7 +7887,9 @@ public sealed class MainForm : Form
                     EnableFarConflictPrefixAdmission:
                         _leasePrefixAdmissionCheck.Checked,
                     EnableSelectivePriorityPreemption:
-                        _selectiveLeasePreemptionCheck.Checked));
+                        _selectiveLeasePreemptionCheck.Checked,
+                    EnableAdaptiveLeaseConflictResolution:
+                        _adaptiveLeaseConflictCheck.Checked));
         if (next == _scenarioTuning)
         {
             return;

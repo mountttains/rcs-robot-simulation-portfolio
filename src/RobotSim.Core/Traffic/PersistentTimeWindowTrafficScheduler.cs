@@ -13,7 +13,8 @@ public sealed record TimeWindowLeaseOptions(
     bool UseDynamicEta = true,
     int MaxActiveLeases = 10_000,
     bool EnableFarConflictPrefixAdmission = false,
-    bool EnableSelectivePriorityPreemption = false)
+    bool EnableSelectivePriorityPreemption = false,
+    bool EnableAdaptiveLeaseConflictResolution = false)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -1309,7 +1310,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
             blockerPriority > robotPriority)
         {
             bool preempted = true;
-            if (Options.EnableSelectivePriorityPreemption)
+            bool adaptive =
+                Options.EnableAdaptiveLeaseConflictResolution;
+            bool useSelectivePreemption =
+                Options.EnableSelectivePriorityPreemption ||
+                adaptive && robot.SchedulingWaitSinceTick < 0;
+            if (useSelectivePreemption)
             {
                 TimeWindowLeaseResult preemption =
                     _leaseTable.RevokeConflictingLeases(
@@ -1345,7 +1351,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     SaturatingAdd(tick, Options.ValidityTicks));
             }
         }
-        if (Options.EnableFarConflictPrefixAdmission &&
+        if ((Options.EnableFarConflictPrefixAdmission ||
+             Options.EnableAdaptiveLeaseConflictResolution) &&
             !leaseResult.Granted &&
             leaseResult.Code == "TIME_WINDOW_CONFLICT" &&
             leaseResult.BlockingCell is { } conflictCell)
