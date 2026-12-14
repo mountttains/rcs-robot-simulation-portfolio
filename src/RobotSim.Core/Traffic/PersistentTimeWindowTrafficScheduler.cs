@@ -19,7 +19,9 @@ public sealed record TimeWindowLeaseOptions(
     int MaxConflictReroutesPerGoal = 1,
     bool EnableInitialLeaseAwareRouteSelection = false,
     bool EnableJointLeaseAwareRouteSelection = false,
-    int MaxJointLeaseRouteRobots = 6)
+    int MaxJointLeaseRouteRobots = 6,
+    bool EnableContentionAdaptiveHorizon = false,
+    int ContendedHorizonCells = 1)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -87,6 +89,14 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(MaxJointLeaseRouteRobots),
                 MaxJointLeaseRouteRobots,
                 "联合租约选路参与的车辆数上限必须在 0..32 内。");
+        }
+        if (ContendedHorizonCells < 1 ||
+            ContendedHorizonCells > HorizonCells)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ContendedHorizonCells),
+                ContendedHorizonCells,
+                "拥塞前视格数必须在 1..HorizonCells 内。");
         }
     }
 }
@@ -250,6 +260,12 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>联合选路累计求值的候选组合数量。</summary>
     public long JointLeaseRouteCombinationEvaluationCount { get; init; }
+
+    /// <summary>当前交通调度拍实际使用的前视格数。</summary>
+    public int CurrentEffectiveHorizonCells { get; init; }
+
+    /// <summary>因检测到租约冲突而收缩前视的累计调度拍数。</summary>
+    public long ContendedHorizonTickCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -1046,6 +1062,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _jointLeaseAwareRouteSelectionCount;
     private int _maxJointLeaseRouteRobotsEvaluated;
     private long _jointLeaseRouteCombinationEvaluationCount;
+    private int _effectiveHorizonCells;
+    private long _contendedHorizonTickCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -1063,6 +1081,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
         Options = options ?? TimeWindowLeaseOptions.Default;
         Options.Validate();
+        _effectiveHorizonCells = Options.HorizonCells;
         _leaseTable = new TimeWindowLeaseTable(
             Options.MaxActiveLeases);
     }
@@ -1115,7 +1134,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         Options.EnableJointLeaseAwareRouteSelection;
 
     public int RoutingHorizonCells =>
-        Options.HorizonCells;
+        _effectiveHorizonCells;
+
+    public int CurrentEffectiveHorizonCells =>
+        _effectiveHorizonCells;
+
+    public long ContendedHorizonTickCount =>
+        _contendedHorizonTickCount;
 
     public int MaxConflictReroutesPerGoal =>
         Options.MaxConflictReroutesPerGoal;
@@ -1281,6 +1306,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _maxJointLeaseRouteRobotsEvaluated,
             JointLeaseRouteCombinationEvaluationCount =
                 _jointLeaseRouteCombinationEvaluationCount,
+            CurrentEffectiveHorizonCells =
+                _effectiveHorizonCells,
+            ContendedHorizonTickCount =
+                _contendedHorizonTickCount,
         };
     }
 
@@ -1379,6 +1408,19 @@ public sealed class PersistentTimeWindowTrafficScheduler
                      .ToArray())
         {
             _leaseConflictByRobot.Remove(robotId);
+        }
+        _effectiveHorizonCells =
+            Options.EnableContentionAdaptiveHorizon &&
+            _leaseConflictByRobot.Count > 0
+                ? Math.Min(
+                    Options.HorizonCells,
+                    Options.ContendedHorizonCells)
+                : Options.HorizonCells;
+        if (_effectiveHorizonCells < Options.HorizonCells)
+        {
+            _contendedHorizonTickCount = SaturatingAdd(
+                _contendedHorizonTickCount,
+                1);
         }
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
@@ -1528,7 +1570,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         IReadOnlyList<GridPosition> path,
         IReadOnlySet<GridPosition> leasedCells) =>
         path.Skip(1)
-            .Take(Options.HorizonCells)
+            .Take(_effectiveHorizonCells)
             .Distinct()
             .Count(leasedCells.Contains);
 
@@ -1845,7 +1887,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             HashSet<GridPosition> leftCells = selectedPaths[left]
                 .Skip(1)
-                .Take(Options.HorizonCells)
+                .Take(_effectiveHorizonCells)
                 .ToHashSet();
             for (int right = left + 1;
                  right < selectedPaths.Count;
@@ -1853,7 +1895,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
             {
                 pairConflicts += selectedPaths[right]
                     .Skip(1)
-                    .Take(Options.HorizonCells)
+                    .Take(_effectiveHorizonCells)
                     .Distinct()
                     .Count(leftCells.Contains);
             }
@@ -2188,6 +2230,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _jointLeaseAwareRouteSelectionCount = 0;
         _maxJointLeaseRouteRobotsEvaluated = 0;
         _jointLeaseRouteCombinationEvaluationCount = 0;
+        _effectiveHorizonCells = Options.HorizonCells;
+        _contendedHorizonTickCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();
@@ -2223,7 +2267,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     waitingTicks / Options.AdaptiveTailDivisor);
         IReadOnlyList<GridPosition> cells =
             robot.RemainingPathCells.Skip(1)
-                .Take(Options.HorizonCells)
+                .Take(_effectiveHorizonCells)
                 .ToArray();
         var windows =
             new List<TimeWindowLeaseWindow>(cells.Count);
