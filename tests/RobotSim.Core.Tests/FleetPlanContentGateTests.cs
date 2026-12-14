@@ -74,6 +74,46 @@ public sealed class FleetPlanContentGateTests
     }
 
     [Fact]
+    public void ExplicitSchedulerReplacement_MayRestartFromActualCurrentCell()
+    {
+        FleetPlanContentSnapshot previous = Snapshot(
+            revision: 1,
+            Robot("R01", new(0, 0), new(0, 1)));
+        FleetPlanContentSnapshot next = Snapshot(
+            revision: 2,
+            RobotWithSource(
+                "R01",
+                FleetPathInstallSource.Scheduler,
+                new GridPosition(5, 5),
+                new GridPosition(5, 6)));
+
+        FleetPlanContentValidation result =
+            FleetPlanContentGate.Validate(previous, next, []);
+
+        Assert.True(result.IsValid);
+    }
+
+    [Fact]
+    public void AutomaticPlanning_MayExtendFromCommittedCurrentCell()
+    {
+        FleetPlanContentSnapshot previous = Snapshot(
+            revision: 1,
+            Robot("R01", new GridPosition(0, 0)));
+        FleetPlanContentSnapshot next = Snapshot(
+            revision: 2,
+            RobotWithSource(
+                "R01",
+                FleetPathInstallSource.AutomaticPlanning,
+                new GridPosition(0, 0),
+                new GridPosition(0, 1)));
+
+        FleetPlanContentValidation result =
+            FleetPlanContentGate.Validate(previous, next, []);
+
+        Assert.True(result.IsValid);
+    }
+
+    [Fact]
     public void NonSequentialOrRegressingVersions_AreRejected()
     {
         FleetPlanContentSnapshot previous = Snapshot(

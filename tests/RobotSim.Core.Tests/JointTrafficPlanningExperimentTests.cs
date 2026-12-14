@@ -1162,7 +1162,7 @@ public sealed class JointTrafficPlanningExperimentTests(
     }
 
     [Fact]
-    public void ScanAcyclicProductionMatrixSeed20261209()
+    public void ScanAcyclicHistoricalQuotaMatrixSeed20261209()
     {
         string[] venueIds =
         [
@@ -1372,7 +1372,7 @@ public sealed class JointTrafficPlanningExperimentTests(
     }
 
     [Fact]
-    public void ScanAcyclicProductionMatrixAllSeeds()
+    public void ScanAcyclicHistoricalQuotaMatrixAllSeeds()
     {
         string[] venueIds =
         [

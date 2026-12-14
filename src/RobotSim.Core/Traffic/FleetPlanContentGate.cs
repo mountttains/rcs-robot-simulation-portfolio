@@ -265,8 +265,25 @@ public static class FleetPlanContentGate
                 FleetPathInstallSource.EventReplan or
                 FleetPathInstallSource.BatchPlanning or
                 FleetPathInstallSource.PreparedPath;
-        return explicitPlanReplacement
-            && previous.Contains(next.Cells[0]);
+        if (!explicitPlanReplacement)
+        {
+            // 无活动路径的机器人只提交当前格，作为“尚未规划”的计划事实。
+            // 下一拍正式规划从该当前格开始时，应允许计划从占用点向目标扩展；
+            // 否则车辆会每拍规划成功，却永远无法取得首条可执行路径。
+            return next.Source == FleetPathInstallSource.AutomaticPlanning
+                && previous.Count == 1
+                && previous[0] == next.Cells[0];
+        }
+
+        // 全局调度器的候选路线始终由 Fleet 从机器人实际当前格生成，
+        // 起点可能在等待/交通仲裁期间离开上一版计划。不能再要求它仍包含在
+        // 旧路径中，否则车辆会每拍选路成功但安装失败。
+        if (next.Source == FleetPathInstallSource.Scheduler)
+        {
+            return true;
+        }
+
+        return previous.Contains(next.Cells[0]);
     }
 
     private static bool HasWaitCycle(

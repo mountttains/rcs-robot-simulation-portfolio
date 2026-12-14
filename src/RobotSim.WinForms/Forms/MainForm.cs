@@ -44,6 +44,12 @@ public sealed class MainForm : Form
     /// <summary>UI 刷新间隔，约 30FPS。</summary>
     private const int RenderIntervalMs = 33;
 
+    /// <summary>
+    /// 统计页数据刷新间隔。统计数字无需跟随画布帧率重绘，
+    /// 低频刷新可避免长文本标签持续清屏再绘制造成的闪烁。
+    /// </summary>
+    private const int StatsRefreshIntervalMs = 500;
+
     /// <summary>单轮仿真循环最多补算的 tick 数（已含倍速乘积），避免卡顿后无限追赶。</summary>
     private const int MaxCatchUpTicksPerLoop = 8;
 
@@ -97,6 +103,21 @@ public sealed class MainForm : Form
     /// </remarks>
     private int EventVisibleRows =>
         ClientSize.Height < UiTheme.Scale(680) ? 2 : 3;
+
+    /// <summary>统计页归因卡片容纳标题、两行正文和卡片间距所需的高度。</summary>
+    private static int StatsAttributionRowHeight
+    {
+        get
+        {
+            int lineHeight = TextRenderer.MeasureText(
+                "运行指标",
+                UiTheme.FontBody).Height;
+            return UiTheme.Scale(12)
+                + CardPanel.MinimumHeaderHeight
+                + UiTheme.Scale(12 + 14 + 8)
+                + (lineHeight * 2);
+        }
+    }
 
     // ---------------------------------------------------------------- 视图索引
 
@@ -220,7 +241,7 @@ public sealed class MainForm : Form
     private readonly Panel _statsView = new();
     private readonly StatsOverviewBar _statOverview = new();
     private readonly Panel _statKpiArea = new();
-    private readonly Label _pathPlanningAttribution = new();
+    private readonly BufferedLabel _pathPlanningAttribution = new();
     private readonly BarChart _throughputChart = new();
     private readonly Label _throughputEmptyHint = new();
     private readonly CardPanel _chuteFlowCard = new("格口分流", string.Empty);
@@ -240,6 +261,7 @@ public sealed class MainForm : Form
         new JsonTaskRepositoryStore();
     private readonly ISimulationFaultReplayAuditStore _faultReplayAuditStore =
         new JsonSimulationFaultReplayAuditStore();
+    private long _nextStatsRefreshAt;
 
     // ---------------------------------------------------------------- WES 页
 
@@ -1747,7 +1769,8 @@ public sealed class MainForm : Form
         container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         container.RowStyles.Add(new RowStyle(SizeType.Absolute, StatsOverviewBar.RequiredHeight + UiTheme.Scale(12)));
         container.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-        container.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.Scale(104)));
+        container.RowStyles.Add(
+            new RowStyle(SizeType.Absolute, StatsAttributionRowHeight));
 
         _statKpiArea.Dock = DockStyle.Fill;
         _statKpiArea.BackColor = UiTheme.Shell;
@@ -1812,7 +1835,10 @@ public sealed class MainForm : Form
             Margin = new Padding(0, UiTheme.Scale(12), 0, 0),
         };
         _pathPlanningAttribution.Dock = DockStyle.Fill;
-        _pathPlanningAttribution.AutoEllipsis = true;
+        // AutoEllipsis 会在长文本溢出时自动弹出 Tooltip；该 Tooltip 会随
+        // 指标刷新反复重新计时，表现为标签持续闪烁。这里改为在卡片内稳定换行。
+        _pathPlanningAttribution.AutoEllipsis = false;
+        _pathPlanningAttribution.AutoSize = false;
         _pathPlanningAttribution.TextAlign = ContentAlignment.MiddleLeft;
         _pathPlanningAttribution.BackColor = UiTheme.Card;
         _pathPlanningAttribution.ForeColor = UiTheme.TextPrimary;
@@ -2949,14 +2975,23 @@ public sealed class MainForm : Form
             }
 
             ShowcaseVenue venue;
+            bool addedVenueFamily = false;
             try
             {
-                venue = ShowcaseVenue.CreateLoaded(
-                    CreateLoadedVenueId(path),
-                    loaded.Name,
+                venue = ShowcaseVenue.FindEquivalentBuiltIn(
                     loaded.Map!,
                     loaded.Stations!,
-                    loaded.Zones!);
+                    loaded.Zones!) ?? ShowcaseVenue.CreateLoaded(
+                        CreateLoadedVenueId(path),
+                        loaded.Name,
+                        loaded.Map!,
+                        loaded.Stations!,
+                        loaded.Zones!);
+                addedVenueFamily = !_venues.Any(candidate =>
+                    string.Equals(
+                        candidate.Id,
+                        venue.Id,
+                        StringComparison.Ordinal));
             }
             catch (Exception ex) when (
                 ex is ArgumentException or InvalidOperationException)
@@ -2967,7 +3002,10 @@ public sealed class MainForm : Form
 
             try
             {
-                _venues.Add(venue);
+                if (addedVenueFamily)
+                {
+                    _venues.Add(venue);
+                }
                 _venueSegment.SetOptions(
                     GetVenueFamilies()
                         .Select(v => v.MapFamilyName)
@@ -2984,7 +3022,10 @@ public sealed class MainForm : Form
                     return;
                 }
 
-                _venues.Remove(venue);
+                if (addedVenueFamily)
+                {
+                    _venues.Remove(venue);
+                }
                 _venueSegment.SetOptions(
                     GetVenueFamilies()
                         .Select(v => v.MapFamilyName)
@@ -2998,7 +3039,8 @@ public sealed class MainForm : Form
                 "地图",
                 $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
                 $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
-                $"障碍 {loaded.Map.ObstacleCount} · 站点 {loaded.Stations!.Count} · 区域 {loaded.Zones!.Count}");
+                $"障碍 {venue.Map.ObstacleCount} · 站点 {venue.Stations.Count} · " +
+                $"区域 {venue.Zones.Count}");
             if (_mapImportRequired)
             {
                 _mapImportRequired = false;
@@ -8713,7 +8755,7 @@ public sealed class MainForm : Form
 
         if (_activeView == ViewStats)
         {
-            RefreshStats(runtimeSnapshot);
+            RefreshStatsIfDue(runtimeSnapshot);
         }
 
         LogStateChanges(runtimeSnapshot);
@@ -9234,6 +9276,9 @@ public sealed class MainForm : Form
 
     private void RefreshStats(SortingRuntimeSnapshot runtimeSnapshot)
     {
+        _nextStatsRefreshAt =
+            Environment.TickCount64 + StatsRefreshIntervalMs;
+
         try
         {
             RefreshStatsCore(runtimeSnapshot);
@@ -9242,6 +9287,38 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             ShowStatsUnavailable(ex);
+        }
+    }
+
+    private void RefreshStatsIfDue(SortingRuntimeSnapshot runtimeSnapshot)
+    {
+        if (Environment.TickCount64 < _nextStatsRefreshAt)
+        {
+            return;
+        }
+
+        RefreshStats(runtimeSnapshot);
+    }
+
+    private static void SetLabelContent(
+        Label label,
+        string text,
+        string accessibleName)
+    {
+        if (!string.Equals(
+                label.Text,
+                text,
+                StringComparison.Ordinal))
+        {
+            label.Text = text;
+        }
+
+        if (!string.Equals(
+                label.AccessibleName,
+                accessibleName,
+                StringComparison.Ordinal))
+        {
+            label.AccessibleName = accessibleName;
         }
     }
 
@@ -9320,9 +9397,10 @@ public sealed class MainForm : Form
             $"{(recoveryReentryRate.Value is { } reentry ? $"{reentry:0.0}%" : "—")}";
         string statsText =
             attribution + Environment.NewLine + recoveryAttribution;
-        _pathPlanningAttribution.Text = statsText;
-        _pathPlanningAttribution.AccessibleName =
-            $"执行与规划归因：{attribution}；{recoveryAttribution}";
+        SetLabelContent(
+            _pathPlanningAttribution,
+            statsText,
+            $"执行与规划归因：{attribution}；{recoveryAttribution}");
 
         RefreshThroughputChart(runtimeSnapshot);
         RefreshChuteFlow(runtimeSnapshot);
@@ -9332,8 +9410,7 @@ public sealed class MainForm : Form
     {
         const string message = "统计快照不可用";
         _statOverview.ShowUnavailable(message);
-        _pathPlanningAttribution.Text = message;
-        _pathPlanningAttribution.AccessibleName = message;
+        SetLabelContent(_pathPlanningAttribution, message, message);
         _throughputChart.SetEmptyText(message);
         _throughputChart.SetBars(Array.Empty<BarChart.Bar>());
         _throughputEmptyHint.Text = message;

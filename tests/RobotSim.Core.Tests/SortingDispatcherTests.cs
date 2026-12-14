@@ -29,6 +29,7 @@ public class SortingDispatcherTests
         {
             Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0),
             Station.Create("D1", StationKind.Drop, new GridPosition(5, 15), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(5, 20), 2.0),
         });
 
         var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
@@ -154,6 +155,7 @@ public class SortingDispatcherTests
             // 本判据验证路径准备前沿，不验证站点容量，因此显式给两台车容量。
             Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 2),
             Station.Create("D1", StationKind.Drop, new GridPosition(5, 15), 2.0),
+            Station.Create("D2", StationKind.Drop, new GridPosition(5, 20), 2.0),
         }, new Dictionary<string, IReadOnlyList<GridPosition>>
         {
             ["P1"] = new[] { new GridPosition(5, 6) },
@@ -179,7 +181,7 @@ public class SortingDispatcherTests
 
         var dispatcher = new SortingDispatcher(fleet, map, stations);
         SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0, priority: 10);
-        SortingTask second = dispatcher.CreateTask("P1", "D1", 0.0, priority: 100);
+        SortingTask second = dispatcher.CreateTask("P1", "D2", 0.0, priority: 100);
 
         Run(dispatcher, fleet, maxTicks: 3);
 
@@ -253,7 +255,7 @@ public class SortingDispatcherTests
         double now = fleet.GetSnapshot().SimulatedSeconds;
         SortingTask high = dispatcher.CreateTask(
             "P1",
-            "D1",
+            "D2",
             now,
             priority: 100);
         Run(
@@ -667,6 +669,101 @@ public class SortingDispatcherTests
     }
 
     [Fact]
+    public void DropCapacityOne_AdmitsOnlyOneTaskForTheSameDrop()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 1),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(5, 10), 2.0, 1),
+            Station.Create("P3", StationKind.Pickup, new GridPosition(5, 15), 2.0, 1),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0, 1),
+            Station.Create("D2", StationKind.Drop, new GridPosition(20, 15), 2.0, 1),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 5));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 10));
+        AddRobot(fleet, map, "R03", new GridPosition(10, 15));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask firstAtD1 = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask secondAtD1 = dispatcher.CreateTask("P2", "D1", 0.0);
+        SortingTask otherAtD2 = dispatcher.CreateTask("P3", "D2", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+
+        Assert.NotNull(firstAtD1.AssignedRobotId);
+        Assert.Null(secondAtD1.AssignedRobotId);
+        Assert.Equal(TaskState.Created, secondAtD1.State);
+        Assert.NotNull(otherAtD2.AssignedRobotId);
+    }
+
+    [Fact]
+    public void DropCapacity_IsReleasedWhenReservedTaskLeavesLifecycle()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 1),
+            Station.Create("P2", StationKind.Pickup, new GridPosition(5, 10), 2.0, 1),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0, 1),
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 5));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 10));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask waiting = dispatcher.CreateTask("P2", "D1", 0.0);
+
+        Run(dispatcher, fleet, maxTicks: 3);
+        Assert.NotNull(first.AssignedRobotId);
+        Assert.Null(waiting.AssignedRobotId);
+
+        Assert.True(dispatcher.CancelTask(
+            first.TaskId,
+            fleet.GetSnapshot().SimulatedSeconds,
+            fleet.GetSnapshot().Robots));
+        Run(dispatcher, fleet, maxTicks: 2);
+
+        Assert.NotNull(waiting.AssignedRobotId);
+        Assert.Equal(TaskState.ToPickup, waiting.State);
+    }
+
+    [Fact]
+    public void DropQueue_UsesQueueSlotAndAdvancesAfterServiceTaskCompletes()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create("P1", StationKind.Pickup, new GridPosition(5, 5), 2.0, 2),
+            Station.Create("D1", StationKind.Drop, new GridPosition(20, 5), 2.0, 2),
+        }, new Dictionary<string, IReadOnlyList<GridPosition>>
+        {
+            ["P1"] = new[] { new GridPosition(5, 6) },
+            ["D1"] = new[] { new GridPosition(20, 6) },
+        });
+        var fleet = new FleetSimulation(map, new IntersectionMap(map), StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 5));
+        AddRobot(fleet, map, "R02", new GridPosition(10, 6));
+        var dispatcher = new SortingDispatcher(fleet, map, stations);
+        SortingTask first = dispatcher.CreateTask("P1", "D1", 0.0);
+        SortingTask second = dispatcher.CreateTask("P1", "D1", 0.0);
+
+        bool advanced = false;
+        for (int tick = 0; tick < 4000 && !advanced; tick++)
+        {
+            fleet.Step();
+            FleetSnapshot snapshot = fleet.GetSnapshot();
+            dispatcher.Step(snapshot.Robots, StepSeconds, snapshot.SimulatedSeconds);
+            advanced =
+                first.State == TaskState.Completed &&
+                second.State == TaskState.ToDrop &&
+                GoalOf(fleet, second) == new GridPosition(20, 5);
+        }
+
+        Assert.True(advanced, "首车完成卸货后，第二台车未前移到格口服务位。");
+    }
+
+    [Fact]
     public void PickupQueue_AdvancesHeadToServiceAndShiftsFollowingRobots()
     {
         var map = new GridMap(30, 30, 0.55);
@@ -715,6 +812,32 @@ public class SortingDispatcherTests
             stopWhen: _ => GoalOf(fleet, second) == new GridPosition(5, 5));
         Assert.Equal(new GridPosition(5, 5), GoalOf(fleet, second));
         Assert.Equal(new GridPosition(5, 6), GoalOf(fleet, third));
+    }
+
+    [Fact]
+    public void PickupApproachPenalties_CoverServiceAndQueueCells()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+
+        IReadOnlyDictionary<GridPosition, int> penalties =
+            SortingDispatcher.CreatePickupApproachPenalties(
+                venue.Map,
+                venue.Stations);
+
+        foreach (Station pickup in
+                 venue.Stations.GetByKind(StationKind.Pickup))
+        {
+            Assert.Equal(
+                SortingDispatcher.PickupApproachAvoidancePenalty,
+                penalties[StationServiceCell.Resolve(
+                    venue.Map,
+                    pickup)]);
+            Assert.All(
+                venue.Stations.GetQueueCells(pickup.Id),
+                cell => Assert.Equal(
+                    SortingDispatcher.PickupApproachAvoidancePenalty,
+                    penalties[cell]));
+        }
     }
 
     [Fact]

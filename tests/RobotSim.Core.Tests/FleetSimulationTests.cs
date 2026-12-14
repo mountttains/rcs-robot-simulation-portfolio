@@ -91,6 +91,99 @@ public class FleetSimulationTests
     }
 
     [Fact]
+    public void DeferredSchedulerBlocker_ClosesPhysicalWaitCycle()
+    {
+        GridMap map = CreateMap();
+        GridPosition leftCell = new(5, 5);
+        GridPosition rightCell = new(5, 6);
+        var scheduler = new DeferRightRobotScheduler();
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            stepSeconds: 0.05,
+            trafficScheduler: scheduler);
+        WorldPosition left = map.GetCellCenter(leftCell);
+        WorldPosition right = map.GetCellCenter(rightCell);
+        fleet.AddRobot(new AgvRobot(
+            "R01",
+            new Pose2D(left.XMeters, left.YMeters, 0.0),
+            3.0,
+            6.0,
+            360.0));
+        fleet.AddRobot(new AgvRobot(
+            "R02",
+            new Pose2D(right.XMeters, right.YMeters, Math.PI),
+            3.0,
+            6.0,
+            360.0));
+        fleet.SetGoal("R01", new GridPosition(5, 9));
+        fleet.SetGoal("R02", new GridPosition(5, 1));
+
+        ReservationResult blocked = fleet.Traffic.TryReserve(
+            "R01",
+            new[] { leftCell, rightCell });
+        Assert.Equal(
+            ReservationOutcome.BlockedByOccupancy,
+            blocked.Outcome);
+
+        fleet.Step();
+
+        FleetSnapshot snapshot = fleet.GetSnapshot();
+        Assert.Equal(
+            new[] { "R01", "R02" },
+            snapshot.DeadlockCycle.OrderBy(
+                id => id,
+                StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void HandoffPreparation_AvoidsHighPenaltyCells()
+    {
+        GridMap map = CreateMap();
+        FleetSimulation fleet = CreateFleet(
+            map,
+            ("R01", new GridPosition(5, 5)));
+        var avoided = new Dictionary<GridPosition, int>
+        {
+            [new GridPosition(5, 7)] =
+                PathCostModel.StepWeight * 50,
+        };
+
+        PreparedPathPlan? prepared = fleet.TryPrepareHandoffPath(
+            "R01",
+            new GridPosition(5, 10),
+            avoided);
+
+        Assert.NotNull(prepared);
+        Assert.DoesNotContain(
+            new GridPosition(5, 7),
+            prepared.Cells);
+    }
+
+    private sealed class DeferRightRobotScheduler : ITrafficScheduler
+    {
+        public TrafficSchedulingPlan Schedule(
+            TrafficSchedulingRequest request) =>
+            new(request.Robots
+                .Select(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        "R02",
+                        StringComparison.Ordinal)
+                        ? new TrafficSchedulingDecision(
+                            robot.RobotId,
+                            TrafficSchedulingAction.DeferReservation,
+                            "test-deferred-blocker",
+                            -1,
+                            new[] { "R01" })
+                        : new TrafficSchedulingDecision(
+                            robot.RobotId,
+                            TrafficSchedulingAction.Proceed,
+                            "test-proceed"))
+                .ToArray());
+    }
+
+    [Fact]
     public void SetGoal_WhenHoldingOnlyOwnCell_DoesNotAdvanceTrafficRevision()
     {
         GridMap map = CreateMap();

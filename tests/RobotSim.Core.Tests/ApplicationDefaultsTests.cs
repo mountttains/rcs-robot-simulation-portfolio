@@ -4,6 +4,7 @@ using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
+using RobotSim.Core.Tasks;
 using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Tests;
@@ -91,7 +92,7 @@ public class ApplicationDefaultsTests
     }
 
     [Fact]
-    public void SortingApplication_FirstBusinessTickUsesGlobalPlanningQuota()
+    public void SortingApplication_FirstBusinessTickFillsDefaultTaskQueue()
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -106,7 +107,18 @@ public class ApplicationDefaultsTests
         int assigned = scenario.Dispatcher.Tasks.Count(task =>
             !task.IsTerminal &&
             task.AssignedRobotId is not null);
-        Assert.Equal(5, assigned);
+        int open = scenario.Dispatcher.Tasks.Count(task =>
+            !task.IsTerminal);
+
+        Assert.Equal(
+            Math.Max(
+                SortingScenario.MaxOpenTasks,
+                SortingScenario.DefaultRobotCount *
+                SortingScenario.QueueDepthPerRobot),
+            open);
+        // 上料侧提供 5×3 个槽位；10 个格口各有服务位 + 队列位，
+        // 因此格口预占准入不再把首批并行度压到 10。
+        Assert.Equal(15, assigned);
     }
 
     [Fact]
@@ -135,10 +147,10 @@ public class ApplicationDefaultsTests
     }
 
     [Theory]
-    [InlineData("sorting-center", 30, 5)]
-    [InlineData("warehouse-b", 40, 1)]
-    [InlineData("warehouse-c", 40, 2)]
-    public void GlobalTrafficPlanning_AppliesMapCapacityQuota(
+    [InlineData("sorting-center", 30, 60)]
+    [InlineData("warehouse-b", 40, 80)]
+    [InlineData("warehouse-c", 40, 80)]
+    public void GlobalTrafficPlanning_UsesDefaultTaskQueueDepth(
         string venueId,
         int robotCount,
         int expectedOpenTasks)
@@ -160,6 +172,56 @@ public class ApplicationDefaultsTests
         Assert.Equal(
             expectedOpenTasks,
             scenario.Dispatcher.Tasks.Count(task => !task.IsTerminal));
+    }
+
+    [Fact]
+    public void ToDropPaths_AvoidPickupServiceAndQueueCells()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+        var pickupApproachCells =
+            SortingDispatcher.CreatePickupApproachPenalties(
+                scenario.Map,
+                scenario.Stations)
+                .Keys
+                .ToHashSet();
+
+        SortingRuntimeSnapshot? candidate = null;
+        for (int tick = 0; tick < 1200 && candidate is null; tick++)
+        {
+            scenario.Step();
+            SortingRuntimeSnapshot snapshot =
+                scenario.CaptureRuntimeSnapshot(version: tick);
+            if (snapshot.Tasks.Any(task =>
+                    task.State == TaskState.ToDrop) &&
+                snapshot.Fleet.Robots.Any(robot =>
+                    robot.ReservedPath is { Count: > 1 }))
+            {
+                candidate = snapshot;
+            }
+        }
+
+        Assert.NotNull(candidate);
+        Assert.All(
+            candidate.Tasks.Where(task =>
+                task.State == TaskState.ToDrop &&
+                task.AssignedRobotId is not null),
+            task =>
+            {
+                AgvSnapshot robot = candidate.Fleet.Robots.Single(
+                    item => string.Equals(
+                        item.RobotId,
+                        task.AssignedRobotId,
+                        StringComparison.Ordinal));
+                Assert.DoesNotContain(
+                    robot.ReservedPath!.Skip(1),
+                    pickupApproachCells.Contains);
+            });
     }
 
     [Fact]

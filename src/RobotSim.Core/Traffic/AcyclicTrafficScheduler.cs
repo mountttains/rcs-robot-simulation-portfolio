@@ -13,8 +13,7 @@ namespace RobotSim.Core.Traffic;
 public sealed class AcyclicTrafficScheduler
     : ITrafficScheduler,
       ITrafficSchedulerIdentity,
-      IFleetPlanContentOwnershipPolicy,
-      IFleetPlanContentConstraintPolicy
+      IFleetPlanContentOwnershipPolicy
 {
     private readonly int _headOnHorizonCells;
 
@@ -36,52 +35,6 @@ public sealed class AcyclicTrafficScheduler
     public bool RequiresDisjointActivePaths => false;
 
     public long CyclePreventionCount { get; private set; }
-
-    public FleetPlanContentValidation Validate(
-        FleetPlanContentSnapshot candidate)
-    {
-        ArgumentNullException.ThrowIfNull(candidate);
-        FleetPlanRobotContent[] robots = candidate.Robots
-            .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
-            .ToArray();
-        var issues = new List<FleetPlanContentIssue>();
-        for (int left = 0; left < robots.Length; left++)
-        {
-            HashSet<(GridPosition From, GridPosition To)> edges =
-                DirectedEdges(
-                    robots[left].Cells
-                        .Take(_headOnHorizonCells)
-                        .ToArray());
-            for (int right = left + 1;
-                 right < robots.Length;
-                 right++)
-            {
-                bool headOn = robots[right].Cells
-                    .Take(_headOnHorizonCells)
-                    .Zip(
-                        robots[right].Cells
-                            .Skip(1)
-                            .Take(_headOnHorizonCells),
-                        (from, to) => (From: to, To: from))
-                    .Any(edges.Contains);
-                if (headOn)
-                {
-                    issues.Add(new(
-                        "non-opposing-head-on",
-                        $"机器人 {robots[left].RobotId} 与 " +
-                        $"{robots[right].RobotId} 的活动路径含有" +
-                        "相向同边移动。"));
-                }
-            }
-        }
-
-        return new FleetPlanContentValidation(
-            Array.AsReadOnly(issues
-                .Distinct()
-                .OrderBy(issue => issue.Code, StringComparer.Ordinal)
-                .ThenBy(issue => issue.Detail, StringComparer.Ordinal)
-                .ToArray()));
-    }
 
     public TrafficSchedulingPlan Schedule(
         TrafficSchedulingRequest request)
@@ -108,8 +61,10 @@ public sealed class AcyclicTrafficScheduler
             }
         }
 
-        Dictionary<string, int> selectedRoutes =
+        RouteSelection routeSelection =
             SelectRoutes(request);
+        IReadOnlyDictionary<string, int> selectedRoutes =
+            routeSelection.SelectedRoutes;
         var claimedCells = new HashSet<GridPosition>();
         var decisions = new List<TrafficSchedulingDecision>(
             request.Robots.Count);
@@ -153,7 +108,10 @@ public sealed class AcyclicTrafficScheduler
                     createsCycle
                         ? "acyclic-wait-edge-rejected"
                         : "acyclic-claim-overlap",
-                    robot.RouteCandidates.Count > 0 ? 0 : -1));
+                    robot.RouteCandidates.Count > 0 ? 0 : -1,
+                    blockers
+                        .OrderBy(blocker => blocker, StringComparer.Ordinal)
+                        .ToArray()));
                 continue;
             }
 
@@ -191,6 +149,22 @@ public sealed class AcyclicTrafficScheduler
                          robot.RobotId,
                          out int selectedIndex))
             {
+                IReadOnlyList<string> routeBlockers =
+                    routeSelection.BlockingRobotIdsByRobot
+                        .GetValueOrDefault(
+                            robot.RobotId,
+                            Array.Empty<string>());
+                if (routeBlockers.Count > 0)
+                {
+                    decisions.Add(new TrafficSchedulingDecision(
+                        robot.RobotId,
+                        TrafficSchedulingAction.DeferReservation,
+                        "acyclic-route-head-on",
+                        selectedIndex,
+                        routeBlockers));
+                    continue;
+                }
+
                 decisions.Add(new TrafficSchedulingDecision(
                     robot.RobotId,
                     TrafficSchedulingAction.Proceed,
@@ -220,17 +194,28 @@ public sealed class AcyclicTrafficScheduler
         return new TrafficSchedulingPlan(decisions);
     }
 
-    private static Dictionary<string, int> SelectRoutes(
+    private RouteSelection SelectRoutes(
         TrafficSchedulingRequest request)
     {
         var selected = new Dictionary<string, int>(
             StringComparer.Ordinal);
+        var blockersByRobot =
+            new Dictionary<string, IReadOnlyList<string>>(
+                StringComparer.Ordinal);
         var futurePressure = new Dictionary<GridPosition, int>();
+        var adoptedPaths =
+            new SortedDictionary<string, IReadOnlyList<GridPosition>>(
+                StringComparer.Ordinal);
         foreach (TrafficSchedulingRobotContext robot in request.Robots)
         {
             if (robot.HasActivePath)
             {
                 AddPressure(futurePressure, robot.RemainingPathCells);
+                if (robot.RemainingPathCells.Count > 1)
+                {
+                    adoptedPaths[robot.RobotId] =
+                        robot.RemainingPathCells;
+                }
             }
         }
 
@@ -246,6 +231,8 @@ public sealed class AcyclicTrafficScheduler
                      .ThenBy(item => item.RobotId, StringComparer.Ordinal))
         {
             int bestIndex = 0;
+            int bestHeadOnConflicts = int.MaxValue;
+            string[] bestRouteBlockers = Array.Empty<string>();
             double bestScore = double.PositiveInfinity;
             for (int index = 0;
                  index < robot.RouteCandidates.Count;
@@ -253,6 +240,15 @@ public sealed class AcyclicTrafficScheduler
             {
                 TrafficRouteCandidate candidate =
                     robot.RouteCandidates[index];
+                string[] routeBlockers = adoptedPaths
+                    .Where(pair =>
+                        HasOpposingHeadOn(
+                            candidate.Cells,
+                            pair.Value,
+                            _headOnHorizonCells))
+                    .Select(pair => pair.Key)
+                    .ToArray();
+                int headOnConflicts = routeBlockers.Length;
                 int overlap = candidate.Cells
                     .Skip(1)
                     .Sum(cell =>
@@ -260,20 +256,56 @@ public sealed class AcyclicTrafficScheduler
                 double score =
                     EffectiveTravelSeconds(candidate)
                     + overlap * 1.5;
-                if (score < bestScore)
+                if (headOnConflicts < bestHeadOnConflicts ||
+                    headOnConflicts == bestHeadOnConflicts &&
+                    score < bestScore)
                 {
+                    bestHeadOnConflicts = headOnConflicts;
+                    bestRouteBlockers = routeBlockers;
                     bestScore = score;
                     bestIndex = index;
                 }
             }
 
             selected[robot.RobotId] = bestIndex;
+            if (bestRouteBlockers.Length > 0)
+            {
+                blockersByRobot[robot.RobotId] =
+                    Array.AsReadOnly(bestRouteBlockers);
+            }
+            if (robot.RouteCandidates[bestIndex].Cells.Count > 1)
+            {
+                adoptedPaths[robot.RobotId] =
+                    robot.RouteCandidates[bestIndex].Cells;
+            }
             AddPressure(
                 futurePressure,
                 robot.RouteCandidates[bestIndex].Cells.Skip(1).ToArray());
         }
 
-        return selected;
+        return new RouteSelection(
+            selected,
+            blockersByRobot);
+    }
+
+    private static bool HasOpposingHeadOn(
+        IReadOnlyList<GridPosition> candidate,
+        IReadOnlyList<GridPosition> existing,
+        int horizonCells)
+    {
+        HashSet<(GridPosition From, GridPosition To)> edges =
+            DirectedEdges(
+                candidate
+                    .Take(horizonCells)
+                    .ToArray());
+        return existing
+            .Take(horizonCells)
+            .Zip(
+                existing
+                    .Skip(1)
+                    .Take(horizonCells),
+                (from, to) => (From: to, To: from))
+            .Any(edges.Contains);
     }
 
     private static void AddPressure(
@@ -338,4 +370,9 @@ public sealed class AcyclicTrafficScheduler
         robot.SchedulingWaitSinceTick >= 0
             ? tick - robot.SchedulingWaitSinceTick
             : 0;
+
+    private sealed record RouteSelection(
+        IReadOnlyDictionary<string, int> SelectedRoutes,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>
+            BlockingRobotIdsByRobot);
 }

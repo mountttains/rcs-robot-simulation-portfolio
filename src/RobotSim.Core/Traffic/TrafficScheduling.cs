@@ -422,8 +422,14 @@ public sealed record TrafficSchedulingDecision(
     string RobotId,
     TrafficSchedulingAction Action,
     string Reason,
-    int SelectedRouteIndex = -1)
+    int SelectedRouteIndex = -1,
+    IReadOnlyList<string>? BlockingRobotIds = null)
 {
+    public IReadOnlyList<string> BlockingRobotIds { get; } =
+        BlockingRobotIds is null
+            ? Array.Empty<string>()
+            : Array.AsReadOnly(BlockingRobotIds.ToArray());
+
     internal void Validate()
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(RobotId);
@@ -452,6 +458,25 @@ public sealed record TrafficSchedulingDecision(
             throw new ArgumentOutOfRangeException(
                 nameof(SelectedRouteIndex),
                 "路线选择索引只能为 -1 或非负值。");
+        }
+
+        string[] blockers = BlockingRobotIds.ToArray();
+        if (blockers.Any(blocker =>
+                string.IsNullOrWhiteSpace(blocker)
+                || blocker.Length > 128
+                || blocker.Any(char.IsControl)
+                || !string.Equals(
+                    blocker,
+                    blocker.Trim(),
+                    StringComparison.Ordinal))
+            || blockers
+                .GroupBy(blocker => blocker, StringComparer.Ordinal)
+                .Any(group => group.Count() > 1)
+            || blockers.Contains(RobotId, StringComparer.Ordinal))
+        {
+            throw new ArgumentException(
+                "交通调度阻塞机器人集合必须由唯一、规范且不等于申请者的机器人标识组成。",
+                nameof(BlockingRobotIds));
         }
     }
 }
@@ -520,6 +545,15 @@ public sealed record TrafficSchedulingPlan
             {
                 throw new InvalidOperationException(
                     $"交通调度器不得暂缓非候选机器人 {robot.RobotId}。");
+            }
+
+            foreach (string blockerId in decision.BlockingRobotIds)
+            {
+                if (!requested.ContainsKey(blockerId))
+                {
+                    throw new InvalidOperationException(
+                        $"机器人 {robot.RobotId} 的交通调度结果引用了未知阻塞方 {blockerId}。");
+                }
             }
 
             if (robot.RouteCandidates.Count == 0)

@@ -1,0 +1,1092 @@
+{
+  "schemaVersion": 2,
+  "name": "仓库 B",
+  "rows": 30,
+  "columns": 30,
+  "cellSizeMeters": 0.55,
+  "obstacles": [
+    {
+      "row": 0,
+      "column": 0
+    },
+    {
+      "row": 0,
+      "column": 1
+    },
+    {
+      "row": 0,
+      "column": 2
+    },
+    {
+      "row": 0,
+      "column": 3
+    },
+    {
+      "row": 0,
+      "column": 4
+    },
+    {
+      "row": 0,
+      "column": 5
+    },
+    {
+      "row": 0,
+      "column": 6
+    },
+    {
+      "row": 0,
+      "column": 8
+    },
+    {
+      "row": 0,
+      "column": 9
+    },
+    {
+      "row": 0,
+      "column": 10
+    },
+    {
+      "row": 0,
+      "column": 12
+    },
+    {
+      "row": 0,
+      "column": 13
+    },
+    {
+      "row": 0,
+      "column": 14
+    },
+    {
+      "row": 0,
+      "column": 16
+    },
+    {
+      "row": 0,
+      "column": 17
+    },
+    {
+      "row": 0,
+      "column": 18
+    },
+    {
+      "row": 0,
+      "column": 20
+    },
+    {
+      "row": 0,
+      "column": 21
+    },
+    {
+      "row": 0,
+      "column": 22
+    },
+    {
+      "row": 0,
+      "column": 23
+    },
+    {
+      "row": 0,
+      "column": 24
+    },
+    {
+      "row": 0,
+      "column": 25
+    },
+    {
+      "row": 0,
+      "column": 26
+    },
+    {
+      "row": 0,
+      "column": 27
+    },
+    {
+      "row": 0,
+      "column": 28
+    },
+    {
+      "row": 0,
+      "column": 29
+    },
+    {
+      "row": 1,
+      "column": 0
+    },
+    {
+      "row": 1,
+      "column": 29
+    },
+    {
+      "row": 2,
+      "column": 0
+    },
+    {
+      "row": 2,
+      "column": 29
+    },
+    {
+      "row": 3,
+      "column": 0
+    },
+    {
+      "row": 3,
+      "column": 29
+    },
+    {
+      "row": 5,
+      "column": 0
+    },
+    {
+      "row": 5,
+      "column": 5
+    },
+    {
+      "row": 5,
+      "column": 6
+    },
+    {
+      "row": 5,
+      "column": 7
+    },
+    {
+      "row": 5,
+      "column": 9
+    },
+    {
+      "row": 5,
+      "column": 10
+    },
+    {
+      "row": 5,
+      "column": 11
+    },
+    {
+      "row": 5,
+      "column": 14
+    },
+    {
+      "row": 5,
+      "column": 15
+    },
+    {
+      "row": 5,
+      "column": 16
+    },
+    {
+      "row": 5,
+      "column": 18
+    },
+    {
+      "row": 5,
+      "column": 19
+    },
+    {
+      "row": 5,
+      "column": 20
+    },
+    {
+      "row": 5,
+      "column": 23
+    },
+    {
+      "row": 5,
+      "column": 24
+    },
+    {
+      "row": 5,
+      "column": 25
+    },
+    {
+      "row": 5,
+      "column": 29
+    },
+    {
+      "row": 6,
+      "column": 0
+    },
+    {
+      "row": 6,
+      "column": 5
+    },
+    {
+      "row": 6,
+      "column": 6
+    },
+    {
+      "row": 6,
+      "column": 7
+    },
+    {
+      "row": 6,
+      "column": 9
+    },
+    {
+      "row": 6,
+      "column": 10
+    },
+    {
+      "row": 6,
+      "column": 11
+    },
+    {
+      "row": 6,
+      "column": 14
+    },
+    {
+      "row": 6,
+      "column": 15
+    },
+    {
+      "row": 6,
+      "column": 16
+    },
+    {
+      "row": 6,
+      "column": 18
+    },
+    {
+      "row": 6,
+      "column": 19
+    },
+    {
+      "row": 6,
+      "column": 20
+    },
+    {
+      "row": 6,
+      "column": 23
+    },
+    {
+      "row": 6,
+      "column": 24
+    },
+    {
+      "row": 6,
+      "column": 25
+    },
+    {
+      "row": 6,
+      "column": 29
+    },
+    {
+      "row": 7,
+      "column": 0
+    },
+    {
+      "row": 7,
+      "column": 29
+    },
+    {
+      "row": 8,
+      "column": 0
+    },
+    {
+      "row": 8,
+      "column": 29
+    },
+    {
+      "row": 9,
+      "column": 0
+    },
+    {
+      "row": 9,
+      "column": 29
+    },
+    {
+      "row": 10,
+      "column": 0
+    },
+    {
+      "row": 10,
+      "column": 5
+    },
+    {
+      "row": 10,
+      "column": 6
+    },
+    {
+      "row": 10,
+      "column": 7
+    },
+    {
+      "row": 10,
+      "column": 9
+    },
+    {
+      "row": 10,
+      "column": 10
+    },
+    {
+      "row": 10,
+      "column": 11
+    },
+    {
+      "row": 10,
+      "column": 14
+    },
+    {
+      "row": 10,
+      "column": 15
+    },
+    {
+      "row": 10,
+      "column": 16
+    },
+    {
+      "row": 10,
+      "column": 18
+    },
+    {
+      "row": 10,
+      "column": 19
+    },
+    {
+      "row": 10,
+      "column": 20
+    },
+    {
+      "row": 10,
+      "column": 23
+    },
+    {
+      "row": 10,
+      "column": 24
+    },
+    {
+      "row": 10,
+      "column": 25
+    },
+    {
+      "row": 10,
+      "column": 29
+    },
+    {
+      "row": 11,
+      "column": 0
+    },
+    {
+      "row": 11,
+      "column": 5
+    },
+    {
+      "row": 11,
+      "column": 6
+    },
+    {
+      "row": 11,
+      "column": 7
+    },
+    {
+      "row": 11,
+      "column": 9
+    },
+    {
+      "row": 11,
+      "column": 10
+    },
+    {
+      "row": 11,
+      "column": 11
+    },
+    {
+      "row": 11,
+      "column": 14
+    },
+    {
+      "row": 11,
+      "column": 15
+    },
+    {
+      "row": 11,
+      "column": 16
+    },
+    {
+      "row": 11,
+      "column": 18
+    },
+    {
+      "row": 11,
+      "column": 19
+    },
+    {
+      "row": 11,
+      "column": 20
+    },
+    {
+      "row": 11,
+      "column": 23
+    },
+    {
+      "row": 11,
+      "column": 24
+    },
+    {
+      "row": 11,
+      "column": 25
+    },
+    {
+      "row": 11,
+      "column": 29
+    },
+    {
+      "row": 12,
+      "column": 0
+    },
+    {
+      "row": 12,
+      "column": 29
+    },
+    {
+      "row": 13,
+      "column": 0
+    },
+    {
+      "row": 13,
+      "column": 29
+    },
+    {
+      "row": 14,
+      "column": 0
+    },
+    {
+      "row": 14,
+      "column": 29
+    },
+    {
+      "row": 15,
+      "column": 5
+    },
+    {
+      "row": 15,
+      "column": 6
+    },
+    {
+      "row": 15,
+      "column": 7
+    },
+    {
+      "row": 15,
+      "column": 9
+    },
+    {
+      "row": 15,
+      "column": 10
+    },
+    {
+      "row": 15,
+      "column": 11
+    },
+    {
+      "row": 15,
+      "column": 14
+    },
+    {
+      "row": 15,
+      "column": 15
+    },
+    {
+      "row": 15,
+      "column": 16
+    },
+    {
+      "row": 15,
+      "column": 18
+    },
+    {
+      "row": 15,
+      "column": 19
+    },
+    {
+      "row": 15,
+      "column": 20
+    },
+    {
+      "row": 15,
+      "column": 23
+    },
+    {
+      "row": 15,
+      "column": 24
+    },
+    {
+      "row": 15,
+      "column": 25
+    },
+    {
+      "row": 16,
+      "column": 0
+    },
+    {
+      "row": 16,
+      "column": 5
+    },
+    {
+      "row": 16,
+      "column": 6
+    },
+    {
+      "row": 16,
+      "column": 7
+    },
+    {
+      "row": 16,
+      "column": 9
+    },
+    {
+      "row": 16,
+      "column": 10
+    },
+    {
+      "row": 16,
+      "column": 11
+    },
+    {
+      "row": 16,
+      "column": 14
+    },
+    {
+      "row": 16,
+      "column": 15
+    },
+    {
+      "row": 16,
+      "column": 16
+    },
+    {
+      "row": 16,
+      "column": 18
+    },
+    {
+      "row": 16,
+      "column": 19
+    },
+    {
+      "row": 16,
+      "column": 20
+    },
+    {
+      "row": 16,
+      "column": 23
+    },
+    {
+      "row": 16,
+      "column": 24
+    },
+    {
+      "row": 16,
+      "column": 25
+    },
+    {
+      "row": 16,
+      "column": 29
+    },
+    {
+      "row": 17,
+      "column": 0
+    },
+    {
+      "row": 17,
+      "column": 29
+    },
+    {
+      "row": 18,
+      "column": 0
+    },
+    {
+      "row": 18,
+      "column": 29
+    },
+    {
+      "row": 19,
+      "column": 0
+    },
+    {
+      "row": 19,
+      "column": 29
+    },
+    {
+      "row": 20,
+      "column": 0
+    },
+    {
+      "row": 20,
+      "column": 5
+    },
+    {
+      "row": 20,
+      "column": 6
+    },
+    {
+      "row": 20,
+      "column": 7
+    },
+    {
+      "row": 20,
+      "column": 9
+    },
+    {
+      "row": 20,
+      "column": 10
+    },
+    {
+      "row": 20,
+      "column": 11
+    },
+    {
+      "row": 20,
+      "column": 14
+    },
+    {
+      "row": 20,
+      "column": 15
+    },
+    {
+      "row": 20,
+      "column": 16
+    },
+    {
+      "row": 20,
+      "column": 18
+    },
+    {
+      "row": 20,
+      "column": 19
+    },
+    {
+      "row": 20,
+      "column": 20
+    },
+    {
+      "row": 20,
+      "column": 23
+    },
+    {
+      "row": 20,
+      "column": 24
+    },
+    {
+      "row": 20,
+      "column": 25
+    },
+    {
+      "row": 20,
+      "column": 29
+    },
+    {
+      "row": 21,
+      "column": 0
+    },
+    {
+      "row": 21,
+      "column": 5
+    },
+    {
+      "row": 21,
+      "column": 6
+    },
+    {
+      "row": 21,
+      "column": 7
+    },
+    {
+      "row": 21,
+      "column": 9
+    },
+    {
+      "row": 21,
+      "column": 10
+    },
+    {
+      "row": 21,
+      "column": 11
+    },
+    {
+      "row": 21,
+      "column": 14
+    },
+    {
+      "row": 21,
+      "column": 15
+    },
+    {
+      "row": 21,
+      "column": 16
+    },
+    {
+      "row": 21,
+      "column": 18
+    },
+    {
+      "row": 21,
+      "column": 19
+    },
+    {
+      "row": 21,
+      "column": 20
+    },
+    {
+      "row": 21,
+      "column": 23
+    },
+    {
+      "row": 21,
+      "column": 24
+    },
+    {
+      "row": 21,
+      "column": 25
+    },
+    {
+      "row": 21,
+      "column": 29
+    },
+    {
+      "row": 22,
+      "column": 0
+    },
+    {
+      "row": 22,
+      "column": 29
+    },
+    {
+      "row": 23,
+      "column": 0
+    },
+    {
+      "row": 23,
+      "column": 29
+    },
+    {
+      "row": 24,
+      "column": 0
+    },
+    {
+      "row": 24,
+      "column": 29
+    },
+    {
+      "row": 25,
+      "column": 0
+    },
+    {
+      "row": 25,
+      "column": 29
+    },
+    {
+      "row": 27,
+      "column": 0
+    },
+    {
+      "row": 27,
+      "column": 29
+    },
+    {
+      "row": 28,
+      "column": 0
+    },
+    {
+      "row": 28,
+      "column": 29
+    },
+    {
+      "row": 29,
+      "column": 0
+    },
+    {
+      "row": 29,
+      "column": 1
+    },
+    {
+      "row": 29,
+      "column": 2
+    },
+    {
+      "row": 29,
+      "column": 3
+    },
+    {
+      "row": 29,
+      "column": 4
+    },
+    {
+      "row": 29,
+      "column": 5
+    },
+    {
+      "row": 29,
+      "column": 6
+    },
+    {
+      "row": 29,
+      "column": 8
+    },
+    {
+      "row": 29,
+      "column": 9
+    },
+    {
+      "row": 29,
+      "column": 10
+    },
+    {
+      "row": 29,
+      "column": 12
+    },
+    {
+      "row": 29,
+      "column": 13
+    },
+    {
+      "row": 29,
+      "column": 14
+    },
+    {
+      "row": 29,
+      "column": 16
+    },
+    {
+      "row": 29,
+      "column": 17
+    },
+    {
+      "row": 29,
+      "column": 18
+    },
+    {
+      "row": 29,
+      "column": 20
+    },
+    {
+      "row": 29,
+      "column": 21
+    },
+    {
+      "row": 29,
+      "column": 22
+    },
+    {
+      "row": 29,
+      "column": 23
+    },
+    {
+      "row": 29,
+      "column": 24
+    },
+    {
+      "row": 29,
+      "column": 25
+    },
+    {
+      "row": 29,
+      "column": 26
+    },
+    {
+      "row": 29,
+      "column": 27
+    },
+    {
+      "row": 29,
+      "column": 28
+    },
+    {
+      "row": 29,
+      "column": 29
+    }
+  ],
+  "stations": [
+    {
+      "id": "C1",
+      "kind": "Charging",
+      "row": 2,
+      "column": 2,
+      "dwellSeconds": 0
+    },
+    {
+      "id": "C2",
+      "kind": "Charging",
+      "row": 2,
+      "column": 27,
+      "dwellSeconds": 0
+    },
+    {
+      "id": "C3",
+      "kind": "Charging",
+      "row": 27,
+      "column": 2,
+      "dwellSeconds": 0
+    },
+    {
+      "id": "C4",
+      "kind": "Charging",
+      "row": 27,
+      "column": 27,
+      "dwellSeconds": 0
+    },
+    {
+      "id": "D1",
+      "kind": "Drop",
+      "row": 0,
+      "column": 7,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D2",
+      "kind": "Drop",
+      "row": 0,
+      "column": 11,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D3",
+      "kind": "Drop",
+      "row": 0,
+      "column": 15,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D4",
+      "kind": "Drop",
+      "row": 0,
+      "column": 19,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D5",
+      "kind": "Drop",
+      "row": 29,
+      "column": 7,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D6",
+      "kind": "Drop",
+      "row": 29,
+      "column": 11,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D7",
+      "kind": "Drop",
+      "row": 29,
+      "column": 15,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "D8",
+      "kind": "Drop",
+      "row": 29,
+      "column": 19,
+      "dwellSeconds": 1
+    },
+    {
+      "id": "P1",
+      "kind": "Pickup",
+      "row": 4,
+      "column": 0,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 3,
+          "column": 1
+        },
+        {
+          "row": 5,
+          "column": 1
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "kind": "Pickup",
+      "row": 15,
+      "column": 0,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 14,
+          "column": 1
+        },
+        {
+          "row": 16,
+          "column": 1
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "kind": "Pickup",
+      "row": 26,
+      "column": 0,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 25,
+          "column": 1
+        },
+        {
+          "row": 27,
+          "column": 1
+        }
+      ]
+    },
+    {
+      "id": "P4",
+      "kind": "Pickup",
+      "row": 4,
+      "column": 29,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 3,
+          "column": 28
+        },
+        {
+          "row": 5,
+          "column": 28
+        }
+      ]
+    },
+    {
+      "id": "P5",
+      "kind": "Pickup",
+      "row": 15,
+      "column": 29,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 14,
+          "column": 28
+        },
+        {
+          "row": 16,
+          "column": 28
+        }
+      ]
+    },
+    {
+      "id": "P6",
+      "kind": "Pickup",
+      "row": 26,
+      "column": 29,
+      "dwellSeconds": 1,
+      "serviceCapacity": 3,
+      "queueCells": [
+        {
+          "row": 25,
+          "column": 28
+        },
+        {
+          "row": 27,
+          "column": 28
+        }
+      ]
+    }
+  ],
+  "zones": []
+}

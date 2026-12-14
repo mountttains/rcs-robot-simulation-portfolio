@@ -196,6 +196,116 @@ public sealed class ShowcaseVenue
             CreateWarehouseC(),
         });
 
+    /// <summary>
+    /// 查找与导入内容等价的内置基准场地。
+    /// </summary>
+    /// <remarks>
+    /// JSON v2 要求站点格本身可通行，而内置场地允许站点标记位于工作区外，
+    /// 由相邻工作格提供服务。因此比较障碍时忽略“站点格由不可通行改为可通行”
+    /// 这一导出差异；站点、队列、区域或其它障碍任一不同都不视为等价。
+    /// 命中的导入应复用内置场地，避免同名地图族和运行几何分叉。
+    /// </remarks>
+    public static ShowcaseVenue? FindEquivalentBuiltIn(
+        GridMap map,
+        StationMap stations,
+        ZoneMap zones)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(stations);
+        ArgumentNullException.ThrowIfNull(zones);
+
+        return Selectable.FirstOrDefault(candidate =>
+            HasEquivalentMap(candidate.Map, map, stations) &&
+            HasEquivalentStations(candidate.Stations, stations) &&
+            HasEquivalentZones(candidate.Zones, zones));
+    }
+
+    private static bool HasEquivalentMap(
+        GridMap expected,
+        GridMap actual,
+        StationMap actualStations)
+    {
+        if (expected.Rows != actual.Rows ||
+            expected.Columns != actual.Columns ||
+            expected.CellSizeMeters != actual.CellSizeMeters)
+        {
+            return false;
+        }
+
+        var stationCells = actualStations.Stations
+            .Select(station => station.Cell)
+            .ToHashSet();
+        for (int row = 0; row < expected.Rows; row++)
+        {
+            for (int column = 0; column < expected.Columns; column++)
+            {
+                var cell = new GridPosition(row, column);
+                if (expected.IsObstacle(cell) == actual.IsObstacle(cell))
+                {
+                    continue;
+                }
+
+                if (!stationCells.Contains(cell) || actual.IsObstacle(cell))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasEquivalentStations(
+        StationMap expected,
+        StationMap actual)
+    {
+        if (expected.Count != actual.Count)
+        {
+            return false;
+        }
+
+        foreach (Station station in expected.Stations)
+        {
+            Station? candidate = actual.FindById(station.Id);
+            if (candidate is null ||
+                candidate.Kind != station.Kind ||
+                candidate.Cell != station.Cell ||
+                candidate.DwellSeconds != station.DwellSeconds ||
+                candidate.ServiceCapacity != station.ServiceCapacity ||
+                !expected.GetQueueCells(station.Id)
+                    .SequenceEqual(actual.GetQueueCells(station.Id)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasEquivalentZones(
+        ZoneMap expected,
+        ZoneMap actual)
+    {
+        if (expected.Count != actual.Count)
+        {
+            return false;
+        }
+
+        foreach (Zone zone in expected.Zones)
+        {
+            Zone? candidate = actual.FindById(zone.Id);
+            if (candidate is null ||
+                candidate.Name != zone.Name ||
+                candidate.Kind != zone.Kind ||
+                !candidate.Cells.SequenceEqual(zone.Cells))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>按标识取场地。<paramref name="id"/> 为 null 或不存在时返回首个场地。</summary>
     public static ShowcaseVenue FindByIdOrFirst(string? id)
     {
@@ -489,17 +599,28 @@ public sealed class ShowcaseVenue
         };
 
         int[] dropColumns = [8, 12, 16, 20, 24];
+        var dropQueues = new Dictionary<
+            string,
+            IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
         for (int i = 0; i < dropColumns.Length; i++)
         {
             int column = dropColumns[i];
+            string topId = $"D{(i * 2) + 1:00}";
+            string bottomId = $"D{(i * 2) + 2:00}";
             stations.Add(Station.Create(
-                $"D{(i * 2) + 1:00}",
+                topId,
                 StationKind.Drop,
-                new GridPosition(4, column)));
+                new GridPosition(4, column),
+                serviceCapacity: 2));
             stations.Add(Station.Create(
-                $"D{(i * 2) + 2:00}",
+                bottomId,
                 StationKind.Drop,
-                new GridPosition(24, column)));
+                new GridPosition(24, column),
+                serviceCapacity: 2));
+            dropQueues[topId] =
+                new[] { new GridPosition(5, column) };
+            dropQueues[bottomId] =
+                new[] { new GridPosition(23, column) };
         }
 
         var stationCells = stations
@@ -529,12 +650,14 @@ public sealed class ShowcaseVenue
             stations,
             ZoneMap.Empty,
             workAreas,
-            queueCells: CreatePickupQueues(
-                ("P1", new GridPosition(2, 2), new GridPosition(4, 2)),
-                ("P2", new GridPosition(24, 2), new GridPosition(26, 2)),
-                ("P3", new GridPosition(14, 2), new GridPosition(16, 2)),
-                ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
-                ("P5", new GridPosition(20, 27), new GridPosition(22, 27))));
+            queueCells: MergeQueues(
+                CreatePickupQueues(
+                    ("P1", new GridPosition(2, 2), new GridPosition(4, 2)),
+                    ("P2", new GridPosition(24, 2), new GridPosition(26, 2)),
+                    ("P3", new GridPosition(14, 2), new GridPosition(16, 2)),
+                    ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
+                    ("P5", new GridPosition(20, 27), new GridPosition(22, 27))),
+                dropQueues));
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形
@@ -1184,6 +1307,31 @@ public sealed class ShowcaseVenue
                 queue.Second,
             },
             StringComparer.Ordinal);
+
+    private static IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>
+        MergeQueues(
+            params IReadOnlyDictionary<
+                string,
+                IReadOnlyList<GridPosition>>[] queueSets)
+    {
+        var merged = new Dictionary<
+            string,
+            IReadOnlyList<GridPosition>>(StringComparer.Ordinal);
+        foreach (var queueSet in queueSets)
+        {
+            foreach ((string stationId, IReadOnlyList<GridPosition> cells)
+                     in queueSet)
+            {
+                if (!merged.TryAdd(stationId, cells))
+                {
+                    throw new ArgumentException(
+                        $"站点 {stationId} 的队列配置重复。");
+                }
+            }
+        }
+
+        return merged;
+    }
 
     // ------------------------------------------------------------------ 装配与自检
 

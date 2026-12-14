@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using RobotSim.Core.Map;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Tasks;
@@ -49,7 +50,14 @@ public sealed record TaskExecutionHandoff(
     string RobotId,
     GridPosition GoalCell,
     TaskExecutionPhase Phase,
-    PreparedPathPlan? ConfirmedPath = null);
+    PreparedPathPlan? ConfirmedPath = null,
+    IReadOnlyDictionary<GridPosition, int>? CellPenalties = null)
+{
+    public IReadOnlyDictionary<GridPosition, int> CellPenalties { get; } =
+        CellPenalties is null
+            ? FrozenDictionary<GridPosition, int>.Empty
+            : CellPenalties.ToFrozenDictionary();
+}
 
 /// <summary>执行层对一次目标 handoff 的显式受理结果。</summary>
 public readonly record struct TaskExecutionHandoffResult(
@@ -136,7 +144,10 @@ public interface ITaskExecutionPathPreparationPort
     /// 尝试为机器人到目标格准备路径。返回 null 表示当前不应准备或规划失败，
     /// 调用方仍须通过目标-only handoff 保持原执行时序。
     /// </summary>
-    PreparedPathPlan? TryPrepare(string robotId, GridPosition goal);
+    PreparedPathPlan? TryPrepare(
+        string robotId,
+        GridPosition goal,
+        IReadOnlyDictionary<GridPosition, int>? cellPenalties = null);
 }
 
 /// <summary>
@@ -173,7 +184,8 @@ public sealed class ConfirmedPathTaskExecutionPort(
 
         PreparedPathPlan? confirmedPath = _pathPreparation.TryPrepare(
             handoff.RobotId,
-            handoff.GoalCell);
+            handoff.GoalCell,
+            handoff.CellPenalties);
         return _inner.Handoff(confirmedPath is null
             ? handoff
             : handoff with { ConfirmedPath = confirmedPath });
@@ -200,11 +212,15 @@ internal static class TaskExecutionHandoffValidation
     {
         if (!IsValidIdentifier(handoff.TaskId)
             || !IsValidIdentifier(handoff.RobotId)
-            || !Enum.IsDefined(handoff.Phase))
+            || !Enum.IsDefined(handoff.Phase)
+            || handoff.CellPenalties.Any(pair =>
+                pair.Key.Row < 0
+                || pair.Key.Column < 0
+                || pair.Value < 0))
         {
             return TaskExecutionHandoffResult.Rejected(
                 "INVALID_HANDOFF",
-                "handoff 缺少有效任务号、机器人号、目标格或阶段。");
+                "handoff 缺少有效任务号、机器人号、目标格、阶段或路径代价。");
         }
 
         return null;
@@ -401,7 +417,8 @@ public sealed class BatchedConfirmedPathTaskExecutionPort(
             .Select(pending => new BatchPathGoal(
                 pending.Handoff.RobotId,
                 pending.Handoff.GoalCell,
-                pending.Handoff.Phase == TaskExecutionPhase.Park))
+                pending.Handoff.Phase == TaskExecutionPhase.Park,
+                pending.Handoff.CellPenalties))
             .ToArray();
         _fleet.ApplyBatchPathGoals(goals, _preparationScope);
         _pending.Clear();
@@ -566,7 +583,8 @@ public sealed class OrderedConfirmedPathTaskExecutionPort(
             .Select(pending => new BatchPathGoal(
                 pending.Handoff.RobotId,
                 pending.Handoff.GoalCell,
-                pending.Handoff.Phase == TaskExecutionPhase.Park))
+                pending.Handoff.Phase == TaskExecutionPhase.Park,
+                pending.Handoff.CellPenalties))
             .ToArray();
         string? selectedRobotId =
             _fleet.SelectExecutionPreparationFrontier(goals);
@@ -596,7 +614,8 @@ public sealed class OrderedConfirmedPathTaskExecutionPort(
                 PreparedPathPlan? confirmedPath =
                     _preparation.TryPrepare(
                         pending.Handoff.RobotId,
-                        pending.Handoff.GoalCell);
+                        pending.Handoff.GoalCell,
+                        pending.Handoff.CellPenalties);
                 if (confirmedPath is not null)
                 {
                     handoff = handoff with
@@ -769,6 +788,9 @@ public sealed class FleetTaskExecutionPort
                     rejection);
             }
 
+            _fleet.SetAutomaticGoalCellPenalties(
+                handoff.RobotId,
+                handoff.CellPenalties);
             return TaskExecutionHandoffResult.AcceptedWithPath(
                 confirmedPath.TrafficRevision);
         }
@@ -805,7 +827,8 @@ public sealed class FleetTaskExecutionPort
                 requireTrafficRevision,
                 requireClearPath,
                 clearBlockedCellObservation:
-                    handoff.Phase == TaskExecutionPhase.Park)
+                    handoff.Phase == TaskExecutionPhase.Park,
+                cellPenalties: handoff.CellPenalties)
             : SetGoalWithoutPreparation(handoff);
         return prepared is null
             ? TaskExecutionHandoffResult.Accepted
@@ -839,7 +862,8 @@ public sealed class FleetTaskExecutionPort
             handoff.RobotId,
             handoff.GoalCell,
             clearBlockedCellObservation:
-                handoff.Phase == TaskExecutionPhase.Park);
+                handoff.Phase == TaskExecutionPhase.Park,
+            cellPenalties: handoff.CellPenalties);
         return null;
     }
 }
@@ -857,7 +881,10 @@ public sealed class FleetTaskExecutionPathPreparationPort(
         TaskExecutionHandoffValidation.ValidatePreparationMode(
             pathPreparationMode);
 
-    public PreparedPathPlan? TryPrepare(string robotId, GridPosition goal)
+    public PreparedPathPlan? TryPrepare(
+        string robotId,
+        GridPosition goal,
+        IReadOnlyDictionary<GridPosition, int>? cellPenalties = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         if (goal.Row < 0 || goal.Column < 0)
@@ -878,7 +905,10 @@ public sealed class FleetTaskExecutionPathPreparationPort(
                 $"确认路径 handoff 不支持准备模式 {_pathPreparationMode}。"),
         };
         return shouldPrepare
-            ? _fleet.TryPrepareHandoffPath(robotId, goal)
+            ? _fleet.TryPrepareHandoffPath(
+                robotId,
+                goal,
+                cellPenalties)
             : null;
     }
 }

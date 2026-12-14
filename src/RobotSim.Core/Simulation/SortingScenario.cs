@@ -1416,34 +1416,12 @@ public sealed class SortingScenario : IDisposable
     /// <remarks>
     /// 上限的意义是「别让队列无限增长」，而不是「限制有多少车能干活」。
     /// 下限保证小车队不会让队列无限堆积，上限保证大车队每台车都有备选单可接。
+    /// 全局交通调度器不改变该补单口径；实验只能通过显式
+    /// <c>maxOpenTasks</c> 参数施加任务背压。
     /// </remarks>
     private int MaxOpenTasksFor(int robotCount) =>
         _maxOpenTasksOverride
-        ?? (_usesGlobalTrafficPlanning
-            ? (int?)GlobalTrafficPlanningOpenTaskCap(robotCount)
-            : null)
         ?? Math.Max(MaxOpenTasks, robotCount * QueueDepthPerRobot);
-
-    private int GlobalTrafficPlanningOpenTaskCap(int robotCount)
-    {
-        if (robotCount >= 40
-            && string.Equals(
-                Venue.Id,
-                "warehouse-b",
-                StringComparison.Ordinal))
-        {
-            return 1;
-        }
-        if (robotCount >= 40
-            && string.Equals(
-                Venue.Id,
-                "warehouse-c",
-                StringComparison.Ordinal))
-        {
-            return 2;
-        }
-        return Math.Min(robotCount, 5);
-    }
 
     /// <summary>
     /// 补一单；站点表为空等构造性错误时返回 false 而不是抛出，避免打断仿真帧。

@@ -204,6 +204,19 @@ public sealed class RelayThroughputProbe
                 isPickup ? 3 : station.ServiceCapacity));
             if (!isPickup)
             {
+                IReadOnlyList<GridPosition> sourceQueue =
+                    venue.Stations.GetQueueCells(station.Id);
+                if (sourceQueue.Count > 0)
+                {
+                    if (sourceQueue.Any(cell => !usedQueueCells.Add(cell)))
+                    {
+                        throw new InvalidOperationException(
+                            $"站点 {station.Id} 的卸货队列格与接力夹具冲突。");
+                    }
+
+                    queueCells[station.Id] = sourceQueue;
+                }
+
                 continue;
             }
 

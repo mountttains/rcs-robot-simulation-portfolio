@@ -231,6 +231,22 @@ public class TaskAssignmentPolicyTests
                 "D2",
                 StationKind.Drop,
                 new GridPosition(24, 20)),
+            Station.Create(
+                "D3",
+                StationKind.Drop,
+                new GridPosition(24, 10)),
+            Station.Create(
+                "D4",
+                StationKind.Drop,
+                new GridPosition(24, 15)),
+            Station.Create(
+                "D5",
+                StationKind.Drop,
+                new GridPosition(24, 25)),
+            Station.Create(
+                "D6",
+                StationKind.Drop,
+                new GridPosition(24, 28)),
         });
         var fleet = new FleetSimulation(
             map,
@@ -252,10 +268,10 @@ public class TaskAssignmentPolicyTests
         [
             dispatcher.CreateTask("P1", "D1", 0.0),
             dispatcher.CreateTask("P2", "D2", 0.0),
-            dispatcher.CreateTask("P1", "D2", 0.0),
-            dispatcher.CreateTask("P2", "D1", 0.0),
-            dispatcher.CreateTask("P1", "D1", 0.0),
-            dispatcher.CreateTask("P2", "D2", 0.0),
+            dispatcher.CreateTask("P1", "D3", 0.0),
+            dispatcher.CreateTask("P2", "D4", 0.0),
+            dispatcher.CreateTask("P1", "D5", 0.0),
+            dispatcher.CreateTask("P2", "D6", 0.0),
         ];
 
         var assigned = new HashSet<string>(StringComparer.Ordinal);

@@ -15,13 +15,17 @@ namespace RobotSim.Core.Tests;
 public class SampleMapFileTests
 {
     /// <summary>从测试输出目录回溯到仓库根的示例地图路径。</summary>
-    private static string SampleMapPath()
+    private static string MapPath(string fileName)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
 
         while (directory is not null)
         {
-            string candidate = Path.Combine(directory.FullName, "docs", "maps", "sorting-showcase.json");
+            string candidate = Path.Combine(
+                directory.FullName,
+                "docs",
+                "maps",
+                fileName);
             if (File.Exists(candidate))
             {
                 return candidate;
@@ -30,8 +34,10 @@ public class SampleMapFileTests
             directory = directory.Parent;
         }
 
-        throw new FileNotFoundException("未能定位 docs/maps/sorting-showcase.json。");
+        throw new FileNotFoundException($"未能定位 docs/maps/{fileName}。");
     }
+
+    private static string SampleMapPath() => MapPath("sorting-showcase.json");
 
     [Fact]
     public void SampleFile_LoadsSuccessfully()
@@ -133,5 +139,112 @@ public class SampleMapFileTests
         Assert.Equal(first.Stations!.Count, second.Stations!.Count);
         Assert.Equal(first.Zones!.Count, second.Zones!.Count);
         Assert.Equal(first.Name, second.Name);
+    }
+
+    [Theory]
+    [InlineData("sorting-center.json", "sorting-center")]
+    [InlineData("warehouse-a.json", "warehouse-a")]
+    [InlineData("warehouse-b.json", "warehouse-b")]
+    [InlineData("warehouse-c.json", "warehouse-c")]
+    public void BuiltInMapJson_LoadsAndAssemblesToMatchingVenue(
+        string fileName,
+        string venueId)
+    {
+        MapLoadResult result = MapFileService.Load(MapPath(fileName));
+        Assert.True(result.Success, string.Join(" / ", result.Problems));
+
+        ShowcaseVenue source = Assert.Single(
+            ShowcaseVenue.Selectable,
+            venue => string.Equals(venue.Id, venueId, StringComparison.Ordinal));
+        Assert.Equal(source.Name, result.Name);
+        Assert.Equal(source.Map.Rows, result.Map!.Rows);
+        Assert.Equal(source.Map.Columns, result.Map.Columns);
+        Assert.Equal(
+            source.Map.CellSizeMeters,
+            result.Map.CellSizeMeters,
+            precision: 9);
+        Assert.Equal(source.Stations.Count, result.Stations!.Count);
+        Assert.Equal(source.Zones.Count, result.Zones!.Count);
+        Assert.Same(
+            source,
+            ShowcaseVenue.FindEquivalentBuiltIn(
+                result.Map,
+                result.Stations,
+                result.Zones));
+
+        var stationCells = source.Stations.Stations
+            .Select(station => station.Cell)
+            .ToHashSet();
+        for (int row = 0; row < source.Map.Rows; row++)
+        {
+            for (int column = 0; column < source.Map.Columns; column++)
+            {
+                var cell = new GridPosition(row, column);
+                bool expectObstacle =
+                    source.Map.IsObstacle(cell) &&
+                    !stationCells.Contains(cell);
+                Assert.Equal(expectObstacle, result.Map.IsObstacle(cell));
+            }
+        }
+
+        foreach (Station station in source.Stations.Stations)
+        {
+            Station actual = Assert.IsType<Station>(
+                result.Stations.FindById(station.Id));
+            Assert.Equal(station.Kind, actual.Kind);
+            Assert.Equal(station.Cell, actual.Cell);
+            Assert.Equal(
+                station.DwellSeconds,
+                actual.DwellSeconds,
+                precision: 9);
+            Assert.Equal(
+                source.Stations.GetQueueCells(station.Id),
+                result.Stations.GetQueueCells(station.Id));
+        }
+
+        foreach (Zone zone in source.Zones.Zones)
+        {
+            Zone actual = Assert.IsType<Zone>(
+                result.Zones.FindById(zone.Id));
+            Assert.Equal(zone.Name, actual.Name);
+            Assert.Equal(zone.Kind, actual.Kind);
+            Assert.Equal(zone.Cells, actual.Cells);
+        }
+
+        ShowcaseVenue loaded = ShowcaseVenue.CreateLoaded(
+            $"test-{venueId}",
+            result.Name,
+            result.Map,
+            result.Stations,
+            result.Zones);
+        Assert.NotEmpty(loaded.StandbyCells);
+    }
+
+    [Fact]
+    public void BuiltInMapJson_ObstacleChangeIsNotTreatedAsBuiltIn()
+    {
+        MapLoadResult result = MapFileService.Load(
+            MapPath("sorting-center.json"));
+        Assert.True(result.Success, string.Join(" / ", result.Problems));
+
+        var stationCells = result.Stations!.Stations
+            .Select(station => station.Cell)
+            .ToHashSet();
+        GridPosition changedCell = Enumerable.Range(0, result.Map!.Rows)
+            .SelectMany(row => Enumerable.Range(0, result.Map.Columns)
+                .Select(column => new GridPosition(row, column)))
+            .First(cell =>
+                result.Map.IsWalkable(cell) &&
+                !stationCells.Contains(cell));
+        var changedMap = new GridMap(
+            result.Map.Rows,
+            result.Map.Columns,
+            result.Map.CellSizeMeters,
+            result.Map.Obstacles.Append(changedCell));
+
+        Assert.Null(ShowcaseVenue.FindEquivalentBuiltIn(
+            changedMap,
+            result.Stations,
+            result.Zones!));
     }
 }

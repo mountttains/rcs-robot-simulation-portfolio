@@ -151,6 +151,39 @@ public class DeadlockRecoveryTests
     }
 
     [Fact]
+    public void QuickBlockerReleaseWindow_DelaysRetreatSelection()
+    {
+        FleetTuningOptions tuning =
+            FleetTuningOptions.EfficiencyFirst with
+            {
+                RetreatCooldownTicks = 1000,
+                PostRetreatBarrierTicks = 0,
+            };
+        FleetSimulation fleet = CreateDeadlockFleet(tuning: tuning);
+        SetDeadlockGoals(fleet);
+
+        int cycleTick = -1;
+        for (int tick = 0; tick < 200; tick++)
+        {
+            fleet.Step();
+            if (fleet.GetSnapshot().DeadlockCycle.Count > 0)
+            {
+                cycleTick = tick;
+                break;
+            }
+        }
+
+        Assert.True(cycleTick >= 0, "固定互锁场景未形成等待环。");
+        for (int tick = 0; tick < 40; tick++)
+        {
+            fleet.Step();
+            Assert.DoesNotContain(
+                fleet.GetSnapshot().Robots,
+                robot => robot.State == DispatchState.Recovering);
+        }
+    }
+
+    [Fact]
     public void InjectedVictimPolicy_ReceivesRealDeadlockCandidates()
     {
         var policy = new RecordingVictimPolicy();

@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using RobotSim.Core.Map;
 using RobotSim.Core.Metrics;
+using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Tasks;
@@ -98,6 +99,8 @@ public sealed class SortingDispatcher
     private readonly Dictionary<string, string> _robotToTask = new(StringComparer.Ordinal);
     private readonly Dictionary<string, GridPosition> _stationServiceCells =
         new(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<GridPosition, int>
+        _pickupApproachPenalties;
     private readonly Dictionary<string, int> _robotPreemptionCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> _robotLastPreemptionSeconds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _robotAssignmentCounts = new(StringComparer.Ordinal);
@@ -135,6 +138,8 @@ public sealed class SortingDispatcher
             _stationServiceCells[station.Id] =
                 StationServiceCell.Resolve(map, station);
         }
+        _pickupApproachPenalties =
+            CreatePickupApproachPenalties(map, stations);
         _options = options ?? DispatchOptions.Default;
         _assignmentPolicy =
             TaskAssignmentPolicyFactory.Create(assignmentPolicy);
@@ -1349,6 +1354,7 @@ public sealed class SortingDispatcher
         HandleExecutionFailures(snapshots, nowSeconds);
         TryApplyPreemption(snapshots, nowSeconds);
         AdvancePickupQueues(snapshots, nowSeconds);
+        AdvanceDropQueues(snapshots, nowSeconds);
         AssignIdleRobots(snapshots, nowSeconds);
 
         foreach (SortingTask task in _tasks)
@@ -1884,6 +1890,7 @@ public sealed class SortingDispatcher
         }
 
         Dictionary<string, int> activePickups = CountActivePickupAssignments();
+        Dictionary<string, int> activeDrops = CountActiveDropReservations();
 
         while (pending.Count > 0)
         {
@@ -1893,7 +1900,9 @@ public sealed class SortingDispatcher
             }
 
             SortingTask[] eligible = pending
-                .Where(task => HasPickupCapacity(task, activePickups))
+                .Where(task =>
+                    HasPickupCapacity(task, activePickups) &&
+                    HasDropCapacity(task, activeDrops))
                 .ToArray();
             if (eligible.Length == 0)
             {
@@ -2000,6 +2009,8 @@ public sealed class SortingDispatcher
             RequireTransition(task, TaskState.ToPickup, nowSeconds);
             activePickups[task.PickupStationId] =
                 activePickups.GetValueOrDefault(task.PickupStationId) + 1;
+            activeDrops[task.DropStationId] =
+                activeDrops.GetValueOrDefault(task.DropStationId) + 1;
             _lastAssignedRobotId = best.RobotId;
             _robotAssignmentCounts[best.RobotId] =
                 SaturatingIncrement(
@@ -2036,17 +2047,67 @@ public sealed class SortingDispatcher
             pickup.ServiceCapacity;
     }
 
-    /// <summary>按服务格、队列近端到远端的顺序返回上料站可用槽位。</summary>
-    private IReadOnlyList<GridPosition> GetPickupSlots(Station station)
+    /// <summary>
+    /// 统计已经承诺给同一格口、但尚未完成卸货的任务数。
+    /// </summary>
+    /// <remarks>
+    /// 这里统计的是业务预占，不等于车辆已经到达格口。取货前就预占目标格口，
+    /// 可以避免多台车完成取货后才同时发现格口容量不足，再把问题推入道路等待。
+    /// </remarks>
+    private Dictionary<string, int> CountActiveDropReservations()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (SortingTask task in _tasks)
+        {
+            if (!ReservesDropCapacity(task))
+            {
+                continue;
+            }
+
+            counts[task.DropStationId] =
+                counts.GetValueOrDefault(task.DropStationId) + 1;
+        }
+
+        return counts;
+    }
+
+    private static bool ReservesDropCapacity(SortingTask task) =>
+        task.State is
+            TaskState.Assigned or
+            TaskState.ToPickup or
+            TaskState.Picking or
+            TaskState.ToDrop or
+            TaskState.Dropping or
+            TaskState.AwaitingReassignment;
+
+    private bool HasDropCapacity(
+        SortingTask task,
+        IReadOnlyDictionary<string, int> activeDrops)
+    {
+        Station drop = RequireStation(task.DropStationId, StationKind.Drop);
+        int otherReservations =
+            activeDrops.GetValueOrDefault(task.DropStationId) -
+            (ReservesDropCapacity(task) ? 1 : 0);
+        return Math.Max(0, otherReservations) <
+            drop.ServiceCapacity;
+    }
+
+    /// <summary>按服务格、队列近端到远端的顺序返回站点可用槽位。</summary>
+    private IReadOnlyList<GridPosition> GetStationSlots(
+        Station station,
+        StationKind kind)
     {
         var slots = new List<GridPosition>(
             1 + _stations.GetQueueCells(station.Id).Count)
         {
-            GetStationServiceCell(station.Id, StationKind.Pickup),
+            GetStationServiceCell(station.Id, kind),
         };
         slots.AddRange(_stations.GetQueueCells(station.Id));
         return slots;
     }
+
+    private IReadOnlyList<GridPosition> GetPickupSlots(Station station) =>
+        GetStationSlots(station, StationKind.Pickup);
 
     /// <summary>计算任务应前往的上料站槽位。</summary>
     private GridPosition GetPickupTarget(
@@ -2075,6 +2136,40 @@ public sealed class SortingDispatcher
         {
             throw new InvalidOperationException(
                 $"上料站 {station.Id} 的活动任务数超过服务格与队列格容量。");
+        }
+
+        return slots[index];
+    }
+
+    /// <summary>计算任务应前往的卸货服务格或队列格。</summary>
+    private GridPosition GetDropTarget(
+        SortingTask task,
+        IReadOnlyList<SortingTask>? taskSource = null,
+        IReadOnlyList<AgvSnapshot>? snapshots = null)
+    {
+        Station station = RequireStation(
+            task.DropStationId,
+            StationKind.Drop);
+        IReadOnlyList<SortingTask> source = taskSource ?? _tasks;
+        List<SortingTask> active = OrderActiveDropTasks(
+            station,
+            source,
+            snapshots);
+
+        int index = active.IndexOf(task);
+        if (index < 0)
+        {
+            active.Add(task);
+            index = active.Count - 1;
+        }
+
+        IReadOnlyList<GridPosition> slots = GetStationSlots(
+            station,
+            StationKind.Drop);
+        if (index >= slots.Count)
+        {
+            throw new InvalidOperationException(
+                $"卸货口 {station.Id} 的活动任务数超过服务格与队列格容量。");
         }
 
         return slots[index];
@@ -2145,6 +2240,73 @@ public sealed class SortingDispatcher
         }
     }
 
+    /// <summary>已到达卸货队列格的车辆在前序任务释放后自动前移。</summary>
+    private void AdvanceDropQueues(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double nowSeconds)
+    {
+        foreach (Station station in _stations.GetByKind(StationKind.Drop))
+        {
+            if (_stations.GetQueueCells(station.Id).Count == 0)
+            {
+                continue;
+            }
+
+            IReadOnlyList<GridPosition> slots = GetStationSlots(
+                station,
+                StationKind.Drop);
+            List<SortingTask> active = OrderActiveDropTasks(
+                station,
+                _tasks,
+                snapshots);
+
+            for (int index = 0;
+                 index < active.Count && index < slots.Count;
+                 index++)
+            {
+                SortingTask task = active[index];
+                if (task.State != TaskState.ToDrop ||
+                    task.AssignedRobotId is not { } robotId)
+                {
+                    continue;
+                }
+
+                AgvSnapshot? robot = snapshots.FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+                if (robot is not { } arrivedRobot ||
+                    !arrivedRobot.HasValidCell ||
+                    arrivedRobot.State != DispatchState.Arrived)
+                {
+                    continue;
+                }
+
+                GridPosition target = slots[index];
+                if (arrivedRobot.ValidCell == target ||
+                    arrivedRobot.GoalCell == target)
+                {
+                    continue;
+                }
+
+                TaskExecutionHandoffResult handoff = Handoff(
+                    task,
+                    robotId,
+                    target,
+                    TaskExecutionPhase.ToDrop);
+                if (!handoff.IsAccepted)
+                {
+                    RequireFail(
+                        task,
+                        nowSeconds,
+                        "TASK_DROP_QUEUE_HANDOFF_REJECTED",
+                        handoff.Detail);
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// 按物理队列位置排序，而不是只按任务启动时间排序。
     /// </summary>
@@ -2191,6 +2353,55 @@ public sealed class SortingDispatcher
         return active
             .OrderBy(candidate =>
                 candidate.State == TaskState.Picking ? 0 : 1)
+            .ThenBy(candidate =>
+                candidate.AssignedRobotId is { } robotId &&
+                snapshotById.TryGetValue(robotId, out GridPosition cell)
+                    ? Math.Abs(cell.Row - serviceCell.Row) +
+                      Math.Abs(cell.Column - serviceCell.Column)
+                    : int.MaxValue)
+            .ThenBy(candidate =>
+                candidate.StartedSeconds ?? double.MaxValue)
+            .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private List<SortingTask> OrderActiveDropTasks(
+        Station station,
+        IEnumerable<SortingTask> source,
+        IReadOnlyList<AgvSnapshot>? snapshots)
+    {
+        SortingTask[] active = source
+            .Where(candidate =>
+                string.Equals(
+                    candidate.DropStationId,
+                    station.Id,
+                    StringComparison.Ordinal) &&
+                candidate.AssignedRobotId is not null &&
+                candidate.State is TaskState.ToDrop or TaskState.Dropping)
+            .ToArray();
+        if (snapshots is null)
+        {
+            return active
+                .OrderBy(candidate =>
+                    candidate.State == TaskState.Dropping ? 0 : 1)
+                .ThenBy(candidate =>
+                    candidate.StartedSeconds ?? double.MaxValue)
+                .ThenBy(candidate => candidate.TaskId, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        GridPosition serviceCell = GetStationServiceCell(
+            station.Id,
+            StationKind.Drop);
+        var snapshotById = snapshots
+            .Where(snapshot => snapshot.HasValidCell)
+            .ToDictionary(
+                snapshot => snapshot.RobotId,
+                snapshot => snapshot.ValidCell!.Value,
+                StringComparer.Ordinal);
+        return active
+            .OrderBy(candidate =>
+                candidate.State == TaskState.Dropping ? 0 : 1)
             .ThenBy(candidate =>
                 candidate.AssignedRobotId is { } robotId &&
                 snapshotById.TryGetValue(robotId, out GridPosition cell)
@@ -2255,16 +2466,15 @@ public sealed class SortingDispatcher
                 if (TaskStateMachine.AdvanceDwell(task, deltaSeconds))
                 {
                     // 装货完成 → 去卸货格口。
-                    Station drop = RequireStation(task.DropStationId, StationKind.Drop);
-                    GridPosition dropServiceCell = GetStationServiceCell(
-                        drop.Id,
-                        StationKind.Drop);
+                    GridPosition dropTarget = GetDropTarget(
+                        task,
+                        snapshots: snapshots);
                     _taskEvents.EnsureCanAppend();
                     TaskExecutionHandoffResult handoff =
                         Handoff(
                             task,
                             robotId,
-                            dropServiceCell,
+                            dropTarget,
                             TaskExecutionPhase.ToDrop);
                     if (!handoff.IsAccepted)
                     {
@@ -2512,6 +2722,11 @@ public sealed class SortingDispatcher
     {
         Station drop = RequireStation(current.DropStationId, StationKind.Drop);
         Dictionary<string, int> activePickups = CountActivePickupAssignments();
+        Dictionary<string, int> activeDrops = CountActiveDropReservations();
+        activeDrops[current.DropStationId] =
+            Math.Max(
+                0,
+                activeDrops.GetValueOrDefault(current.DropStationId) - 1);
 
         SortingTask? best = null;
         int bestDistance = int.MaxValue;
@@ -2523,7 +2738,8 @@ public sealed class SortingDispatcher
                 continue;
             }
 
-            if (!HasPickupCapacity(candidate, activePickups))
+            if (!HasPickupCapacity(candidate, activePickups) ||
+                !HasDropCapacity(candidate, activeDrops))
             {
                 continue;
             }
@@ -2854,14 +3070,47 @@ public sealed class SortingDispatcher
             task,
             _fleet.TickCount,
             _fleet.SimulatedSeconds);
+        IReadOnlyDictionary<GridPosition, int>? cellPenalties =
+            phase == TaskExecutionPhase.ToPickup
+                ? null
+                : _pickupApproachPenalties;
         TaskExecutionHandoffResult result = _executionPort.Handoff(
             new TaskExecutionHandoff(
                 task.TaskId,
                 robotId,
                 goal,
-                phase));
+                phase,
+                CellPenalties: cellPenalties));
         ValidateExecutionResult(result);
         return result;
+    }
+
+    internal const int PickupApproachAvoidancePenalty =
+        PathCostModel.StepWeight * 50;
+
+    internal static IReadOnlyDictionary<GridPosition, int>
+        CreatePickupApproachPenalties(
+            GridMap map,
+            StationMap stations)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(stations);
+
+        var penalties = new Dictionary<GridPosition, int>();
+        foreach (Station station in
+                 stations.GetByKind(StationKind.Pickup))
+        {
+            penalties[StationServiceCell.Resolve(map, station)] =
+                PickupApproachAvoidancePenalty;
+            foreach (GridPosition queueCell in
+                     stations.GetQueueCells(station.Id))
+            {
+                penalties[queueCell] =
+                    PickupApproachAvoidancePenalty;
+            }
+        }
+
+        return penalties.ToFrozenDictionary();
     }
 
     private bool IsTaskHandoffContextValid(
