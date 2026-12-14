@@ -1680,6 +1680,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _maxJointLeaseRouteRobotsEvaluated = Math.Max(
             _maxJointLeaseRouteRobotsEvaluated,
             variableRobots.Count);
+        if (variableRobots.Count < 2)
+        {
+            return;
+        }
 
         TimeWindowLease[] activeLeases = _leaseTable
             .CaptureLeases()
@@ -1722,6 +1726,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 combinationCount);
         for (int mask = 1; mask < combinationCount; mask++)
         {
+            int changedRobots = 0;
             for (int index = 0;
                  index < variableRobots.Count;
                  index++)
@@ -1729,6 +1734,11 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 choices[index] = (mask & (1 << index)) == 0
                     ? variableRobots[index].SelectedIndex
                     : variableRobots[index].AlternativeIndex;
+                if (choices[index] !=
+                    variableRobots[index].SelectedIndex)
+                {
+                    changedRobots++;
+                }
             }
 
             JointRouteMetrics candidate = EvaluateJointRouteSelection(
@@ -1739,6 +1749,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 tick,
                 candidatesById);
             bool acceptable =
+                changedRobots >= 2 &&
                 candidate.LeaseConflicts <
                     baseline.LeaseConflicts &&
                 candidate.PairConflicts <=

@@ -679,6 +679,16 @@ public sealed class TimeWindowLeaseTests
         Assert.Equal(2, overrides["R01"]);
         Assert.Equal(1, overrides["R02"]);
         Assert.Equal(2, scheduler.JointLeaseAwareRouteSelectionCount);
+        Assert.Empty(
+            scheduler.SelectRouteOverrides(
+                request,
+                basePlan,
+                new Dictionary<
+                    string,
+                    IReadOnlyList<TrafficRouteCandidate>>
+                {
+                    ["R01"] = new[] { a1 },
+                }));
     }
 
     [Fact]
