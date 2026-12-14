@@ -466,7 +466,24 @@ public sealed class TimeWindowLeaseTable
             .Where(lease => _leases.ContainsKey(lease.Token))
             .Select(lease => lease.Token)
             .ToHashSet(StringComparer.Ordinal);
-        RevokeRobot(robotId);
+        HashSet<string> oldTokens = _tokensByRobot.TryGetValue(
+                robotId,
+                out HashSet<string>? currentTokens)
+            ? new HashSet<string>(
+                currentTokens,
+                StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        int obsoleteTokens = oldTokens.Count(token =>
+            !renewingTokens.Contains(token));
+        foreach (string token in oldTokens)
+        {
+            _leases.Remove(token);
+        }
+        _tokensByRobot.Remove(robotId);
+        _revokedCount = obsoleteTokens >
+            int.MaxValue - _revokedCount
+                ? int.MaxValue
+                : _revokedCount + obsoleteTokens;
         foreach (TimeWindowLease lease in replacement)
         {
             _leases[lease.Token] = lease;
@@ -636,7 +653,9 @@ public sealed class TimeWindowLeaseTable
         {
             _leases.Remove(token);
         }
-        _revokedCount = SaturatingIncrement(_revokedCount);
+        _revokedCount = tokens.Count > int.MaxValue - _revokedCount
+            ? int.MaxValue
+            : _revokedCount + tokens.Count;
         return tokens.Count;
     }
 

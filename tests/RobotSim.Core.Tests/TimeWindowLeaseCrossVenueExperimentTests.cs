@@ -463,6 +463,37 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_SamplesLeaseLifecycle()
+    {
+        RunResult result = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 0);
+
+        output.WriteLine(
+            $"LEASE-LIFECYCLE,{result.Completed},{result.Throughput:0.###}," +
+            $"active={result.ActiveLeases}," +
+            $"issued={result.LeaseIssued}," +
+            $"renewed={result.LeaseRenewed}," +
+            $"consumed={result.LeaseConsumed}," +
+            $"revoked={result.LeaseRevoked}," +
+            $"expired={result.LeaseExpired}," +
+            $"deferred={result.LeaseDeferred}," +
+            $"conflicts={result.Conflicts}");
+        Assert.Equal(0, result.Conflicts);
+        Assert.True(result.LeaseConsumed > 0);
+        Assert.Equal(0, result.ActiveLeases);
+        Assert.Equal(
+            result.LeaseIssued,
+            result.LeaseConsumed +
+            result.LeaseRevoked +
+            result.LeaseExpired +
+            result.ActiveLeases);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -695,6 +726,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             metrics.PathPlanningCount,
             lease.IssuedCount,
             lease.RenewedCount,
+            lease.ActiveLeaseCount,
+            lease.ConsumedCount,
+            lease.RevokedCount,
+            lease.ExpiredCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
             delayDiagnostics.MaximumObservedDelayTicks,
             Array.AsReadOnly(delayDiagnostics.Robots.ToArray()),
@@ -722,6 +757,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int PathPlans,
         int LeaseIssued,
         int LeaseRenewed,
+        int ActiveLeases,
+        int LeaseConsumed,
+        int LeaseRevoked,
+        int LeaseExpired,
         int LeaseDeferred,
         long MaximumObservedDelayTicks,
         IReadOnlyList<RobotObservedEtaDelayDiagnostic> ObservedEtaRobots,
