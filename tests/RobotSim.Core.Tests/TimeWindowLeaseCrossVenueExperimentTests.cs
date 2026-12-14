@@ -494,6 +494,60 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesLeaseConflictPrefixCandidate()
+    {
+        var samples = new List<(
+            string Label,
+            bool PrefixEnabled,
+            RunResult Result)>();
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (bool prefixEnabled in new[] { false, true })
+            {
+                samples.Add((
+                    seed.ToString(
+                        System.Globalization.CultureInfo.InvariantCulture),
+                    prefixEnabled,
+                    Run(
+                        ShowcaseVenue.Default,
+                        seed: seed,
+                        enabled: true,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        enableFarConflictPrefixAdmission:
+                            prefixEnabled)));
+            }
+        }
+
+        foreach ((string label, bool prefixEnabled, RunResult result)
+                 in samples)
+        {
+            output.WriteLine(
+                $"LEASE-CONFLICT-PREFIX,{label}," +
+                $"arm={(prefixEnabled ? "prefix-on" : "prefix-off")}," +
+                $"completed={result.Completed}," +
+                $"throughput={result.Throughput:0.###}," +
+                $"wait={result.WaitingRobotTicks}," +
+                $"recovery={result.Recoveries}," +
+                $"plans={result.PathPlans}," +
+                $"issued={result.LeaseIssued}," +
+                $"renewed={result.LeaseRenewed}," +
+                $"deferred={result.LeaseDeferred}," +
+                $"gateRejected={result.LeaseGateRejections}," +
+                $"prefixTruncated={result.LeasePrefixTruncations}," +
+                $"firstGate={FormatGateRejection(result.FirstGateRejection)}," +
+                $"gateEvidence={result.FirstGateEvidence ?? "none"}," +
+                $"conflicts={result.Conflicts}," +
+                $"firstConflict={result.FirstConflict ?? "none"}");
+        }
+        foreach ((_, _, RunResult result) in samples)
+        {
+            Assert.Equal(0, result.Conflicts);
+            Assert.True(result.Completed > 0);
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -621,6 +675,14 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             path.Take(12).Select(cell =>
                 $"{cell.Row},{cell.Column}"));
 
+    private static string FormatGateRejection(
+        TimeWindowLeaseGateRejection? rejection) =>
+        rejection is null
+            ? "none"
+            : $"{rejection.RobotId}@{rejection.Tick}:" +
+              $"{rejection.Cell.Row},{rejection.Cell.Column}:" +
+              $"rev={rejection.PathRevision}";
+
     private static ShowcaseVenue FindSelectableVenue(string id) =>
         ShowcaseVenue.Selectable.Single(venue =>
             string.Equals(
@@ -639,7 +701,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int observedDelayLowGainPercent = 0,
         int observedDelayAdaptiveThresholdTicks = 10,
         bool useObservedDelayInWaitDecision = false,
-        bool useObservedDelayInIdealEta = false)
+        bool useObservedDelayInIdealEta = false,
+        bool enableFarConflictPrefixAdmission = false)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -671,7 +734,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         ValidityTicks: validityTicks,
                         ActivationOffsetTicks:
                             activationOffsetTicks,
-                        UseDynamicEta: useDynamicEta)));
+                        UseDynamicEta: useDynamicEta,
+                        EnableFarConflictPrefixAdmission:
+                            enableFarConflictPrefixAdmission)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -688,11 +753,62 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
 
         var supervisor = new InvariantSupervisor();
         int conflicts = 0;
+        string? firstConflict = null;
+        TimeWindowLeaseGateRejection? firstGateRejection = null;
+        string? firstGateEvidence = null;
         for (int tick = 0; tick < TickLimit; tick++)
         {
+            int gateRejectionsBefore =
+                scenario.TimeWindowLeaseScheduler?
+                    .ReservationGateRejectionCount ?? 0;
+            FleetSnapshot fleetBeforeStep =
+                scenario.Fleet.GetSnapshot();
+            TimeWindowLease[] leasesBeforeStep =
+                scenario.TimeWindowLeaseScheduler?.LeaseTable
+                    .CaptureLeases()
+                    .ToArray()
+                ?? Array.Empty<TimeWindowLease>();
             scenario.Step();
+            if (firstGateRejection is null &&
+                scenario.TimeWindowLeaseScheduler is { } scheduler &&
+                scheduler.ReservationGateRejectionCount >
+                    gateRejectionsBefore &&
+                scheduler.LastReservationGateRejection is
+                    { } gateRejection)
+            {
+                firstGateRejection = gateRejection;
+                AgvSnapshot rejectedRobot =
+                    fleetBeforeStep.Robots.Single(robot =>
+                        string.Equals(
+                            robot.RobotId,
+                            gateRejection.RobotId,
+                            StringComparison.Ordinal));
+                firstGateEvidence =
+                    $"state={rejectedRobot.State}," +
+                    $"current={rejectedRobot.Cell.Row},{rejectedRobot.Cell.Column}," +
+                    $"remaining={FormatPath(rejectedRobot.RemainingPath)}," +
+                    $"leasesBefore={string.Join(';', leasesBeforeStep
+                        .Where(lease => string.Equals(
+                            lease.RobotId,
+                            gateRejection.RobotId,
+                            StringComparison.Ordinal))
+                        .Select(lease =>
+                            $"{lease.Cell.Row},{lease.Cell.Column}:" +
+                            $"{lease.StartTick}-{lease.EndTick}:" +
+                            $"valid={lease.ValidUntilTick}:" +
+                            $"rev={lease.PathRevision}:v{lease.Version}"))}";
+            }
             FleetSnapshot snapshot = scenario.Fleet.GetSnapshot();
-            conflicts += supervisor.Check(snapshot).Count;
+            IReadOnlyList<InvariantViolation> violations =
+                supervisor.Check(snapshot);
+            conflicts += violations.Count;
+            if (firstConflict is null && violations.Count > 0)
+            {
+                InvariantViolation violation = violations[0];
+                firstConflict =
+                    $"{violation.TickCount}:{violation.Code}:" +
+                    $"{violation.RobotIds.FirstOrDefault() ?? "-"}";
+            }
             if (tasks.All(task => task.IsTerminal))
             {
                 break;
@@ -731,6 +847,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             lease.RevokedCount,
             lease.ExpiredCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?.ReservationGateRejectionCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
+                .ConflictPrefixTruncationCount ?? 0,
+            firstGateRejection,
+            firstGateEvidence,
             delayDiagnostics.MaximumObservedDelayTicks,
             Array.AsReadOnly(delayDiagnostics.Robots.ToArray()),
             metrics.ObservedDelayInformedWaitDecisionCount,
@@ -743,7 +864,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         $"{string.Join('>', observation.RobotIds)}" +
                         $":{observation.VictimRobotId ?? "-"}")
                     .ToArray()),
-            conflicts);
+            conflicts,
+            firstConflict);
     }
 
     private sealed record RunResult(
@@ -762,6 +884,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int LeaseRevoked,
         int LeaseExpired,
         int LeaseDeferred,
+        int LeaseGateRejections,
+        int LeasePrefixTruncations,
+        TimeWindowLeaseGateRejection? FirstGateRejection,
+        string? FirstGateEvidence,
         long MaximumObservedDelayTicks,
         IReadOnlyList<RobotObservedEtaDelayDiagnostic> ObservedEtaRobots,
         int DelayInformedWaitDecisions,
@@ -769,5 +895,6 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         IReadOnlyList<DeadlockCycleRecoveryObservation>
             RecoveryObservations,
         IReadOnlyList<string> RecoveryEvents,
-        int Conflicts);
+        int Conflicts,
+        string? FirstConflict);
 }

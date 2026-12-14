@@ -4250,6 +4250,10 @@ public sealed class FleetSimulation : IDisposable
         PreparePendingBatchPaths();
         InstallPendingBatchPaths();
 
+        // 跨拍租约依赖真实剩余路径。上一拍完成的移动段若等到执行阶段才结算，
+        // 调度器看到的是旧游标和已经走过的格，会为错误的前视窗口发租约。
+        SynchronizeCompletedSegmentsForLeaseScheduling();
+
         // 先由全局调度器决定所有车辆本拍的处理顺序与是否允许新增预约，
         // 再按该顺序提交到交通仲裁。调度器不直接占格，TrafficController 仍是安全真值。
         PrepareTrafficRouteCandidates();
@@ -4296,6 +4300,27 @@ public sealed class FleetSimulation : IDisposable
         CommitObservedPlanContentIfRequired();
         _tickCount++;
         _simulatedSeconds += StepSeconds;
+    }
+
+    private void SynchronizeCompletedSegmentsForLeaseScheduling()
+    {
+        if (_timeWindowLeaseValidator is null)
+        {
+            return;
+        }
+
+        foreach (AgvRobot robot in _robots)
+        {
+            RobotPlan plan = _plans[robot.RobotId];
+            if (!robot.IsIdle ||
+                !plan.Execution.State.SegmentMoving)
+            {
+                continue;
+            }
+
+            plan.Execution.CompleteMovingSegment(
+                CellOf(TrackedPoseOf(robot)));
+        }
     }
 
     private void CommitObservedPlanContentIfRequired()
@@ -4715,6 +4740,7 @@ public sealed class FleetSimulation : IDisposable
             AgvRobot robot = robotsById[decision.RobotId];
             RobotPlan plan = _plans[decision.RobotId];
             bool installRejected = false;
+            bool installedScheduledRoute = false;
             if (decision.SelectedRouteIndex >= 0)
             {
                 if (!_trafficRouteCandidates.TryGetValue(
@@ -4780,6 +4806,7 @@ public sealed class FleetSimulation : IDisposable
                 }
                 else
                 {
+                    installedScheduledRoute = true;
                     _trafficRouteAllocatedCount = SaturatingIncrement(
                         _trafficRouteAllocatedCount);
                     if (string.Equals(
@@ -4810,6 +4837,12 @@ public sealed class FleetSimulation : IDisposable
                 _trafficSchedulingDeferredRobotTicks =
                     SaturatingIncrement(
                         _trafficSchedulingDeferredRobotTicks);
+            }
+            if (installedScheduledRoute)
+            {
+                allowTrafficRequest = AdmitInstalledPathLease(
+                    robot,
+                    allowTrafficRequest);
             }
 
             TryAdvanceDispatch(
@@ -4974,119 +5007,9 @@ public sealed class FleetSimulation : IDisposable
         foreach (AgvRobot robot in _robots
                      .OrderBy(item => item.RobotId, StringComparer.Ordinal))
         {
-            RobotPlan plan = _plans[robot.RobotId];
-            IReadOnlyList<GridPosition> held =
-                ReadHeldCells(robot.RobotId);
-            GridPosition currentCell =
-                CellOf(TrackedPoseOf(robot)) ??
-                held[0];
-            bool hasActivePath = plan.Execution.TryGetActivePath(
-                out IReadOnlyList<GridPosition> activePath,
-                out int pathIndex);
-            bool hasPreparedPath =
-                plan.Execution.PeekStagedPath() is not null;
-            IReadOnlyList<GridPosition> remainingPathCells =
-                hasActivePath
-                    ? plan.Execution.GetRemainingPathCopy()
-                    : Array.Empty<GridPosition>();
-            int estimateHorizon =
-                (_trafficScheduler as ITrafficCellEstimateConsumer)?
-                    .RequiredCellEstimateHorizon ?? 0;
-            IReadOnlyList<TrafficCellTimeEstimate> cellTimeEstimates =
-                estimateHorizon > 0 && hasActivePath
-                    ? CreateDynamicCellTimeEstimates(
-                        robot,
-                        activePath,
-                        pathIndex,
-                        estimateHorizon,
-                        plan.Execution.PathRevision,
-                        plan.Execution.TryGetWaiting(
-                            out ExecutionWaitObservation estimateWait) &&
-                        estimateWait.SinceTick >= 0
-                            ? Math.Max(
-                                0,
-                                _tickCount - estimateWait.SinceTick)
-                            : 0,
-                        plan.State is
-                            DispatchState.Waiting or
-                            DispatchState.Recovering)
-                    : Array.Empty<TrafficCellTimeEstimate>();
-            bool hasManualIntent =
-                plan.Execution.HasManualForwardRun ||
-                plan.Execution.HasDeadlockRetreat ||
-                plan.Execution.TryGetManualDirectTarget(out _);
-            bool isCandidate =
-                plan.Execution.HasGoal &&
-                !hasManualIntent &&
-                plan.State is not
-                    DispatchState.DeadlockRecoveryFailed and not
-                    DispatchState.ExecutionFailed;
-            bool needsReservation =
-                isCandidate &&
-                hasActivePath &&
-                pathIndex < activePath.Count - 1 &&
-                plan.Execution.SegmentPhase ==
-                    PathExecutionSegmentPhase.Unrequested;
-            IReadOnlyList<GridPosition>? requestedSegment = null;
-            if (needsReservation)
-            {
-                requestedSegment = plan.Execution.PlanSegment(
-                    activePath,
-                    pathIndex,
-                    _tuning.SegmentReservationCells,
-                    _intersections.ProtectedIntersectionCells,
-                    _tuning.MaxReservationCells).Cells;
-            }
-
-            long schedulingWaitSinceTick = -1;
-            string? waitForRobotId = null;
-            if (plan.Execution.TryGetWaiting(
-                    out ExecutionWaitObservation waiting) &&
-                waiting.SinceTick >= 0)
-            {
-                schedulingWaitSinceTick = waiting.SinceTick;
-                waitForRobotId = waiting.BlockingRobotId;
-            }
-
-            if (plan.Execution.TrafficSchedulingDeferSinceTick is
-                    { } deferredSince &&
-                (schedulingWaitSinceTick < 0 ||
-                 deferredSince < schedulingWaitSinceTick))
-            {
-                schedulingWaitSinceTick = deferredSince;
-            }
-
-            int remaining = hasActivePath
-                ? Math.Max(0, activePath.Count - pathIndex - 1)
-                : 0;
-            _trafficRouteCandidates.TryGetValue(
-                robot.RobotId,
-                out IReadOnlyList<TrafficRouteCandidate>? routeCandidates);
-            robots.Add(new TrafficSchedulingRobotContext(
-                robot.RobotId,
-                currentCell,
-                isCandidate,
-                hasActivePath,
-                needsReservation,
-                requestedSegment,
-                held,
-                schedulingWaitSinceTick,
-                Math.Max(0, _robotTaskPriority(robot.RobotId)),
-                remaining,
-                hasPreparedPath,
-                remainingPathCells,
-                routeCandidates,
-                estimatedTicksPerCell:
-                    EstimatedTicksPerCell(robot),
-                waitForRobotId: waitForRobotId,
-                waitForRobotIds: trafficWaitEdges.TryGetValue(
-                    robot.RobotId,
-                    out IReadOnlyList<string>? waitEdges)
-                    ? waitEdges
-                    : null,
-                pathRevision:
-                    plan.Execution.PathRevision,
-                cellTimeEstimates: cellTimeEstimates));
+            robots.Add(CaptureTrafficSchedulingRobotContext(
+                robot,
+                trafficWaitEdges));
         }
 
         return new TrafficSchedulingRequest(
@@ -5096,6 +5019,139 @@ public sealed class FleetSimulation : IDisposable
             _traffic.Revision);
     }
 
+    private TrafficSchedulingRobotContext
+        CaptureTrafficSchedulingRobotContext(
+            AgvRobot robot,
+            IReadOnlyDictionary<string, IReadOnlyList<string>>
+                trafficWaitEdges)
+    {
+        RobotPlan plan = _plans[robot.RobotId];
+        IReadOnlyList<GridPosition> held =
+            ReadHeldCells(robot.RobotId);
+        GridPosition currentCell =
+            CellOf(TrackedPoseOf(robot)) ??
+            held[0];
+        bool hasActivePath = plan.Execution.TryGetActivePath(
+            out IReadOnlyList<GridPosition> activePath,
+            out int pathIndex);
+        int schedulingPathIndex = hasActivePath
+            ? FindPathIndexAtOrAfter(
+                activePath,
+                currentCell,
+                pathIndex)
+            : pathIndex;
+        if (schedulingPathIndex < 0)
+        {
+            schedulingPathIndex = pathIndex;
+        }
+        bool hasPreparedPath =
+            plan.Execution.PeekStagedPath() is not null;
+        IReadOnlyList<GridPosition> remainingPathCells =
+            hasActivePath
+                ? SlicePathFrom(activePath, schedulingPathIndex)
+                : Array.Empty<GridPosition>();
+        int estimateHorizon =
+            (_trafficScheduler as ITrafficCellEstimateConsumer)?
+                .RequiredCellEstimateHorizon ?? 0;
+        IReadOnlyList<TrafficCellTimeEstimate> cellTimeEstimates =
+            estimateHorizon > 0 && hasActivePath
+                ? CreateDynamicCellTimeEstimates(
+                    robot,
+                    activePath,
+                    schedulingPathIndex,
+                    estimateHorizon,
+                    plan.Execution.PathRevision,
+                    plan.Execution.TryGetWaiting(
+                        out ExecutionWaitObservation estimateWait) &&
+                    estimateWait.SinceTick >= 0
+                        ? Math.Max(
+                            0,
+                            _tickCount - estimateWait.SinceTick)
+                        : 0,
+                    plan.State is
+                        DispatchState.Waiting or
+                        DispatchState.Recovering)
+                : Array.Empty<TrafficCellTimeEstimate>();
+        bool hasManualIntent =
+            plan.Execution.HasManualForwardRun ||
+            plan.Execution.HasDeadlockRetreat ||
+            plan.Execution.TryGetManualDirectTarget(out _);
+        bool isCandidate =
+            plan.Execution.HasGoal &&
+            !hasManualIntent &&
+            plan.State is not
+                DispatchState.DeadlockRecoveryFailed and not
+                DispatchState.ExecutionFailed;
+        bool needsReservation =
+            isCandidate &&
+            hasActivePath &&
+            schedulingPathIndex < activePath.Count - 1 &&
+            plan.Execution.SegmentPhase ==
+                PathExecutionSegmentPhase.Unrequested;
+        IReadOnlyList<GridPosition>? requestedSegment = null;
+        if (needsReservation)
+        {
+            requestedSegment = plan.Execution.PlanSegment(
+                activePath,
+                schedulingPathIndex,
+                _tuning.SegmentReservationCells,
+                _intersections.ProtectedIntersectionCells,
+                _tuning.MaxReservationCells).Cells;
+        }
+
+        long schedulingWaitSinceTick = -1;
+        string? waitForRobotId = null;
+        if (plan.Execution.TryGetWaiting(
+                out ExecutionWaitObservation waiting) &&
+            waiting.SinceTick >= 0)
+        {
+            schedulingWaitSinceTick = waiting.SinceTick;
+            waitForRobotId = waiting.BlockingRobotId;
+        }
+
+        if (plan.Execution.TrafficSchedulingDeferSinceTick is
+                { } deferredSince &&
+            (schedulingWaitSinceTick < 0 ||
+             deferredSince < schedulingWaitSinceTick))
+        {
+            schedulingWaitSinceTick = deferredSince;
+        }
+
+        int remaining = hasActivePath
+            ? Math.Max(
+                0,
+                activePath.Count - schedulingPathIndex - 1)
+            : 0;
+        _trafficRouteCandidates.TryGetValue(
+            robot.RobotId,
+            out IReadOnlyList<TrafficRouteCandidate>? routeCandidates);
+        return new TrafficSchedulingRobotContext(
+            robot.RobotId,
+            currentCell,
+            isCandidate,
+            hasActivePath,
+            needsReservation,
+            requestedSegment,
+            held,
+            schedulingWaitSinceTick,
+            Math.Max(0, _robotTaskPriority(robot.RobotId)),
+            remaining,
+            hasPreparedPath,
+            remainingPathCells,
+            routeCandidates,
+            estimatedTicksPerCell:
+                EstimatedTicksPerCell(robot),
+            waitForRobotId: waitForRobotId,
+            waitForRobotIds: trafficWaitEdges.TryGetValue(
+                robot.RobotId,
+                out IReadOnlyList<string>? waitEdges)
+                ? waitEdges
+                : null,
+            pathRevision:
+                plan.Execution.PathRevision,
+            cellTimeEstimates: cellTimeEstimates);
+    }
+
     private int EstimatedTicksPerCell(AgvRobot robot)
     {
         double secondsPerCell =
@@ -5103,6 +5159,124 @@ public sealed class FleetSimulation : IDisposable
         return Math.Max(
             1,
             (int)Math.Ceiling(secondsPerCell / StepSeconds));
+    }
+
+    private static int FindPathIndexAtOrAfter(
+        IReadOnlyList<GridPosition> path,
+        GridPosition target,
+        int startIndex)
+    {
+        for (int index = Math.Max(0, startIndex);
+             index < path.Count;
+             index++)
+        {
+            if (path[index] == target)
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static IReadOnlyList<GridPosition>
+        SlicePathFrom(
+            IReadOnlyList<GridPosition> path,
+            int startIndex)
+    {
+        int start = Math.Clamp(
+            startIndex,
+            0,
+            path.Count - 1);
+        return Array.AsReadOnly(path.Skip(start).ToArray());
+    }
+
+    /// <summary>
+    /// 路径在全局调度之后才安装或重规划时，立即向同一租约调度器补齐本拍准入。
+    /// </summary>
+    private bool AdmitInstalledPathLease(
+        AgvRobot robot,
+        bool allowTrafficRequest)
+    {
+        if (!allowTrafficRequest ||
+            _trafficScheduler is not
+                ITimeWindowLeasePathAdmissionPort admissionPort)
+        {
+            return allowTrafficRequest;
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyList<string>> waitEdges =
+            _traffic.GetWaitForEdgesCopy()
+            ?? new Dictionary<string, IReadOnlyList<string>>(
+                StringComparer.Ordinal);
+        TrafficSchedulingRobotContext context =
+            CaptureTrafficSchedulingRobotContext(robot, waitEdges);
+        if (!context.IsTrafficDecisionCandidate ||
+            !context.NeedsReservationRequest)
+        {
+            return allowTrafficRequest;
+        }
+
+        TrafficSchedulingDecision decision =
+            admissionPort.AdmitInstalledPath(
+                context,
+                _tickCount,
+                BuildTrafficSchedulingPriorityRanks());
+        if (decision.Action == TrafficSchedulingAction.Proceed)
+        {
+            return true;
+        }
+
+        _plans[robot.RobotId].Execution
+            .MarkTrafficSchedulingDeferred(_tickCount);
+        _trafficSchedulingDeferredCount =
+            SaturatingIncrement(_trafficSchedulingDeferredCount);
+        _trafficSchedulingDeferredRobotTicks =
+            SaturatingIncrement(_trafficSchedulingDeferredRobotTicks);
+        return false;
+    }
+
+    private Dictionary<string, int>
+        BuildTrafficSchedulingPriorityRanks()
+    {
+        return _robots
+            .Select(robot =>
+            {
+                RobotPlan plan = _plans[robot.RobotId];
+                long waitSince = -1;
+                if (plan.Execution.TryGetWaiting(
+                        out ExecutionWaitObservation waiting) &&
+                    waiting.SinceTick >= 0)
+                {
+                    waitSince = waiting.SinceTick;
+                }
+                if (plan.Execution.TrafficSchedulingDeferSinceTick is
+                        { } deferredSince &&
+                    (waitSince < 0 || deferredSince < waitSince))
+                {
+                    waitSince = deferredSince;
+                }
+                return new
+                {
+                    robot.RobotId,
+                    WaitingTicks = waitSince >= 0
+                        ? Math.Max(0, _tickCount - waitSince)
+                        : 0,
+                    TaskPriority =
+                        Math.Max(0, _robotTaskPriority(robot.RobotId)),
+                    Remaining =
+                        plan.Execution.RemainingPathCellCount,
+                };
+            })
+            .OrderByDescending(item => item.WaitingTicks)
+            .ThenByDescending(item => item.TaskPriority)
+            .ThenByDescending(item => item.Remaining)
+            .ThenBy(item => item.RobotId, StringComparer.Ordinal)
+            .Select((item, index) => (item.RobotId, index))
+            .ToDictionary(
+                pair => pair.RobotId,
+                pair => pair.index,
+                StringComparer.Ordinal);
     }
 
     private IReadOnlyList<TrafficCellTimeEstimate>
@@ -6901,6 +7075,8 @@ public sealed class FleetSimulation : IDisposable
 
         bool preserveWaitingOnDefer =
             plan.State == DispatchState.Waiting;
+        long pathRevisionBeforeReplan =
+            plan.Execution.PathRevision;
         TryPreflightReplan(
             robot,
             plan,
@@ -6916,6 +7092,13 @@ public sealed class FleetSimulation : IDisposable
             plan,
             currentCell,
             goal);
+        if (plan.Execution.PathRevision !=
+            pathRevisionBeforeReplan)
+        {
+            allowTrafficRequest = AdmitInstalledPathLease(
+                robot,
+                allowTrafficRequest);
+        }
 
         // 尚未规划路径：规划一次。
         if (!plan.Execution.HasActivePath)
@@ -6968,6 +7151,9 @@ public sealed class FleetSimulation : IDisposable
                 }
                 _frontierPathAcceptedCount =
                     SaturatingIncrement(_frontierPathAcceptedCount);
+                allowTrafficRequest = AdmitInstalledPathLease(
+                    robot,
+                    allowTrafficRequest);
             }
             else
             {
@@ -6981,6 +7167,9 @@ public sealed class FleetSimulation : IDisposable
                         DispatchState.AwaitingReservation);
                     return false;
                 }
+                allowTrafficRequest = AdmitInstalledPathLease(
+                    robot,
+                    allowTrafficRequest);
             }
 
             plan.SetDispatchState(DispatchState.AwaitingReservation);
@@ -7032,6 +7221,13 @@ public sealed class FleetSimulation : IDisposable
                             ? DispatchState.AwaitingReservation
                             : DispatchState.Idle);
                 }
+                return false;
+
+            case ExecutionPathStepStatus.TimeWindowLeaseDeferred:
+                plan.SetDispatchState(
+                    plan.Execution.HasGoal
+                        ? DispatchState.AwaitingReservation
+                        : DispatchState.Idle);
                 return false;
 
             case ExecutionPathStepStatus.PathInconsistent:

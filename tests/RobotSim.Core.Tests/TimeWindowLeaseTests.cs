@@ -240,6 +240,70 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_TruncatesAtFarConflictAndAdmitsImmediateSegment()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 3,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableFarConflictPrefixAdmission: true));
+        GridPosition[] path =
+        {
+            new(0, 0),
+            new(0, 1),
+            new(0, 2),
+            new(0, 3),
+        };
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(path[3], 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        var robot = new TrafficSchedulingRobotContext(
+            "R01",
+            currentCell: path[0],
+            isTrafficDecisionCandidate: true,
+            hasActivePath: true,
+            needsReservationRequest: true,
+            requestedSegment: new[] { path[0], path[1] },
+            heldCells: new[] { path[0] },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 1,
+            remainingPathCellCount: 3,
+            remainingPathCells: path,
+            estimatedTicksPerCell: 5,
+            pathRevision: 1);
+
+        TrafficSchedulingPlan plan =
+            scheduler.Schedule(Request(tick: 0, robot));
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(plan, "R01").Action);
+        Assert.Equal(
+            new[] { path[1], path[2] },
+            scheduler.LeaseTable.CaptureLeases()
+                .Where(lease => lease.RobotId == "R01")
+                .Select(lease => lease.Cell)
+                .OrderBy(cell => cell.Column)
+                .ToArray());
+        Assert.Contains(
+            scheduler.LeaseTable.CaptureLeases(),
+            lease =>
+                lease.RobotId == "R02" &&
+                lease.Cell == path[3]);
+        Assert.Equal(1, scheduler.ConflictPrefixTruncationCount);
+        Assert.Equal(
+            1,
+            scheduler.CaptureRuntimeSnapshot()
+                .ConflictPrefixTruncationCount);
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -266,6 +330,56 @@ public sealed class TimeWindowLeaseTests
             scheduler.LeaseTable.CaptureLeases());
         Assert.Equal(50, lease.StartTick);
         Assert.Equal(73, lease.EndTick);
+    }
+
+    [Fact]
+    public void Scheduler_AdmitsPathInstalledAfterMainScheduleInSameTick()
+    {
+        GridPosition[] route =
+        {
+            new(0, 0),
+            new(0, 1),
+        };
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 10));
+        var beforeInstall = new TrafficSchedulingRobotContext(
+            "R01",
+            route[0],
+            isTrafficDecisionCandidate: true,
+            hasActivePath: false,
+            needsReservationRequest: false,
+            requestedSegment: null,
+            heldCells: new[] { route[0] },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 1,
+            remainingPathCellCount: 0,
+            pathRevision: 0);
+        scheduler.Schedule(Request(tick: 0, beforeInstall));
+        Assert.Empty(scheduler.LeaseTable.CaptureLeases());
+
+        TrafficSchedulingDecision decision =
+            scheduler.AdmitInstalledPath(
+                Context("R01", route[0], route[1]),
+                tick: 0,
+                new Dictionary<string, int>
+                {
+                    ["R01"] = 0,
+                });
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            decision.Action);
+        Assert.Equal(
+            "time-window-lease-admitted",
+            decision.Reason);
+        TimeWindowLease lease = Assert.Single(
+            scheduler.LeaseTable.CaptureLeases());
+        Assert.Equal(route[1], lease.Cell);
+        Assert.Equal(1, lease.PathRevision);
     }
 
     [Fact]
@@ -332,6 +446,8 @@ public sealed class TimeWindowLeaseTests
         Assert.Equal(
             PathExecutionSegmentPhase.Unrequested,
             controller.State.SegmentPhase);
+        Assert.False(controller.TryGetWaiting(out _));
+        Assert.False(controller.TryGetBlockedCell(out _));
         Assert.Equal(1, scheduler.ReservationGateRejectionCount);
         Assert.Equal(
             1,
@@ -585,6 +701,9 @@ public sealed class TimeWindowLeaseTests
                 AlgorithmProfile.SortingApplicationDefault);
 
         Assert.Null(scenario.TimeWindowLeaseScheduler);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableFarConflictPrefixAdmission);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }

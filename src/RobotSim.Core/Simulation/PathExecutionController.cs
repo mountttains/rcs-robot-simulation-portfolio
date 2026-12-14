@@ -40,6 +40,7 @@ public enum ExecutionPathStepStatus
     NoActivePath,
     Waiting,
     Deferred,
+    TimeWindowLeaseDeferred,
     Executing,
     PrefixReached,
     Arrived,
@@ -373,9 +374,20 @@ public sealed class PathExecutionController
 
         if (!reservation.IsGranted)
         {
-            State.BeginWaiting(tick);
-            State.RecordWaitingFor(reservation.BlockingRobotId);
-            State.ObserveBlockedCell(reservation.BlockingCell, tick);
+            if (reservation.Outcome ==
+                ReservationOutcome.RejectedByTimeWindowLease)
+            {
+                // 租约缺失是条件准入暂缓，不是已经观测到某台车占用；
+                // 不能伪造等待归因或阻塞格，否则会破坏等待元数据不变量。
+                State.ClearWaiting();
+                State.ClearBlockedCell();
+            }
+            else
+            {
+                State.BeginWaiting(tick);
+                State.RecordWaitingFor(reservation.BlockingRobotId);
+                State.ObserveBlockedCell(reservation.BlockingCell, tick);
+            }
             return new SegmentReservationAttempt(segment, reservation);
         }
 
@@ -1086,7 +1098,10 @@ public sealed class PathExecutionController
             if (!reservation.IsGranted)
             {
                 return new ExecutionPathStepResult(
-                    ExecutionPathStepStatus.Waiting);
+                    reservation.Result.Outcome ==
+                        ReservationOutcome.RejectedByTimeWindowLease
+                        ? ExecutionPathStepStatus.TimeWindowLeaseDeferred
+                        : ExecutionPathStepStatus.Waiting);
             }
         }
 

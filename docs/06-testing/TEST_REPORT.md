@@ -9649,10 +9649,12 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 |---|---|---|
 | Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | Debug Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1150 / 1150 通过，0 失败** |
-| 租约定向 | `TimeWindowLeaseTests` | **16 / 16 通过**，覆盖重叠、续签、过期、路径版本撤销、优先级暂缓/晋升、动态 ETA、P95、长尾缓冲、检查点往返和场景集成 |
-| 自动预约租约门禁 | `TimeWindowLeaseTests` 新增 5 条 | **5 / 5 通过**：无租约拒绝且不改 TRAF、有效令牌随授予返回、过期或已消费拒绝、旧路径版本拒绝、人工单步不要求自动租约 |
+| 租约定向 | `TimeWindowLeaseTests` | **18 / 18 通过**，覆盖重叠、续签、过期、路径版本撤销、优先级暂缓/晋升、动态 ETA、P95、长尾缓冲、检查点往返、场景集成、同拍补齐和前缀候选 |
+| 自动预约租约门禁 | `TimeWindowLeaseTests` 新增 7 条 | **7 / 7 通过**：无租约拒绝且不改 TRAF、有效令牌随授予返回、过期或已消费拒绝、旧路径版本拒绝、人工豁免、同拍路径安装补齐、远期冲突前缀开关 |
 | 执行控制器回归 | `PathExecutionControllerTests` | **52 / 52 通过** |
 | 准入门禁后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
+| 组合定向回归 | `TimeWindowLeaseTests` + `PathExecutionControllerTests` + 前缀实验方法 | **71 / 71 通过，0 失败** |
+| 前缀准入定向实验 | Debug；分拣中心、20 车、40 单、2 种子、前缀开/关 | **4 / 4 个样本不变量冲突 0**；前缀开后吞吐 15.852→15.469、17.436→16.011，候选默认关闭；见 EXP-0105 |
 | ETA 延迟快照 | `TimeWindowLeaseTests` 场景集成断言 | 通过；运行快照包含按车延迟样本 |
 | 租约消费 | 租约表与场景集成定向 | 通过；提前到达可消费，每次只删一份，快照消费数大于 0 |
 | 租约生命周期 | Release；分拣中心、20车、40单、单种子 | **通过；发放=消费+撤销+过期+活动，终态活动0** |
