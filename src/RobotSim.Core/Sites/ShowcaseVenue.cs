@@ -35,7 +35,8 @@ public sealed class ShowcaseVenue
         string? mapVariantLabel = null,
         int mapVariantNumber = 0,
         string? sourceVariantId = null,
-        bool recommendsTimeWindowLease = false)
+        bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         ArgumentNullException.ThrowIfNull(lanes);
         ArgumentNullException.ThrowIfNull(standbyCells);
@@ -69,7 +70,17 @@ public sealed class ShowcaseVenue
         SourceVariantId = string.IsNullOrWhiteSpace(sourceVariantId)
             ? null
             : sourceVariantId;
+        if (recommendedTimeWindowLeaseMaxRobotCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(recommendedTimeWindowLeaseMaxRobotCount),
+                recommendedTimeWindowLeaseMaxRobotCount,
+                "租约推荐车队上限不能为负。");
+        }
+
         RecommendsTimeWindowLease = recommendsTimeWindowLease;
+        RecommendedTimeWindowLeaseMaxRobotCount =
+            recommendedTimeWindowLeaseMaxRobotCount;
     }
 
     /// <summary>场地标识，用于切换与日志。</summary>
@@ -95,6 +106,12 @@ public sealed class ShowcaseVenue
 
     /// <summary>定向实验是否支持在该场地默认装配推荐时间窗租约配置。</summary>
     public bool RecommendsTimeWindowLease { get; }
+
+    /// <summary>
+    /// 该场地已有实验证据支持推荐租约的车队规模上界；0 表示不提供推荐。
+    /// 场景级参数可覆盖此默认值，显式租约开关优先级更高。
+    /// </summary>
+    public int RecommendedTimeWindowLeaseMaxRobotCount { get; }
 
     /// <summary>一句话说明这张场地的交通特征，显示在设置页。</summary>
     public string Description { get; }
@@ -663,7 +680,9 @@ public sealed class ShowcaseVenue
                     ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
                     ("P5", new GridPosition(20, 27), new GridPosition(22, 27))),
                 dropQueues),
-            recommendsTimeWindowLease: !withReturnAisle);
+            recommendsTimeWindowLease: !withReturnAisle,
+            recommendedTimeWindowLeaseMaxRobotCount:
+                withReturnAisle ? 0 : 30);
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形
@@ -961,7 +980,8 @@ public sealed class ShowcaseVenue
             ZoneMap.Empty,
             new[] { new ZoneRect(6, 1, 18, 28) },
             queueCells: layout.QueueCells,
-            recommendsTimeWindowLease: true);
+            recommendsTimeWindowLease: true,
+            recommendedTimeWindowLeaseMaxRobotCount: 20);
     }
 
     /// <summary>仓库 B：标准双深货架仓区，多排实体货架由横纵巷道分隔。</summary>
@@ -1365,7 +1385,8 @@ public sealed class ShowcaseVenue
         int? generationSeed = null,
         IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>?
             queueCells = null,
-        bool recommendsTimeWindowLease = false)
+        bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         var stationMap = new StationMap(stations, queueCells);
 
@@ -1380,7 +1401,9 @@ public sealed class ShowcaseVenue
             generationSeed,
             requireChargingStation: true,
             recommendsTimeWindowLease:
-                recommendsTimeWindowLease);
+                recommendsTimeWindowLease,
+            recommendedTimeWindowLeaseMaxRobotCount:
+                recommendedTimeWindowLeaseMaxRobotCount);
     }
 
     private static ShowcaseVenue Assemble(
@@ -1399,7 +1422,8 @@ public sealed class ShowcaseVenue
         string? mapVariantLabel = null,
         int mapVariantNumber = 0,
         string? sourceVariantId = null,
-        bool recommendsTimeWindowLease = false)
+        bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         var problems = new List<string>();
         problems.AddRange(stationMap.Validate(
@@ -1527,7 +1551,8 @@ public sealed class ShowcaseVenue
             mapVariantLabel,
             mapVariantNumber,
             sourceVariantId,
-            recommendsTimeWindowLease);
+            recommendsTimeWindowLease,
+            recommendedTimeWindowLeaseMaxRobotCount);
     }
 
     private static GridPosition? FindFirstWalkable(GridMap map)

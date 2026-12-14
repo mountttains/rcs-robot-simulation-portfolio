@@ -1459,6 +1459,58 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void FleetScaleRecommendation_IsBoundedAndExplicitOverrideWins()
+    {
+        using SortingScenario recommendedRange =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 30,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+        using SortingScenario aboveRecommendedRange =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 40,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+        using SortingScenario explicitEnable =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 40,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+        using SortingScenario raisedRecommendationLimit =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 40,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    RecommendedTimeWindowLeaseMaxRobotCount: 40));
+        using SortingScenario disabledRecommendation =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 20,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    RecommendedTimeWindowLeaseMaxRobotCount: 0));
+
+        Assert.NotNull(recommendedRange.TimeWindowLeaseScheduler);
+        Assert.Null(aboveRecommendedRange.TimeWindowLeaseScheduler);
+        Assert.NotNull(explicitEnable.TimeWindowLeaseScheduler);
+        Assert.NotNull(raisedRecommendationLimit.TimeWindowLeaseScheduler);
+        Assert.Null(disabledRecommendation.TimeWindowLeaseScheduler);
+    }
+
+    [Fact]
     public void SortingScenario_ExplicitLeaseEnableUsesRecommendedProfile()
     {
         using SortingScenario scenario =

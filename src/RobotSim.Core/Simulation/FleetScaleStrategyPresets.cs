@@ -59,4 +59,28 @@ public static class FleetScaleStrategyPresets
             SortingDensePresetId,
             "分拣中心密集车队暂关闭首次交通感知绕行，保留硬占用格与恢复策略。");
     }
+
+    /// <summary>
+    /// 场地资格只说明该场地值得考虑租约；推荐范围还受已验证的车队规模上界约束。
+    /// 显式 <c>EnableTimeWindowLease</c> 始终在调用方覆盖此推荐。
+    /// </summary>
+    public static bool RecommendsTimeWindowLease(
+        ShowcaseVenue venue,
+        int robotCount,
+        int maxRecommendedRobotCount)
+    {
+        ArgumentNullException.ThrowIfNull(venue);
+        if (robotCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(robotCount));
+        }
+        if (maxRecommendedRobotCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxRecommendedRobotCount));
+        }
+
+        return venue.RecommendsTimeWindowLease &&
+            robotCount <= maxRecommendedRobotCount;
+    }
 }

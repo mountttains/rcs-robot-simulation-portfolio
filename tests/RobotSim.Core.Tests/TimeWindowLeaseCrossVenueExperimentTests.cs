@@ -15,6 +15,46 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     private const int TickLimit = 6000;
 
     [Fact]
+    public void SortingCenter_ComparesRecommendedLeaseAt30And40Robots()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] robotCounts = { 30, 40 };
+        foreach (int robotCount in robotCounts)
+        {
+            foreach (int seed in seeds)
+            {
+                foreach (bool enabled in new[] { false, true })
+                {
+                    RunResult result = Run(
+                        venue,
+                        seed,
+                        enabled,
+                        robotCount: robotCount,
+                        enableProgressDrivenHorizon: enabled,
+                        minProgressStalledConflictRobots: 3);
+                    output.WriteLine(
+                        $"RECOMMENDED-LEASE-FLEET,{venue.Id}," +
+                        $"robots={robotCount},{seed}," +
+                        $"{(enabled ? "recommended-on" : "off")}," +
+                        $"completed={result.Completed},{result.Failed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"deferred={result.LeaseDeferred}," +
+                        $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                        $"maxStalledConflict=" +
+                        $"{result.MaxProgressStalledConflictRobots}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.Equal(0, result.Failed);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
     {
         int[] seeds = { 20261214, 20261215, 20261216 };
@@ -1264,12 +1304,13 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int maxContendedHorizonTicks = 0,
         int contendedHorizonCooldownTicks = 0,
         bool enableProgressDrivenHorizon = false,
-        int minProgressStalledConflictRobots = 3)
+        int minProgressStalledConflictRobots = 3,
+        int robotCount = 20)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
                 venue,
-                robotCount: 20,
+                robotCount: robotCount,
                 SortingScenario.DefaultAccelerationMps2,
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 AlgorithmProfile.SortingApplicationDefault,

@@ -88,4 +88,48 @@ public sealed class FleetScaleStrategyPresetTests
             FleetScaleStrategyPresets.BalancedPresetId,
             scenario.FleetScaleStrategyPresetId);
     }
+
+    [Theory]
+    [InlineData(30, 30, true)]
+    [InlineData(31, 30, false)]
+    [InlineData(40, 30, false)]
+    [InlineData(40, 40, true)]
+    public void TimeWindowLeaseRecommendation_UsesConfiguredFleetLimit(
+        int robotCount,
+        int maxRecommendedRobotCount,
+        bool expected)
+    {
+        bool recommended =
+            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                ShowcaseVenue.Default,
+                robotCount,
+                maxRecommendedRobotCount);
+
+        Assert.Equal(expected, recommended);
+    }
+
+    [Fact]
+    public void TimeWindowLeaseRecommendation_UsesVenueVerifiedLimit()
+    {
+        ShowcaseVenue warehouseA = ShowcaseVenue.Selectable.Single(
+            venue => venue.Id == "warehouse-a");
+
+        Assert.Equal(
+            30,
+            ShowcaseVenue.Default
+                .RecommendedTimeWindowLeaseMaxRobotCount);
+        Assert.Equal(
+            20,
+            warehouseA.RecommendedTimeWindowLeaseMaxRobotCount);
+        Assert.False(
+            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                warehouseA,
+                robotCount: 30,
+                warehouseA.RecommendedTimeWindowLeaseMaxRobotCount));
+        Assert.True(
+            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                warehouseA,
+                robotCount: 20,
+                warehouseA.RecommendedTimeWindowLeaseMaxRobotCount));
+    }
 }

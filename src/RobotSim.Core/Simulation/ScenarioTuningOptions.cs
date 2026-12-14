@@ -28,6 +28,7 @@ public sealed record ScenarioTuningOptions(
     int RoutePlanningCacheCapacity = 512,
     bool EnableFleetScaleStrategyPreset = false,
     int DenseFleetThreshold = 30,
+    int? RecommendedTimeWindowLeaseMaxRobotCount = null,
     RealtimeEtaShadowOptions? RealtimeEtaShadow = null,
     bool? EnableTimeWindowLease = null,
     TimeWindowLeaseOptions? TimeWindowLease = null)
@@ -76,6 +77,13 @@ public sealed record ScenarioTuningOptions(
                 nameof(DenseFleetThreshold),
                 DenseFleetThreshold,
                 "密集车队规模阈值必须在 1..10000 内。");
+        }
+        if (RecommendedTimeWindowLeaseMaxRobotCount is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(RecommendedTimeWindowLeaseMaxRobotCount),
+                RecommendedTimeWindowLeaseMaxRobotCount,
+                "租约推荐车队上限必须在 0..10000 内；0 表示关闭推荐。");
         }
 
         TimeWindowLease?.Validate();

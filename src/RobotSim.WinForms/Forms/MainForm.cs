@@ -328,6 +328,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _idleEvacuationRadiusInput = new();
     private readonly NumericUpDown _routeCacheCapacityInput = new();
     private readonly NumericUpDown _denseFleetThresholdInput = new();
+    private readonly NumericUpDown _leaseRecommendationMaxRobotInput = new();
     private readonly NumericUpDown _etaHorizonInput = new();
     private readonly NumericUpDown _etaValidityInput = new();
     private readonly NumericUpDown _etaSafetyBufferInput = new();
@@ -915,6 +916,13 @@ public sealed class MainForm : Form
                 _scenarioTuning.DenseFleetThreshold,
                 "密集车队规模阈值");
             _denseFleetThresholdInput.Enabled = automaticStrategy;
+            ConfigureIntegerInput(
+                _leaseRecommendationMaxRobotInput,
+                0,
+                10_000,
+                _scenarioTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                _host.Venue.RecommendedTimeWindowLeaseMaxRobotCount,
+                "租约推荐车队上限；0 表示关闭推荐");
             RealtimeEtaShadowOptions eta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -1005,7 +1013,11 @@ public sealed class MainForm : Form
                 "进展收缩所需最小并发冲突车辆数");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease ??
-                _host.Venue.RecommendsTimeWindowLease;
+                FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                    _host.Venue,
+                    _host.Snapshot.Fleet.Robots.Count,
+                    _scenarioTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                    _host.Venue.RecommendedTimeWindowLeaseMaxRobotCount);
             _leasePrefixAdmissionCheck.Checked =
                 lease.EnableFarConflictPrefixAdmission;
             _selectiveLeasePreemptionCheck.Checked =
@@ -4168,76 +4180,81 @@ public sealed class MainForm : Form
         AddScenarioTuningRow(
             tuningGrid,
             6,
+            "租约推荐车队上限",
+            _leaseRecommendationMaxRobotInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            7,
             "空闲缓冲半径(格)",
             _idleEvacuationRadiusInput);
         AddScenarioTuningRow(
             tuningGrid,
-            7,
+            8,
             "ETA 短视窗(格)",
             _etaHorizonInput);
         AddScenarioTuningRow(
             tuningGrid,
-            8,
+            9,
             "ETA 有效期(拍)",
             _etaValidityInput);
         AddScenarioTuningRow(
             tuningGrid,
-            9,
+            10,
             "ETA 安全缓冲(拍)",
             _etaSafetyBufferInput);
         AddScenarioTuningRow(
             tuningGrid,
-            10,
+            11,
             "租约短视窗(格)",
             _leaseHorizonInput);
         AddScenarioTuningRow(
             tuningGrid,
-            11,
+            12,
             "租约有效期(拍)",
             _leaseValidityInput);
         AddScenarioTuningRow(
             tuningGrid,
-            12,
+            13,
             "租约安全缓冲(拍)",
             _leaseSafetyBufferInput);
         AddScenarioTuningRow(
             tuningGrid,
-            13,
+            14,
             "租约激活偏移(拍)",
             _leaseActivationOffsetInput);
         AddScenarioTuningRow(
             tuningGrid,
-            14,
+            15,
             "ETA 延迟反馈(%)",
             _observedDelayGainInput);
         AddScenarioTuningRow(
             tuningGrid,
-            15,
+            16,
             "租约冲突改路上限",
             _leaseRerouteMaxInput);
         AddScenarioTuningRow(
             tuningGrid,
-            16,
+            17,
             "联合租约选路车辆",
             _jointLeaseRouteRobotsInput);
         AddScenarioTuningRow(
             tuningGrid,
-            17,
+            18,
             "拥塞租约前视(格)",
             _contendedHorizonInput);
         AddScenarioTuningRow(
             tuningGrid,
-            18,
+            19,
             "拥塞前视上限(拍)",
             _contendedHorizonLimitInput);
         AddScenarioTuningRow(
             tuningGrid,
-            19,
+            20,
             "拥塞前视冷却(拍)",
             _contendedHorizonCooldownInput);
         AddScenarioTuningRow(
             tuningGrid,
-            20,
+            21,
             "进展收缩最少冲突车",
             _minProgressConflictInput);
 
@@ -7998,6 +8015,8 @@ public sealed class MainForm : Form
                 _fleetScalePresetCheck.Checked,
             DenseFleetThreshold:
                 (int)_denseFleetThresholdInput.Value,
+            RecommendedTimeWindowLeaseMaxRobotCount:
+                (int)_leaseRecommendationMaxRobotInput.Value,
             RealtimeEtaShadow:
                 new RealtimeEtaShadowOptions(
                     Enabled: _realtimeEtaShadowCheck.Checked,

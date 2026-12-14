@@ -195,7 +195,11 @@ public sealed class SortingScenario : IDisposable
             trafficScheduler ?? new SequentialTrafficScheduler();
         bool enableTimeWindowLease =
             resolvedTuning.EnableTimeWindowLease ??
-            Venue.RecommendsTimeWindowLease &&
+            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                Venue,
+                robotCount,
+                resolvedTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                Venue.RecommendedTimeWindowLeaseMaxRobotCount) &&
             resolvedTrafficScheduler is AcyclicTrafficScheduler;
         if (enableTimeWindowLease &&
             resolvedTrafficScheduler is not
