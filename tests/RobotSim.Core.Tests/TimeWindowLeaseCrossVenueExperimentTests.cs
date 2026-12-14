@@ -134,6 +134,42 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void WarehouseA_ComparesLeaseValidity5And8()
+    {
+        ShowcaseVenue venue =
+            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+        RunResult validity5 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            validityTicks: 5);
+        RunResult validity8 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            validityTicks: 8);
+
+        output.WriteLine(
+            $"WAREHOUSE-A-VALIDITY,5,{validity5.Completed}," +
+            $"{validity5.Throughput:0.###}," +
+            $"{validity5.WaitingRobotTicks},{validity5.Recoveries}," +
+            $"{validity5.LeaseDeferred}," +
+            $"events={string.Join('|', validity5.RecoveryEvents)}");
+        output.WriteLine(
+            $"WAREHOUSE-A-VALIDITY,8,{validity8.Completed}," +
+            $"{validity8.Throughput:0.###}," +
+            $"{validity8.WaitingRobotTicks},{validity8.Recoveries}," +
+            $"{validity8.LeaseDeferred}," +
+            $"events={string.Join('|', validity8.RecoveryEvents)}");
+        output.WriteLine(
+            DescribeFirstRouteDivergence(validity5, validity8));
+        Assert.Equal(0, validity5.Conflicts);
+        Assert.Equal(0, validity8.Conflicts);
+    }
+
     private static string DescribeFirstRouteDivergence(
         RunResult fixedRun,
         RunResult dynamicRun)
@@ -223,7 +259,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         ShowcaseVenue venue,
         int seed,
         bool enabled,
-        bool useDynamicEta = true)
+        bool useDynamicEta = true,
+        int validityTicks = 5)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -241,7 +278,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     TimeWindowLease: new TimeWindowLeaseOptions(
                         HorizonCells: 4,
                         SafetyBufferTicks: 2,
-                        ValidityTicks: 5,
+                        ValidityTicks: validityTicks,
                         UseDynamicEta: useDynamicEta)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
