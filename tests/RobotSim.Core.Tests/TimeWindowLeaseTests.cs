@@ -1403,11 +1403,38 @@ public sealed class TimeWindowLeaseTests
             3,
             TimeWindowLeaseOptions.Default
                 .MinProgressStalledConflictRobots);
-        Assert.False(
-            TimeWindowLeaseOptions.Default
+        Assert.True(
+            TimeWindowLeaseOptions.Recommended
                 .EnableProgressDrivenHorizon);
+        Assert.Equal(
+            3,
+            TimeWindowLeaseOptions.Recommended
+                .MinProgressStalledConflictRobots);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
+    }
+
+    [Fact]
+    public void SortingScenario_ExplicitLeaseEnableUsesRecommendedProfile()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+
+        Assert.NotNull(scenario.TimeWindowLeaseScheduler);
+        Assert.True(
+            scenario.TimeWindowLeaseScheduler!.Options
+                .EnableProgressDrivenHorizon);
+        Assert.Equal(
+            3,
+            scenario.TimeWindowLeaseScheduler.Options
+                .MinProgressStalledConflictRobots);
     }
 
     [Fact]

@@ -9649,8 +9649,8 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 |---|---|---|
 | Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | Debug Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1150 / 1150 通过，0 失败** |
-| 租约定向 | `TimeWindowLeaseTests` | **28 / 28 通过**，覆盖重叠、续签、过期、路径版本撤销、优先级暂缓/晋升、动态 ETA、P95、长尾缓冲、检查点往返、场景集成、同拍补齐、抢占/选路候选、冲突信号、拥塞/进展前视、滞回与并发阈值 |
-| 自动预约租约门禁 | `TimeWindowLeaseTests` 新增 17 条 | **17 / 17 通过**：无租约拒绝且不改 TRAF、有效令牌随授予返回、过期或已消费拒绝、旧路径版本拒绝、人工豁免、同拍路径安装补齐、抢占/选路候选、冲突信号、拥塞/进展前视、滞回及并发密度门槛 |
+| 租约定向 | `TimeWindowLeaseTests` | **29 / 29 通过**，覆盖重叠、续签、过期、路径版本撤销、优先级暂缓/晋升、动态 ETA、P95、长尾缓冲、检查点往返、场景集成、同拍补齐、抢占/选路候选、冲突信号、拥塞/进展前视、滞回、并发阈值与推荐配置 |
+| 自动预约租约门禁 | `TimeWindowLeaseTests` 新增 18 条 | **18 / 18 通过**：既有门禁与状态机判据，加上显式启用租约时装配 `Recommended` 进展驱动阈值3 |
 | 执行控制器回归 | `PathExecutionControllerTests` | **52 / 52 通过** |
 | 准入门禁后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | 组合定向回归 | `TimeWindowLeaseTests` + `PathExecutionControllerTests` + 七个租约实验方法 | **82 / 82 通过，0 失败** |
@@ -9668,6 +9668,7 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | 分拣中心进展驱动前视 | Debug；分拣中心、20 车、40 单、2 种子、关闭/固定4/全队自适应/进展驱动 | **8 / 8 个样本不变量冲突 0**；吞吐16.399/16.244，第一种子全面改善、第二种子三项均回退；见 EXP-0105 |
 | 进展并发冲突阈值扫描 | Debug；分拣中心、20 车、40 单、2 种子、固定4/阈值1/2/3/4 | **10 / 10 个样本不变量冲突 0**；阈值3吞吐19.925/17.436，第一种子显著改善、第二种子零误触发；见 EXP-0105 |
 | 仓库阈值3对照 | Debug；warehouse-a/b/c、20 车、40 单、种子20261215、关闭/进展阈值3 | **6 / 6 个样本不变量冲突 0**；仓库峰值均1、进展收缩0；C吞吐回退4.1%；见 EXP-0105 |
+| 推荐租约配置定向 | `TimeWindowLeaseOptions.Recommended` + 场景显式启用 | 通过；推荐配置为4/1前视、进展驱动、阈值3；应用租约总开关仍默认关闭 |
 | 仓库自适应前视 | Debug；warehouse-a/b/c、20 车、40 单、种子 20261215、固定4/自适应4→1 | **6 / 6 个样本不变量冲突 0**；A/C 吞吐持平、B 提升约 1.1%，默认关闭；见 EXP-0105 |
 | ETA 延迟快照 | `TimeWindowLeaseTests` 场景集成断言 | 通过；运行快照包含按车延迟样本 |
 | 租约消费 | 租约表与场景集成定向 | 通过；提前到达可消费，每次只删一份，快照消费数大于 0 |

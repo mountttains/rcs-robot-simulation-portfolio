@@ -942,7 +942,7 @@ public sealed class MainForm : Form
             _etaSafetyBufferInput.Enabled = eta.Enabled;
             TimeWindowLeaseOptions lease =
                 _scenarioTuning.TimeWindowLease ??
-                TimeWindowLeaseOptions.Default;
+                TimeWindowLeaseOptions.Recommended;
             ConfigureIntegerInput(
                 _leaseHorizonInput,
                 1,
@@ -8060,19 +8060,19 @@ public sealed class MainForm : Form
                         (int)_leaseValidityInput.Value,
                     AdaptiveTailDivisor:
                         (_scenarioTuning.TimeWindowLease ??
-                         TimeWindowLeaseOptions.Default)
+                         TimeWindowLeaseOptions.Recommended)
                         .AdaptiveTailDivisor,
                     MaxAdaptiveTailTicks:
                         (_scenarioTuning.TimeWindowLease ??
-                         TimeWindowLeaseOptions.Default)
+                         TimeWindowLeaseOptions.Recommended)
                         .MaxAdaptiveTailTicks,
                     UseDynamicEta:
                         (_scenarioTuning.TimeWindowLease ??
-                         TimeWindowLeaseOptions.Default)
+                         TimeWindowLeaseOptions.Recommended)
                         .UseDynamicEta,
                     MaxActiveLeases:
                         (_scenarioTuning.TimeWindowLease ??
-                         TimeWindowLeaseOptions.Default)
+                         TimeWindowLeaseOptions.Recommended)
                         .MaxActiveLeases,
                     EnableFarConflictPrefixAdmission:
                         _leasePrefixAdmissionCheck.Checked,

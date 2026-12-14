@@ -197,7 +197,8 @@ public sealed class TrafficSchedulerAlgorithmFactory
             "跨拍时间窗租约准入（实验候选）",
             AlgorithmMaturity.ExperimentalCandidate,
             () => new PersistentTimeWindowTrafficScheduler(
-                new AcyclicTrafficScheduler(int.MaxValue))),
+                new AcyclicTrafficScheduler(int.MaxValue),
+                TimeWindowLeaseOptions.Recommended)),
         new AlgorithmRegistration<ITrafficScheduler>(
             LoadBalancedPolicyId,
             "阻塞后全局负载均衡选路（实验候选）",

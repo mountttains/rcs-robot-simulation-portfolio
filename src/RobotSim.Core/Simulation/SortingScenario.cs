@@ -201,7 +201,7 @@ public sealed class SortingScenario : IDisposable
                 new PersistentTimeWindowTrafficScheduler(
                     resolvedTrafficScheduler,
                     resolvedTuning.TimeWindowLease ??
-                    TimeWindowLeaseOptions.Default);
+                    TimeWindowLeaseOptions.Recommended);
         }
         TimeWindowLeaseScheduler =
             resolvedTrafficScheduler as

@@ -29,6 +29,16 @@ public sealed record TimeWindowLeaseOptions(
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
+    /// <summary>
+    /// 租约被显式启用且未覆盖参数时使用的候选配置：并发无进展冲突车达到 3 时
+    /// 才对该车启用拥塞短窗。该配置不改变租约功能本身的应用默认关闭状态。
+    /// </summary>
+    public static TimeWindowLeaseOptions Recommended { get; } =
+        Default with
+        {
+            EnableProgressDrivenHorizon = true,
+        };
+
     public void Validate()
     {
         if (HorizonCells is < 1 or > 64)
