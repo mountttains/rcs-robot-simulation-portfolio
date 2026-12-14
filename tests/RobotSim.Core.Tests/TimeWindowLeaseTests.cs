@@ -1537,7 +1537,7 @@ public sealed class TimeWindowLeaseTests
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
                 ShowcaseVenue.Default,
-                robotCount: 4,
+                robotCount: 30,
                 SortingScenario.DefaultAccelerationMps2,
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 AlgorithmProfile.SortingApplicationDefault);
@@ -1559,10 +1559,18 @@ public sealed class TimeWindowLeaseTests
         Assert.True(warehouseA.RecommendsTimeWindowLease);
         Assert.False(warehouseB.RecommendsTimeWindowLease);
         Assert.False(warehouseC.RecommendsTimeWindowLease);
+        using SortingScenario belowRecommendedRange =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 20,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+        Assert.Null(belowRecommendedRange.TimeWindowLeaseScheduler);
         using SortingScenario explicitlyDisabled =
             ScenarioCompositionRoot.CreateSortingScenario(
                 ShowcaseVenue.Default,
-                robotCount: 4,
+                robotCount: 30,
                 SortingScenario.DefaultAccelerationMps2,
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 AlgorithmProfile.SortingApplicationDefault,

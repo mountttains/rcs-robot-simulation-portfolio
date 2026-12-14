@@ -36,6 +36,7 @@ public sealed class ShowcaseVenue
         int mapVariantNumber = 0,
         string? sourceVariantId = null,
         bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMinRobotCount = 0,
         int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         ArgumentNullException.ThrowIfNull(lanes);
@@ -77,8 +78,17 @@ public sealed class ShowcaseVenue
                 recommendedTimeWindowLeaseMaxRobotCount,
                 "租约推荐车队上限不能为负。");
         }
+        if (recommendedTimeWindowLeaseMinRobotCount < 0 || recommendedTimeWindowLeaseMinRobotCount > recommendedTimeWindowLeaseMaxRobotCount)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(recommendedTimeWindowLeaseMinRobotCount),
+                recommendedTimeWindowLeaseMinRobotCount,
+                "租约推荐车队下限必须在 0..上界内。");
+        }
 
         RecommendsTimeWindowLease = recommendsTimeWindowLease;
+        RecommendedTimeWindowLeaseMinRobotCount =
+            recommendedTimeWindowLeaseMinRobotCount;
         RecommendedTimeWindowLeaseMaxRobotCount =
             recommendedTimeWindowLeaseMaxRobotCount;
     }
@@ -106,6 +116,9 @@ public sealed class ShowcaseVenue
 
     /// <summary>定向实验是否支持在该场地默认装配推荐时间窗租约配置。</summary>
     public bool RecommendsTimeWindowLease { get; }
+
+    /// <summary>该场地已有实验证据支持推荐租约的最小车队规模。</summary>
+    public int RecommendedTimeWindowLeaseMinRobotCount { get; }
 
     /// <summary>
     /// 该场地已有实验证据支持推荐租约的车队规模上界；0 表示不提供推荐。
@@ -681,6 +694,8 @@ public sealed class ShowcaseVenue
                     ("P5", new GridPosition(20, 27), new GridPosition(22, 27))),
                 dropQueues),
             recommendsTimeWindowLease: !withReturnAisle,
+            recommendedTimeWindowLeaseMinRobotCount:
+                withReturnAisle ? 0 : 30,
             recommendedTimeWindowLeaseMaxRobotCount:
                 withReturnAisle ? 0 : 30);
     }
@@ -981,6 +996,7 @@ public sealed class ShowcaseVenue
             new[] { new ZoneRect(6, 1, 18, 28) },
             queueCells: layout.QueueCells,
             recommendsTimeWindowLease: true,
+            recommendedTimeWindowLeaseMinRobotCount: 20,
             recommendedTimeWindowLeaseMaxRobotCount: 20);
     }
 
@@ -1386,6 +1402,7 @@ public sealed class ShowcaseVenue
         IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>?
             queueCells = null,
         bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMinRobotCount = 0,
         int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         var stationMap = new StationMap(stations, queueCells);
@@ -1402,6 +1419,8 @@ public sealed class ShowcaseVenue
             requireChargingStation: true,
             recommendsTimeWindowLease:
                 recommendsTimeWindowLease,
+            recommendedTimeWindowLeaseMinRobotCount:
+                recommendedTimeWindowLeaseMinRobotCount,
             recommendedTimeWindowLeaseMaxRobotCount:
                 recommendedTimeWindowLeaseMaxRobotCount);
     }
@@ -1423,6 +1442,7 @@ public sealed class ShowcaseVenue
         int mapVariantNumber = 0,
         string? sourceVariantId = null,
         bool recommendsTimeWindowLease = false,
+        int recommendedTimeWindowLeaseMinRobotCount = 0,
         int recommendedTimeWindowLeaseMaxRobotCount = 0)
     {
         var problems = new List<string>();
@@ -1552,6 +1572,7 @@ public sealed class ShowcaseVenue
             mapVariantNumber,
             sourceVariantId,
             recommendsTimeWindowLease,
+            recommendedTimeWindowLeaseMinRobotCount,
             recommendedTimeWindowLeaseMaxRobotCount);
     }
 

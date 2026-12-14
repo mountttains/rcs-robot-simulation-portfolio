@@ -90,6 +90,7 @@ public sealed class FleetScaleStrategyPresetTests
     }
 
     [Theory]
+    [InlineData(20, 30, false)]
     [InlineData(30, 30, true)]
     [InlineData(31, 30, false)]
     [InlineData(40, 30, false)]
@@ -119,8 +120,15 @@ public sealed class FleetScaleStrategyPresetTests
             ShowcaseVenue.Default
                 .RecommendedTimeWindowLeaseMaxRobotCount);
         Assert.Equal(
+            30,
+            ShowcaseVenue.Default
+                .RecommendedTimeWindowLeaseMinRobotCount);
+        Assert.Equal(
             20,
             warehouseA.RecommendedTimeWindowLeaseMaxRobotCount);
+        Assert.Equal(
+            20,
+            warehouseA.RecommendedTimeWindowLeaseMinRobotCount);
         Assert.False(
             FleetScaleStrategyPresets.RecommendsTimeWindowLease(
                 warehouseA,

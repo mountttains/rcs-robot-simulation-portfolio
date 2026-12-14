@@ -40,16 +40,9 @@ public class ApplicationDefaultsTests
                 LeastAssignedTrafficAwareIdleRobotAssignmentPolicy),
             snapshot.ExecutionProfile.TaskPolicies.AssignmentPolicy);
         Assert.Equal(
-            nameof(PersistentTimeWindowTrafficScheduler),
+            nameof(AcyclicTrafficScheduler),
             scenario.Fleet.TrafficSchedulerPolicyId);
-        Assert.NotNull(scenario.TimeWindowLeaseScheduler);
-        Assert.True(
-            scenario.TimeWindowLeaseScheduler!.Options
-                .EnableProgressDrivenHorizon);
-        Assert.Equal(
-            3,
-            scenario.TimeWindowLeaseScheduler.Options
-                .MinProgressStalledConflictRobots);
+        Assert.Null(scenario.TimeWindowLeaseScheduler);
         Assert.True(
             snapshot.ExecutionProfile.FleetTuning.CooperativeEvacuation);
         Assert.False(

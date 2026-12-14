@@ -56,6 +56,47 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_AdditionalSeeds_ValidateRecommendedLeaseAt20And30Robots()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261216, 20261217, 20261218 };
+        int[] robotCounts = { 20, 30 };
+        foreach (int robotCount in robotCounts)
+        {
+            foreach (int seed in seeds)
+            {
+                foreach (bool enabled in new[] { false, true })
+                {
+                    RunResult result = Run(
+                        venue,
+                        seed,
+                        enabled,
+                        robotCount: robotCount,
+                        enableProgressDrivenHorizon: enabled,
+                        minProgressStalledConflictRobots: 3);
+                    output.WriteLine(
+                        $"RECOMMENDED-LEASE-ADDITIONAL-SEED,{venue.Id}," +
+                        $"robots={robotCount},{seed}," +
+                        $"{(enabled ? "recommended-on" : "off")}," +
+                        $"completed={result.Completed},{result.Failed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"deferred={result.LeaseDeferred}," +
+                        $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                        $"maxStalledConflict={result.MaxProgressStalledConflictRobots}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.Equal(
+                        40,
+                        result.Completed + result.Failed);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void SortingCenter_40Robots_ComparesLeaseHorizons()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;

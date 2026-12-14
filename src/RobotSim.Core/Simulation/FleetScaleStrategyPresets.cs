@@ -81,6 +81,9 @@ public static class FleetScaleStrategyPresets
         }
 
         return venue.RecommendsTimeWindowLease &&
+            venue.RecommendedTimeWindowLeaseMinRobotCount > 0 &&
+            robotCount >=
+                venue.RecommendedTimeWindowLeaseMinRobotCount &&
             robotCount <= maxRecommendedRobotCount;
     }
 }
