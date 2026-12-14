@@ -193,7 +193,11 @@ public sealed class SortingScenario : IDisposable
             trafficScheduler is AcyclicTrafficScheduler;
         ITrafficScheduler resolvedTrafficScheduler =
             trafficScheduler ?? new SequentialTrafficScheduler();
-        if (resolvedTuning.EnableTimeWindowLease &&
+        bool enableTimeWindowLease =
+            resolvedTuning.EnableTimeWindowLease ??
+            Venue.RecommendsTimeWindowLease &&
+            resolvedTrafficScheduler is AcyclicTrafficScheduler;
+        if (enableTimeWindowLease &&
             resolvedTrafficScheduler is not
                 PersistentTimeWindowTrafficScheduler)
         {

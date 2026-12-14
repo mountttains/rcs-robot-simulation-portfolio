@@ -1062,32 +1062,35 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                  })
         {
             ShowcaseVenue venue = FindSelectableVenue(venueId);
-            foreach (bool enabled in new[] { false, true })
+            foreach (int seed in new[] { 20261214, 20261215 })
             {
-                RunResult result = Run(
-                    venue,
-                    seed: 20261215,
-                    enabled: enabled,
-                    useDynamicEta: true,
-                    observedDelayGainPercent: 0,
-                    horizonCells: 4,
-                    contendedHorizonCells: 1,
-                    enableProgressDrivenHorizon: enabled,
-                    minProgressStalledConflictRobots: 3);
-                output.WriteLine(
-                    $"WAREHOUSE-PROGRESS-H3,{venueId}:" +
-                    $"{(enabled ? "progress-h3" : "off")}," +
-                    $"completed={result.Completed}," +
-                    $"throughput={result.Throughput:0.###}," +
-                    $"wait={result.WaitingRobotTicks}," +
-                    $"recovery={result.Recoveries}," +
-                    $"plans={result.PathPlans}," +
-                    $"deferred={result.LeaseDeferred}," +
-                    $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
-                    $"maxObserved={result.MaxProgressStalledConflictRobots}," +
-                    $"conflicts={result.Conflicts}");
-                Assert.Equal(0, result.Conflicts);
-                Assert.True(result.Completed > 0);
+                foreach (bool enabled in new[] { false, true })
+                {
+                    RunResult result = Run(
+                        venue,
+                        seed: seed,
+                        enabled: enabled,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        horizonCells: 4,
+                        contendedHorizonCells: 1,
+                        enableProgressDrivenHorizon: enabled,
+                        minProgressStalledConflictRobots: 3);
+                    output.WriteLine(
+                        $"WAREHOUSE-PROGRESS-H3,{venueId}:{seed}:" +
+                        $"{(enabled ? "progress-h3" : "off")}," +
+                        $"completed={result.Completed}," +
+                        $"throughput={result.Throughput:0.###}," +
+                        $"wait={result.WaitingRobotTicks}," +
+                        $"recovery={result.Recoveries}," +
+                        $"plans={result.PathPlans}," +
+                        $"deferred={result.LeaseDeferred}," +
+                        $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                        $"maxObserved={result.MaxProgressStalledConflictRobots}," +
+                        $"conflicts={result.Conflicts}");
+                    Assert.Equal(0, result.Conflicts);
+                    Assert.True(result.Completed > 0);
+                }
             }
         }
     }

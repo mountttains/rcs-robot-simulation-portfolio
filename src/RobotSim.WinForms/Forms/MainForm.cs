@@ -1004,7 +1004,8 @@ public sealed class MainForm : Form
                 lease.MinProgressStalledConflictRobots,
                 "进展收缩所需最小并发冲突车辆数");
             _timeWindowLeaseCheck.Checked =
-                _scenarioTuning.EnableTimeWindowLease;
+                _scenarioTuning.EnableTimeWindowLease ??
+                _host.Venue.RecommendsTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
                 lease.EnableFarConflictPrefixAdmission;
             _selectiveLeasePreemptionCheck.Checked =

@@ -29,7 +29,7 @@ public sealed record ScenarioTuningOptions(
     bool EnableFleetScaleStrategyPreset = false,
     int DenseFleetThreshold = 30,
     RealtimeEtaShadowOptions? RealtimeEtaShadow = null,
-    bool EnableTimeWindowLease = false,
+    bool? EnableTimeWindowLease = null,
     TimeWindowLeaseOptions? TimeWindowLease = null)
 {
     public static ScenarioTuningOptions Default { get; } = new();

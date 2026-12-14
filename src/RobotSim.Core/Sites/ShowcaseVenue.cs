@@ -34,7 +34,8 @@ public sealed class ShowcaseVenue
         string? mapFamilyName = null,
         string? mapVariantLabel = null,
         int mapVariantNumber = 0,
-        string? sourceVariantId = null)
+        string? sourceVariantId = null,
+        bool recommendsTimeWindowLease = false)
     {
         ArgumentNullException.ThrowIfNull(lanes);
         ArgumentNullException.ThrowIfNull(standbyCells);
@@ -68,6 +69,7 @@ public sealed class ShowcaseVenue
         SourceVariantId = string.IsNullOrWhiteSpace(sourceVariantId)
             ? null
             : sourceVariantId;
+        RecommendsTimeWindowLease = recommendsTimeWindowLease;
     }
 
     /// <summary>场地标识，用于切换与日志。</summary>
@@ -90,6 +92,9 @@ public sealed class ShowcaseVenue
 
     /// <summary>派生来源版本标识；基准版本为 null。</summary>
     public string? SourceVariantId { get; }
+
+    /// <summary>定向实验是否支持在该场地默认装配推荐时间窗租约配置。</summary>
+    public bool RecommendsTimeWindowLease { get; }
 
     /// <summary>一句话说明这张场地的交通特征，显示在设置页。</summary>
     public string Description { get; }
@@ -657,7 +662,8 @@ public sealed class ShowcaseVenue
                     ("P3", new GridPosition(14, 2), new GridPosition(16, 2)),
                     ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
                     ("P5", new GridPosition(20, 27), new GridPosition(22, 27))),
-                dropQueues));
+                dropQueues),
+            recommendsTimeWindowLease: !withReturnAisle);
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形
@@ -954,7 +960,8 @@ public sealed class ShowcaseVenue
             layout.Stations,
             ZoneMap.Empty,
             new[] { new ZoneRect(6, 1, 18, 28) },
-            queueCells: layout.QueueCells);
+            queueCells: layout.QueueCells,
+            recommendsTimeWindowLease: true);
     }
 
     /// <summary>仓库 B：标准双深货架仓区，多排实体货架由横纵巷道分隔。</summary>
@@ -1357,7 +1364,8 @@ public sealed class ShowcaseVenue
         IReadOnlyList<ZoneRect> lanes,
         int? generationSeed = null,
         IReadOnlyDictionary<string, IReadOnlyList<GridPosition>>?
-            queueCells = null)
+            queueCells = null,
+        bool recommendsTimeWindowLease = false)
     {
         var stationMap = new StationMap(stations, queueCells);
 
@@ -1370,7 +1378,9 @@ public sealed class ShowcaseVenue
             zones,
             lanes,
             generationSeed,
-            requireChargingStation: true);
+            requireChargingStation: true,
+            recommendsTimeWindowLease:
+                recommendsTimeWindowLease);
     }
 
     private static ShowcaseVenue Assemble(
@@ -1388,7 +1398,8 @@ public sealed class ShowcaseVenue
         string? mapFamilyName = null,
         string? mapVariantLabel = null,
         int mapVariantNumber = 0,
-        string? sourceVariantId = null)
+        string? sourceVariantId = null,
+        bool recommendsTimeWindowLease = false)
     {
         var problems = new List<string>();
         problems.AddRange(stationMap.Validate(
@@ -1515,7 +1526,8 @@ public sealed class ShowcaseVenue
             mapFamilyName,
             mapVariantLabel,
             mapVariantNumber,
-            sourceVariantId);
+            sourceVariantId,
+            recommendsTimeWindowLease);
     }
 
     private static GridPosition? FindFirstWalkable(GridMap map)

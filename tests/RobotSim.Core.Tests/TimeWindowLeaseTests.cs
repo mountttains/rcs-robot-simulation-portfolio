@@ -1344,7 +1344,7 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
-    public void ApplicationDefault_DoesNotEnableTimeWindowLease()
+    public void VenueRecommendation_ResolvesLeaseUnlessExplicitlyOverridden()
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1354,7 +1354,51 @@ public sealed class TimeWindowLeaseTests
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 AlgorithmProfile.SortingApplicationDefault);
 
-        Assert.Null(scenario.TimeWindowLeaseScheduler);
+        Assert.NotNull(scenario.TimeWindowLeaseScheduler);
+        Assert.True(
+            scenario.TimeWindowLeaseScheduler!.Options
+                .EnableProgressDrivenHorizon);
+        Assert.Equal(
+            3,
+            scenario.TimeWindowLeaseScheduler.Options
+                .MinProgressStalledConflictRobots);
+        ShowcaseVenue warehouseA = ShowcaseVenue.Selectable.Single(
+            venue => venue.Id == "warehouse-a");
+        ShowcaseVenue warehouseB = ShowcaseVenue.Selectable.Single(
+            venue => venue.Id == "warehouse-b");
+        ShowcaseVenue warehouseC = ShowcaseVenue.Selectable.Single(
+            venue => venue.Id == "warehouse-c");
+        Assert.True(warehouseA.RecommendsTimeWindowLease);
+        Assert.False(warehouseB.RecommendsTimeWindowLease);
+        Assert.False(warehouseC.RecommendsTimeWindowLease);
+        using SortingScenario explicitlyDisabled =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: false));
+        Assert.Null(explicitlyDisabled.TimeWindowLeaseScheduler);
+        using SortingScenario warehouseDefault =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                warehouseC,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+        Assert.Null(warehouseDefault.TimeWindowLeaseScheduler);
+        using SortingScenario warehouseOverride =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                warehouseC,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+        Assert.NotNull(warehouseOverride.TimeWindowLeaseScheduler);
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableFarConflictPrefixAdmission);
