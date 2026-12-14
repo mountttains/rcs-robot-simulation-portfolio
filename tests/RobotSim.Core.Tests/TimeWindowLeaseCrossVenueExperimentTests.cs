@@ -213,6 +213,36 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesActivationOffset0And4_SecondSeed()
+    {
+        RunResult offset0 = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 0);
+        RunResult offset4 = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 4);
+
+        output.WriteLine(
+            $"SORTING-CENTER-OFFSET-SEED-20261214,0," +
+            $"{offset0.Completed},{offset0.Throughput:0.###}," +
+            $"{offset0.WaitingRobotTicks},{offset0.Recoveries}," +
+            $"{offset0.LeaseDeferred},{offset0.Conflicts}");
+        output.WriteLine(
+            $"SORTING-CENTER-OFFSET-SEED-20261214,4," +
+            $"{offset4.Completed},{offset4.Throughput:0.###}," +
+            $"{offset4.WaitingRobotTicks},{offset4.Recoveries}," +
+            $"{offset4.LeaseDeferred},{offset4.Conflicts}");
+        Assert.Equal(0, offset0.Conflicts);
+        Assert.Equal(0, offset4.Conflicts);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
