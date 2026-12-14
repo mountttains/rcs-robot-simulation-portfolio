@@ -84,7 +84,8 @@ public sealed class RelayThroughputProbe
             MaxTasksPerRobot: 1,
             NoProgressTimeoutSeconds: 120.0,
             StandbyCells: standby,
-            RelayAfterDrop: relayEnabled);
+            RelayAfterDrop: relayEnabled,
+            EnableIdleEvacuation: false);
 
         var dispatcher = new SortingDispatcher(fleet, map, stations, options);
 

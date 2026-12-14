@@ -196,6 +196,42 @@ public sealed class PathSmootherTests
     }
 
     [Fact]
+    public void SimplifyWithTrafficSafety_RejectsShortcutThatAddsModerateCongestion()
+    {
+        var map = new GridMap(5, 5, 0.55);
+        GridPosition[] staircase =
+        [
+            new(0, 0),
+            new(1, 0),
+            new(1, 1),
+            new(2, 1),
+            new(2, 2),
+        ];
+        var request = new PathPlanningRequest(
+            map,
+            staircase[0],
+            staircase[^1],
+            CellPenalties: new Dictionary<GridPosition, int>
+            {
+                [new GridPosition(0, 1)] =
+                    PathCostModel.StepWeight / 10,
+            });
+
+        IReadOnlyList<GridPosition> objectiveOnly =
+            PathSmoother.SimplifyWithoutObjectiveRegression(
+                request,
+                staircase);
+        IReadOnlyList<GridPosition> trafficSafe =
+            PathSmoother.SimplifyWithTrafficSafety(
+                request,
+                staircase);
+
+        Assert.NotEqual(staircase, objectiveOnly);
+        Assert.Contains(new GridPosition(0, 1), objectiveOnly);
+        Assert.Equal(staircase, trafficSafe);
+    }
+
+    [Fact]
     public void Fleet_SmoothsPathPortResultBeforeExecution()
     {
         var map = new GridMap(5, 5, 0.55);

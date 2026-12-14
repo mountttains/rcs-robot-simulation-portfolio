@@ -62,6 +62,9 @@ public class ApplicationDefaultsTests
             snapshot.ExecutionProfile.FleetTuning
                 .MaxEventReplansPerGoal);
         Assert.Equal(
+            EventReplanTrigger.TargetGoalCellCleared,
+            snapshot.ExecutionProfile.FleetTuning.EventReplanTrigger);
+        Assert.Equal(
             1,
             snapshot.ExecutionProfile.FleetTuning
                 .SegmentReservationCells);
@@ -119,6 +122,76 @@ public class ApplicationDefaultsTests
         // 上料侧提供 5×3 个槽位；10 个格口各有服务位 + 队列位，
         // 因此格口预占准入不再把首批并行度压到 10。
         Assert.Equal(15, assigned);
+    }
+
+    [Fact]
+    public void SortingApplication_AppliesConfigurableCapacityAndTaskDepth()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    PickupServiceCapacity: 2,
+                    DropServiceCapacity: 2,
+                    TaskQueueDepthPerRobot: 3,
+                    TrafficAwarePlanning: true,
+                    UseHardTrafficBlockers: false,
+                    RetreatIntoPeersPath: false,
+                    AvoidDeadlockReentry: false,
+                    CooperativeEvacuation: false,
+                    ResetRecoveryBudgetAfterFailure: true,
+                    EnablePathSmoothing: false,
+                    RelayAfterDrop: true,
+                    EnableGoalReleaseReplanning: false));
+
+        Assert.All(
+            scenario.Stations.GetByKind(StationKind.Pickup),
+            station => Assert.Equal(2, station.ServiceCapacity));
+        Assert.All(
+            scenario.Stations.GetByKind(StationKind.Drop),
+            station => Assert.Equal(2, station.ServiceCapacity));
+
+        ExperimentTaskProfile taskProfile =
+            scenario.CaptureRuntimeSnapshot(version: 1)
+                .ExecutionProfile.Task;
+        Assert.Equal(2, taskProfile.MinimumPickupServiceCapacity);
+        Assert.Equal(2, taskProfile.MaximumPickupServiceCapacity);
+        Assert.Equal(2, taskProfile.MinimumDropServiceCapacity);
+        Assert.Equal(2, taskProfile.MaximumDropServiceCapacity);
+        Assert.Equal(3, taskProfile.TaskQueueDepthPerRobot);
+        Assert.Equal(
+            SortingScenario.DefaultRobotCount * 3,
+            taskProfile.MaxOpenTasks);
+        FleetTuningOptions fleetTuning =
+            scenario.Fleet.Tuning;
+        Assert.True(fleetTuning.TrafficAwarePlanning);
+        Assert.False(fleetTuning.UseHardTrafficBlockers);
+        Assert.False(fleetTuning.RetreatIntoPeersPath);
+        Assert.False(fleetTuning.AvoidDeadlockReentry);
+        Assert.False(fleetTuning.CooperativeEvacuation);
+        Assert.True(fleetTuning.ResetRecoveryBudgetAfterFailure);
+        Assert.False(scenario.Fleet.EnablePathSmoothing);
+        Assert.True(taskProfile.RelayAfterDrop);
+        Assert.False(fleetTuning.EventDrivenReplanning);
+        Assert.Equal(0, fleetTuning.MaxEventReplansPerGoal);
+    }
+
+    [Fact]
+    public void SortingApplication_RejectsCapacityWithoutEnoughMapQueueCells()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    DropServiceCapacity: 3)));
     }
 
     [Fact]
