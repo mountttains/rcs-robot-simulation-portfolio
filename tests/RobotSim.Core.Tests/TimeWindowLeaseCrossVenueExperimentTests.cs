@@ -170,6 +170,42 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         Assert.Equal(0, validity8.Conflicts);
     }
 
+    [Fact]
+    public void WarehouseA_ComparesActivationOffset0And4()
+    {
+        ShowcaseVenue venue =
+            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+        RunResult offset0 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 0);
+        RunResult offset4 = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true,
+            activationOffsetTicks: 4);
+
+        output.WriteLine(
+            $"WAREHOUSE-A-OFFSET,0,{offset0.Completed}," +
+            $"{offset0.Throughput:0.###}," +
+            $"{offset0.WaitingRobotTicks},{offset0.Recoveries}," +
+            $"{offset0.LeaseDeferred}," +
+            $"events={string.Join('|', offset0.RecoveryEvents)}");
+        output.WriteLine(
+            $"WAREHOUSE-A-OFFSET,4,{offset4.Completed}," +
+            $"{offset4.Throughput:0.###}," +
+            $"{offset4.WaitingRobotTicks},{offset4.Recoveries}," +
+            $"{offset4.LeaseDeferred}," +
+            $"events={string.Join('|', offset4.RecoveryEvents)}");
+        output.WriteLine(
+            DescribeFirstRouteDivergence(offset0, offset4));
+        Assert.Equal(0, offset0.Conflicts);
+        Assert.Equal(0, offset4.Conflicts);
+    }
+
     private static string DescribeFirstRouteDivergence(
         RunResult fixedRun,
         RunResult dynamicRun)
@@ -260,7 +296,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int seed,
         bool enabled,
         bool useDynamicEta = true,
-        int validityTicks = 5)
+        int validityTicks = 5,
+        int activationOffsetTicks = 0)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -279,6 +316,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         HorizonCells: 4,
                         SafetyBufferTicks: 2,
                         ValidityTicks: validityTicks,
+                        ActivationOffsetTicks:
+                            activationOffsetTicks,
                         UseDynamicEta: useDynamicEta)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =

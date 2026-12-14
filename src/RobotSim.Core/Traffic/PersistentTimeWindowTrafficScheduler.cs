@@ -7,6 +7,7 @@ public sealed record TimeWindowLeaseOptions(
     int HorizonCells = 4,
     int SafetyBufferTicks = 2,
     int ValidityTicks = 5,
+    int ActivationOffsetTicks = 0,
     int AdaptiveTailDivisor = 2,
     int MaxAdaptiveTailTicks = 120,
     bool UseDynamicEta = true,
@@ -36,6 +37,13 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(ValidityTicks),
                 ValidityTicks,
                 "时间窗租约有效期必须在 1..600 tick 内。");
+        }
+        if (ActivationOffsetTicks is < 0 or > 600)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ActivationOffsetTicks),
+                ActivationOffsetTicks,
+                "时间窗激活偏移必须在 0..600 tick 内。");
         }
         if (AdaptiveTailDivisor is < 0 or > 100)
         {
@@ -1021,6 +1029,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 : SaturatingAdd(
                     tick,
                     (long)(index + 1) * ticksPerCell);
+            start = SaturatingAdd(
+                start,
+                Options.ActivationOffsetTicks);
             long end = estimate is { P95UpperEntryTick: { } p95 }
                 ? Math.Max(start + 1, p95)
                 : SaturatingAdd(

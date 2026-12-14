@@ -333,6 +333,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _leaseHorizonInput = new();
     private readonly NumericUpDown _leaseValidityInput = new();
     private readonly NumericUpDown _leaseSafetyBufferInput = new();
+    private readonly NumericUpDown _leaseActivationOffsetInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
     private readonly UiSwitch _retreatIntoPeersPathCheck = new();
@@ -944,6 +945,12 @@ public sealed class MainForm : Form
                 600,
                 lease.SafetyBufferTicks,
                 "时间窗租约安全缓冲");
+            ConfigureIntegerInput(
+                _leaseActivationOffsetInput,
+                0,
+                600,
+                lease.ActivationOffsetTicks,
+                "时间窗租约激活偏移");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease;
             _leaseHorizonInput.Enabled =
@@ -951,6 +958,8 @@ public sealed class MainForm : Form
             _leaseValidityInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseActivationOffsetInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _scenarioTuningNote.Text =
                 $"当前地图可配置上料 1..{pickupMaximum}、格口 1..{dropMaximum}；" +
@@ -2003,7 +2012,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 13,
+            RowCount = 14,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -4069,6 +4078,11 @@ public sealed class MainForm : Form
             12,
             "租约安全缓冲(拍)",
             _leaseSafetyBufferInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            13,
+            "租约激活偏移(拍)",
+            _leaseActivationOffsetInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4787,6 +4801,8 @@ public sealed class MainForm : Form
             _leaseValidityInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseActivationOffsetInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
         };
 
@@ -7770,6 +7786,8 @@ public sealed class MainForm : Form
                         (int)_leaseHorizonInput.Value,
                     SafetyBufferTicks:
                         (int)_leaseSafetyBufferInput.Value,
+                    ActivationOffsetTicks:
+                        (int)_leaseActivationOffsetInput.Value,
                     ValidityTicks:
                         (int)_leaseValidityInput.Value,
                     AdaptiveTailDivisor:
