@@ -345,6 +345,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _minPressureDeferredRobotsInput = new();
     private readonly NumericUpDown _minPressureDeferredTicksInput = new();
     private readonly NumericUpDown _pressureLeaseSuspensionTicksInput = new();
+    private readonly NumericUpDown _pressureLeaseSuspensionProbeInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -1033,6 +1034,12 @@ public sealed class MainForm : Form
                 100_000,
                 lease.PressureLeaseSuspensionTicks,
                 "压力触发租约退场持续拍数");
+            ConfigureIntegerInput(
+                _pressureLeaseSuspensionProbeInput,
+                0,
+                100_000,
+                lease.PressureLeaseSuspensionProbeTicks,
+                "压力退场无进展提前回滚拍数；0 表示关闭");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease ??
                 FleetScaleStrategyPresets.RecommendsTimeWindowLease(
@@ -1110,6 +1117,9 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked &&
                 _pressureLeaseSuspensionCheck.Checked;
             _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _pressureLeaseSuspensionCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
@@ -4305,6 +4315,11 @@ public sealed class MainForm : Form
             24,
             "租约退场持续(拍)",
             _pressureLeaseSuspensionTicksInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            25,
+            "退场无进展回滚(拍)",
+            _pressureLeaseSuspensionProbeInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -5092,6 +5107,9 @@ public sealed class MainForm : Form
             _pressureLeaseSuspensionTicksInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
         };
         _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
         {
@@ -5137,6 +5155,9 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked &&
                 _pressureLeaseSuspensionCheck.Checked;
             _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
                 _timeWindowLeaseCheck.Checked &&
                 _pressureLeaseSuspensionCheck.Checked;
         };
@@ -8204,7 +8225,9 @@ public sealed class MainForm : Form
                     MinPressureLeaseDeferredTicks:
                         (int)_minPressureDeferredTicksInput.Value,
                     PressureLeaseSuspensionTicks:
-                        (int)_pressureLeaseSuspensionTicksInput.Value));
+                        (int)_pressureLeaseSuspensionTicksInput.Value,
+                    PressureLeaseSuspensionProbeTicks:
+                        (int)_pressureLeaseSuspensionProbeInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9843,6 +9866,7 @@ public sealed class MainForm : Form
             $"压力退场 {leases.CurrentLeaseSuspendedRobotCount} 当前/" +
             $"{leases.LeaseSuspensionActivationCount:N0} 次 · " +
             $"重入 {leases.LeaseSuspensionReentryCount:N0} · " +
+            $"无进展回滚 {leases.LeaseSuspensionEarlyReentryCount:N0} · " +
             $"门禁退场放行 {leases.LeaseSuspensionAdmissionBypassCount:N0} · " +
             $"压力暂缓 {leases.CurrentPressureLeaseDeferredRobotCount} 当前/" +
             $"{leases.MaxPressureLeaseDeferredRobotsObserved} 峰值";

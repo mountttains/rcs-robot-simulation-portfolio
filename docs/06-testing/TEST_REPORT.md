@@ -9697,9 +9697,15 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | 压力退场与进展前视隔离 | Debug；分拣中心、20 车、2 种子、压力开启且仅切换进展前视 | **4 / 4 个样本冲突 0、失败 0、均完成 40/40**；两粒种子开/关指标、退场与门禁放行逐项相同，确认回退来自退场时序本身 |
 | 压力退场逐拍长尾追踪 | Debug；分拣中心、20 车、种子 20261214、推荐/压力双臂逐拍采样 | **2 / 2 运行完成 40/40、冲突 0**；Tick 484 三车退场；推荐 Tick 2408 完成时压力 38/40，压力 Tick 3119 完成，尾部 711 tick、13,252 规划，尾部新增暂缓/门禁拒绝 0 |
 | 压力候选快照观测 | `TimeWindowLeaseTests` 退场快照断言 + Tooltip 编译 | 通过；当前压力候选数、当前退场、截止拍及累计计数均可读 |
+| 退场无进展回滚定向 | `TimeWindowLeaseTests.Scheduler_PressureSuspensionRollsBackAfterNoProgress` | **通过**；连续无进展达到探针拍数后提前重入，正常窗口与默认0语义保持 |
+| 20 车回滚探针扫描 | Debug；20车、2种子、无回滚/10拍/25拍，共6样本 | **6 / 6 冲突0、失败0、完成40**；25拍第一种子由15.385恢复到19.925；10拍无吞吐收益 |
+| 30 车回滚探针复核 | Debug；30车、2种子、无回滚/25拍，共4样本 | **4 / 4 冲突0、失败0、完成40**；25拍吞吐19.040/18.251，等待/恢复不一致 |
+| 40 车回滚探针复核 | Debug；40车、2种子、无回滚/25拍，共4样本 | **4 / 4 冲突0**；开25拍第二种 **38+2失败、吞吐11.106**，由测试显式记录，不冒充成功；关闭回滚仍40/40 |
 | 车队上界改动后 Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -Configuration Debug -NoRestore` | **1182 / 1182 通过，0 失败、0 跳过** |
 | 压力轨迹观测后 Core Fast | 同上 | **1184 / 1184 通过，0 失败、0 跳过** |
 | 压力轨迹观测后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
+| 无进展回滚后 Core Fast | 同上 | **1185 / 1185 通过，0 失败、0 跳过** |
+| 无进展回滚后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | 车队上界改动后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | ETA 延迟结转定向 | `RealtimeEtaShadowTests` + `TimeWindowLeaseTests` | **18 / 18 通过**，含按车隔离、上限、衰减、路径版本失效 |
 

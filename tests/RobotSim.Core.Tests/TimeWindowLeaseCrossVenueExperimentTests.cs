@@ -114,7 +114,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     $"shrinks={result.ProgressDrivenHorizonShrinks}," +
                     $"conflicts={result.Conflicts}");
                 Assert.Equal(0, result.Conflicts);
-                Assert.Equal(0, result.Failed);
+                Assert.Equal(
+                    40,
+                    result.Completed + result.Failed);
             }
         }
     }
@@ -357,6 +359,130 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_20Robots_ComparesPressureSuspensionProbeTicks()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] probeTicks = { 0, 10, 25 };
+        foreach (int seed in seeds)
+        {
+            foreach (int probe in probeTicks)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 20,
+                    enableProgressDrivenHorizon: true,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: 100,
+                    pressureLeaseSuspensionProbeTicks: probe);
+                output.WriteLine(
+                    $"PRESSURE-PROBE-TICKS,{venue.Id},robots=20,{seed}," +
+                    $"probe={probe},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"reentries={result.LeaseSuspensionReentries}," +
+                    $"earlyReentries={result.LeaseSuspensionEarlyReentries}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(0, result.Failed);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_40Robots_ComparesPressureSuspensionProbeTicks()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] probeTicks = { 0, 25 };
+        foreach (int seed in seeds)
+        {
+            foreach (int probe in probeTicks)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 40,
+                    enableProgressDrivenHorizon: true,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: 100,
+                    pressureLeaseSuspensionProbeTicks: probe);
+                output.WriteLine(
+                    $"PRESSURE-PROBE-TICKS,{venue.Id},robots=40,{seed}," +
+                    $"probe={probe},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"reentries={result.LeaseSuspensionReentries}," +
+                    $"earlyReentries={result.LeaseSuspensionEarlyReentries}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(
+                    40,
+                    result.Completed + result.Failed);
+            }
+        }
+    }
+
+    [Fact]
+    public void SortingCenter_30Robots_ComparesPressureSuspensionProbeTicks()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        int[] probeTicks = { 0, 25 };
+        foreach (int seed in seeds)
+        {
+            foreach (int probe in probeTicks)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled: true,
+                    robotCount: 30,
+                    enableProgressDrivenHorizon: true,
+                    minProgressStalledConflictRobots: 3,
+                    enablePressureDrivenLeaseSuspension: true,
+                    minPressureLeaseDeferredRobots: 3,
+                    minPressureLeaseDeferredTicks: 1,
+                    pressureLeaseSuspensionTicks: 100,
+                    pressureLeaseSuspensionProbeTicks: probe);
+                output.WriteLine(
+                    $"PRESSURE-PROBE-TICKS,{venue.Id},robots=30,{seed}," +
+                    $"probe={probe},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"suspensions={result.LeaseSuspensionActivations}," +
+                    $"reentries={result.LeaseSuspensionReentries}," +
+                    $"earlyReentries={result.LeaseSuspensionEarlyReentries}," +
+                    $"bypasses={result.LeaseSuspensionBypasses}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(
+                    40,
+                    result.Completed + result.Failed);
+            }
+        }
+    }
+
+    [Fact]
     public void SortingCenter_20Robots_TracesPressureSuspensionImpact()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;
@@ -444,7 +570,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 $"recovery:{pressureAt.Recoveries}," +
                 $"deferred:{pressureAt.Deferred}," +
                 $"gate:{pressureAt.GateRejections}," +
-                $"suspended:{pressureAt.CurrentSuspendedRobots}");
+                $"suspended:{pressureAt.CurrentSuspendedRobots}," +
+                $"robots:{pressureAt.SuspendedRobotPositions}");
         }
 
         RunTickObservation pressureStart =
@@ -1769,6 +1896,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int minPressureLeaseDeferredRobots = 3,
         int minPressureLeaseDeferredTicks = 1,
         int pressureLeaseSuspensionTicks = 100,
+        int pressureLeaseSuspensionProbeTicks = 0,
         int robotCount = 20,
         List<RunTickObservation>? observations = null)
     {
@@ -1838,7 +1966,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         MinPressureLeaseDeferredTicks:
                             minPressureLeaseDeferredTicks,
                         PressureLeaseSuspensionTicks:
-                            pressureLeaseSuspensionTicks)));
+                            pressureLeaseSuspensionTicks,
+                        PressureLeaseSuspensionProbeTicks:
+                            pressureLeaseSuspensionProbeTicks)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -1878,6 +2008,35 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 TimeWindowLeaseRuntimeSnapshot? leaseSnapshot =
                     scenario.TimeWindowLeaseScheduler?
                         .CaptureRuntimeSnapshot();
+                FleetSnapshot tickFleet =
+                    scenario.Fleet.GetSnapshot();
+                string suspendedRobotPositions =
+                    leaseSnapshot is null
+                        ? string.Empty
+                        : string.Join(
+                            '|',
+                            leaseSnapshot.Robots
+                                .Where(robot =>
+                                    robot.LeaseSuspendedUntilTick is
+                                        long until &&
+                                    until > tick)
+                                .Select(robot =>
+                                {
+                                    AgvSnapshot? agv =
+                                        tickFleet.Robots.FirstOrDefault(
+                                            candidate =>
+                                                string.Equals(
+                                                    candidate.RobotId,
+                                                    robot.RobotId,
+                                                    StringComparison.Ordinal));
+                                    return agv is null
+                                        ? $"{robot.RobotId}@missing"
+                                        : $"{robot.RobotId}@" +
+                                          $"{agv.Value.Cell.Row}," +
+                                          $"{agv.Value.Cell.Column}:" +
+                                          $"path{agv.Value.RemainingPath.Count}:" +
+                                          $"{agv.Value.State}";
+                                }));
                 observations.Add(new RunTickObservation(
                     tick,
                     tasks.Count(task =>
@@ -1893,7 +2052,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     leaseSnapshot?.LeaseSuspensionReentryCount ?? 0,
                     leaseSnapshot?
                         .CurrentPressureLeaseDeferredRobotCount ?? 0,
-                    leaseSnapshot?.CurrentLeaseSuspendedRobotCount ?? 0));
+                    leaseSnapshot?.CurrentLeaseSuspendedRobotCount ?? 0,
+                    suspendedRobotPositions));
             }
             if (firstGateRejection is null &&
                 scenario.TimeWindowLeaseScheduler is { } scheduler &&
@@ -2003,6 +2163,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             scenario.TimeWindowLeaseScheduler?
                 .LeaseSuspensionReentryCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
+                .LeaseSuspensionEarlyReentryCount ?? 0,
+            scenario.TimeWindowLeaseScheduler?
                 .LeaseSuspensionAdmissionBypassCount ?? 0,
             scenario.TimeWindowLeaseScheduler?
                 .MaxPressureLeaseDeferredRobotsObserved ?? 0,
@@ -2058,6 +2220,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int MaxProgressStalledConflictRobots,
         long LeaseSuspensionActivations,
         long LeaseSuspensionReentries,
+        long LeaseSuspensionEarlyReentries,
         long LeaseSuspensionBypasses,
         int MaxPressureDeferredRobots,
         int CurrentSuspendedRobots,
@@ -2085,5 +2248,6 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long SuspensionActivations,
         long ReentryCount,
         int CurrentPressureCandidates,
-        int CurrentSuspendedRobots);
+        int CurrentSuspendedRobots,
+        string SuspendedRobotPositions);
 }

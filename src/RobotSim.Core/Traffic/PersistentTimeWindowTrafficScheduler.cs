@@ -29,7 +29,8 @@ public sealed record TimeWindowLeaseOptions(
     bool EnablePressureDrivenLeaseSuspension = false,
     int MinPressureLeaseDeferredRobots = 3,
     int MinPressureLeaseDeferredTicks = 1,
-    int PressureLeaseSuspensionTicks = 100)
+    int PressureLeaseSuspensionTicks = 100,
+    int PressureLeaseSuspensionProbeTicks = 0)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -158,6 +159,13 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(PressureLeaseSuspensionTicks),
                 PressureLeaseSuspensionTicks,
                 "压力触发租约退场的持续拍数必须在 1..100000 内。");
+        }
+        if (PressureLeaseSuspensionProbeTicks is < 0 or > 100_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PressureLeaseSuspensionProbeTicks),
+                PressureLeaseSuspensionProbeTicks,
+                "压力退场无进展回滚拍数必须在 0..100000 内；0 表示关闭。");
         }
     }
 }
@@ -357,6 +365,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>累计租约退场到期后重新恢复租约准入的次数。</summary>
     public long LeaseSuspensionReentryCount { get; init; }
+
+    /// <summary>因退场内持续无进展而被进展探针提前恢复租约准入的次数。</summary>
+    public long LeaseSuspensionEarlyReentryCount { get; init; }
 
     /// <summary>租约退场期间自动预约通过硬门禁时未使用租约令牌的累计次数。</summary>
     public long LeaseSuspensionAdmissionBypassCount { get; init; }
@@ -1177,6 +1188,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _maxProgressStalledConflictRobotsObserved;
     private long _leaseSuspensionActivationCount;
     private long _leaseSuspensionReentryCount;
+    private long _leaseSuspensionEarlyReentryCount;
     private long _leaseSuspensionAdmissionBypassCount;
     private int _maxPressureLeaseDeferredRobotsObserved;
     private int _currentPressureLeaseDeferredRobotCount;
@@ -1195,6 +1207,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _leaseSuspendedUntilByRobot =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (
+        GridPosition Cell,
+        int RemainingCells)> _leaseSuspensionProgressBaselineByRobot =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long>
+        _leaseSuspensionProgressObservedAtByRobot =
+            new(StringComparer.Ordinal);
     private readonly HashSet<string> _progressStalledRobots =
         new(StringComparer.Ordinal);
     private long _lastScheduleTick;
@@ -1297,6 +1316,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public long LeaseSuspensionReentryCount =>
         _leaseSuspensionReentryCount;
+
+    public long LeaseSuspensionEarlyReentryCount =>
+        _leaseSuspensionEarlyReentryCount;
 
     public long LeaseSuspensionAdmissionBypassCount =>
         _leaseSuspensionAdmissionBypassCount;
@@ -1531,6 +1553,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _leaseSuspensionActivationCount,
             LeaseSuspensionReentryCount =
                 _leaseSuspensionReentryCount,
+            LeaseSuspensionEarlyReentryCount =
+                _leaseSuspensionEarlyReentryCount,
             LeaseSuspensionAdmissionBypassCount =
                 _leaseSuspensionAdmissionBypassCount,
             MaxPressureLeaseDeferredRobotsObserved =
@@ -1640,6 +1664,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
             }
 
             _leaseSuspendedUntilByRobot.Remove(robotId);
+            _leaseSuspensionProgressBaselineByRobot.Remove(robotId);
+            _leaseSuspensionProgressObservedAtByRobot.Remove(robotId);
             _leaseSuspensionReentryCount = SaturatingAdd(
                 _leaseSuspensionReentryCount,
                 1);
@@ -1681,6 +1707,15 @@ public sealed class PersistentTimeWindowTrafficScheduler
         {
             _leaseSuspendedUntilByRobot[robotId] =
                 suspendedUntilTick;
+            (
+                GridPosition Cell,
+                int RemainingCells,
+                long PathRevision) progress =
+                _horizonProgress[robotId];
+            _leaseSuspensionProgressBaselineByRobot[robotId] =
+                (progress.Cell, progress.RemainingCells);
+            _leaseSuspensionProgressObservedAtByRobot[robotId] =
+                tick;
             _leaseSuspensionActivationCount = SaturatingAdd(
                 _leaseSuspensionActivationCount,
                 1);
@@ -1688,6 +1723,79 @@ public sealed class PersistentTimeWindowTrafficScheduler
             _leaseConflictByRobot.Remove(robotId);
             _deferralSinceByRobot.Remove(robotId);
         }
+    }
+
+    private void UpdateLeaseSuspensionProgress(long tick)
+    {
+        if (Options.PressureLeaseSuspensionProbeTicks <= 0 ||
+            _leaseSuspendedUntilByRobot.Count == 0)
+        {
+            return;
+        }
+
+        foreach (string robotId in
+                 _leaseSuspendedUntilByRobot.Keys.ToArray())
+        {
+            if (!_horizonProgress.TryGetValue(
+                    robotId,
+                    out (
+                        GridPosition Cell,
+                        int RemainingCells,
+                        long PathRevision) current))
+            {
+                RestoreLeaseSuspensionEarly(robotId);
+                continue;
+            }
+
+            if (!_leaseSuspensionProgressBaselineByRobot.TryGetValue(
+                    robotId,
+                    out (
+                        GridPosition Cell,
+                        int RemainingCells) baseline) ||
+                !_leaseSuspensionProgressObservedAtByRobot.TryGetValue(
+                    robotId,
+                    out long observedAt))
+            {
+                _leaseSuspensionProgressBaselineByRobot[robotId] =
+                    (current.Cell, current.RemainingCells);
+                _leaseSuspensionProgressObservedAtByRobot[robotId] =
+                    tick;
+                continue;
+            }
+
+            bool progressed =
+                current.Cell != baseline.Cell ||
+                current.RemainingCells < baseline.RemainingCells;
+            if (progressed)
+            {
+                _leaseSuspensionProgressBaselineByRobot[robotId] =
+                    (current.Cell, current.RemainingCells);
+                _leaseSuspensionProgressObservedAtByRobot[robotId] =
+                    tick;
+                continue;
+            }
+
+            if (tick - observedAt <
+                Options.PressureLeaseSuspensionProbeTicks)
+            {
+                continue;
+            }
+
+            RestoreLeaseSuspensionEarly(robotId);
+        }
+    }
+
+    private void RestoreLeaseSuspensionEarly(string robotId)
+    {
+        _leaseSuspendedUntilByRobot.Remove(robotId);
+        _leaseSuspensionProgressBaselineByRobot.Remove(robotId);
+        _leaseSuspensionProgressObservedAtByRobot.Remove(robotId);
+        _leaseSuspensionReentryCount = SaturatingAdd(
+            _leaseSuspensionReentryCount,
+            1);
+        _leaseSuspensionEarlyReentryCount = SaturatingAdd(
+            _leaseSuspensionEarlyReentryCount,
+            1);
     }
 
     private void UpdateProgressDrivenHorizonState(
@@ -1783,6 +1891,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                      .ToArray())
         {
             _leaseSuspendedUntilByRobot.Remove(robotId);
+            _leaseSuspensionProgressBaselineByRobot.Remove(robotId);
+            _leaseSuspensionProgressObservedAtByRobot.Remove(robotId);
         }
         ExpireLeaseSuspensions(request.Tick);
         foreach (string robotId in _deferralSinceByRobot.Keys
@@ -1873,6 +1983,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _contendedHorizonCooldownRemaining--;
             }
         }
+        UpdateLeaseSuspensionProgress(request.Tick);
         UpdatePressureDrivenLeaseSuspensions(request.Tick);
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
@@ -2704,12 +2815,15 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _maxProgressStalledConflictRobotsObserved = 0;
         _leaseSuspensionActivationCount = 0;
         _leaseSuspensionReentryCount = 0;
+        _leaseSuspensionEarlyReentryCount = 0;
         _leaseSuspensionAdmissionBypassCount = 0;
         _maxPressureLeaseDeferredRobotsObserved = 0;
         _currentPressureLeaseDeferredRobotCount = 0;
         _horizonProgress.Clear();
         _progressStalledRobots.Clear();
         _leaseSuspendedUntilByRobot.Clear();
+        _leaseSuspensionProgressBaselineByRobot.Clear();
+        _leaseSuspensionProgressObservedAtByRobot.Clear();
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

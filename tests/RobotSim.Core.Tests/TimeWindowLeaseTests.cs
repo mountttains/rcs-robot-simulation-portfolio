@@ -1114,6 +1114,67 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_PressureSuspensionRollsBackAfterNoProgress()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 4,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnablePressureDrivenLeaseSuspension: true,
+                MinPressureLeaseDeferredRobots: 1,
+                MinPressureLeaseDeferredTicks: 1,
+                PressureLeaseSuspensionTicks: 10,
+                PressureLeaseSuspensionProbeTicks: 2));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        Assert.True(scheduler.LeaseTable.ReplaceRobotLeases(
+            "R02",
+            pathRevision: 1,
+            Window(next, 0, 100),
+            currentTick: 0,
+            validUntilTick: 100).Granted);
+
+        scheduler.Schedule(Request(
+            tick: 0,
+            Context("R01", current, next)));
+        scheduler.Schedule(Request(
+            tick: 1,
+            Context(
+                "R01",
+                current,
+                next,
+                schedulingWaitSinceTick: 0)));
+        Assert.Equal(1, scheduler.CurrentLeaseSuspendedRobotCount);
+
+        scheduler.Schedule(Request(
+            tick: 2,
+            Context(
+                "R01",
+                current,
+                next,
+                schedulingWaitSinceTick: 0)));
+        Assert.Equal(1, scheduler.CurrentLeaseSuspendedRobotCount);
+        Assert.Equal(0, scheduler.LeaseSuspensionEarlyReentryCount);
+
+        scheduler.Schedule(Request(
+            tick: 3,
+            Context(
+                "R01",
+                current,
+                next,
+                schedulingWaitSinceTick: 0)));
+        Assert.Equal(0, scheduler.CurrentLeaseSuspendedRobotCount);
+        Assert.Equal(1, scheduler.LeaseSuspensionEarlyReentryCount);
+        Assert.Equal(1, scheduler.LeaseSuspensionReentryCount);
+        Assert.Equal(
+            1,
+            scheduler.CaptureRuntimeSnapshot()
+                .LeaseSuspensionEarlyReentryCount);
+    }
+
+    [Fact]
     public void Scheduler_AdmitsPathInstalledAfterMainScheduleInSameTick()
     {
         GridPosition[] route =
@@ -1589,6 +1650,10 @@ public sealed class TimeWindowLeaseTests
             100,
             TimeWindowLeaseOptions.Default
                 .PressureLeaseSuspensionTicks);
+        Assert.Equal(
+            0,
+            TimeWindowLeaseOptions.Default
+                .PressureLeaseSuspensionProbeTicks);
         Assert.True(
             TimeWindowLeaseOptions.Recommended
                 .EnableProgressDrivenHorizon);
