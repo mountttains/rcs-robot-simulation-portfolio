@@ -304,6 +304,84 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_SelectivelyPreemptsOnlyConflictingLowPriorityLeases()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableSelectivePriorityPreemption: true));
+        GridPosition[] highPath =
+        {
+            new(0, 0),
+            new(0, 1),
+            new(0, 2),
+        };
+        GridPosition lowNear = new(1, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                new[]
+                {
+                    new TimeWindowLeaseWindow(lowNear, 0, 100),
+                    new TimeWindowLeaseWindow(highPath[2], 0, 100),
+                },
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+        scheduler.Schedule(Request(tick: 0));
+        var high = new TrafficSchedulingRobotContext(
+            "R01",
+            highPath[0],
+            isTrafficDecisionCandidate: true,
+            hasActivePath: true,
+            needsReservationRequest: true,
+            requestedSegment: new[] { highPath[0], highPath[1] },
+            heldCells: new[] { highPath[0] },
+            schedulingWaitSinceTick: -1,
+            taskPriority: 9,
+            remainingPathCellCount: 2,
+            remainingPathCells: highPath,
+            estimatedTicksPerCell: 5,
+            pathRevision: 1);
+
+        TrafficSchedulingDecision decision =
+            scheduler.AdmitInstalledPath(
+                high,
+                tick: 0,
+                new Dictionary<string, int>
+                {
+                    ["R01"] = 0,
+                    ["R02"] = 1,
+                });
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            decision.Action);
+        TimeWindowLease[] remaining = scheduler.LeaseTable
+            .CaptureLeases()
+            .ToArray();
+        Assert.Contains(
+            remaining,
+            lease =>
+                lease.RobotId == "R01" &&
+                lease.Cell == highPath[2]);
+        Assert.Contains(
+            remaining,
+            lease =>
+                lease.RobotId == "R02" &&
+                lease.Cell == lowNear);
+        Assert.DoesNotContain(
+            remaining,
+            lease =>
+                lease.RobotId == "R02" &&
+                lease.Cell == highPath[2]);
+        Assert.Equal(1, scheduler.SelectivePriorityPreemptionCount);
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -704,6 +782,9 @@ public sealed class TimeWindowLeaseTests
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableFarConflictPrefixAdmission);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableSelectivePriorityPreemption);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }

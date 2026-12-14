@@ -12,7 +12,8 @@ public sealed record TimeWindowLeaseOptions(
     int MaxAdaptiveTailTicks = 120,
     bool UseDynamicEta = true,
     int MaxActiveLeases = 10_000,
-    bool EnableFarConflictPrefixAdmission = false)
+    bool EnableFarConflictPrefixAdmission = false,
+    bool EnableSelectivePriorityPreemption = false)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -176,6 +177,9 @@ public sealed record TimeWindowLeaseRuntimeSnapshot(
 
     /// <summary>因远期格冲突而保留近端租约前缀的累计截断次数。</summary>
     public int ConflictPrefixTruncationCount { get; init; }
+
+    /// <summary>只撤销真正冲突的低优先级租约的累计次数。</summary>
+    public int SelectivePriorityPreemptionCount { get; init; }
 
     public static TimeWindowLeaseRuntimeSnapshot Disabled { get; } =
         new(
@@ -760,6 +764,76 @@ public sealed class TimeWindowLeaseTable
         return tokens.Count;
     }
 
+    /// <summary>
+    /// 只撤销与申请窗口真正重叠、且允许被抢占的低优先级租约。
+    /// </summary>
+    /// <remarks>
+    /// 先收集完整冲突集合并验证每个阻塞方都可抢占；任一阻塞方不可抢占时保持原表
+    /// 不变。原子性约束的是“是否允许撤销”，不是只保留第一条冲突。
+    /// </remarks>
+    public TimeWindowLeaseResult RevokeConflictingLeases(
+        string requestingRobotId,
+        IReadOnlyList<TimeWindowLeaseWindow> windows,
+        long currentTick,
+        Func<string, bool> canPreemptRobot)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(requestingRobotId);
+        ArgumentNullException.ThrowIfNull(windows);
+        ArgumentNullException.ThrowIfNull(canPreemptRobot);
+        if (currentTick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(currentTick));
+        }
+
+        Expire(currentTick);
+        TimeWindowLeaseWindow[] requested = windows.ToArray();
+        TimeWindowLease[] conflicts = _leases.Values
+            .Where(lease =>
+                !string.Equals(
+                    lease.RobotId,
+                    requestingRobotId,
+                    StringComparison.Ordinal) &&
+                requested.Any(window =>
+                    lease.Cell == window.Cell &&
+                    Overlaps(
+                        window.StartTick,
+                        window.EndTick,
+                        lease.StartTick,
+                        lease.EndTick)))
+            .OrderBy(lease => lease.Cell.Row)
+            .ThenBy(lease => lease.Cell.Column)
+            .ThenBy(lease => lease.RobotId, StringComparer.Ordinal)
+            .ThenBy(lease => lease.StartTick)
+            .ThenBy(lease => lease.Token, StringComparer.Ordinal)
+            .ToArray();
+        if (conflicts.Length == 0)
+        {
+            return new TimeWindowLeaseResult(
+                true,
+                "TIME_WINDOW_NO_CONFLICT",
+                Leases: Array.Empty<TimeWindowLease>());
+        }
+
+        TimeWindowLease? denied = conflicts.FirstOrDefault(lease =>
+            !canPreemptRobot(lease.RobotId));
+        if (denied is not null)
+        {
+            return TimeWindowLeaseResult.Rejected(
+                "TIME_WINDOW_PREEMPTION_DENIED",
+                denied.RobotId,
+                denied.Cell);
+        }
+
+        foreach (TimeWindowLease lease in conflicts)
+        {
+            Revoke(lease.Token);
+        }
+        return new TimeWindowLeaseResult(
+            true,
+            "TIME_WINDOW_PREEMPTED",
+            Leases: Array.AsReadOnly(conflicts));
+    }
+
     public int Expire(long currentTick)
     {
         if (currentTick < 0)
@@ -891,6 +965,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private int _deferredConflictCount;
     private int _reservationGateRejectionCount;
     private int _conflictPrefixTruncationCount;
+    private int _selectivePriorityPreemptionCount;
     private TimeWindowLeaseGateRejection?
         _lastReservationGateRejection;
     private readonly Dictionary<string, int> _deferredCountByRobot =
@@ -935,6 +1010,9 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public int ConflictPrefixTruncationCount =>
         _conflictPrefixTruncationCount;
+
+    public int SelectivePriorityPreemptionCount =>
+        _selectivePriorityPreemptionCount;
 
     public TimeWindowLeaseGateRejection?
         LastReservationGateRejection =>
@@ -1039,6 +1117,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 _lastReservationGateRejection,
             ConflictPrefixTruncationCount =
                 _conflictPrefixTruncationCount,
+            SelectivePriorityPreemptionCount =
+                _selectivePriorityPreemptionCount,
         };
     }
 
@@ -1228,13 +1308,42 @@ public sealed class PersistentTimeWindowTrafficScheduler
             priority.TryGetValue(robot.RobotId, out int robotPriority) &&
             blockerPriority > robotPriority)
         {
-            _leaseTable.RevokeRobot(blocker);
-            leaseResult = _leaseTable.ReplaceRobotLeases(
-                robot.RobotId,
-                Math.Max(0, robot.PathRevision),
-                windows,
-                tick,
-                SaturatingAdd(tick, Options.ValidityTicks));
+            bool preempted = true;
+            if (Options.EnableSelectivePriorityPreemption)
+            {
+                TimeWindowLeaseResult preemption =
+                    _leaseTable.RevokeConflictingLeases(
+                        robot.RobotId,
+                        windows,
+                        tick,
+                        candidateRobotId =>
+                            priority.TryGetValue(
+                                candidateRobotId,
+                                out int candidatePriority) &&
+                            candidatePriority > robotPriority);
+                preempted = preemption.Granted;
+                if (preempted &&
+                    preemption.Leases is { Count: > 0 })
+                {
+                    _selectivePriorityPreemptionCount =
+                        SaturatingIncrement(
+                            _selectivePriorityPreemptionCount);
+                }
+            }
+            else
+            {
+                _leaseTable.RevokeRobot(blocker);
+            }
+
+            if (preempted)
+            {
+                leaseResult = _leaseTable.ReplaceRobotLeases(
+                    robot.RobotId,
+                    Math.Max(0, robot.PathRevision),
+                    windows,
+                    tick,
+                    SaturatingAdd(tick, Options.ValidityTicks));
+            }
         }
         if (Options.EnableFarConflictPrefixAdmission &&
             !leaseResult.Granted &&
@@ -1349,6 +1458,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _deferredConflictCount = 0;
         _reservationGateRejectionCount = 0;
         _conflictPrefixTruncationCount = 0;
+        _selectivePriorityPreemptionCount = 0;
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();

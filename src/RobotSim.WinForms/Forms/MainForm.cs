@@ -351,6 +351,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _realtimeEtaShadowCheck = new();
     private readonly UiSwitch _timeWindowLeaseCheck = new();
     private readonly UiSwitch _leasePrefixAdmissionCheck = new();
+    private readonly UiSwitch _selectiveLeasePreemptionCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -958,6 +959,8 @@ public sealed class MainForm : Form
                 _scenarioTuning.EnableTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
                 lease.EnableFarConflictPrefixAdmission;
+            _selectiveLeasePreemptionCheck.Checked =
+                lease.EnableSelectivePriorityPreemption;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -967,6 +970,8 @@ public sealed class MainForm : Form
             _leaseActivationOffsetInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leasePrefixAdmissionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _selectiveLeasePreemptionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
@@ -4138,6 +4143,7 @@ public sealed class MainForm : Form
             _realtimeEtaShadowCheck,
             _timeWindowLeaseCheck,
             _leasePrefixAdmissionCheck,
+            _selectiveLeasePreemptionCheck,
         ];
         string[] strategyLabels =
         [
@@ -4156,6 +4162,7 @@ public sealed class MainForm : Form
             "实时 ETA 只读影子层",
             "跨拍时间窗租约",
             "租约远期冲突前缀准入",
+            "租约选择性优先级抢占",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4837,6 +4844,8 @@ public sealed class MainForm : Form
             _leaseActivationOffsetInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leasePrefixAdmissionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _selectiveLeasePreemptionCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
         };
 
@@ -7867,7 +7876,9 @@ public sealed class MainForm : Form
                          TimeWindowLeaseOptions.Default)
                         .MaxActiveLeases,
                     EnableFarConflictPrefixAdmission:
-                        _leasePrefixAdmissionCheck.Checked));
+                        _leasePrefixAdmissionCheck.Checked,
+                    EnableSelectivePriorityPreemption:
+                        _selectiveLeasePreemptionCheck.Checked));
         if (next == _scenarioTuning)
         {
             return;
@@ -9492,7 +9503,8 @@ public sealed class MainForm : Form
             $"过期 {leases.ExpiredCount:N0} · 消费 {leases.ConsumedCount:N0} · " +
             $"最大版本 {leases.MaximumLeaseVersion} · " +
             $"准入拒绝 {leases.ReservationGateRejectionCount:N0} · " +
-            $"前缀截断 {leases.ConflictPrefixTruncationCount:N0}";
+            $"前缀截断 {leases.ConflictPrefixTruncationCount:N0} · " +
+            $"选择性抢占 {leases.SelectivePriorityPreemptionCount:N0}";
         if (ActiveRobotId is { } robotId)
         {
             RobotTimeWindowLeaseRuntimeSnapshot? robot =
