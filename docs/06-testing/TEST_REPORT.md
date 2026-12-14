@@ -9650,6 +9650,7 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | Debug 解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | Debug Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -NoRestore` | **1150 / 1150 通过，0 失败** |
 | 租约定向 | `TimeWindowLeaseTests` | **11 / 11 通过**，覆盖重叠、续签、过期、路径版本撤销、优先级暂缓/晋升、动态 ETA、P95、长尾缓冲、检查点往返和场景集成 |
+| ETA 延迟快照 | `TimeWindowLeaseTests` 场景集成断言 | 通过；运行快照包含按车延迟样本 |
 | 算法目录定向 | `AlgorithmPolicyProfileTests` | **6 / 6 通过** |
 | 四场地租约实验 | Release；4 场地 × 3 种子 × 开/关 | **通过；全部 40/40、冲突 0；见 EXP-0105** |
 | 动态/固定 ETA 小样本 | Release；分拣中心、20 车、两个种子、两臂 | **通过；均 40/40、冲突 0；动态吞吐 17.798/15.296，分别高于固定 15.579/14.656** |

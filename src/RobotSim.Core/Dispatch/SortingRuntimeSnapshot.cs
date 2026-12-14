@@ -158,7 +158,8 @@ public sealed record SortingRuntimeSnapshot
         bool AutoIssueEnabled,
         ExperimentExecutionProfile ExecutionProfile,
         MetricsSnapshot Metrics,
-        TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases = null)
+        TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases = null,
+        ObservedEtaDelayDiagnostics? ObservedEtaDelays = null)
     {
         ArgumentNullException.ThrowIfNull(Fleet);
         ArgumentNullException.ThrowIfNull(Tasks);
@@ -184,6 +185,7 @@ public sealed record SortingRuntimeSnapshot
         this.ExecutionProfile = ExecutionProfile;
         this.Metrics = Metrics;
         this.TimeWindowLeases = TimeWindowLeases;
+        this.ObservedEtaDelays = ObservedEtaDelays;
     }
 
     public long Version { get; }
@@ -215,6 +217,8 @@ public sealed record SortingRuntimeSnapshot
     public MetricsSnapshot Metrics { get; }
 
     public TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases { get; }
+
+    public ObservedEtaDelayDiagnostics? ObservedEtaDelays { get; }
 
     /// <summary>
     /// 在仿真所有者线程上采集一份完整场景投影。
@@ -287,6 +291,7 @@ public sealed record SortingRuntimeSnapshot
                 runtime,
                 completedFacts,
                 taskPreemptionCount: dispatcher.PreemptionCount),
-            timeWindowLeaseScheduler?.CaptureRuntimeSnapshot());
+            timeWindowLeaseScheduler?.CaptureRuntimeSnapshot(),
+            fleet.CaptureObservedEtaDelayDiagnostics());
     }
 }

@@ -158,6 +158,7 @@ public sealed class MainForm : Form
     private readonly ToolStripStatusLabel _clockLabel = new();
     private readonly ToolStripStatusLabel _robotLabel = new();
     private readonly ToolStripStatusLabel _leaseLabel = new();
+    private readonly ToolStripStatusLabel _etaDelayLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
 
@@ -1305,6 +1306,11 @@ public sealed class MainForm : Form
         _leaseLabel.BorderStyle = Border3DStyle.Etched;
         _leaseLabel.Visible = false;
 
+        ConfigureStatusLabel(_etaDelayLabel, UiTheme.TextMuted);
+        _etaDelayLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _etaDelayLabel.BorderStyle = Border3DStyle.Etched;
+        _etaDelayLabel.Visible = false;
+
         ConfigureStatusLabel(_zoomLabel, UiTheme.TextMuted);
         _zoomLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
 
@@ -1319,6 +1325,7 @@ public sealed class MainForm : Form
             _clockLabel,
             _robotLabel,
             _leaseLabel,
+            _etaDelayLabel,
             _zoomLabel,
             _cursorLabel,
         });
@@ -9488,6 +9495,50 @@ public sealed class MainForm : Form
         _leaseLabel.Visible = true;
     }
 
+    private void UpdateObservedEtaDelayStatus(
+        ObservedEtaDelayDiagnostics? diagnostics)
+    {
+        RobotObservedEtaDelayDiagnostic[] robots =
+            diagnostics?.Robots
+                .Where(robot => robot.SampleCount > 0)
+                .OrderByDescending(robot =>
+                    robot.MaximumObservedDelayTicks)
+                .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
+                .ToArray() ??
+            Array.Empty<RobotObservedEtaDelayDiagnostic>();
+        if (robots.Length == 0)
+        {
+            _etaDelayLabel.Visible = false;
+            _etaDelayLabel.Text = string.Empty;
+            return;
+        }
+
+        long sampleCount = robots.Sum(robot => (long)robot.SampleCount);
+        _etaDelayLabel.Text =
+            $"ETA 实测偏差 最大 {robots[0].MaximumObservedDelayTicks} tick" +
+            $" · 样本 {sampleCount:N0}";
+        string tooltip = "按车实测 ETA 延迟";
+        if (ActiveRobotId is { } robotId)
+        {
+            RobotObservedEtaDelayDiagnostic? selected =
+                robots.FirstOrDefault(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+            if (selected is not null)
+            {
+                tooltip += Environment.NewLine +
+                    $"{selected.RobotId}：偏置 {selected.DelayBiasTicks} tick · " +
+                    $"最近 {selected.LastObservedDelayTicks} · " +
+                    $"最大 {selected.MaximumObservedDelayTicks} · " +
+                    $"样本 {selected.SampleCount}";
+            }
+        }
+        _etaDelayLabel.ToolTipText = tooltip;
+        _etaDelayLabel.Visible = true;
+    }
+
     /// <summary>把当前快照刷到所有视图。切页不会中断刷新，因此在任务页也能看到任务推进。</summary>
     private void RefreshEverything(SortingRuntimeSnapshot runtimeSnapshot)
     {
@@ -9507,6 +9558,7 @@ public sealed class MainForm : Form
         RefreshSidePanel(snapshot, visualStates);
         RefreshStatus(snapshot, visualStates);
         UpdateTimeWindowLeaseStatus(runtimeSnapshot.TimeWindowLeases);
+        UpdateObservedEtaDelayStatus(runtimeSnapshot.ObservedEtaDelays);
         UpdateFleetNote();
         UpdatePathPlannerDisplay(runtimeSnapshot.PathPlannerId);
         UpdateCancelTaskState();

@@ -315,6 +315,10 @@ public sealed class TimeWindowLeaseTests
             scenario.CaptureRuntimeSnapshot(version: 1);
         Assert.True(runtime.TimeWindowLeases?.Enabled);
         Assert.True(runtime.TimeWindowLeases?.ActiveLeaseCount > 0);
+        Assert.NotNull(runtime.ObservedEtaDelays);
+        Assert.Contains(
+            runtime.ObservedEtaDelays!.Robots,
+            robot => robot.SampleCount > 0);
         Assert.True(
             scenario.Dispatcher.Tasks[0].State is
                 RobotSim.Core.Tasks.TaskState.ToPickup or
