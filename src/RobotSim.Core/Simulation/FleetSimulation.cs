@@ -243,10 +243,18 @@ public readonly record struct RobotMotionConfigurationSnapshot(
     double AccelerationMps2,
     double AngularSpeedDegPerSec);
 
+public sealed record DeadlockCycleRobotRecoveryObservation(
+    string RobotId,
+    GridPosition CurrentCell,
+    GridPosition? GoalCell,
+    IReadOnlyList<GridPosition> RemainingPath,
+    bool RemainingPathTruncated);
+
 public sealed record DeadlockCycleRecoveryObservation(
     long Tick,
     IReadOnlyList<string> RobotIds,
-    string? VictimRobotId);
+    string? VictimRobotId,
+    IReadOnlyList<DeadlockCycleRobotRecoveryObservation> Robots);
 
 /// <summary>批量 handoff 中一个机器人的目标。</summary>
 public readonly record struct BatchPathGoal(
@@ -5353,7 +5361,35 @@ public sealed class FleetSimulation : IDisposable
             new DeadlockCycleRecoveryObservation(
                 _tickCount,
                 Array.AsReadOnly(cycle.ToArray()),
-                victimRobotId));
+                victimRobotId,
+                Array.AsReadOnly(cycle
+                    .OrderBy(robotId => robotId, StringComparer.Ordinal)
+                    .Select(robotId =>
+                    {
+                        RobotPlan plan = _plans[robotId];
+                        AgvRobot robot = FindRobot(robotId)
+                            ?? throw new InvalidOperationException(
+                                $"恢复环机器人 {robotId} 不存在。");
+                        GridPosition currentCell =
+                            CellOf(TrackedPoseOf(robot))
+                            ?? throw new InvalidOperationException(
+                                $"恢复环机器人 {robotId} 无有效格。");
+                        IReadOnlyList<GridPosition> remaining =
+                            plan.Execution.GetRemainingPathCopy();
+                        const int maxDiagnosticCells = 256;
+                        return new DeadlockCycleRobotRecoveryObservation(
+                            robotId,
+                            currentCell,
+                            plan.Execution.TryGetGoal(out GridPosition goal)
+                                ? goal
+                                : null,
+                            Array.AsReadOnly(remaining
+                                .Take(maxDiagnosticCells)
+                                .ToArray()),
+                            RemainingPathTruncated:
+                                remaining.Count > maxDiagnosticCells);
+                    })
+                    .ToArray())));
     }
 
     /// <summary>

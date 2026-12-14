@@ -122,9 +122,102 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             $"{dynamicWindow.WaitingRobotTicks}," +
             $"{dynamicWindow.Recoveries}," +
             $"events={string.Join('|', dynamicWindow.RecoveryEvents)}");
+        string divergence = DescribeFirstRouteDivergence(
+            fixedWindow,
+            dynamicWindow);
+        output.WriteLine(divergence);
         Assert.Equal(0, fixedWindow.Conflicts);
         Assert.Equal(0, dynamicWindow.Conflicts);
+        Assert.Contains(
+            "CYCLE-ORDER-DIVERGENCE",
+            divergence,
+            StringComparison.Ordinal);
     }
+
+    private static string DescribeFirstRouteDivergence(
+        RunResult fixedRun,
+        RunResult dynamicRun)
+    {
+        foreach (DeadlockCycleRecoveryObservation fixedObservation in
+                 fixedRun.RecoveryObservations.OrderBy(item => item.Tick))
+        {
+            DeadlockCycleRecoveryObservation? dynamicObservation =
+                dynamicRun.RecoveryObservations
+                    .Where(item =>
+                        Math.Abs(item.Tick - fixedObservation.Tick) <= 10)
+                    .OrderBy(item =>
+                        Math.Abs(item.Tick - fixedObservation.Tick))
+                    .ThenBy(item => item.Tick)
+                    .FirstOrDefault();
+            if (dynamicObservation is null)
+            {
+                continue;
+            }
+
+            foreach (DeadlockCycleRobotRecoveryObservation fixedRobot in
+                     fixedObservation.Robots)
+            {
+                DeadlockCycleRobotRecoveryObservation? dynamicRobot =
+                    dynamicObservation.Robots.FirstOrDefault(item =>
+                        item.RobotId == fixedRobot.RobotId);
+                if (dynamicRobot is null ||
+                    fixedRobot.RemainingPath.SequenceEqual(
+                        dynamicRobot.RemainingPath))
+                {
+                    continue;
+                }
+
+                return $"WAREHOUSE-A-ROUTE-DIVERGENCE," +
+                    $"{fixedObservation.Tick}," +
+                    $"{fixedRobot.RobotId}," +
+                    $"fixedCycle={string.Join('>', fixedObservation.RobotIds)}," +
+                    $"dynamicCycle={string.Join('>', dynamicObservation.RobotIds)}," +
+                    $"fixedPath={FormatPath(fixedRobot.RemainingPath)}," +
+                    $"dynamicPath={FormatPath(dynamicRobot.RemainingPath)}";
+            }
+        }
+
+        DeadlockCycleRecoveryObservation[] fixedSequence =
+            fixedRun.RecoveryObservations
+                .OrderBy(item => item.Tick)
+                .ToArray();
+        DeadlockCycleRecoveryObservation[] dynamicSequence =
+            dynamicRun.RecoveryObservations
+                .OrderBy(item => item.Tick)
+                .ToArray();
+        int commonCount = Math.Min(
+            fixedSequence.Length,
+            dynamicSequence.Length);
+        for (int index = 0; index < commonCount; index++)
+        {
+            string[] fixedMembers = fixedSequence[index].RobotIds
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToArray();
+            string[] dynamicMembers = dynamicSequence[index].RobotIds
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToArray();
+            if (!fixedMembers.SequenceEqual(
+                    dynamicMembers,
+                    StringComparer.Ordinal))
+            {
+                return "WAREHOUSE-A-CYCLE-ORDER-DIVERGENCE," +
+                    $"{index}," +
+                    $"fixedTick={fixedSequence[index].Tick}," +
+                    $"fixedCycle={string.Join('>', fixedMembers)}," +
+                    $"dynamicTick={dynamicSequence[index].Tick}," +
+                    $"dynamicCycle={string.Join('>', dynamicMembers)}";
+            }
+        }
+
+        return "WAREHOUSE-A-ROUTE-DIVERGENCE,none";
+    }
+
+    private static string FormatPath(
+        IReadOnlyList<GridPosition> path) =>
+        string.Join(
+            '>',
+            path.Take(12).Select(cell =>
+                $"{cell.Row},{cell.Column}"));
 
     private static RunResult Run(
         ShowcaseVenue venue,
@@ -185,6 +278,10 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             scenario.TimeWindowLeaseScheduler?.LeaseTable
                 .CaptureDiagnostics() ??
             new TimeWindowLeaseDiagnostics(0, 0, 0, 0, 0, 0);
+        DeadlockCycleRecoveryObservation[] recoveryObservations =
+            scenario.Fleet
+                .CaptureDeadlockCycleRecoveryObservations()
+                .ToArray();
         return new RunResult(
             venue.Id,
             enabled,
@@ -199,9 +296,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             lease.IssuedCount,
             lease.RenewedCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
+            Array.AsReadOnly(recoveryObservations),
             Array.AsReadOnly(
-                scenario.Fleet
-                    .CaptureDeadlockCycleRecoveryObservations()
+                recoveryObservations
                     .Select(observation =>
                         $"{observation.Tick}:" +
                         $"{string.Join('>', observation.RobotIds)}" +
@@ -222,6 +319,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int LeaseIssued,
         int LeaseRenewed,
         int LeaseDeferred,
+        IReadOnlyList<DeadlockCycleRecoveryObservation>
+            RecoveryObservations,
         IReadOnlyList<string> RecoveryEvents,
         int Conflicts);
 }
