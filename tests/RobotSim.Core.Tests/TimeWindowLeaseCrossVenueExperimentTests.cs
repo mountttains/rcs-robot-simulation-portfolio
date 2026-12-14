@@ -489,6 +489,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int seed = 20261214;
         var recommendedTrace = new List<RunTickObservation>();
         var pressureTrace = new List<RunTickObservation>();
+        var recommendedTasks = new List<TaskOutcomeObservation>();
+        var pressureTasks = new List<TaskOutcomeObservation>();
         RunResult recommended = Run(
             venue,
             seed,
@@ -496,7 +498,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             robotCount: 20,
             enableProgressDrivenHorizon: true,
             minProgressStalledConflictRobots: 3,
-            observations: recommendedTrace);
+            observations: recommendedTrace,
+            taskOutcomes: recommendedTasks);
         RunResult pressure = Run(
             venue,
             seed,
@@ -508,7 +511,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             minPressureLeaseDeferredRobots: 3,
             minPressureLeaseDeferredTicks: 1,
             pressureLeaseSuspensionTicks: 100,
-            observations: pressureTrace);
+            observations: pressureTrace,
+            taskOutcomes: pressureTasks);
 
         int firstEventIndex = pressureTrace.FindIndex(
             observation => observation.SuspensionActivations > 0);
@@ -615,6 +619,38 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             $"tailPlans={pressureFinish.PathPlans - pressureAtRecommendedFinish.PathPlans}," +
             $"tailGateRejections={pressureFinish.GateRejections - pressureAtRecommendedFinish.GateRejections}," +
             $"tailDeferred={pressureFinish.Deferred - pressureAtRecommendedFinish.Deferred}");
+        output.WriteLine(
+            $"PRESSURE-TRACE-REMAINING," +
+            $"tick={recommendedFinish.Tick}," +
+            $"completed={pressureAtRecommendedFinish.Completed}," +
+            $"tasks={pressureAtRecommendedFinish.NonTerminalTasks}");
+        foreach (string taskId in new[] { "T0029", "T0039" })
+        {
+            TaskOutcomeObservation recommendedTask =
+                recommendedTasks.Single(task =>
+                    task.TaskId == taskId);
+            TaskOutcomeObservation pressureTask =
+                pressureTasks.Single(task =>
+                    task.TaskId == taskId);
+            output.WriteLine(
+                $"PRESSURE-TRACE-TASK,{taskId}," +
+                $"recommended={recommendedTask.AssignedRobotId}:" +
+                $"{recommendedTask.StartedSeconds:0.###}" +
+                $"->{recommendedTask.FinishedSeconds:0.###}" +
+                $":cycle={recommendedTask.CycleSeconds:0.###};" +
+                $"pressure={pressureTask.AssignedRobotId}:" +
+                $"{pressureTask.StartedSeconds:0.###}" +
+                $"->{pressureTask.FinishedSeconds:0.###}" +
+                $":cycle={pressureTask.CycleSeconds:0.###}");
+            int recommendedProbeTick = (int)Math.Round(
+                (recommendedTask.StartedSeconds ?? 0) * 20.0) + 40;
+            int pressureProbeTick = (int)Math.Round(
+                (pressureTask.StartedSeconds ?? 0) * 20.0) + 40;
+            output.WriteLine(
+                $"PRESSURE-TRACE-TASK-DETAIL,{taskId}," +
+                $"recommended={TaskDetailAt(recommendedTrace, recommendedProbeTick, taskId)};" +
+                $"pressure={TaskDetailAt(pressureTrace, pressureProbeTick, taskId)}");
+        }
         Assert.Equal(40, recommended.Completed);
         Assert.Equal(40, pressure.Completed);
         Assert.Equal(0, recommended.Conflicts);
@@ -639,6 +675,22 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         return result ??
             throw new InvalidOperationException(
                 $"Tick {tick} 前没有轨迹样本。");
+    }
+
+    private static string TaskDetailAt(
+        IReadOnlyList<RunTickObservation> observations,
+        int tick,
+        string taskId)
+    {
+        RunTickObservation observation =
+            LastAtOrBefore(observations, tick);
+        return observation.NonTerminalTasks
+            .Split('|', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(item =>
+                item.StartsWith(
+                    $"{taskId}:",
+                    StringComparison.Ordinal)) ??
+            "completed-or-missing";
     }
 
     [Fact]
@@ -1898,7 +1950,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int pressureLeaseSuspensionTicks = 100,
         int pressureLeaseSuspensionProbeTicks = 0,
         int robotCount = 20,
-        List<RunTickObservation>? observations = null)
+        List<RunTickObservation>? observations = null,
+        List<TaskOutcomeObservation>? taskOutcomes = null)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -2037,6 +2090,36 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                                           $"path{agv.Value.RemainingPath.Count}:" +
                                           $"{agv.Value.State}";
                                 }));
+                string nonTerminalTasks = string.Join(
+                    '|',
+                    tasks
+                        .Where(task => !task.IsTerminal)
+                        .Select(task =>
+                        {
+                            AgvSnapshot? assigned = tickFleet.Robots
+                                .FirstOrDefault(candidate =>
+                                    string.Equals(
+                                        candidate.RobotId,
+                                        task.AssignedRobotId,
+                                        StringComparison.Ordinal));
+                            string taskState = task.AssignedRobotId is null
+                                ? $"{task.TaskId}:{task.State}:" +
+                                  $"{task.PickupStationId}>{task.DropStationId}:" +
+                                  $"stalled=" +
+                                  $"{Math.Max(0, tickMetrics.SimulatedSeconds - task.ProgressSeconds):0.###}"
+                                : $"{task.TaskId}:{task.State}:" +
+                                  $"{task.AssignedRobotId}:" +
+                                  $"{task.PickupStationId}>{task.DropStationId}:" +
+                                  $"stalled=" +
+                                  $"{Math.Max(0, tickMetrics.SimulatedSeconds - task.ProgressSeconds):0.###}:" +
+                                  (assigned is null
+                                      ? "robot=missing"
+                                      : $"cell={assigned.Value.Cell.Row}," +
+                                        $"{assigned.Value.Cell.Column}:" +
+                                        $"robotState={assigned.Value.State}:" +
+                                        $"path={assigned.Value.RemainingPath.Count}");
+                            return taskState;
+                        }));
                 observations.Add(new RunTickObservation(
                     tick,
                     tasks.Count(task =>
@@ -2053,7 +2136,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     leaseSnapshot?
                         .CurrentPressureLeaseDeferredRobotCount ?? 0,
                     leaseSnapshot?.CurrentLeaseSuspendedRobotCount ?? 0,
-                    suspendedRobotPositions));
+                    suspendedRobotPositions,
+                    nonTerminalTasks));
             }
             if (firstGateRejection is null &&
                 scenario.TimeWindowLeaseScheduler is { } scheduler &&
@@ -2115,6 +2199,17 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                 .ToArray();
         ObservedEtaDelayDiagnostics delayDiagnostics =
             scenario.Fleet.CaptureObservedEtaDelayDiagnostics();
+        taskOutcomes?.AddRange(tasks.Select(task =>
+            new TaskOutcomeObservation(
+                task.TaskId,
+                task.PickupStationId,
+                task.DropStationId,
+                task.State,
+                task.AssignedRobotId,
+                task.StartedSeconds,
+                task.FinishedSeconds,
+                task.CycleSeconds,
+                task.ExecutionReassignmentCount)));
         return new RunResult(
             venue.Id,
             enabled,
@@ -2249,5 +2344,17 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long ReentryCount,
         int CurrentPressureCandidates,
         int CurrentSuspendedRobots,
-        string SuspendedRobotPositions);
+        string SuspendedRobotPositions,
+        string NonTerminalTasks);
+
+    private sealed record TaskOutcomeObservation(
+        string TaskId,
+        string PickupStationId,
+        string DropStationId,
+        TaskState State,
+        string? AssignedRobotId,
+        double? StartedSeconds,
+        double? FinishedSeconds,
+        double? CycleSeconds,
+        int ExecutionReassignmentCount);
 }
