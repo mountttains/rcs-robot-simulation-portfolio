@@ -21,3 +21,5 @@ warehouse-b,dynamic-offset-0,40,0,15.821,781,2,,,,34,0
 warehouse-b,dynamic-offset-4,40,0,15.821,781,2,,,,32,0
 sorting-center,dynamic-offset-0-seed-20261214,40,0,17.798,5403,17,,,,739,0
 sorting-center,dynamic-offset-4-seed-20261214,40,0,14.105,10558,25,,,,2215,0
+sorting-center,delay-feedback-0,40,0,17.798,5403,17,,,,739,0
+sorting-center,delay-feedback-100,40,0,16.552,4692,13,,,,428,0

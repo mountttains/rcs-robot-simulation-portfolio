@@ -12,7 +12,10 @@ public sealed record RealtimeEtaShadowOptions(
     int BaseUncertaintyTicks = 4,
     int WaitingUncertaintyDivisor = 2,
     int BlockedOrRecoveryUncertaintyTicks = 20,
-    int MaxUncertaintyTicks = 120)
+    int MaxUncertaintyTicks = 120,
+    int ObservedDelayGainPercent = 0,
+    int ObservedDelayDecayPercent = 25,
+    int MaxObservedDelayTicks = 120)
 {
     public static RealtimeEtaShadowOptions Default { get; } = new();
 
@@ -53,6 +56,20 @@ public sealed record RealtimeEtaShadowOptions(
                 nameof(WaitingUncertaintyDivisor),
                 WaitingUncertaintyDivisor,
                 "等待误差折算除数必须在 0..100 内；0 表示不计等待历史。");
+        }
+        if (ObservedDelayGainPercent is < 0 or > 100 ||
+            ObservedDelayDecayPercent is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ObservedDelayGainPercent),
+                "实测延迟增益和衰减百分比必须在 0..100 内。");
+        }
+        if (MaxObservedDelayTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxObservedDelayTicks),
+                MaxObservedDelayTicks,
+                "实测延迟结转上限必须在 0..10000 tick 内。");
         }
     }
 }
@@ -98,6 +115,7 @@ public sealed record RealtimeEtaPrediction(
     long P95UpperBoundTicks,
     long SafetyBufferTicks,
     long ObservedWaitingTicks,
+    long ObservedDelayBiasTicks,
     string? BlockedByRobotId,
     GridPosition? BlockedCell,
     string? TaskPhase,
@@ -166,6 +184,7 @@ public sealed class RealtimeEtaShadowTracker
 {
     private readonly GridMap _map;
     private readonly RealtimeEtaShadowOptions _options;
+    private readonly ObservedEtaDelayTracker _observedEtaDelayTracker;
     private readonly Dictionary<string, TrackedRobot> _tracked =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _latestVersions =
@@ -185,6 +204,8 @@ public sealed class RealtimeEtaShadowTracker
         _map = map ?? throw new ArgumentNullException(nameof(map));
         _options = options ?? RealtimeEtaShadowOptions.Default;
         _options.Validate();
+        _observedEtaDelayTracker =
+            new ObservedEtaDelayTracker(_options);
     }
 
     public bool Enabled => _options.Enabled;
@@ -392,6 +413,12 @@ public sealed class RealtimeEtaShadowTracker
             .Skip(context.PathIndex)
             .Take(horizon + 1)
             .ToArray();
+        long pathRevision = Math.Max(0, context.PathRevision);
+        _observedEtaDelayTracker.Observe(
+            context.RobotId,
+            bounded[0],
+            context.TickCount,
+            pathRevision);
         if (bounded.Length == 0 ||
             !ArrivalPredictionTimeModel.TryPredict(
                 _map,
@@ -407,10 +434,23 @@ public sealed class RealtimeEtaShadowTracker
             return false;
         }
 
+        if (bounded.Length > 1)
+        {
+            _observedEtaDelayTracker.RegisterPrediction(
+                context.RobotId,
+                bounded[1],
+                timings[1].PredictedEnterTick,
+                pathRevision);
+        }
         ArrivalPredictionCellTiming last = timings[^1];
+        long observedDelayBiasTicks =
+            _observedEtaDelayTracker.GetDelayBiasTicks(
+                context.RobotId);
         long idealTicks = Math.Max(
             0,
-            last.PredictedEnterTick - context.TickCount);
+            last.PredictedEnterTick +
+            observedDelayBiasTicks -
+            context.TickCount);
         long waitingTicks = context.WaitingSinceTick >= 0
             ? Math.Max(0, context.TickCount - context.WaitingSinceTick)
             : 0;
@@ -440,12 +480,14 @@ public sealed class RealtimeEtaShadowTracker
             last.Cell,
             horizon,
             remaining,
-            last.PredictedElapsedSeconds,
+            last.PredictedElapsedSeconds +
+                observedDelayBiasTicks * context.StepSeconds,
             idealTicks,
             idealTicks,
             SaturatingAdd(idealTicks, upperDelta),
             _options.SafetyBufferTicks,
             waitingTicks,
+            observedDelayBiasTicks,
             context.WaitingForRobotId,
             context.BlockedCell,
             phase,

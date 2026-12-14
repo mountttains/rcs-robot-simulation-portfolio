@@ -243,6 +243,36 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesObservedEtaDelayFeedback()
+    {
+        RunResult noFeedback = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 0);
+        RunResult feedback = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 100);
+
+        output.WriteLine(
+            $"SORTING-CENTER-DELAY-FEEDBACK,0," +
+            $"{noFeedback.Completed},{noFeedback.Throughput:0.###}," +
+            $"{noFeedback.WaitingRobotTicks},{noFeedback.Recoveries}," +
+            $"{noFeedback.LeaseDeferred},{noFeedback.Conflicts}");
+        output.WriteLine(
+            $"SORTING-CENTER-DELAY-FEEDBACK,100," +
+            $"{feedback.Completed},{feedback.Throughput:0.###}," +
+            $"{feedback.WaitingRobotTicks},{feedback.Recoveries}," +
+            $"{feedback.LeaseDeferred},{feedback.Conflicts}");
+        Assert.Equal(0, noFeedback.Conflicts);
+        Assert.Equal(0, feedback.Conflicts);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -383,7 +413,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool enabled,
         bool useDynamicEta = true,
         int validityTicks = 5,
-        int activationOffsetTicks = 0)
+        int activationOffsetTicks = 0,
+        int observedDelayGainPercent = 100)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -398,6 +429,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         seed),
                 scenarioTuning: new ScenarioTuningOptions(
                     EnableTimeWindowLease: enabled,
+                    RealtimeEtaShadow: new RealtimeEtaShadowOptions(
+                        ObservedDelayGainPercent:
+                            observedDelayGainPercent),
                     TimeWindowLease: new TimeWindowLeaseOptions(
                         HorizonCells: 4,
                         SafetyBufferTicks: 2,

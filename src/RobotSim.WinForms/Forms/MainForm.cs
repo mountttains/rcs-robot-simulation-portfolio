@@ -334,6 +334,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _leaseValidityInput = new();
     private readonly NumericUpDown _leaseSafetyBufferInput = new();
     private readonly NumericUpDown _leaseActivationOffsetInput = new();
+    private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
     private readonly UiSwitch _retreatIntoPeersPathCheck = new();
@@ -961,6 +962,16 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _leaseActivationOffsetInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            RealtimeEtaShadowOptions observedEta =
+                _scenarioTuning.RealtimeEtaShadow ??
+                RealtimeEtaShadowOptions.Default;
+            ConfigureIntegerInput(
+                _observedDelayGainInput,
+                0,
+                100,
+                observedEta.ObservedDelayGainPercent,
+                "ETA 实测延迟反馈增益");
+            _observedDelayGainInput.Enabled = eta.Enabled;
             _scenarioTuningNote.Text =
                 $"当前地图可配置上料 1..{pickupMaximum}、格口 1..{dropMaximum}；" +
                 "值受服务格与队列格总数约束。";
@@ -2012,7 +2023,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 14,
+            RowCount = 15,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -4083,6 +4094,11 @@ public sealed class MainForm : Form
             13,
             "租约激活偏移(拍)",
             _leaseActivationOffsetInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            14,
+            "ETA 延迟反馈(%)",
+            _observedDelayGainInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4792,6 +4808,8 @@ public sealed class MainForm : Form
             _etaValidityInput.Enabled =
                 _realtimeEtaShadowCheck.Checked;
             _etaSafetyBufferInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _observedDelayGainInput.Enabled =
                 _realtimeEtaShadowCheck.Checked;
         };
         _timeWindowLeaseCheck.CheckedChanged += (_, _) =>
@@ -7777,7 +7795,17 @@ public sealed class MainForm : Form
                     MaxUncertaintyTicks:
                         (_scenarioTuning.RealtimeEtaShadow ??
                          RealtimeEtaShadowOptions.Default)
-                        .MaxUncertaintyTicks),
+                        .MaxUncertaintyTicks,
+                    ObservedDelayDecayPercent:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayDecayPercent,
+                    MaxObservedDelayTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .MaxObservedDelayTicks,
+                    ObservedDelayGainPercent:
+                        (int)_observedDelayGainInput.Value),
             EnableTimeWindowLease:
                 _timeWindowLeaseCheck.Checked,
             TimeWindowLease:

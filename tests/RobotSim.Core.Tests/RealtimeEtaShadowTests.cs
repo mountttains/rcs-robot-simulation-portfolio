@@ -195,6 +195,63 @@ public sealed class RealtimeEtaShadowTests
         Assert.NotEmpty(readOnlyTracker.CaptureCurrent());
     }
 
+    [Fact]
+    public void ObservedDelayTracker_IsPerRobotBoundedAndDecays()
+    {
+        var options = new RealtimeEtaShadowOptions(
+            ObservedDelayGainPercent: 100,
+            ObservedDelayDecayPercent: 25,
+            MaxObservedDelayTicks: 10);
+        var tracker = new ObservedEtaDelayTracker(options);
+        var cell = new GridPosition(5, 6);
+        tracker.RegisterPrediction(
+            "R01",
+            cell,
+            predictedEntryTick: 10,
+            pathRevision: 1);
+        tracker.Observe(
+            "R01",
+            cell,
+            currentTick: 50,
+            pathRevision: 1);
+        Assert.Equal(10, tracker.GetDelayBiasTicks("R01"));
+        Assert.Equal(0, tracker.GetDelayBiasTicks("R02"));
+
+        tracker.RegisterPrediction(
+            "R01",
+            new GridPosition(5, 7),
+            predictedEntryTick: 60,
+            pathRevision: 1);
+        tracker.Observe(
+            "R01",
+            new GridPosition(5, 7),
+            currentTick: 60,
+            pathRevision: 1);
+
+        Assert.Equal(7, tracker.GetDelayBiasTicks("R01"));
+    }
+
+    [Fact]
+    public void ObservedDelayTracker_IgnoresPredictionFromOldPathRevision()
+    {
+        var tracker = new ObservedEtaDelayTracker(
+            RealtimeEtaShadowOptions.Default);
+        var cell = new GridPosition(5, 6);
+        tracker.RegisterPrediction(
+            "R01",
+            cell,
+            predictedEntryTick: 10,
+            pathRevision: 1);
+
+        tracker.Observe(
+            "R01",
+            cell,
+            currentTick: 50,
+            pathRevision: 2);
+
+        Assert.Equal(0, tracker.GetDelayBiasTicks("R01"));
+    }
+
     private static FleetArrivalPredictionContext CreateContext(
         GridMap map,
         long tick,

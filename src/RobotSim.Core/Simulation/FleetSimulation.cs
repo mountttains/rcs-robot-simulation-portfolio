@@ -378,6 +378,7 @@ public sealed class FleetSimulation : IDisposable
         _deadlockRecoveryEpisodes = new();
     private readonly FleetTuningOptions _tuning;
     private readonly RealtimeEtaShadowOptions _realtimeEtaOptions;
+    private readonly ObservedEtaDelayTracker _observedEtaDelayTracker;
     private readonly IPathPlanner _pathPlanner;
     private readonly string _pathPlannerAlgorithmId;
     private readonly PathSmoothingMode _pathSmoothingMode;
@@ -490,6 +491,8 @@ public sealed class FleetSimulation : IDisposable
         _realtimeEtaOptions =
             realtimeEtaOptions ?? RealtimeEtaShadowOptions.Default;
         _realtimeEtaOptions.Validate();
+        _observedEtaDelayTracker =
+            new ObservedEtaDelayTracker(_realtimeEtaOptions);
 
         _map = map;
         _mapFingerprint = GridMapFingerprint.Compute(map);
@@ -919,6 +922,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         checkpointTraffic.RestoreCheckpoint(checkpoint.Traffic);
+        _observedEtaDelayTracker.Reset();
         _deadlockCycleRecoveryObservations.Clear();
         if (checkpoint.TimeWindowLeases is { } leaseCheckpoint)
         {
@@ -1357,6 +1361,7 @@ public sealed class FleetSimulation : IDisposable
             resetScheduler.Reset();
         }
         _deadlockCycleRecoveryObservations.Clear();
+        _observedEtaDelayTracker.Reset();
         foreach (AgvRobot robot in _robots)
         {
             RobotPlan plan = _plans[robot.RobotId];
@@ -4976,6 +4981,7 @@ public sealed class FleetSimulation : IDisposable
                         activePath,
                         pathIndex,
                         estimateHorizon,
+                        plan.Execution.PathRevision,
                         plan.Execution.TryGetWaiting(
                             out ExecutionWaitObservation estimateWait) &&
                         estimateWait.SinceTick >= 0
@@ -5087,6 +5093,7 @@ public sealed class FleetSimulation : IDisposable
             IReadOnlyList<GridPosition> activePath,
             int pathIndex,
             int horizonCells,
+            long pathRevision,
             long waitingTicks,
             bool blockedOrRecovery)
     {
@@ -5101,6 +5108,12 @@ public sealed class FleetSimulation : IDisposable
             .Skip(pathIndex)
             .Take(horizonCells + 1)
             .ToArray();
+        long normalizedPathRevision = Math.Max(0, pathRevision);
+        _observedEtaDelayTracker.Observe(
+            robot.RobotId,
+            bounded[0],
+            _tickCount,
+            normalizedPathRevision);
         if (!ArrivalPredictionTimeModel.TryPredict(
                 _map,
                 bounded,
@@ -5117,6 +5130,17 @@ public sealed class FleetSimulation : IDisposable
             return Array.Empty<TrafficCellTimeEstimate>();
         }
 
+        if (bounded.Length > 1)
+        {
+            _observedEtaDelayTracker.RegisterPrediction(
+                robot.RobotId,
+                bounded[1],
+                timings[1].PredictedEnterTick,
+                normalizedPathRevision);
+        }
+        long observedDelayBiasTicks =
+            _observedEtaDelayTracker.GetDelayBiasTicks(
+                robot.RobotId);
         return Array.AsReadOnly(timings
             .Skip(1)
             .Select(timing =>
@@ -5129,10 +5153,12 @@ public sealed class FleetSimulation : IDisposable
                             blockedOrRecovery);
                 return new TrafficCellTimeEstimate(
                     timing.Cell,
-                    timing.PredictedEnterTick,
+                    timing.PredictedEnterTick +
+                        observedDelayBiasTicks,
                     timing.PathIndex,
                     P95UpperEntryTick:
                         timing.PredictedEnterTick +
+                        observedDelayBiasTicks +
                         upperDelta);
             })
             .ToArray());
