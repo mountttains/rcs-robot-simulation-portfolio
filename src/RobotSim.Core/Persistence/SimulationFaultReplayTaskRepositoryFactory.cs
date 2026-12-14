@@ -97,7 +97,13 @@ public static class SimulationFaultReplayTaskRepositoryFactory
                     ? timeout
                     : null,
             Array.AsReadOnly(standbyCells),
-            context.RelayAfterDrop);
+            context.RelayAfterDrop,
+            EnableIdleEvacuation:
+                context.EnableIdleEvacuation,
+            IdleEvacuationDelayTicks:
+                context.IdleEvacuationDelayTicks,
+            IdleEvacuationBufferRadiusCells:
+                context.IdleEvacuationBufferRadiusCells);
         var fleetPolicies = new TaskRepositoryFleetPolicyProfile(
             RequirePolicy(
                 context.PathPlanner,

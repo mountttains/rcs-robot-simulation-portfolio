@@ -50,7 +50,8 @@ public static class ScenarioCompositionRoot
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
         FleetTuningOptions? fleetTuning = null,
         ITrafficScheduler? trafficScheduler = null,
-        int? maxOpenTasks = null)
+        int? maxOpenTasks = null,
+        ScenarioTuningOptions? scenarioTuning = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -103,7 +104,8 @@ public static class ScenarioCompositionRoot
             returnPolicy: resolvedReturnPolicy,
             executionFailurePolicy: resolvedExecutionFailurePolicy,
             fleetTuning: fleetTuning,
-            maxOpenTasks: maxOpenTasks);
+            maxOpenTasks: maxOpenTasks,
+            scenarioTuning: scenarioTuning);
     }
 
     public static SortingScenario CreateSortingScenario(
@@ -120,7 +122,8 @@ public static class ScenarioCompositionRoot
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
         FleetTuningOptions? fleetTuning = null,
         ITrafficScheduler? trafficScheduler = null,
-        int? maxOpenTasks = null) =>
+        int? maxOpenTasks = null,
+        ScenarioTuningOptions? scenarioTuning = null) =>
         CreateSortingScenario(
             venue,
             robotCount,
@@ -136,7 +139,8 @@ public static class ScenarioCompositionRoot
             executionFailurePolicy,
             fleetTuning,
             trafficScheduler,
-            maxOpenTasks);
+            maxOpenTasks,
+            scenarioTuning);
 
     /// <summary>
     /// 只允许在 Stopped 状态按 Profile 重建场景。运行、暂停、单步、停止中或故障
@@ -158,7 +162,8 @@ public static class ScenarioCompositionRoot
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
         FleetTuningOptions? fleetTuning = null,
         ITrafficScheduler? trafficScheduler = null,
-        int? maxOpenTasks = null)
+        int? maxOpenTasks = null,
+        ScenarioTuningOptions? scenarioTuning = null)
     {
         if (ValidateAlgorithmSelectionState(runState) is { } rejection)
         {
@@ -185,7 +190,8 @@ public static class ScenarioCompositionRoot
                 executionFailurePolicy,
                 fleetTuning,
                 trafficScheduler,
-                maxOpenTasks),
+                maxOpenTasks,
+                scenarioTuning),
             RejectionReason: null);
     }
 

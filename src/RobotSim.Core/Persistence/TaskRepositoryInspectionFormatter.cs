@@ -63,6 +63,10 @@ public static class TaskRepositoryInspectionFormatter
             $"调度参数：每车任务 {document.DispatchOptions.MaxTasksPerRobot} · " +
             $"超时 {(document.DispatchOptions.NoProgressTimeoutSeconds is { } timeout ? $"{timeout:0.###} s" : "未启用")} · " +
             $"接力 {(document.DispatchOptions.RelayAfterDrop ? "开" : "关")} · " +
+            $"空闲离场 " +
+            $"{(document.DispatchOptions.EnableIdleEvacuation ? "开" : "关")} " +
+            $"{document.DispatchOptions.IdleEvacuationDelayTicks} 拍/" +
+            $"{document.DispatchOptions.IdleEvacuationBufferRadiusCells} 格 · " +
             $"待命格 {document.DispatchOptions.StandbyCells.Count}");
 
         if (document.ExecutionCheckpoint is null)

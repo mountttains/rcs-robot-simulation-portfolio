@@ -129,11 +129,48 @@ public sealed record ExperimentTaskProfile(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? MaximumPickupQueueCellCount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MinimumDropServiceCapacity = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaximumDropServiceCapacity = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MinimumDropQueueCellCount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? MaximumDropQueueCellCount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? InitialRobotPlacementPolicy = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     int? InitialRobotPlacementSeed = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    int? MaxOpenTasks = null);
+    int? MaxOpenTasks = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? TaskQueueDepthPerRobot = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    bool? IdleEvacuationEnabled = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? IdleEvacuationDelayTicks = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? IdleEvacuationBufferRadiusCells = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    RealtimeEtaShadowOptions? RealtimeEtaShadow = null)
+{
+    internal void Validate()
+    {
+        if (IdleEvacuationDelayTicks is { } delay &&
+            delay is < 0 or > 600)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(IdleEvacuationDelayTicks));
+        }
+        if (IdleEvacuationBufferRadiusCells is { } radius &&
+            radius is < 1 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(IdleEvacuationBufferRadiusCells));
+        }
+
+        RealtimeEtaShadow?.Validate();
+    }
+}
 
 /// <summary>
 /// 一次运行实际生效的配置。由场景所有者在拍末或命令完成后采集，不在 UI 侧拼接。
@@ -165,12 +202,14 @@ public sealed record ExperimentExecutionProfile
         string? MapFamilyName = null,
         string? MapVariantLabel = null,
         int? MapVariantNumber = null,
-        string? SourceMapVariantId = null)
+        string? SourceMapVariantId = null,
+        string? FleetScaleStrategyPresetId = null)
     {
         ArgumentNullException.ThrowIfNull(Map);
         ArgumentNullException.ThrowIfNull(FleetTuning);
         ArgumentNullException.ThrowIfNull(Task);
         ArgumentNullException.ThrowIfNull(TaskPolicies);
+        Task.Validate();
         if (!IsIdentifier(ScenarioId)
             || !IsMessage(ScenarioName)
             || !string.Equals(
@@ -213,11 +252,28 @@ public sealed record ExperimentExecutionProfile
                  Task.MaximumPickupQueueCellCount is not { } maximumQueueCount ||
                  maximumQueueCount < minimumQueueCount ||
                  maximumQueueCount > 10_000)
+            || (Task.MinimumDropServiceCapacity is not null) !=
+                (Task.MaximumDropServiceCapacity is not null)
+            || Task.MinimumDropServiceCapacity is { } minimumDropCapacity &&
+                (minimumDropCapacity < 1 ||
+                 Task.MaximumDropServiceCapacity is not { } maximumDropCapacity ||
+                 maximumDropCapacity < minimumDropCapacity ||
+                 maximumDropCapacity > 10_000)
+            || (Task.MinimumDropQueueCellCount is not null) !=
+                (Task.MaximumDropQueueCellCount is not null)
+            || Task.MinimumDropQueueCellCount is { } minimumDropQueueCount &&
+                (minimumDropQueueCount < 0 ||
+                 Task.MaximumDropQueueCellCount is not { } maximumDropQueueCount ||
+                 maximumDropQueueCount < minimumDropQueueCount ||
+                 maximumDropQueueCount > 10_000)
+            || Task.TaskQueueDepthPerRobot is <= 0
             || Task.InitialRobotPlacementPolicy is { } placementPolicy &&
                 !IsIdentifier(placementPolicy)
             || Task.InitialRobotPlacementSeed is { } placementSeed &&
                 (Task.InitialRobotPlacementPolicy is null
                  || placementSeed < 0)
+            || Task.IdleEvacuationDelayTicks is { } idleDelay &&
+                idleDelay is < 0 or > 600
             || !IsPositiveFinite(MaxSpeedMps)
             || !IsPositiveFinite(AccelerationMps2)
             || !IsPositiveFinite(AngularSpeedDegPerSec))
@@ -246,6 +302,15 @@ public sealed record ExperimentExecutionProfile
         this.DeadlockVictimPolicy = DeadlockVictimPolicy;
         this.ExecutionPreparationFrontierPolicy =
             ExecutionPreparationFrontierPolicy;
+        FleetScaleStrategyPresetId =
+            FleetScaleStrategyPresetId is null
+                ? null
+                : IsIdentifier(FleetScaleStrategyPresetId)
+                    ? FleetScaleStrategyPresetId
+                    : throw new ArgumentException(
+                        "车队规模策略预设标识无效。",
+                        nameof(FleetScaleStrategyPresetId));
+        Task.RealtimeEtaShadow?.Validate();
         bool hasMapFamilyId = MapFamilyId is not null;
         bool hasMapFamilyName = MapFamilyName is not null;
         bool hasMapVariantLabel = MapVariantLabel is not null;
@@ -288,6 +353,8 @@ public sealed record ExperimentExecutionProfile
         this.MapVariantLabel = MapVariantLabel;
         this.MapVariantNumber = MapVariantNumber;
         this.SourceMapVariantId = SourceMapVariantId;
+        this.FleetScaleStrategyPresetId =
+            FleetScaleStrategyPresetId;
 
         ValidatePolicyIdentities();
         FleetTuning.Validate();
@@ -340,6 +407,8 @@ public sealed record ExperimentExecutionProfile
     public int? MapVariantNumber { get; }
 
     public string? SourceMapVariantId { get; }
+
+    public string? FleetScaleStrategyPresetId { get; }
 
     internal void ValidatePolicyIdentities()
     {

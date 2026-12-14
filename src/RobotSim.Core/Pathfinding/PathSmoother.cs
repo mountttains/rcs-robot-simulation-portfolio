@@ -8,6 +8,33 @@ namespace RobotSim.Core.Pathfinding;
 internal static class PathSmoother
 {
     /// <summary>
+    /// 交通安全平滑：除完整目标代价不退化外，不允许捷径首次引入带动态拥堵惩罚的格。
+    /// </summary>
+    internal static IReadOnlyList<GridPosition>
+        SimplifyWithTrafficSafety(
+            PathPlanningRequest request,
+            IReadOnlyList<GridPosition> path)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(path);
+
+        IReadOnlyList<GridPosition> simplified =
+            SimplifyWithoutObjectiveRegression(request, path);
+        if (simplified.SequenceEqual(path) ||
+            request.CellPenalties is not { Count: > 0 } penalties)
+        {
+            return simplified;
+        }
+
+        HashSet<GridPosition> originalCells = path.ToHashSet();
+        return simplified.Any(cell =>
+            penalties.GetValueOrDefault(cell) > 0 &&
+            !originalCells.Contains(cell))
+            ? path
+            : simplified;
+    }
+
+    /// <summary>
     /// 在不抬高完整路径目标函数的前提下，把阶梯路线压缩为更少直段。
     /// </summary>
     /// <remarks>

@@ -90,6 +90,24 @@ public sealed record PathResult
     /// <summary>路径包含的格数。失败时为 0。</summary>
     public int StepCount => Cells.Count;
 
+    /// <summary>复制结果并替换耗时；缓存命中用 0 表示没有重新执行搜索。</summary>
+    internal PathResult WithElapsedMilliseconds(double elapsedMs)
+    {
+        if (!Success)
+        {
+            return CreateFailure(FailureReason, ExpandedNodes, elapsedMs);
+        }
+
+        return CreateSuccess(
+            Cells,
+            ExpandedNodes,
+            elapsedMs,
+            objectiveCost: ObjectiveCost,
+            turnCount: TurnCount,
+            edgeCellCount: EdgeCellCount,
+            estimatedTravelSeconds: EstimatedTravelSeconds);
+    }
+
     /// <summary>创建成功规划结果；路径会被复制为只读快照。</summary>
     public static PathResult CreateSuccess(
         IReadOnlyList<GridPosition> cells,

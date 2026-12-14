@@ -653,6 +653,54 @@ public static class ExperimentComparisonEvaluator
                 variantExecution.Task));
         AddIfDifferent(
             configuration,
+            "dropServiceCapacity",
+            DescribeDropCapacity(
+                baselineExecution.Task),
+            DescribeDropCapacity(
+                variantExecution.Task));
+        AddIfDifferent(
+            configuration,
+            "dropQueueCellCount",
+            DescribeDropQueueCells(
+                baselineExecution.Task),
+            DescribeDropQueueCells(
+                variantExecution.Task));
+        AddIfDifferent(
+            configuration,
+            "taskQueueDepthPerRobot",
+            baselineExecution.Task.TaskQueueDepthPerRobot?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ??
+                "unspecified",
+            variantExecution.Task.TaskQueueDepthPerRobot?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ??
+                "unspecified");
+        AddIfDifferent(
+            configuration,
+            "idleEvacuation",
+            $"{baselineExecution.Task.IdleEvacuationEnabled?.ToString() ?? "unspecified"}:" +
+            $"{baselineExecution.Task.IdleEvacuationDelayTicks?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ?? "unspecified"}:" +
+            $"{baselineExecution.Task.IdleEvacuationBufferRadiusCells?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ?? "unspecified"}",
+            $"{variantExecution.Task.IdleEvacuationEnabled?.ToString() ?? "unspecified"}:" +
+            $"{variantExecution.Task.IdleEvacuationDelayTicks?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ?? "unspecified"}:" +
+            $"{variantExecution.Task.IdleEvacuationBufferRadiusCells?.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) ?? "unspecified"}");
+        AddIfDifferent(
+            configuration,
+            "realtimeEtaShadow",
+            baselineExecution.Task.RealtimeEtaShadow?.ToString() ??
+                "unspecified",
+            variantExecution.Task.RealtimeEtaShadow?.ToString() ??
+                "unspecified");
+        AddIfDifferent(
+            configuration,
+            "fleetScaleStrategyPreset",
+            baselineExecution.FleetScaleStrategyPresetId ?? "unspecified",
+            variantExecution.FleetScaleStrategyPresetId ?? "unspecified");
+        AddIfDifferent(
+            configuration,
             "initialRobotPlacement",
             DescribeInitialRobotPlacement(
                 baselineExecution.Task),
@@ -1088,6 +1136,20 @@ public static class ExperimentComparisonEvaluator
         ExperimentTaskProfile profile) =>
         profile.MinimumPickupQueueCellCount is { } minimum &&
         profile.MaximumPickupQueueCellCount is { } maximum
+            ? $"{minimum}..{maximum}"
+            : "unspecified";
+
+    private static string DescribeDropCapacity(
+        ExperimentTaskProfile profile) =>
+        profile.MinimumDropServiceCapacity is { } minimum &&
+        profile.MaximumDropServiceCapacity is { } maximum
+            ? $"{minimum}..{maximum}"
+            : "unspecified";
+
+    private static string DescribeDropQueueCells(
+        ExperimentTaskProfile profile) =>
+        profile.MinimumDropQueueCellCount is { } minimum &&
+        profile.MaximumDropQueueCellCount is { } maximum
             ? $"{minimum}..{maximum}"
             : "unspecified";
 

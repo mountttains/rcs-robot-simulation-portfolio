@@ -151,7 +151,10 @@ public sealed record SimulationFaultReplayContextDocument(
     IReadOnlyList<SimulationFaultCellDocument>? StandbyCells = null,
     TaskRepositoryState? TaskRepositoryState = null,
     string? TaskRepositoryStateError = null,
-    string? TrafficSchedulerPolicy = null);
+    string? TrafficSchedulerPolicy = null,
+    bool EnableIdleEvacuation = true,
+    int IdleEvacuationDelayTicks = 100,
+    int IdleEvacuationBufferRadiusCells = 12);
 
 public sealed record SimulationFaultTaskPolicyProfileDocument(
     string AssignmentPolicy,
@@ -548,7 +551,13 @@ public static class SimulationFaultEvidenceExporter
             TaskRepositoryStateError:
                 context.TaskRepositoryStateError,
             TrafficSchedulerPolicy:
-                context.TrafficSchedulerPolicy);
+                context.TrafficSchedulerPolicy,
+            EnableIdleEvacuation:
+                context.EnableIdleEvacuation,
+            IdleEvacuationDelayTicks:
+                context.IdleEvacuationDelayTicks,
+            IdleEvacuationBufferRadiusCells:
+                context.IdleEvacuationBufferRadiusCells);
         if (document.TaskRepositoryState is not null)
         {
             if (evidence.SnapshotCapturedLive is not true

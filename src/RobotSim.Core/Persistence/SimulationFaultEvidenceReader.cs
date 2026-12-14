@@ -884,6 +884,8 @@ public static class SimulationFaultEvidenceReader
             "resetRecoveryBudgetAfterFailure",
             "plannedRoutePenaltyHorizonCells",
             "maxReservationCells",
+            "enableRoutePlanningCache",
+            "routePlanningCacheCapacity",
         };
 
         var errors = new List<string>();
@@ -1865,6 +1867,16 @@ public static class SimulationFaultEvidenceReader
         {
             errors.Add(
                 "replayContext.noProgressTimeoutSeconds 必须为正有限数或 null。");
+        }
+        if (context.IdleEvacuationDelayTicks is < 0 or > 600)
+        {
+            errors.Add(
+                "replayContext.idleEvacuationDelayTicks 必须在 0..600 内。");
+        }
+        if (context.IdleEvacuationBufferRadiusCells is < 1 or > 100)
+        {
+            errors.Add(
+                "replayContext.idleEvacuationBufferRadiusCells 必须在 1..100 内。");
         }
 
         ValidateRobotIds(

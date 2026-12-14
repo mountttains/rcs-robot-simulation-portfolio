@@ -289,6 +289,44 @@ public sealed class StationMap
             .ToList();
 
     /// <summary>
+    /// 复制站点表并把指定类型的服务容量统一覆盖为新值。
+    /// </summary>
+    /// <remarks>
+    /// 队列格保持不变，因此新容量仍受地图中“1 个服务格 + 队列格数”的物理上限约束。
+    /// 该方法用于运行参数的受控实验覆盖，不修改原始地图版本。
+    /// </remarks>
+    public StationMap WithServiceCapacity(
+        StationKind kind,
+        int serviceCapacity)
+    {
+        if (kind is not (StationKind.Pickup or StationKind.Drop))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(kind),
+                kind,
+                "只能覆盖上料口或卸货口的服务容量。");
+        }
+
+        if (serviceCapacity < 1 ||
+            serviceCapacity > Station.MaxServiceCapacity)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(serviceCapacity),
+                serviceCapacity,
+                $"站点服务容量必须在 1..{Station.MaxServiceCapacity} 内。");
+        }
+
+        Station[] stations = _byId.Values
+            .OrderBy(station => station.Id, StringComparer.Ordinal)
+            .Select(station =>
+                station.Kind == kind
+                    ? station with { ServiceCapacity = serviceCapacity }
+                    : station)
+            .ToArray();
+        return new StationMap(stations, _queueCells);
+    }
+
+    /// <summary>
     /// 校验全部站点是否与地图相容：格必须在界内且不是障碍。
     /// </summary>
     /// <remarks>

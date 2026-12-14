@@ -242,7 +242,11 @@ public sealed record FleetTuningOptions(
     int PlannedRoutePenaltyHorizonCells =
         FleetTuningOptions.DefaultPlannedRoutePenaltyHorizonCells,
     int MaxReservationCells =
-        FleetTuningOptions.DefaultMaxReservationCells)
+        FleetTuningOptions.DefaultMaxReservationCells,
+    bool EnableRoutePlanningCache =
+        FleetTuningOptions.DefaultEnableRoutePlanningCache,
+    int RoutePlanningCacheCapacity =
+        FleetTuningOptions.DefaultRoutePlanningCacheCapacity)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -355,6 +359,12 @@ public sealed record FleetTuningOptions(
 
     /// <summary>默认不限制单次预约宽度，保持既有整段/保护区行为。</summary>
     public const int DefaultMaxReservationCells = 0;
+
+    /// <summary>直接构造 Fleet 时默认保留无缓存的历史实验基线。</summary>
+    public const bool DefaultEnableRoutePlanningCache = false;
+
+    /// <summary>启用后的默认有界容量，仅缓存完整规划上下文一致的路线。</summary>
+    public const int DefaultRoutePlanningCacheCapacity = 512;
 
     /// <summary>连续执行失败默认最多自动重试 3 次。</summary>
     public const int DefaultMaxExecutionRetryAttempts = 3;
@@ -640,6 +650,14 @@ public sealed record FleetTuningOptions(
                 nameof(EventReplanQualityPolicy),
                 EventReplanQualityPolicy,
                 "事件重规划路径质量规则未定义。");
+        }
+
+        if (RoutePlanningCacheCapacity is < 0 or > 100_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(RoutePlanningCacheCapacity),
+                RoutePlanningCacheCapacity,
+                "路径缓存容量必须在 0..100000 内；0 表示不缓存。");
         }
     }
 }

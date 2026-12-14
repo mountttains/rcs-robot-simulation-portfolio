@@ -318,6 +318,7 @@ public static class ExperimentRecordReader
         {
             profile.ValidatePolicyIdentities();
             profile.FleetTuning.Validate();
+            profile.Task.Validate();
         }
         catch (ArgumentException exception)
         {
@@ -421,6 +422,21 @@ public static class ExperimentRecordReader
                  profile.Task.MaximumPickupQueueCellCount is not { } maximumQueueCount ||
                  maximumQueueCount < minimumQueueCount ||
                  maximumQueueCount > 10_000)
+            || (profile.Task.MinimumDropServiceCapacity is not null) !=
+                (profile.Task.MaximumDropServiceCapacity is not null)
+            || profile.Task.MinimumDropServiceCapacity is { } minimumDropCapacity &&
+                (minimumDropCapacity < 1 ||
+                 profile.Task.MaximumDropServiceCapacity is not { } maximumDropCapacity ||
+                 maximumDropCapacity < minimumDropCapacity ||
+                 maximumDropCapacity > 10_000)
+            || (profile.Task.MinimumDropQueueCellCount is not null) !=
+                (profile.Task.MaximumDropQueueCellCount is not null)
+            || profile.Task.MinimumDropQueueCellCount is { } minimumDropQueueCount &&
+                (minimumDropQueueCount < 0 ||
+                 profile.Task.MaximumDropQueueCellCount is not { } maximumDropQueueCount ||
+                 maximumDropQueueCount < minimumDropQueueCount ||
+                 maximumDropQueueCount > 10_000)
+            || profile.Task.TaskQueueDepthPerRobot is <= 0
             || !IsPositiveFinite(profile.MaxSpeedMps)
             || !IsPositiveFinite(profile.AccelerationMps2)
             || !IsPositiveFinite(profile.AngularSpeedDegPerSec))

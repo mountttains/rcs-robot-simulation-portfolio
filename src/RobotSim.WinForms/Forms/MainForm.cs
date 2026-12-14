@@ -318,6 +318,34 @@ public sealed class MainForm : Form
     private readonly Label _fleetNote = new();
     private readonly UiSlider _robotCountTrackBar = new();
     private readonly NumericUpDown _robotCountInput = new();
+    private readonly NumericUpDown _pickupCapacityInput = new();
+    private readonly NumericUpDown _dropCapacityInput = new();
+    private readonly NumericUpDown _taskQueueDepthInput = new();
+    private readonly NumericUpDown _idleEvacuationDelayInput = new();
+    private readonly NumericUpDown _idleEvacuationRadiusInput = new();
+    private readonly NumericUpDown _routeCacheCapacityInput = new();
+    private readonly NumericUpDown _denseFleetThresholdInput = new();
+    private readonly NumericUpDown _etaHorizonInput = new();
+    private readonly NumericUpDown _etaValidityInput = new();
+    private readonly NumericUpDown _etaSafetyBufferInput = new();
+    private readonly UiSwitch _trafficAwarePlanningCheck = new();
+    private readonly UiSwitch _hardTrafficBlockersCheck = new();
+    private readonly UiSwitch _retreatIntoPeersPathCheck = new();
+    private readonly UiSwitch _avoidDeadlockReentryCheck = new();
+    private readonly UiSwitch _cooperativeEvacuationCheck = new();
+    private readonly UiSwitch _resetRecoveryBudgetCheck = new();
+    private readonly UiSwitch _pathSmoothingCheck = new();
+    private readonly UiSwitch _relayAfterDropCheck = new();
+    private readonly UiSwitch _goalReleaseReplanningCheck = new();
+    private readonly UiSwitch _idleEvacuationCheck = new();
+    private readonly UiSwitch _routePlanningCacheCheck = new();
+    private readonly UiSwitch _fleetScalePresetCheck = new();
+    private readonly UiSwitch _realtimeEtaShadowCheck = new();
+    private readonly UiButton _applyScenarioTuningButton = new();
+    private readonly Label _scenarioTuningNote = new();
+    private bool _syncingScenarioTuning;
+    private ScenarioTuningOptions _scenarioTuning =
+        ScenarioTuningOptions.Default;
 
     /// <summary>
     /// 车数上限。滑杆与数字框共用这一个值。
@@ -745,6 +773,174 @@ public sealed class MainForm : Form
         {
             _syncingMapVariantControls = false;
         }
+
+        SyncScenarioTuningControls(_host.Stations);
+    }
+
+    private void SyncScenarioTuningControls(StationMap stations)
+    {
+        _syncingScenarioTuning = true;
+        try
+        {
+            (int pickupValue, int pickupMaximum) =
+                ResolveStationCapacityBounds(stations, StationKind.Pickup);
+            (int dropValue, int dropMaximum) =
+                ResolveStationCapacityBounds(stations, StationKind.Drop);
+            ConfigureIntegerInput(
+                _pickupCapacityInput,
+                1,
+                pickupMaximum,
+                pickupValue,
+                "上料容量");
+            ConfigureIntegerInput(
+                _dropCapacityInput,
+                1,
+                dropMaximum,
+                dropValue,
+                "格口容量");
+            ConfigureIntegerInput(
+                _taskQueueDepthInput,
+                1,
+                100,
+                _scenarioTuning.TaskQueueDepthPerRobot,
+                "每车任务队列深度");
+            ConfigureIntegerInput(
+                _idleEvacuationDelayInput,
+                0,
+                600,
+                _scenarioTuning.IdleEvacuationDelayTicks,
+                "空闲车离场等待拍数");
+            ConfigureIntegerInput(
+                _idleEvacuationRadiusInput,
+                1,
+                100,
+                _scenarioTuning.IdleEvacuationBufferRadiusCells,
+                "空闲车缓冲格搜索半径");
+            ConfigureIntegerInput(
+                _routeCacheCapacityInput,
+                0,
+                100_000,
+                _scenarioTuning.RoutePlanningCacheCapacity,
+                "路径缓存容量");
+            FleetTuningOptions fleetTuning =
+                _host.Snapshot.ExecutionProfile.FleetTuning;
+            bool trafficAwarePlanning =
+                _scenarioTuning.TrafficAwarePlanning ??
+                fleetTuning.TrafficAwarePlanning;
+            bool automaticStrategy =
+                _scenarioTuning.EnableFleetScaleStrategyPreset;
+            if (automaticStrategy &&
+                _scenarioTuning.TrafficAwarePlanning is null)
+            {
+                trafficAwarePlanning =
+                    FleetScaleStrategyPresets.Resolve(
+                        _host.Venue,
+                        _host.Snapshot.Fleet.Robots.Count,
+                        fleetTuning,
+                        enabled: true,
+                        _scenarioTuning.DenseFleetThreshold)
+                    .Tuning.TrafficAwarePlanning;
+            }
+            _trafficAwarePlanningCheck.Checked =
+                trafficAwarePlanning;
+            _trafficAwarePlanningCheck.Enabled = !automaticStrategy;
+            _hardTrafficBlockersCheck.Checked =
+                _scenarioTuning.UseHardTrafficBlockers ??
+                fleetTuning.UseHardTrafficBlockers;
+            _hardTrafficBlockersCheck.Enabled =
+                !automaticStrategy &&
+                _trafficAwarePlanningCheck.Checked;
+            _retreatIntoPeersPathCheck.Checked =
+                _scenarioTuning.RetreatIntoPeersPath ??
+                fleetTuning.RetreatIntoPeersPath;
+            _avoidDeadlockReentryCheck.Checked =
+                _scenarioTuning.AvoidDeadlockReentry ??
+                fleetTuning.AvoidDeadlockReentry;
+            _cooperativeEvacuationCheck.Checked =
+                _scenarioTuning.CooperativeEvacuation ??
+                fleetTuning.CooperativeEvacuation;
+            _resetRecoveryBudgetCheck.Checked =
+                _scenarioTuning.ResetRecoveryBudgetAfterFailure ??
+                fleetTuning.ResetRecoveryBudgetAfterFailure;
+            _pathSmoothingCheck.Checked =
+                _scenarioTuning.EnablePathSmoothing ??
+                true;
+            _relayAfterDropCheck.Checked =
+                _scenarioTuning.RelayAfterDrop ??
+                _host.Snapshot.ExecutionProfile.Task.RelayAfterDrop;
+            _goalReleaseReplanningCheck.Checked =
+                _scenarioTuning.EnableGoalReleaseReplanning &&
+                fleetTuning.EventDrivenReplanning &&
+                fleetTuning.EventReplanTrigger ==
+                    EventReplanTrigger.TargetGoalCellCleared &&
+                fleetTuning.MaxEventReplansPerGoal >= 1;
+            _idleEvacuationCheck.Checked =
+                _scenarioTuning.EnableIdleEvacuation;
+            _idleEvacuationDelayInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _idleEvacuationRadiusInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _routePlanningCacheCheck.Checked =
+                _scenarioTuning.EnableRoutePlanningCache;
+            _routeCacheCapacityInput.Enabled =
+                _routePlanningCacheCheck.Checked;
+            _fleetScalePresetCheck.Checked = automaticStrategy;
+            ConfigureIntegerInput(
+                _denseFleetThresholdInput,
+                1,
+                10_000,
+                _scenarioTuning.DenseFleetThreshold,
+                "密集车队规模阈值");
+            _denseFleetThresholdInput.Enabled = automaticStrategy;
+            RealtimeEtaShadowOptions eta =
+                _scenarioTuning.RealtimeEtaShadow ??
+                RealtimeEtaShadowOptions.Default;
+            ConfigureIntegerInput(
+                _etaHorizonInput,
+                1,
+                64,
+                eta.HorizonCells,
+                "实时 ETA 短视窗格数");
+            ConfigureIntegerInput(
+                _etaValidityInput,
+                1,
+                600,
+                eta.ValidityTicks,
+                "实时 ETA 预测有效期");
+            ConfigureIntegerInput(
+                _etaSafetyBufferInput,
+                0,
+                600,
+                eta.SafetyBufferTicks,
+                "实时 ETA 安全缓冲拍数");
+            _realtimeEtaShadowCheck.Checked = eta.Enabled;
+            _etaHorizonInput.Enabled = eta.Enabled;
+            _etaValidityInput.Enabled = eta.Enabled;
+            _etaSafetyBufferInput.Enabled = eta.Enabled;
+            _scenarioTuningNote.Text =
+                $"当前地图可配置上料 1..{pickupMaximum}、格口 1..{dropMaximum}；" +
+                "值受服务格与队列格总数约束。";
+        }
+        finally
+        {
+            _syncingScenarioTuning = false;
+        }
+    }
+
+    private static (int Value, int Maximum) ResolveStationCapacityBounds(
+        StationMap stations,
+        StationKind kind)
+    {
+        IReadOnlyList<Station> selected = stations.GetByKind(kind);
+        if (selected.Count == 0)
+        {
+            return (1, 1);
+        }
+
+        int value = selected.Min(station => station.ServiceCapacity);
+        int maximum = selected.Min(station =>
+            1 + stations.GetQueueCells(station.Id).Count);
+        return (Math.Clamp(value, 1, maximum), maximum);
     }
 
     private IReadOnlyList<ShowcaseVenue> GetVenueFamilies()
@@ -1761,7 +1957,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 10,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -3626,7 +3822,8 @@ public sealed class MainForm : Form
                         failureCount: _testDeviceFailureCount),
                 robotPlacements: robotPlacements,
                 initialPlacementOptions:
-                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+                    InitialRobotPlacementOptions.StratifiedByWorkArea,
+                scenarioTuning: _scenarioTuning);
         }
 #endif
         return ScenarioCompositionRoot.CreateSortingScenario(
@@ -3638,7 +3835,8 @@ public sealed class MainForm : Form
             _algorithmCatalog,
             robotPlacements: robotPlacements,
             initialPlacementOptions:
-                InitialRobotPlacementOptions.StratifiedByWorkArea);
+                InitialRobotPlacementOptions.StratifiedByWorkArea,
+            scenarioTuning: _scenarioTuning);
     }
 
     private void UpdateMapFileNote(string? failure = null)
@@ -3698,7 +3896,9 @@ public sealed class MainForm : Form
 
     private CardPanel BuildFleetSettingsCard()
     {
-        var card = new CardPanel("车队", "拖动滑杆或直接输入车辆数；运行中也能改")
+        var card = new CardPanel(
+            "车队与吞吐",
+            "车辆数可即时调整；站点容量和任务队列深度应用后重建场景")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(10)),
@@ -3744,6 +3944,148 @@ public sealed class MainForm : Form
         countRow.Controls.Add(_robotCountTrackBar, 1, 0);
         countRow.Controls.Add(_robotCountInput, 2, 0);
 
+        var tuningGrid = new TableLayoutPanel
+        {
+            ColumnCount = 2,
+            RowCount = 4,
+            AutoSize = true,
+            Dock = DockStyle.Top,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, 0, 0, UiTheme.Scale(4)),
+            Padding = Padding.Empty,
+        };
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 58f));
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 42f));
+        AddScenarioTuningRow(
+            tuningGrid,
+            0,
+            "上料容量",
+            _pickupCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            1,
+            "格口容量",
+            _dropCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            2,
+            "每车任务深度",
+            _taskQueueDepthInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            3,
+            "空闲离场等待(拍)",
+            _idleEvacuationDelayInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            4,
+            "路径缓存容量",
+            _routeCacheCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            5,
+            "密集车队阈值",
+            _denseFleetThresholdInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            6,
+            "空闲缓冲半径(格)",
+            _idleEvacuationRadiusInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            7,
+            "ETA 短视窗(格)",
+            _etaHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            8,
+            "ETA 有效期(拍)",
+            _etaValidityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            9,
+            "ETA 安全缓冲(拍)",
+            _etaSafetyBufferInput);
+
+        var strategyPanel = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = false,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, UiTheme.Scale(2), 0, UiTheme.Scale(6)),
+            Padding = Padding.Empty,
+        };
+        UiSwitch[] strategyChecks =
+        [
+            _trafficAwarePlanningCheck,
+            _hardTrafficBlockersCheck,
+            _retreatIntoPeersPathCheck,
+            _avoidDeadlockReentryCheck,
+            _cooperativeEvacuationCheck,
+            _resetRecoveryBudgetCheck,
+            _pathSmoothingCheck,
+            _relayAfterDropCheck,
+            _goalReleaseReplanningCheck,
+            _idleEvacuationCheck,
+            _routePlanningCacheCheck,
+            _fleetScalePresetCheck,
+            _realtimeEtaShadowCheck,
+        ];
+        string[] strategyLabels =
+        [
+            "交通感知规划",
+            "使用硬占用格",
+            "允许向同伴路径退让",
+            "避免死锁重入",
+            "无任务车协作让位",
+            "失败后重置恢复预算",
+            "启用路径平滑",
+            "卸货后接力",
+            "目标释放回切",
+            "任务后空闲离场",
+            "路径规划缓存",
+            "按车队规模自动装配",
+            "实时 ETA 只读影子层",
+        ];
+        for (int index = 0; index < strategyChecks.Length; index++)
+        {
+            UiSwitch check = strategyChecks[index];
+            ConfigureCheckBox(check, strategyLabels[index], isChecked: false);
+            check.Width =
+                TextRenderer.MeasureText(
+                    strategyLabels[index],
+                    check.Font).Width +
+                UiTheme.Scale(96);
+            check.Margin = new Padding(0, 0, 0, UiTheme.Scale(3));
+            strategyPanel.Controls.Add(check);
+        }
+
+        strategyPanel.Height = strategyChecks.Sum(check =>
+            check.Height + check.Margin.Vertical);
+
+        StyleGhostButton(
+            _applyScenarioTuningButton,
+            "应用参数并重建",
+            148);
+        _applyScenarioTuningButton.AccessibleName =
+            "应用效率参数与策略开关并重建场景";
+        _applyScenarioTuningButton.Margin =
+            new Padding(0, 0, 0, UiTheme.Scale(4));
+
+        _scenarioTuningNote.Text =
+            "容量上限由地图队列格决定；修改会重建场景并清空运行数据。";
+        _scenarioTuningNote.Font = UiTheme.FontSmall;
+        _scenarioTuningNote.ForeColor = UiTheme.TextMuted;
+        _scenarioTuningNote.BackColor = UiTheme.Card;
+        _scenarioTuningNote.AutoSize = false;
+        _scenarioTuningNote.Height =
+            TextRenderer.MeasureText("国", UiTheme.FontSmall).Height * 2 +
+            UiTheme.Scale(12);
+        _scenarioTuningNote.Margin = Padding.Empty;
+
         _fleetNote.Text = "当前操作车辆：—";
         _fleetNote.Font = UiTheme.FontSmall;
         _fleetNote.ForeColor = UiTheme.TextMuted;
@@ -3769,12 +4111,21 @@ public sealed class MainForm : Form
         monitorActions.Height = _openMonitorButton.Height + UiTheme.Scale(6);
 
         stack.Controls.Add(countRow);
+        stack.Controls.Add(tuningGrid);
+        stack.Controls.Add(strategyPanel);
+        stack.Controls.Add(_applyScenarioTuningButton);
+        stack.Controls.Add(_scenarioTuningNote);
         stack.Controls.Add(_fleetNote);
         stack.Controls.Add(monitorActions);
 
         // 高度显式累加：Dock 之后 AutoSize 不参与尺寸计算，见 BuildDisplaySettingsCard 的同一条注解。
         stack.Height = stack.Padding.Vertical +
             countRow.Height + countRow.Margin.Vertical +
+            tuningGrid.PreferredSize.Height + tuningGrid.Margin.Vertical +
+            strategyPanel.Height + strategyPanel.Margin.Vertical +
+            _applyScenarioTuningButton.Height +
+                _applyScenarioTuningButton.Margin.Vertical +
+            _scenarioTuningNote.Height + _scenarioTuningNote.Margin.Vertical +
             _fleetNote.Height + _fleetNote.Margin.Vertical +
             monitorActions.Height + monitorActions.Margin.Vertical;
 
@@ -3796,6 +4147,21 @@ public sealed class MainForm : Form
             if (_fleetNote.Width != available)
             {
                 _fleetNote.Width = available;
+            }
+
+            if (tuningGrid.Width != available)
+            {
+                tuningGrid.Width = available;
+            }
+
+            if (strategyPanel.Width != available)
+            {
+                strategyPanel.Width = available;
+            }
+
+            if (_scenarioTuningNote.Width != available)
+            {
+                _scenarioTuningNote.Width = available;
             }
 
             if (monitorActions.Width != available)
@@ -3936,7 +4302,7 @@ public sealed class MainForm : Form
         var note = new Label
         {
             Text = "关闭自动补单时，程序装载场景但不会派发任务，直接控制车辆即可。\r\n" +
-                   "格口容量与电量模型尚未实现，统计页对应指标不显示推算值。\r\n" +
+                   "格口容量由设置页按地图队列上限配置；电量模型尚未实现。\r\n" +
                    "任务流自动归档不包含车辆位姿、交通预约或运行状态，不能直接恢复现场。",
             Dock = DockStyle.Fill,
             Font = UiTheme.FontSmall,
@@ -4041,6 +4407,48 @@ public sealed class MainForm : Form
 
         // 上下外边距与滑杆一致：两者同一行，居中线要能对上。
         input.Margin = new Padding(0, UiTheme.Scale(12), UiTheme.Scale(8), UiTheme.Scale(12));
+    }
+
+    private static void AddScenarioTuningRow(
+        TableLayoutPanel grid,
+        int row,
+        string caption,
+        NumericUpDown input)
+    {
+        ConfigureIntegerInput(input, 1, 1, 1, caption);
+        grid.RowStyles.Add(
+            new RowStyle(SizeType.Absolute, UiTheme.Scale(36)));
+        grid.Controls.Add(CreateCaption(caption), 0, row);
+        grid.Controls.Add(input, 1, row);
+    }
+
+    private static void ConfigureIntegerInput(
+        NumericUpDown input,
+        int minimum,
+        int maximum,
+        int value,
+        string accessibleName)
+    {
+        input.Minimum = Math.Min(minimum, maximum);
+        input.Maximum = Math.Max(minimum, maximum);
+        input.Increment = 1;
+        input.Value = Math.Clamp(
+            value,
+            (int)input.Minimum,
+            (int)input.Maximum);
+        input.Font = UiTheme.FontBody;
+        input.AccessibleName = accessibleName;
+        input.ForeColor = UiTheme.TextPrimary;
+        input.BackColor = UiTheme.Card;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.TextAlign = HorizontalAlignment.Center;
+        input.AutoSize = false;
+        input.Dock = DockStyle.Fill;
+        input.Margin = new Padding(
+            UiTheme.Scale(6),
+            UiTheme.Scale(2),
+            0,
+            UiTheme.Scale(2));
     }
 
     private static void ConfigureCheckBox(UiSwitch box, string text, bool isChecked)
@@ -4241,6 +4649,10 @@ public sealed class MainForm : Form
             RunGuardedUiAction(
                 "切换到监控页",
                 () => SwitchView(ViewMonitor));
+        _applyScenarioTuningButton.Click += (_, _) =>
+            RunGuardedUiAction(
+                "应用场景效率参数",
+                ApplyScenarioTuning);
 
         _taskTable.TaskSelected += (_, taskId) =>
             RunGuardedUiAction("选择任务", () =>
@@ -4272,6 +4684,39 @@ public sealed class MainForm : Form
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _angularSpeedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
+        _trafficAwarePlanningCheck.CheckedChanged += (_, _) =>
+            _hardTrafficBlockersCheck.Enabled =
+                !_fleetScalePresetCheck.Checked &&
+                _trafficAwarePlanningCheck.Checked;
+        _routePlanningCacheCheck.CheckedChanged += (_, _) =>
+            _routeCacheCapacityInput.Enabled =
+                _routePlanningCacheCheck.Checked;
+        _idleEvacuationCheck.CheckedChanged += (_, _) =>
+        {
+            _idleEvacuationDelayInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _idleEvacuationRadiusInput.Enabled =
+                _idleEvacuationCheck.Checked;
+        };
+        _fleetScalePresetCheck.CheckedChanged += (_, _) =>
+        {
+            _denseFleetThresholdInput.Enabled =
+                _fleetScalePresetCheck.Checked;
+            _trafficAwarePlanningCheck.Enabled =
+                !_fleetScalePresetCheck.Checked;
+            _hardTrafficBlockersCheck.Enabled =
+                !_fleetScalePresetCheck.Checked &&
+                _trafficAwarePlanningCheck.Checked;
+        };
+        _realtimeEtaShadowCheck.CheckedChanged += (_, _) =>
+        {
+            _etaHorizonInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _etaValidityInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _etaSafetyBufferInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+        };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
             RunGuardedUiAction("自动补单设置", () =>
@@ -7177,6 +7622,124 @@ public sealed class MainForm : Form
     /// 否则按一次方向键/敲一个数字就被打断，微调实际不可用。
     /// 滑杆拖拽（MouseUp）仍然回画布，因为那时用户的注意力已经转回地图。
     /// </param>
+    private void ApplyScenarioTuning()
+    {
+        if (_syncingScenarioTuning)
+        {
+            return;
+        }
+
+        var next = new ScenarioTuningOptions(
+            PickupServiceCapacity: (int)_pickupCapacityInput.Value,
+            DropServiceCapacity: (int)_dropCapacityInput.Value,
+            TaskQueueDepthPerRobot: (int)_taskQueueDepthInput.Value,
+            TrafficAwarePlanning:
+                _fleetScalePresetCheck.Checked
+                    ? null
+                    : _trafficAwarePlanningCheck.Checked,
+            UseHardTrafficBlockers:
+                _hardTrafficBlockersCheck.Checked,
+            RetreatIntoPeersPath:
+                _retreatIntoPeersPathCheck.Checked,
+            AvoidDeadlockReentry:
+                _avoidDeadlockReentryCheck.Checked,
+            CooperativeEvacuation:
+                _cooperativeEvacuationCheck.Checked,
+            ResetRecoveryBudgetAfterFailure:
+                _resetRecoveryBudgetCheck.Checked,
+            EnablePathSmoothing:
+                _pathSmoothingCheck.Checked,
+            RelayAfterDrop:
+                _relayAfterDropCheck.Checked,
+            EnableGoalReleaseReplanning:
+                _goalReleaseReplanningCheck.Checked,
+            EnableIdleEvacuation:
+                _idleEvacuationCheck.Checked,
+            IdleEvacuationDelayTicks:
+                (int)_idleEvacuationDelayInput.Value,
+            IdleEvacuationBufferRadiusCells:
+                (int)_idleEvacuationRadiusInput.Value,
+            EnableRoutePlanningCache:
+                _routePlanningCacheCheck.Checked,
+            RoutePlanningCacheCapacity:
+                (int)_routeCacheCapacityInput.Value,
+            EnableFleetScaleStrategyPreset:
+                _fleetScalePresetCheck.Checked,
+            DenseFleetThreshold:
+                (int)_denseFleetThresholdInput.Value,
+            RealtimeEtaShadow:
+                new RealtimeEtaShadowOptions(
+                    Enabled: _realtimeEtaShadowCheck.Checked,
+                    HorizonCells: (int)_etaHorizonInput.Value,
+                    ValidityTicks: (int)_etaValidityInput.Value,
+                    SafetyBufferTicks:
+                        (int)_etaSafetyBufferInput.Value,
+                    BaseUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .BaseUncertaintyTicks,
+                    WaitingUncertaintyDivisor:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .WaitingUncertaintyDivisor,
+                    BlockedOrRecoveryUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .BlockedOrRecoveryUncertaintyTicks,
+                    MaxUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .MaxUncertaintyTicks));
+        if (next == _scenarioTuning)
+        {
+            return;
+        }
+
+        bool hasRunData =
+            _runControl.IsActive ||
+            _host.Snapshot.Fleet.SimulatedSeconds > 0.0 ||
+            _host.Snapshot.Tasks.Count > 0;
+        if (hasRunData)
+        {
+            DialogResult result = MessageBox.Show(
+                this,
+                "应用效率参数会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
+                "应用效率参数",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (result != DialogResult.Yes)
+            {
+                SyncScenarioTuningControls(_host.Stations);
+                return;
+            }
+        }
+
+        ScenarioTuningOptions previous = _scenarioTuning;
+        _scenarioTuning = next;
+        try
+        {
+            ResetScenarioForNewRun(
+                _host.Venue,
+                _currentMapPath);
+        }
+        catch (Exception ex)
+        {
+            _scenarioTuning = previous;
+            SyncScenarioTuningControls(_host.Stations);
+            ReportSceneTransitionFailure(
+                "应用场景效率参数失败",
+                ex);
+            return;
+        }
+
+        _eventLog.Append(
+            "参数",
+            $"效率参数已应用 · 上料容量 {next.PickupServiceCapacity} · " +
+            $"格口容量 {next.DropServiceCapacity} · " +
+            $"每车任务深度 {next.TaskQueueDepthPerRobot}");
+    }
+
     private void ApplyRobotCount(int targetCount, bool keepFocus) =>
         RunGuardedUiOperation(
             "车队调整",

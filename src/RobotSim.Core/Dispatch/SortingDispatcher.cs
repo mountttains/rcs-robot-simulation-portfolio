@@ -51,7 +51,10 @@ public sealed record DispatchOptions(
     int MaxTasksPerRobot = 1,
     double? NoProgressTimeoutSeconds = 120.0,
     IReadOnlyList<GridPosition>? StandbyCells = null,
-    bool RelayAfterDrop = false)
+    bool RelayAfterDrop = false,
+    bool EnableIdleEvacuation = true,
+    int IdleEvacuationDelayTicks = 100,
+    int IdleEvacuationBufferRadiusCells = 12)
 {
     public static DispatchOptions Default { get; } = new();
 }
@@ -93,18 +96,25 @@ public sealed class SortingDispatcher
     private readonly ITaskPreemptionPolicy _preemptionPolicy;
     private readonly ITaskExecutionCommandPort _executionPort;
     private readonly ITaskExecutionGoalReleasePort? _executionGoalReleasePort;
+    private readonly ITaskExecutionParkingPort _parkingPort;
     private readonly List<SortingTask> _tasks = new();
     private readonly IReadOnlyList<SortingTask> _tasksView;
     private readonly TaskEventTrace _taskEvents = new();
     private readonly Dictionary<string, string> _robotToTask = new(StringComparer.Ordinal);
     private readonly Dictionary<string, GridPosition> _stationServiceCells =
         new(StringComparer.Ordinal);
+    private readonly HashSet<GridPosition> _stationOccupiedCells = new();
     private readonly IReadOnlyDictionary<GridPosition, int>
         _pickupApproachPenalties;
     private readonly Dictionary<string, int> _robotPreemptionCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, double> _robotLastPreemptionSeconds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _robotAssignmentCounts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _emergencyHeldRobotIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IdleEvacuationState> _idleEvacuations =
+        new(StringComparer.Ordinal);
+    private int _idleEvacuationScheduledCount;
+    private int _idleEvacuationAttemptCount;
+    private int _idleEvacuationAcceptedCount;
     private string? _lastAssignedRobotId;
 
     // 待命格拷贝一份：调用方传入的列表可能被原地修改，
@@ -135,8 +145,16 @@ public sealed class SortingDispatcher
         _stations = stations;
         foreach (Station station in stations.Stations)
         {
-            _stationServiceCells[station.Id] =
+            GridPosition serviceCell =
                 StationServiceCell.Resolve(map, station);
+            _stationServiceCells[station.Id] = serviceCell;
+            _stationOccupiedCells.Add(station.Cell);
+            _stationOccupiedCells.Add(serviceCell);
+            foreach (GridPosition queueCell in
+                     stations.GetQueueCells(station.Id))
+            {
+                _stationOccupiedCells.Add(queueCell);
+            }
         }
         _pickupApproachPenalties =
             CreatePickupApproachPenalties(map, stations);
@@ -163,6 +181,11 @@ public sealed class SortingDispatcher
                 TaskPathPreparationMode.LeadingRobotOnly));
         _executionGoalReleasePort =
             _executionPort as ITaskExecutionGoalReleasePort;
+        _parkingPort =
+            _executionPort as ITaskExecutionParkingPort
+            ?? new FleetTaskExecutionPort(
+                fleet,
+                TaskPathPreparationMode.None);
 
         if (_options.MaxTasksPerRobot < 1)
         {
@@ -175,6 +198,21 @@ public sealed class SortingDispatcher
             && (double.IsNaN(timeout) || timeout <= 0.0))
         {
             throw new ArgumentOutOfRangeException(nameof(options), timeout, "无进展超时阈值必须是正数或 +∞。");
+        }
+
+        if (_options.IdleEvacuationDelayTicks is < 0 or > 600)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                _options.IdleEvacuationDelayTicks,
+                "空闲车离场等待必须在 0..600 tick 内。");
+        }
+        if (_options.IdleEvacuationBufferRadiusCells is < 1 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                _options.IdleEvacuationBufferRadiusCells,
+                "空闲车低冲突缓冲格半径必须在 1..100 内。");
         }
 
         _standbyCells = ValidateStandbyCells(_options.StandbyCells);
@@ -831,6 +869,15 @@ public sealed class SortingDispatcher
     /// <summary>累计执行的任务抢占次数。</summary>
     public int PreemptionCount { get; private set; }
 
+    public int IdleEvacuationScheduledCount =>
+        _idleEvacuationScheduledCount;
+
+    public int IdleEvacuationAttemptCount =>
+        _idleEvacuationAttemptCount;
+
+    public int IdleEvacuationAcceptedCount =>
+        _idleEvacuationAcceptedCount;
+
     /// <summary>读取机器人当前分配任务的业务优先级；无任务时返回 0。</summary>
     public int GetAssignedTaskPriority(string robotId)
     {
@@ -1356,6 +1403,7 @@ public sealed class SortingDispatcher
         AdvancePickupQueues(snapshots, nowSeconds);
         AdvanceDropQueues(snapshots, nowSeconds);
         AssignIdleRobots(snapshots, nowSeconds);
+        AdvanceIdleEvacuations(snapshots);
 
         foreach (SortingTask task in _tasks)
         {
@@ -1999,6 +2047,7 @@ public sealed class SortingDispatcher
             ResetExecutionOutcomeHandling(task);
             task.AssignedRobotId = best.RobotId;
             _robotToTask[best.RobotId] = task.TaskId;
+            _idleEvacuations.Remove(best.RobotId);
 
             _taskEvents.RecordAssigned(
                 task,
@@ -2619,9 +2668,233 @@ public sealed class SortingDispatcher
         // 只有迁移被接受才计产能，且 Metrics 内部还有一层去重。
         // 两道保险是刻意的：产能虚高在界面上看不出来，代价最大。
         Metrics.RecordCompleted(task);
+        ScheduleIdleEvacuation(task);
         ReleaseRobot(task);
         return true;
     }
+
+    private void ScheduleIdleEvacuation(SortingTask task)
+    {
+        if (!_options.EnableIdleEvacuation ||
+            task.AssignedRobotId is not { } robotId)
+        {
+            return;
+        }
+
+        _idleEvacuations[robotId] = new IdleEvacuationState(
+            _fleet.TickCount + _options.IdleEvacuationDelayTicks);
+        _idleEvacuationScheduledCount = SaturatingIncrement(
+            _idleEvacuationScheduledCount);
+    }
+
+    /// <summary>
+    /// 完成任务并释放机器人后，若它仍占用站点格，则在宽限期后移到停车目标。
+    /// </summary>
+    /// <remarks>
+    /// 新任务分配先于本方法执行，因此离场不会抢走可立即接单的车辆。
+    /// 只要车辆离开站点格、重新接单或进入急停，就撤销对应意图，避免重复改目标。
+    /// </remarks>
+    private void AdvanceIdleEvacuations(
+        IReadOnlyList<AgvSnapshot> snapshots)
+    {
+        if (_idleEvacuations.Count == 0)
+        {
+            return;
+        }
+
+        Dictionary<string, AgvSnapshot> byRobot = snapshots
+            .Where(snapshot => snapshot.HasValidCell)
+            .ToDictionary(
+                snapshot => snapshot.RobotId,
+                StringComparer.Ordinal);
+        long nowTick = _fleet.TickCount;
+        foreach ((string robotId, IdleEvacuationState state) in
+                 _idleEvacuations.ToArray())
+        {
+            if (!byRobot.TryGetValue(robotId, out AgvSnapshot robot) ||
+                _robotToTask.ContainsKey(robotId) ||
+                _emergencyHeldRobotIds.Contains(robotId) ||
+                robot.ValidCell is not { } robotCell ||
+                !_stationOccupiedCells.Contains(robotCell))
+            {
+                _idleEvacuations.Remove(robotId);
+                continue;
+            }
+
+            if (nowTick < state.CheckedTick ||
+                robot.State is not (
+                    DispatchState.Idle or DispatchState.Arrived))
+            {
+                continue;
+            }
+
+            GridPosition? target = SelectIdleEvacuationTarget(
+                robotId,
+                robotCell);
+            if (target is not { } evacuationCell)
+            {
+                _idleEvacuations[robotId] = state with
+                {
+                    CheckedTick = nowTick + RetryDelayTicks,
+                };
+                continue;
+            }
+
+            _idleEvacuationAttemptCount = SaturatingIncrement(
+                _idleEvacuationAttemptCount);
+            TaskExecutionHandoffResult result = _parkingPort.ParkRobot(
+                robotId,
+                evacuationCell,
+                "IDLE_EVACUATION_STARTED");
+            if (result.IsAccepted)
+            {
+                _idleEvacuationAcceptedCount = SaturatingIncrement(
+                    _idleEvacuationAcceptedCount);
+            }
+            _idleEvacuations[robotId] = state with
+            {
+                CheckedTick = nowTick + RetryDelayTicks,
+            };
+        }
+    }
+
+    private int RetryDelayTicks =>
+        Math.Max(1, _options.IdleEvacuationDelayTicks);
+
+    private GridPosition? SelectIdleEvacuationTarget(
+        string robotId,
+        GridPosition source)
+    {
+        FleetSnapshot current = _fleet.GetSnapshot();
+        var unavailable = new HashSet<GridPosition>();
+        foreach (AgvSnapshot robot in current.Robots)
+        {
+            if (string.Equals(
+                    robot.RobotId,
+                    robotId,
+                    StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (robot.ValidCell is { } cell)
+            {
+                unavailable.Add(cell);
+            }
+
+            if (robot.GoalCell is { } goal)
+            {
+                unavailable.Add(goal);
+            }
+        }
+
+        foreach (SortingTask task in _tasks)
+        {
+            if (!task.IsTerminal &&
+                task.State == TaskState.Returning &&
+                task.ReturnCell is { } claimed)
+            {
+                unavailable.Add(claimed);
+            }
+        }
+
+        GridPosition? standby = SelectNearestAvailable(
+            source,
+            _standbyCells,
+            unavailable);
+        if (standby is not null)
+        {
+            return standby;
+        }
+
+        GridPosition? parking = SelectNearestAvailable(
+            source,
+            GetStationTargets(StationKind.Parking)
+                .Select(target => target.Cell)
+                .ToArray(),
+            unavailable);
+        if (parking is not null)
+        {
+            return parking;
+        }
+
+        GridPosition? buffer = null;
+        long bestDistance = long.MaxValue;
+        for (int row = 0; row < _map.Rows; row++)
+        {
+            for (int column = 0; column < _map.Columns; column++)
+            {
+                var candidate = new GridPosition(row, column);
+                if (candidate == source ||
+                    _stationOccupiedCells.Contains(candidate) ||
+                    unavailable.Contains(candidate) ||
+                    !_map.IsWalkable(candidate))
+                {
+                    continue;
+                }
+
+                long distance = ManhattanDistance(source, candidate);
+                if (distance == 0 ||
+                    distance >
+                    _options.IdleEvacuationBufferRadiusCells)
+                {
+                    continue;
+                }
+
+                if (distance < bestDistance ||
+                    distance == bestDistance &&
+                    (buffer is null ||
+                     candidate.Row < buffer.Value.Row ||
+                     candidate.Row == buffer.Value.Row &&
+                     candidate.Column < buffer.Value.Column))
+                {
+                    buffer = candidate;
+                    bestDistance = distance;
+                }
+            }
+        }
+
+        return buffer;
+    }
+
+    private static GridPosition? SelectNearestAvailable(
+        GridPosition source,
+        IReadOnlyList<GridPosition> candidates,
+        IReadOnlySet<GridPosition> unavailable)
+    {
+        GridPosition? best = null;
+        long bestDistance = long.MaxValue;
+        foreach (GridPosition candidate in candidates)
+        {
+            if (candidate == source ||
+                unavailable.Contains(candidate))
+            {
+                continue;
+            }
+
+            long distance = ManhattanDistance(source, candidate);
+            if (distance < bestDistance ||
+                distance == bestDistance &&
+                (best is null ||
+                 candidate.Row < best.Value.Row ||
+                 candidate.Row == best.Value.Row &&
+                 candidate.Column < best.Value.Column))
+            {
+                best = candidate;
+                bestDistance = distance;
+            }
+        }
+
+        return best;
+    }
+
+    private static long ManhattanDistance(
+        GridPosition left,
+        GridPosition right) =>
+        Math.Abs((long)left.Row - right.Row) +
+        Math.Abs((long)left.Column - right.Column);
+
+    private sealed record IdleEvacuationState(long CheckedTick);
 
     /// <summary>
     /// 卸货完成后尝试把同一台车直接投入下一单，跳过回流空驶。
@@ -2992,7 +3265,8 @@ public sealed class SortingDispatcher
 
         GridPosition target = robotCell;
 
-        if (_standbyCells.Length > 0 && _stations.FindByCell(robotCell) is not null)
+        if (_standbyCells.Length > 0 &&
+            _stationOccupiedCells.Contains(robotCell))
         {
             var occupied = new HashSet<GridPosition>();
             foreach (AgvSnapshot snapshot in _fleet.GetSnapshot().Robots)

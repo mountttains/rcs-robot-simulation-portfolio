@@ -85,7 +85,10 @@ public sealed record SimulationFaultReplayContext(
     IReadOnlyList<GridPosition>? StandbyCells = null,
     TaskRepositoryState? TaskRepositoryState = null,
     string? TaskRepositoryStateError = null,
-    string? TrafficSchedulerPolicy = null);
+    string? TrafficSchedulerPolicy = null,
+    bool EnableIdleEvacuation = true,
+    int IdleEvacuationDelayTicks = 100,
+    int IdleEvacuationBufferRadiusCells = 12);
 
 /// <summary>
 /// 一次系统级故障及人工复位过程的不可变审计证据。

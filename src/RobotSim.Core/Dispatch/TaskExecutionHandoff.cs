@@ -116,6 +116,15 @@ public interface ITaskExecutionGoalReleasePort
     TaskExecutionHandoffResult ReleaseGoal(string taskId, string robotId);
 }
 
+/// <summary>任务已终结后，向执行层提交不携带业务任务关系的停车目标。</summary>
+public interface ITaskExecutionParkingPort
+{
+    TaskExecutionHandoffResult ParkRobot(
+        string robotId,
+        GridPosition goalCell,
+        string code);
+}
+
 /// <summary>支持在一拍内收集并提交多次目标 handoff 的执行端口。</summary>
 public interface ITaskExecutionBatchCommandPort
     : ITaskExecutionCommandPort,
@@ -161,7 +170,8 @@ public sealed class ConfirmedPathTaskExecutionPort(
     ITaskExecutionCommandPort inner,
     ITaskExecutionPathPreparationPort pathPreparation)
     : ITaskExecutionCommandPort,
-      ITaskExecutionGoalReleasePort
+      ITaskExecutionGoalReleasePort,
+      ITaskExecutionParkingPort
 {
     private readonly ITaskExecutionCommandPort _inner =
         inner ?? throw new ArgumentNullException(nameof(inner));
@@ -201,6 +211,16 @@ public sealed class ConfirmedPathTaskExecutionPort(
                 "TASK_REASSIGN_RELEASE_UNSUPPORTED",
                 "当前执行端口不支持释放旧机器人目标。");
     }
+
+    public TaskExecutionHandoffResult ParkRobot(
+        string robotId,
+        GridPosition goalCell,
+        string code) =>
+        _inner is ITaskExecutionParkingPort parkingPort
+            ? parkingPort.ParkRobot(robotId, goalCell, code)
+            : TaskExecutionHandoffResult.Rejected(
+                "TASK_IDLE_EVACUATION_UNSUPPORTED",
+                "当前执行端口不支持空闲车离场。");
 }
 
 internal static class TaskExecutionHandoffValidation
@@ -669,7 +689,8 @@ public sealed class OrderedConfirmedPathTaskExecutionPort(
 /// </summary>
 public sealed class FleetTaskExecutionPort
     : ITaskExecutionCommandPort,
-      ITaskExecutionGoalReleasePort
+      ITaskExecutionGoalReleasePort,
+      ITaskExecutionParkingPort
 {
     private readonly FleetSimulation _fleet;
     private readonly TaskPathPreparationMode _pathPreparationMode;
@@ -853,6 +874,36 @@ public sealed class FleetTaskExecutionPort
             : TaskExecutionHandoffResult.Rejected(
                 "EXEC_TASK_GOAL_RELEASE_REJECTED",
                 $"机器人 {robotId} 未处于已停稳的失败态，无法释放任务目标。");
+    }
+
+    public TaskExecutionHandoffResult ParkRobot(
+        string robotId,
+        GridPosition goalCell,
+        string code)
+    {
+        if (!TaskPolicyRequestValidation.IsIdentifier(robotId) ||
+            !TaskEventTrace.IsValidCode(code))
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "INVALID_IDLE_EVACUATION",
+                "空闲车离场请求缺少有效机器人号或稳定事件码。");
+        }
+
+        if (!_fleet.TryValidateHandoffGoal(
+                robotId,
+                goalCell,
+                out string? rejection))
+        {
+            return TaskExecutionHandoffResult.Rejected(
+                "INVALID_IDLE_EVACUATION_GOAL",
+                rejection);
+        }
+
+        _fleet.SetGoal(
+            robotId,
+            goalCell,
+            clearBlockedCellObservation: true);
+        return TaskExecutionHandoffResult.Accepted;
     }
 
     private PreparedPathPlan? SetGoalWithoutPreparation(

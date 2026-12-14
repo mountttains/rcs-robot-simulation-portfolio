@@ -222,7 +222,13 @@ public readonly record struct FleetRuntimeMetrics(
     int TrafficRouteAllocatedCount = 0,
     int TrafficRouteLoadBalancedCount = 0,
     int MaximumReservedPathCells = 0,
-    DeadlockRecoveryEpisodeMetrics DeadlockRecoveryEpisodes = default)
+    DeadlockRecoveryEpisodeMetrics DeadlockRecoveryEpisodes = default,
+    int PathPlannerInvocationCount = 0,
+    int PathCacheHitCount = 0,
+    int PathCacheMissCount = 0,
+    int PathCacheInvalidatedEntryCount = 0,
+    int UnchangedPathInstallSkippedCount = 0,
+    int PathCacheEntryCount = 0)
 {
     public double AveragePathPlanningMilliseconds =>
         PathPlanningCount > 0
@@ -360,6 +366,8 @@ public sealed class FleetSimulation : IDisposable
     private readonly FleetTuningOptions _tuning;
     private readonly IPathPlanner _pathPlanner;
     private readonly string _pathPlannerAlgorithmId;
+    private readonly PathSmoothingMode _pathSmoothingMode;
+    private readonly RoutePlanningCache _routePlanningCache;
     private readonly string _executionPlannerPolicyId;
     private readonly string _deadlockVictimPolicyId;
     private readonly string _executionPreparationFrontierPolicyId;
@@ -381,6 +389,12 @@ public sealed class FleetSimulation : IDisposable
     private readonly Dictionary<string, RobotPlan> _plans = new();
     private readonly Dictionary<string, IReadOnlyList<TrafficRouteCandidate>>
         _trafficRouteCandidates = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _trafficDetourRobotIds =
+        new(StringComparer.Ordinal);
+    private readonly HashSet<string> _trafficDetourGoalBlockedRobotIds =
+        new(StringComparer.Ordinal);
+    private readonly HashSet<string> _trafficDetourRestoreCheckedRobotIds =
+        new(StringComparer.Ordinal);
     private readonly Dictionary<string, IReadOnlyList<string>>
         _schedulerObservedBlockers = new(StringComparer.Ordinal);
     private readonly SortedSet<string> _pendingBatchPathRobotIds =
@@ -410,6 +424,11 @@ public sealed class FleetSimulation : IDisposable
     private long _waitingRobotTicks;
     private int _reservationRejectionCount;
     private int _pathPlanningCount;
+    private int _pathPlannerInvocationCount;
+    private int _pathCacheHitCount;
+    private int _pathCacheMissCount;
+    private int _pathCacheInvalidatedEntryCount;
+    private int _unchangedPathInstallSkippedCount;
     private double _totalPathPlanningMilliseconds;
     private int _trafficAwarePlanningCount;
     private int _trafficAwarePlanningFallbackCount;
@@ -436,7 +455,9 @@ public sealed class FleetSimulation : IDisposable
         RobotTaskPriorityLookup? robotTaskPriority = null,
         RobotTaskPresenceLookup? robotTaskPresence = null,
         IExecutionPreparationFrontierPolicy? executionPreparationFrontierPolicy = null,
-        ITrafficScheduler? trafficScheduler = null)
+        ITrafficScheduler? trafficScheduler = null,
+        PathSmoothingMode pathSmoothingMode =
+            PathSmoothingMode.ObjectiveOnly)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(intersections);
@@ -480,6 +501,19 @@ public sealed class FleetSimulation : IDisposable
         }
 
         _pathPlannerAlgorithmId = pathPlannerAlgorithmId.Trim();
+        if (!Enum.IsDefined(pathSmoothingMode))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(pathSmoothingMode),
+                pathSmoothingMode,
+                "路径平滑策略未定义。");
+        }
+
+        _pathSmoothingMode = pathSmoothingMode;
+        _routePlanningCache = new RoutePlanningCache(
+            _tuning.EnableRoutePlanningCache
+                ? _tuning.RoutePlanningCacheCapacity
+                : 0);
 
         _executionPlanner = executionPlanner ?? new DefaultPathExecutionPlanner();
         _executionPlannerPolicyId =
@@ -510,6 +544,17 @@ public sealed class FleetSimulation : IDisposable
 
     /// <summary>当前路径规划算法稳定标识。</summary>
     public string PathPlannerId => _pathPlanner.AlgorithmId;
+
+    public bool EnablePathSmoothing =>
+        _pathSmoothingMode != PathSmoothingMode.Off;
+
+    public PathSmoothingMode PathSmoothingMode => _pathSmoothingMode;
+
+    /// <summary>当前只读交通版本；可用于给外部影子预测绑定事实版本。</summary>
+    public long CurrentTrafficRevision => _traffic.Revision;
+
+    /// <summary>当前只读车队计划版本；安装计划后递增。</summary>
+    public long CurrentPlanRevision => _planOwnership.PlanRevision;
 
     /// <summary>当前路径执行规划端口。替换它即可改变段拆分与动作生成，无需改推进主循环。</summary>
     internal IPathExecutionPlanner ExecutionPlanner => _executionPlanner;
@@ -1036,7 +1081,13 @@ public sealed class FleetSimulation : IDisposable
             _trafficRouteAllocatedCount,
             _trafficRouteLoadBalancedCount,
             _maximumReservedPathCells,
-            _deadlockRecoveryEpisodes.Capture());
+            _deadlockRecoveryEpisodes.Capture(),
+            _pathPlannerInvocationCount,
+            _pathCacheHitCount,
+            _pathCacheMissCount,
+            _pathCacheInvalidatedEntryCount,
+            _unchangedPathInstallSkippedCount,
+            _routePlanningCache.Count);
 
     /// <summary>
     /// 死锁受害者选择规则。默认 <see cref="DeadlockVictimRule.LongestWaiting"/>。
@@ -1257,6 +1308,7 @@ public sealed class FleetSimulation : IDisposable
     /// <summary>立即停止全部机器人：清空指令槽并丢弃目标。</summary>
     public void StopAll()
     {
+        InvalidateRoutePlanningCache();
         foreach (AgvRobot robot in _robots)
         {
             RobotPlan plan = _plans[robot.RobotId];
@@ -1333,6 +1385,7 @@ public sealed class FleetSimulation : IDisposable
                 nameof(command));
         }
 
+        InvalidateRoutePlanningCache();
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
 
@@ -2922,6 +2975,7 @@ public sealed class FleetSimulation : IDisposable
     public void StopRobot(string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        InvalidateRoutePlanningCache();
 
         AgvRobot robot = FindRobot(robotId)
             ?? throw new ArgumentException($"未找到机器人 {robotId}。", nameof(robotId));
@@ -4635,7 +4689,11 @@ public sealed class FleetSimulation : IDisposable
                             robot.RobotId,
                             plan,
                             installedCells,
-                            FleetPathInstallSource.Scheduler))
+                            FleetPathInstallSource.Scheduler,
+                            isTrafficDetour: string.Equals(
+                                candidate.CandidateId,
+                                "load-balanced",
+                                StringComparison.Ordinal)))
                     {
                         continue;
                     }
@@ -4696,8 +4754,23 @@ public sealed class FleetSimulation : IDisposable
         string robotId,
         RobotPlan plan,
         IReadOnlyList<GridPosition> cells,
-        FleetPathInstallSource source)
+        FleetPathInstallSource source,
+        bool isTrafficDetour = false)
     {
+        if (plan.Execution.HasActivePath)
+        {
+            IReadOnlyList<GridPosition> remaining =
+                plan.Execution.GetRemainingPathCopy();
+            if (remaining.Count == cells.Count &&
+                remaining.SequenceEqual(cells))
+            {
+                _unchangedPathInstallSkippedCount =
+                    SaturatingIncrement(
+                        _unchangedPathInstallSkippedCount);
+                return true;
+            }
+        }
+
         if (_enforcePlanContentOwnership &&
             !ValidateProjectedPlanContent(
                 robotId,
@@ -4721,6 +4794,19 @@ public sealed class FleetSimulation : IDisposable
         }
 
         plan.Execution.InstallExecutablePath(cells);
+        if (isTrafficDetour)
+        {
+            _trafficDetourRobotIds.Add(robotId);
+            _trafficDetourGoalBlockedRobotIds.Remove(robotId);
+            _trafficDetourRestoreCheckedRobotIds.Remove(robotId);
+        }
+        else
+        {
+            _trafficDetourRobotIds.Remove(robotId);
+            _trafficDetourGoalBlockedRobotIds.Remove(robotId);
+            _trafficDetourRestoreCheckedRobotIds.Remove(robotId);
+        }
+
         return true;
     }
 
@@ -6596,6 +6682,11 @@ public sealed class FleetSimulation : IDisposable
             plan,
             currentCell,
             goal);
+        TryRestoreTrafficDetourWhenGoalAvailable(
+            robot,
+            plan,
+            currentCell,
+            goal);
         TryReplanOnEvent(
             robot,
             plan,
@@ -7109,6 +7200,107 @@ public sealed class FleetSimulation : IDisposable
     }
 
     /// <summary>
+    /// 目标格已被释放时，允许交通避让路线有界地恢复为当前更短路线。
+    /// </summary>
+    /// <remarks>
+    /// 只处理全局交通选路主动安装的 load-balanced 绕行。重新规划仍要求
+    /// 同一动态上下文下目标代价严格下降；每个绕行最多检查一次目标格从被占用到
+    /// 释放的变化，防止目标空闲后在多条等价路线之间持续振荡。
+    /// </remarks>
+    private void TryRestoreTrafficDetourWhenGoalAvailable(
+        AgvRobot robot,
+        RobotPlan plan,
+        GridPosition currentCell,
+        GridPosition goal)
+    {
+        if (!_tuning.EventDrivenReplanning ||
+            _tuning.EventReplanTrigger !=
+                EventReplanTrigger.TargetGoalCellCleared ||
+            _tuning.MaxEventReplansPerGoal < 1 ||
+            !_trafficDetourRobotIds.Contains(robot.RobotId) ||
+            _trafficDetourRestoreCheckedRobotIds.Contains(robot.RobotId))
+        {
+            return;
+        }
+
+        string? goalOwner = _traffic.Table.GetOwner(goal);
+        if (goalOwner is not null &&
+            !string.Equals(
+                goalOwner,
+                robot.RobotId,
+                StringComparison.Ordinal))
+        {
+            _trafficDetourGoalBlockedRobotIds.Add(robot.RobotId);
+            return;
+        }
+
+        if (!_trafficDetourGoalBlockedRobotIds.Contains(robot.RobotId) ||
+            !robot.IsIdle ||
+            (plan.State is not (DispatchState.Waiting or
+                 DispatchState.AwaitingReservation) &&
+             !(plan.State == DispatchState.Executing &&
+               !plan.Execution.State.SegmentMoving)) ||
+            !plan.Execution.TryGetActivePath(
+                out IReadOnlyList<GridPosition> activePath,
+                out int pathIndex) ||
+            pathIndex >= activePath.Count - 1)
+        {
+            return;
+        }
+
+        IReadOnlyList<GridPosition> currentRemaining =
+            plan.Execution.GetRemainingPathCopy();
+        if (currentRemaining.Count == 0 ||
+            currentRemaining[0] != currentCell ||
+            currentRemaining[^1] != goal)
+        {
+            return;
+        }
+
+        _trafficDetourRestoreCheckedRobotIds.Add(robot.RobotId);
+        _eventReplanAttemptCount =
+            SaturatingIncrement(_eventReplanAttemptCount);
+        PathResult restored = PlanPath(
+            robot,
+            currentCell,
+            goal);
+        _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+        if (!restored.Success ||
+            currentRemaining.SequenceEqual(restored.Cells) ||
+            !HasLowerObjectiveCost(
+                robot,
+                currentCell,
+                goal,
+                currentRemaining,
+                restored))
+        {
+            _eventReplanQualityRejectedCount = SaturatingIncrement(
+                _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplanEvaluation(_tickCount);
+            return;
+        }
+
+        if (!InstallFleetExecutablePath(
+                robot.RobotId,
+                plan,
+                restored.Cells,
+                FleetPathInstallSource.EventReplan))
+        {
+            _eventReplanQualityRejectedCount = SaturatingIncrement(
+                _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplanEvaluation(_tickCount);
+            return;
+        }
+
+        plan.Deadlock.ResetForNewPathContext(
+            plan.Execution.State.PathIndex);
+        _eventReplanInstalledCount = SaturatingIncrement(
+            _eventReplanInstalledCount);
+        plan.Execution.MarkEventReplan(_tickCount);
+        plan.SetDispatchState(DispatchState.AwaitingReservation);
+    }
+
+    /// <summary>
     /// 按配置的准入事件重算一次剩余路径。
     /// </summary>
     private void TryReplanOnEvent(
@@ -7452,7 +7644,8 @@ public sealed class FleetSimulation : IDisposable
                 robot.RobotId,
                 plan,
                 replanned.Cells,
-                FleetPathInstallSource.EventReplan))
+                FleetPathInstallSource.EventReplan,
+                isTrafficDetour: routeSelectedGlobally))
         {
             _eventReplanQualityRejectedCount = SaturatingIncrement(
                 _eventReplanQualityRejectedCount);
@@ -7861,16 +8054,59 @@ public sealed class FleetSimulation : IDisposable
 
     private PathResult PlanWithPathPort(PathPlanningRequest request)
     {
+        int invalidated = _routePlanningCache.InvalidateIfVersionChanged(
+            _traffic.Revision,
+            _planOwnership.PlanRevision);
+        if (invalidated > 0)
+        {
+            _pathCacheInvalidatedEntryCount = SaturatingAdd(
+                _pathCacheInvalidatedEntryCount,
+                invalidated);
+        }
+
+        bool cacheEnabled =
+            _tuning.EnableRoutePlanningCache &&
+            _tuning.RoutePlanningCacheCapacity > 0;
+        RoutePlanningCacheKey cacheKey = RoutePlanningCacheKey.Create(
+            _pathPlannerAlgorithmId,
+            _mapFingerprint,
+            _pathSmoothingMode,
+            _traffic.Revision,
+            _planOwnership.PlanRevision,
+            request);
+        if (cacheEnabled &&
+            _routePlanningCache.TryGet(cacheKey, out PathResult cached))
+        {
+            _pathCacheHitCount = SaturatingIncrement(_pathCacheHitCount);
+            return cached;
+        }
+
+        if (cacheEnabled)
+        {
+            _pathCacheMissCount =
+                SaturatingIncrement(_pathCacheMissCount);
+        }
+        _pathPlannerInvocationCount =
+            SaturatingIncrement(_pathPlannerInvocationCount);
         PathResult result = _pathPlanner.Plan(request)
             ?? throw new InvalidOperationException(
                 $"路径规划端口 {_pathPlannerAlgorithmId} 返回了 null 结果。");
         if (result.Success)
         {
             ValidatePathPlannerSuccess(request, result);
+            if (_pathSmoothingMode == PathSmoothingMode.Off)
+            {
+                return result;
+            }
+
             IReadOnlyList<GridPosition> smoothed =
-                PathSmoother.SimplifyWithoutObjectiveRegression(
-                    request,
-                    result.Cells);
+                _pathSmoothingMode == PathSmoothingMode.TrafficSafe
+                    ? PathSmoother.SimplifyWithTrafficSafety(
+                        request,
+                        result.Cells)
+                    : PathSmoother.SimplifyWithoutObjectiveRegression(
+                        request,
+                        result.Cells);
             if (!smoothed.SequenceEqual(result.Cells))
             {
                 (int turnCount, int edgeCellCount) =
@@ -7898,7 +8134,22 @@ public sealed class FleetSimulation : IDisposable
             }
         }
 
+        if (cacheEnabled)
+        {
+            _routePlanningCache.Set(cacheKey, result);
+        }
         return result;
+    }
+
+    private void InvalidateRoutePlanningCache()
+    {
+        int removed = _routePlanningCache.Clear();
+        if (removed > 0)
+        {
+            _pathCacheInvalidatedEntryCount = SaturatingAdd(
+                _pathCacheInvalidatedEntryCount,
+                removed);
+        }
     }
 
     private static void ValidatePathPlannerSuccess(
