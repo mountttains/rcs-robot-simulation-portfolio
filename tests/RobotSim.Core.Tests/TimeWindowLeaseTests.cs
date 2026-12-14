@@ -429,6 +429,68 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_ExposesAndClearsReadOnlyLeaseConflictSignal()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableConflictAwareRerouting: true,
+                MaxConflictReroutesPerGoal: 2));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(0, 1);
+        Assert.True(
+            scheduler.LeaseTable.ReplaceRobotLeases(
+                "R02",
+                pathRevision: 1,
+                Window(next, 0, 100),
+                currentTick: 0,
+                validUntilTick: 100).Granted);
+
+        TrafficSchedulingPlan plan = scheduler.Schedule(
+            Request(
+                tick: 0,
+                Context("R01", current, next)));
+
+        Assert.Equal(
+            TrafficSchedulingAction.DeferReservation,
+            Decision(plan, "R01").Action);
+        Assert.True(
+            scheduler.TryGetActiveConflict(
+                "R01",
+                out TimeWindowLeaseConflictObservation conflict));
+        Assert.Equal(next, conflict.Cell);
+        Assert.Equal("R02", conflict.BlockingRobotId);
+        Assert.Equal(0, conflict.SinceTick);
+        Assert.Equal(0, conflict.ObservedTick);
+        Assert.Equal(
+            next,
+            Assert.Single(
+                scheduler.CaptureRuntimeSnapshot().Robots,
+                robot => robot.RobotId == "R01")
+                .ActiveConflict?.Cell);
+        Assert.Single(
+            scheduler.CaptureActiveLeases(
+                excludedRobotId: "R01",
+                tick: 0));
+        Assert.Equal(2, scheduler.MaxConflictReroutesPerGoal);
+
+        scheduler.LeaseTable.RevokeRobot("R02");
+        TrafficSchedulingPlan admitted = scheduler.Schedule(
+            Request(
+                tick: 1,
+                Context("R01", current, next)));
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(admitted, "R01").Action);
+        Assert.False(
+            scheduler.TryGetActiveConflict("R01", out _));
+    }
+
+    [Fact]
     public void Scheduler_UsesDynamicEtaAsLeaseStart()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -835,6 +897,13 @@ public sealed class TimeWindowLeaseTests
         Assert.False(
             TimeWindowLeaseOptions.Default
                 .EnableAdaptiveLeaseConflictResolution);
+        Assert.False(
+            TimeWindowLeaseOptions.Default
+                .EnableConflictAwareRerouting);
+        Assert.Equal(
+            1,
+            TimeWindowLeaseOptions.Default
+                .MaxConflictReroutesPerGoal);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }

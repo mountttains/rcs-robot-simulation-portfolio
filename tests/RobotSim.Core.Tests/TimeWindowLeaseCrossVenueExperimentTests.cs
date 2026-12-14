@@ -667,6 +667,47 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesConflictAwareLeaseRerouting()
+    {
+        var samples = new List<(string Label, RunResult Result)>();
+        foreach (int seed in new[] { 20261214, 20261215 })
+        {
+            foreach (bool rerouting in new[] { false, true })
+            {
+                samples.Add((
+                    $"{seed}:{(rerouting ? "reroute-on" : "baseline")}",
+                    Run(
+                        ShowcaseVenue.Default,
+                        seed: seed,
+                        enabled: true,
+                        useDynamicEta: true,
+                        observedDelayGainPercent: 0,
+                        enableConflictAwareRerouting: rerouting,
+                        maxConflictReroutesPerGoal: 1)));
+            }
+        }
+
+        foreach ((string label, RunResult result) in samples)
+        {
+            output.WriteLine(
+                $"LEASE-CONFLICT-REROUTE,{label}," +
+                $"completed={result.Completed}," +
+                $"throughput={result.Throughput:0.###}," +
+                $"wait={result.WaitingRobotTicks}," +
+                $"recovery={result.Recoveries}," +
+                $"plans={result.PathPlans}," +
+                $"eventAttempts={result.EventReplanAttempts}," +
+                $"eventInstalled={result.EventReplanInstalled}," +
+                $"eventRejected={result.EventReplanRejected}," +
+                $"deferred={result.LeaseDeferred}," +
+                $"gateRejected={result.LeaseGateRejections}," +
+                $"conflicts={result.Conflicts}");
+            Assert.Equal(0, result.Conflicts);
+            Assert.True(result.Completed > 0);
+        }
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -823,7 +864,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool useObservedDelayInIdealEta = false,
         bool enableFarConflictPrefixAdmission = false,
         bool enableSelectivePriorityPreemption = false,
-        bool enableAdaptiveLeaseConflictResolution = false)
+        bool enableAdaptiveLeaseConflictResolution = false,
+        bool enableConflictAwareRerouting = false,
+        int maxConflictReroutesPerGoal = 1)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -861,7 +904,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                         EnableSelectivePriorityPreemption:
                             enableSelectivePriorityPreemption,
                         EnableAdaptiveLeaseConflictResolution:
-                            enableAdaptiveLeaseConflictResolution)));
+                            enableAdaptiveLeaseConflictResolution,
+                        EnableConflictAwareRerouting:
+                            enableConflictAwareRerouting,
+                        MaxConflictReroutesPerGoal:
+                            maxConflictReroutesPerGoal)));
         scenario.ConfigureAutoIssue(false);
         IReadOnlyList<Station> pickups =
             scenario.Stations.GetByKind(StationKind.Pickup);
@@ -965,6 +1012,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             metrics.WaitingRobotTicks,
             metrics.DeadlockRecoveryCount,
             metrics.PathPlanningCount,
+            metrics.EventReplanAttemptCount,
+            metrics.EventReplanInstalledCount,
+            metrics.EventReplanQualityRejectedCount,
             lease.IssuedCount,
             lease.RenewedCount,
             lease.ActiveLeaseCount,
@@ -1004,6 +1054,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         long WaitingRobotTicks,
         int Recoveries,
         int PathPlans,
+        int EventReplanAttempts,
+        int EventReplanInstalled,
+        int EventReplanRejected,
         int LeaseIssued,
         int LeaseRenewed,
         int ActiveLeases,

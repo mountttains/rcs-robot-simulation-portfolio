@@ -371,6 +371,7 @@ public sealed class FleetSimulation : IDisposable
     private readonly ITrafficScheduler _trafficScheduler;
     private readonly ITimeWindowLeaseReservationValidator?
         _timeWindowLeaseValidator;
+    private readonly ITimeWindowLeaseRoutingSignal? _leaseRoutingSignal;
     private readonly FleetPlanOwnership _planOwnership;
     private readonly bool _enforcePlanContentOwnership;
     private readonly IDeadlockVictimPolicy _deadlockVictimPolicy;
@@ -509,6 +510,8 @@ public sealed class FleetSimulation : IDisposable
         _timeWindowLeaseValidator =
             _trafficScheduler as
                 ITimeWindowLeaseReservationValidator;
+        _leaseRoutingSignal =
+            _trafficScheduler as ITimeWindowLeaseRoutingSignal;
         bool requiresDisjointActivePaths =
             _trafficScheduler is not
                 IFleetPlanContentOwnershipPolicy ownershipPolicy
@@ -7175,6 +7178,19 @@ public sealed class FleetSimulation : IDisposable
             plan.SetDispatchState(DispatchState.AwaitingReservation);
         }
 
+        if (!allowTrafficRequest &&
+            robot.IsIdle &&
+            TryInstallLeaseConflictReroute(
+                robot,
+                plan,
+                currentCell,
+                goal))
+        {
+            allowTrafficRequest = AdmitInstalledPathLease(
+                robot,
+                allowTrafficRequest: true);
+        }
+
         ExecutionPathStepResult executionStep =
             plan.Execution.AdvanceReservedPath(
                 TrackedPoseOf(robot),
@@ -8079,6 +8095,139 @@ public sealed class FleetSimulation : IDisposable
         plan.Execution.MarkEventReplan(_tickCount);
         plan.SetDispatchState(DispatchState.AwaitingReservation);
     }
+
+    /// <summary>
+    /// 当自动车辆只因租约冲突停稳时，尝试一次绕开其他车辆活动租约的有界改路。
+    /// </summary>
+    /// <remarks>
+    /// 本方法只生成和安装候选，不授予 TRAF 权限。候选必须实际避开当前冲突格、
+    /// 不增加超过既有有界绕行预算，并减少短视窗内的租约冲突数量；安装成功后仍由
+    /// 租约调度器和硬门禁重新准入。
+    /// </remarks>
+    private bool TryInstallLeaseConflictReroute(
+        AgvRobot robot,
+        RobotPlan plan,
+        GridPosition currentCell,
+        GridPosition goal)
+    {
+        if (_leaseRoutingSignal is not
+                {
+                    ConflictAwareReroutingEnabled: true,
+                } signal ||
+            plan.State is not (
+                DispatchState.AwaitingReservation or
+                DispatchState.Waiting) ||
+            !signal.TryGetActiveConflict(
+                robot.RobotId,
+                out TimeWindowLeaseConflictObservation conflict) ||
+            !plan.Execution.CanEventReplan(
+                _tickCount,
+                _tuning.EventReplanCooldownTicks,
+                signal.MaxConflictReroutesPerGoal))
+        {
+            return false;
+        }
+
+        IReadOnlyList<GridPosition> currentRemaining =
+            plan.Execution.GetRemainingPathCopy();
+        if (currentRemaining.Count == 0 ||
+            currentRemaining[0] != currentCell ||
+            currentRemaining[^1] != goal)
+        {
+            return false;
+        }
+
+        HashSet<GridPosition> leasedCells =
+            signal.CaptureActiveLeases(robot.RobotId, _tickCount)
+                .Select(lease => lease.Cell)
+                .ToHashSet();
+        if (!leasedCells.Contains(conflict.Cell))
+        {
+            plan.Execution.MarkEventReplanEvaluation(_tickCount);
+            return false;
+        }
+
+        int horizon = Math.Max(1, signal.RoutingHorizonCells);
+        int leasePenalty = (int)Math.Min(
+            int.MaxValue / 4L,
+            (long)PathCostModel.StepWeight *
+                (horizon + 1));
+        var penalties = leasedCells.ToDictionary(
+            cell => cell,
+            _ => leasePenalty);
+
+        _eventReplanAttemptCount =
+            SaturatingIncrement(_eventReplanAttemptCount);
+        PathResult candidate = PlanPath(
+            robot,
+            currentCell,
+            goal,
+            maxExtraPathCells: null,
+            penalties);
+        _pathPlanningCount = SaturatingIncrement(_pathPlanningCount);
+        if (!candidate.Success ||
+            candidate.Cells.SequenceEqual(currentRemaining) ||
+            candidate.Cells.Count == 0 ||
+            candidate.Cells[0] != currentCell ||
+            candidate.Cells[^1] != goal ||
+            candidate.Cells.Count > currentRemaining.Count ||
+            candidate.Cells.Contains(conflict.Cell))
+        {
+            _eventReplanQualityRejectedCount =
+                SaturatingIncrement(
+                    _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return false;
+        }
+
+        int currentConflicts = CountLeaseConflicts(
+            currentRemaining,
+            leasedCells,
+            horizon);
+        int candidateConflicts = CountLeaseConflicts(
+            candidate.Cells,
+            leasedCells,
+            horizon);
+        if (candidateConflicts >= currentConflicts)
+        {
+            _eventReplanQualityRejectedCount =
+                SaturatingIncrement(
+                    _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return false;
+        }
+
+        if (!InstallFleetExecutablePath(
+                robot.RobotId,
+                plan,
+                candidate.Cells,
+                FleetPathInstallSource.EventReplan,
+                isTrafficDetour: true))
+        {
+            _eventReplanQualityRejectedCount =
+                SaturatingIncrement(
+                    _eventReplanQualityRejectedCount);
+            plan.Execution.MarkEventReplan(_tickCount);
+            return false;
+        }
+
+        plan.Deadlock.ResetForNewPathContext(
+            plan.Execution.State.PathIndex);
+        _eventReplanInstalledCount =
+            SaturatingIncrement(_eventReplanInstalledCount);
+        plan.Execution.MarkEventReplan(_tickCount);
+        plan.SetDispatchState(DispatchState.AwaitingReservation);
+        return true;
+    }
+
+    private static int CountLeaseConflicts(
+        IReadOnlyList<GridPosition> path,
+        IReadOnlySet<GridPosition> leasedCells,
+        int horizonCells) =>
+        path.Skip(1)
+            .Take(horizonCells)
+            .Distinct()
+            .Count(leasedCells.Contains);
 
     private bool ShouldWaitForBlocker(
         AgvRobot robot,

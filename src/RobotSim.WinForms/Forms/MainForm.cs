@@ -335,6 +335,7 @@ public sealed class MainForm : Form
     private readonly NumericUpDown _leaseValidityInput = new();
     private readonly NumericUpDown _leaseSafetyBufferInput = new();
     private readonly NumericUpDown _leaseActivationOffsetInput = new();
+    private readonly NumericUpDown _leaseRerouteMaxInput = new();
     private readonly NumericUpDown _observedDelayGainInput = new();
     private readonly UiSwitch _trafficAwarePlanningCheck = new();
     private readonly UiSwitch _hardTrafficBlockersCheck = new();
@@ -353,6 +354,7 @@ public sealed class MainForm : Form
     private readonly UiSwitch _leasePrefixAdmissionCheck = new();
     private readonly UiSwitch _selectiveLeasePreemptionCheck = new();
     private readonly UiSwitch _adaptiveLeaseConflictCheck = new();
+    private readonly UiSwitch _leaseConflictRerouteCheck = new();
     private readonly UiButton _applyScenarioTuningButton = new();
     private readonly Label _scenarioTuningNote = new();
     private bool _syncingScenarioTuning;
@@ -956,6 +958,12 @@ public sealed class MainForm : Form
                 600,
                 lease.ActivationOffsetTicks,
                 "时间窗租约激活偏移");
+            ConfigureIntegerInput(
+                _leaseRerouteMaxInput,
+                0,
+                100,
+                lease.MaxConflictReroutesPerGoal,
+                "每目标租约冲突重规划次数");
             _timeWindowLeaseCheck.Checked =
                 _scenarioTuning.EnableTimeWindowLease;
             _leasePrefixAdmissionCheck.Checked =
@@ -964,6 +972,8 @@ public sealed class MainForm : Form
                 lease.EnableSelectivePriorityPreemption;
             _adaptiveLeaseConflictCheck.Checked =
                 lease.EnableAdaptiveLeaseConflictResolution;
+            _leaseConflictRerouteCheck.Checked =
+                lease.EnableConflictAwareRerouting;
             _leaseHorizonInput.Enabled =
                 _timeWindowLeaseCheck.Checked;
             _leaseValidityInput.Enabled =
@@ -978,6 +988,11 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
             RealtimeEtaShadowOptions observedEta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -4121,6 +4136,11 @@ public sealed class MainForm : Form
             14,
             "ETA 延迟反馈(%)",
             _observedDelayGainInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            15,
+            "租约冲突改路上限",
+            _leaseRerouteMaxInput);
 
         var strategyPanel = new FlowLayoutPanel
         {
@@ -4150,6 +4170,7 @@ public sealed class MainForm : Form
             _leasePrefixAdmissionCheck,
             _selectiveLeasePreemptionCheck,
             _adaptiveLeaseConflictCheck,
+            _leaseConflictRerouteCheck,
         ];
         string[] strategyLabels =
         [
@@ -4170,6 +4191,7 @@ public sealed class MainForm : Form
             "租约远期冲突前缀准入",
             "租约选择性优先级抢占",
             "租约自适应冲突治理",
+            "租约冲突感知改路",
         ];
         for (int index = 0; index < strategyChecks.Length; index++)
         {
@@ -4856,6 +4878,17 @@ public sealed class MainForm : Form
                 _timeWindowLeaseCheck.Checked;
             _adaptiveLeaseConflictCheck.Enabled =
                 _timeWindowLeaseCheck.Checked;
+            _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
+        };
+        _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
+        {
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
         };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
@@ -7889,7 +7922,11 @@ public sealed class MainForm : Form
                     EnableSelectivePriorityPreemption:
                         _selectiveLeasePreemptionCheck.Checked,
                     EnableAdaptiveLeaseConflictResolution:
-                        _adaptiveLeaseConflictCheck.Checked));
+                        _adaptiveLeaseConflictCheck.Checked,
+                    EnableConflictAwareRerouting:
+                        _leaseConflictRerouteCheck.Checked,
+                    MaxConflictReroutesPerGoal:
+                        (int)_leaseRerouteMaxInput.Value));
         if (next == _scenarioTuning)
         {
             return;
@@ -9530,6 +9567,13 @@ public sealed class MainForm : Form
                     $"{robot.RobotId}：租约 {robot.ActiveLeaseCount} · " +
                     $"暂缓累计 {robot.DeferredConflictCount} · " +
                     $"连续等待 {robot.CurrentDeferralTicks} tick";
+                if (robot.ActiveConflict is { } conflict)
+                {
+                    tooltip += Environment.NewLine +
+                        $"冲突格 ({conflict.Cell.Row},{conflict.Cell.Column}) · " +
+                        $"阻塞 {conflict.BlockingRobotId ?? "无"} · " +
+                        $"持续 {Math.Max(0, conflict.ObservedTick - conflict.SinceTick)} tick";
+                }
             }
         }
         _leaseLabel.ToolTipText = tooltip;

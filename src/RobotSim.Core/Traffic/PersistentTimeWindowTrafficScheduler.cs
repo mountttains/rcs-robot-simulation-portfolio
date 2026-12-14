@@ -14,7 +14,9 @@ public sealed record TimeWindowLeaseOptions(
     int MaxActiveLeases = 10_000,
     bool EnableFarConflictPrefixAdmission = false,
     bool EnableSelectivePriorityPreemption = false,
-    bool EnableAdaptiveLeaseConflictResolution = false)
+    bool EnableAdaptiveLeaseConflictResolution = false,
+    bool EnableConflictAwareRerouting = false,
+    int MaxConflictReroutesPerGoal = 1)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
@@ -69,6 +71,13 @@ public sealed record TimeWindowLeaseOptions(
                 MaxActiveLeases,
                 "时间窗租约容量必须在 1..1000000 内。");
         }
+        if (MaxConflictReroutesPerGoal is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxConflictReroutesPerGoal),
+                MaxConflictReroutesPerGoal,
+                "每目标租约冲突重规划次数必须在 0..100 内。");
+        }
     }
 }
 
@@ -82,6 +91,13 @@ public sealed record TimeWindowLeaseGateRejection(
     long Tick,
     GridPosition Cell,
     long PathRevision);
+
+public sealed record TimeWindowLeaseConflictObservation(
+    string RobotId,
+    string? BlockingRobotId,
+    GridPosition Cell,
+    long SinceTick,
+    long ObservedTick);
 
 /// <summary>
 /// 在自动执行段进入 TRAF 前校验其未来格是否都持有当前路径版本的有效租约。
@@ -116,6 +132,24 @@ public interface ITimeWindowLeasePathAdmissionPort
         TrafficSchedulingRobotContext robot,
         long tick,
         IReadOnlyDictionary<string, int> priorityRanks);
+}
+
+/// <summary>向路径层提供只读租约冲突信号，不直接触发或安装路径。</summary>
+public interface ITimeWindowLeaseRoutingSignal
+{
+    bool ConflictAwareReroutingEnabled { get; }
+
+    int RoutingHorizonCells { get; }
+
+    int MaxConflictReroutesPerGoal { get; }
+
+    bool TryGetActiveConflict(
+        string robotId,
+        out TimeWindowLeaseConflictObservation conflict);
+
+    IReadOnlyList<TimeWindowLease> CaptureActiveLeases(
+        string excludedRobotId,
+        long tick);
 }
 
 public sealed record TimeWindowLease(
@@ -210,7 +244,11 @@ public sealed record RobotTimeWindowLeaseRuntimeSnapshot(
     long MaximumLeaseVersion,
     int DeferredConflictCount,
     long? DeferredSinceTick,
-    int CurrentDeferralTicks);
+    int CurrentDeferralTicks)
+{
+    /// <summary>该车当前活动租约冲突；无冲突或已准入时为 null。</summary>
+    public TimeWindowLeaseConflictObservation? ActiveConflict { get; init; }
+}
 
 public sealed record TimeWindowLeaseCheckpoint
 {
@@ -959,7 +997,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
       ITrafficSchedulerReset,
       ITimeWindowLeaseCheckpointPort,
       ITimeWindowLeaseReservationValidator,
-      ITimeWindowLeasePathAdmissionPort
+      ITimeWindowLeasePathAdmissionPort,
+      ITimeWindowLeaseRoutingSignal
 {
     private readonly ITrafficScheduler _inner;
     private readonly TimeWindowLeaseTable _leaseTable;
@@ -973,6 +1012,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _deferralSinceByRobot =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TimeWindowLeaseConflictObservation>
+        _leaseConflictByRobot = new(StringComparer.Ordinal);
     private long _lastScheduleTick;
 
     public PersistentTimeWindowTrafficScheduler(
@@ -1015,6 +1056,53 @@ public sealed class PersistentTimeWindowTrafficScheduler
     public int SelectivePriorityPreemptionCount =>
         _selectivePriorityPreemptionCount;
 
+    public bool ConflictAwareReroutingEnabled =>
+        Options.EnableConflictAwareRerouting;
+
+    public int RoutingHorizonCells =>
+        Options.HorizonCells;
+
+    public int MaxConflictReroutesPerGoal =>
+        Options.MaxConflictReroutesPerGoal;
+
+    public bool TryGetActiveConflict(
+        string robotId,
+        out TimeWindowLeaseConflictObservation conflict)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (_leaseConflictByRobot.TryGetValue(
+                robotId,
+                out conflict!))
+        {
+            return true;
+        }
+
+        conflict = default!;
+        return false;
+    }
+
+    public IReadOnlyList<TimeWindowLease> CaptureActiveLeases(
+        string excludedRobotId,
+        long tick)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(excludedRobotId);
+        if (tick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+
+        return Array.AsReadOnly(
+            _leaseTable.CaptureLeases()
+                .Where(lease =>
+                    !string.Equals(
+                        lease.RobotId,
+                        excludedRobotId,
+                        StringComparison.Ordinal) &&
+                    lease.EndTick > tick &&
+                    lease.ValidUntilTick >= tick)
+                .ToArray());
+    }
+
     public TimeWindowLeaseGateRejection?
         LastReservationGateRejection =>
             _lastReservationGateRejection;
@@ -1049,7 +1137,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
                             _lastScheduleTick - start,
                             0,
                             int.MaxValue)
-                        : 0);
+                        : 0)
+                {
+                    ActiveConflict =
+                        _leaseConflictByRobot.GetValueOrDefault(
+                            robotId),
+                };
             })
             .Concat(_deferredCountByRobot
                 .Where(pair =>
@@ -1081,7 +1174,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
                                 _lastScheduleTick - start,
                                 0,
                                 int.MaxValue)
-                            : 0);
+                            : 0)
+                    {
+                        ActiveConflict =
+                            _leaseConflictByRobot.GetValueOrDefault(
+                                pair.Key),
+                    };
                 }))
             .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
             .ToArray();
@@ -1211,6 +1309,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
                      .ToArray())
         {
             _deferralSinceByRobot.Remove(robotId);
+        }
+        foreach (string robotId in _leaseConflictByRobot.Keys
+                     .Where(robotId =>
+                         !presentRobotIds.Contains(robotId))
+                     .ToArray())
+        {
+            _leaseConflictByRobot.Remove(robotId);
         }
         TrafficSchedulingPlan innerPlan =
             _inner.Schedule(request);
@@ -1351,6 +1456,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     SaturatingAdd(tick, Options.ValidityTicks));
             }
         }
+        TimeWindowLeaseResult conflictEvidence = leaseResult;
         if ((Options.EnableFarConflictPrefixAdmission ||
              Options.EnableAdaptiveLeaseConflictResolution) &&
             !leaseResult.Granted &&
@@ -1395,6 +1501,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 "local-time-window-overlap")
         {
             _deferralSinceByRobot.Remove(robot.RobotId);
+            _leaseConflictByRobot.Remove(robot.RobotId);
             return innerDecision;
         }
 
@@ -1415,6 +1522,15 @@ public sealed class PersistentTimeWindowTrafficScheduler
                     _deferredCountByRobot.GetValueOrDefault(
                         robot.RobotId));
             _deferralSinceByRobot.TryAdd(robot.RobotId, tick);
+            GridPosition deferredConflictCell =
+                conflictEvidence.BlockingCell ??
+                FindMissingRequestedCell(robot, leaseResult) ??
+                robot.CurrentCell;
+            ObserveLeaseConflict(
+                robot.RobotId,
+                conflictEvidence.BlockingRobotId,
+                deferredConflictCell,
+                tick);
             return new TrafficSchedulingDecision(
                 robot.RobotId,
                 TrafficSchedulingAction.DeferReservation,
@@ -1425,6 +1541,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         }
 
         _deferralSinceByRobot.Remove(robot.RobotId);
+        _leaseConflictByRobot.Remove(robot.RobotId);
         return new TrafficSchedulingDecision(
             robot.RobotId,
             innerDecision.Action,
@@ -1433,6 +1550,61 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 ? "time-window-lease-admitted"
                 : innerDecision.Reason,
             innerDecision.SelectedRouteIndex);
+    }
+
+    private void ObserveLeaseConflict(
+        string robotId,
+        string? blockingRobotId,
+        GridPosition cell,
+        long tick)
+    {
+        if (!_leaseConflictByRobot.TryGetValue(
+                robotId,
+                out TimeWindowLeaseConflictObservation? existing) ||
+            existing.Cell != cell ||
+            !string.Equals(
+                existing.BlockingRobotId,
+                blockingRobotId,
+                StringComparison.Ordinal))
+        {
+            _leaseConflictByRobot[robotId] =
+                new TimeWindowLeaseConflictObservation(
+                    robotId,
+                    blockingRobotId,
+                    cell,
+                    tick,
+                    tick);
+            return;
+        }
+
+        _leaseConflictByRobot[robotId] = existing with
+        {
+            ObservedTick = tick,
+        };
+    }
+
+    private static GridPosition? FindMissingRequestedCell(
+        TrafficSchedulingRobotContext robot,
+        TimeWindowLeaseResult leaseResult)
+    {
+        if (!robot.NeedsReservationRequest ||
+            robot.RequestedSegment is not { Count: > 1 }
+                requested)
+        {
+            return null;
+        }
+        var leasedCells = leaseResult.Leases?
+            .Select(lease => lease.Cell)
+            .ToHashSet()
+            ?? new HashSet<GridPosition>();
+        foreach (GridPosition cell in requested.Skip(1))
+        {
+            if (!leasedCells.Contains(cell))
+            {
+                return cell;
+            }
+        }
+        return null;
     }
 
     private static bool RequestedSegmentIsCovered(
@@ -1469,6 +1641,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _lastReservationGateRejection = null;
         _deferredCountByRobot.Clear();
         _deferralSinceByRobot.Clear();
+        _leaseConflictByRobot.Clear();
         _lastScheduleTick = 0;
     }
 
