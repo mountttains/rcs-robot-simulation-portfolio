@@ -98,6 +98,73 @@ public sealed record TimeWindowLeaseDiagnostics(
     int ExpiredCount,
     int ConflictRejectionCount);
 
+public sealed record TimeWindowLeaseCheckpoint
+{
+    public static TimeWindowLeaseCheckpoint Empty { get; } =
+        new(Array.Empty<TimeWindowLease>());
+
+    public TimeWindowLeaseCheckpoint(
+        IReadOnlyList<TimeWindowLease> Leases)
+    {
+        ArgumentNullException.ThrowIfNull(Leases);
+        TimeWindowLease[] leases = Leases.ToArray();
+        if (leases.Any(lease =>
+                lease is null ||
+                string.IsNullOrWhiteSpace(lease.Token) ||
+                string.IsNullOrWhiteSpace(lease.RobotId) ||
+                lease.StartTick < 0 ||
+                lease.EndTick <= lease.StartTick ||
+                lease.IssuedTick < 0 ||
+                lease.ValidUntilTick < lease.IssuedTick ||
+                lease.PathRevision < 0 ||
+                lease.Version < 1 ||
+                lease.Cell.Row < 0 ||
+                lease.Cell.Column < 0) ||
+            leases.GroupBy(
+                    lease => lease.Token,
+                    StringComparer.Ordinal)
+                .Any(group => group.Count() > 1))
+        {
+            throw new ArgumentException(
+                "时间窗租约检查点包含非法或重复租约。",
+                nameof(Leases));
+        }
+
+        for (int left = 0; left < leases.Length; left++)
+        {
+            for (int right = left + 1; right < leases.Length; right++)
+            {
+                if (leases[left].Cell == leases[right].Cell &&
+                    !string.Equals(
+                        leases[left].RobotId,
+                        leases[right].RobotId,
+                        StringComparison.Ordinal) &&
+                    Overlap(
+                        leases[left].StartTick,
+                        leases[left].EndTick,
+                        leases[right].StartTick,
+                        leases[right].EndTick))
+                {
+                    throw new ArgumentException(
+                        "时间窗租约检查点包含跨机器人重叠窗口。",
+                        nameof(Leases));
+                }
+            }
+        }
+
+        this.Leases = Array.AsReadOnly(leases);
+    }
+
+    public IReadOnlyList<TimeWindowLease> Leases { get; }
+
+    private static bool Overlap(
+        long firstStart,
+        long firstEnd,
+        long secondStart,
+        long secondEnd) =>
+        firstStart < secondEnd && firstEnd > secondStart;
+}
+
 /// <summary>
 /// 跨拍、带令牌和版本的未来格时间窗租约表。
 /// </summary>
@@ -146,6 +213,78 @@ public sealed class TimeWindowLeaseTable
             _revokedCount,
             _expiredCount,
             _conflictRejectionCount);
+
+    public TimeWindowLeaseCheckpoint CaptureCheckpoint() =>
+        new(Array.AsReadOnly(CaptureLeases().ToArray()));
+
+    public void RestoreCheckpoint(TimeWindowLeaseCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        ArgumentNullException.ThrowIfNull(checkpoint.Leases);
+        if (checkpoint.Leases.Count > _maxActiveLeases)
+        {
+            throw new InvalidDataException(
+                "时间窗租约检查点超过当前容量。");
+        }
+
+        TimeWindowLease[] leases = checkpoint.Leases.ToArray();
+        if (leases.Any(lease =>
+                lease is null ||
+                string.IsNullOrWhiteSpace(lease.Token) ||
+                string.IsNullOrWhiteSpace(lease.RobotId) ||
+                lease.StartTick < 0 ||
+                lease.EndTick <= lease.StartTick ||
+                lease.IssuedTick < 0 ||
+                lease.ValidUntilTick < lease.IssuedTick ||
+                lease.PathRevision < 0 ||
+                lease.Version < 1 ||
+                lease.Cell.Row < 0 ||
+                lease.Cell.Column < 0) ||
+            leases.GroupBy(
+                    lease => lease.Token,
+                    StringComparer.Ordinal)
+                .Any(group => group.Count() > 1))
+        {
+            throw new InvalidDataException(
+                "时间窗租约检查点包含非法或重复租约。");
+        }
+
+        for (int left = 0; left < leases.Length; left++)
+        {
+            for (int right = left + 1; right < leases.Length; right++)
+            {
+                if (leases[left].Cell == leases[right].Cell &&
+                    !string.Equals(
+                        leases[left].RobotId,
+                        leases[right].RobotId,
+                        StringComparison.Ordinal) &&
+                    Overlaps(
+                        leases[left].StartTick,
+                        leases[left].EndTick,
+                        leases[right].StartTick,
+                        leases[right].EndTick))
+                {
+                    throw new InvalidDataException(
+                        "时间窗租约检查点包含跨机器人重叠窗口。");
+                }
+            }
+        }
+
+        _leases.Clear();
+        _tokensByRobot.Clear();
+        foreach (TimeWindowLease lease in leases)
+        {
+            _leases[lease.Token] = lease;
+            if (!_tokensByRobot.TryGetValue(
+                    lease.RobotId,
+                    out HashSet<string>? tokens))
+            {
+                tokens = new HashSet<string>(StringComparer.Ordinal);
+                _tokensByRobot[lease.RobotId] = tokens;
+            }
+            tokens.Add(lease.Token);
+        }
+    }
 
     /// <summary>原子替换某机器人当前路径对应的全部租约。</summary>
     public TimeWindowLeaseResult ReplaceRobotLeases(
@@ -494,8 +633,14 @@ public sealed class TimeWindowLeaseTable
             throw new InvalidOperationException(
                 "时间窗租约令牌序列已达到上限。");
         }
-        _nextTokenSequence++;
-        return $"lease-{_nextTokenSequence:D12}";
+        string token;
+        do
+        {
+            _nextTokenSequence++;
+            token = $"lease-{_nextTokenSequence:D12}";
+        }
+        while (_leases.ContainsKey(token));
+        return token;
     }
 
     private static bool Overlaps(
@@ -521,7 +666,8 @@ public sealed class PersistentTimeWindowTrafficScheduler
       ITrafficSchedulerIdentity,
       ITrafficCellEstimateConsumer,
       IFleetPlanContentOwnershipPolicy,
-      ITrafficSchedulerReset
+      ITrafficSchedulerReset,
+      ITimeWindowLeaseCheckpointPort
 {
     private readonly ITrafficScheduler _inner;
     private readonly TimeWindowLeaseTable _leaseTable;
@@ -659,6 +805,14 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _deferredConflictCount = 0;
     }
 
+    public TimeWindowLeaseCheckpoint CaptureCheckpoint() =>
+        _leaseTable.CaptureCheckpoint();
+
+    public void RestoreCheckpoint(TimeWindowLeaseCheckpoint checkpoint)
+    {
+        _leaseTable.RestoreCheckpoint(checkpoint);
+    }
+
     private IReadOnlyList<TimeWindowLeaseWindow> BuildWindows(
         TrafficSchedulingRobotContext robot,
         long tick)
@@ -698,11 +852,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 : SaturatingAdd(
                     tick,
                     (long)(index + 1) * ticksPerCell);
-            long end = SaturatingAdd(
-                start,
-                ticksPerCell +
-                Options.SafetyBufferTicks +
-                adaptiveTailTicks);
+            long end = estimate is { P95UpperEntryTick: { } p95 }
+                ? Math.Max(start + 1, p95)
+                : SaturatingAdd(
+                    start,
+                    ticksPerCell +
+                    Options.SafetyBufferTicks +
+                    adaptiveTailTicks);
             windows.Add(new TimeWindowLeaseWindow(
                 cells[index],
                 start,
@@ -742,4 +898,12 @@ public sealed class PersistentTimeWindowTrafficScheduler
 public interface ITrafficSchedulerReset
 {
     void Reset();
+}
+
+/// <summary>跨拍时间窗租约状态的检查点端口。</summary>
+public interface ITimeWindowLeaseCheckpointPort
+{
+    TimeWindowLeaseCheckpoint CaptureCheckpoint();
+
+    void RestoreCheckpoint(TimeWindowLeaseCheckpoint checkpoint);
 }

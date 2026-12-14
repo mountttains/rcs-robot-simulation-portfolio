@@ -338,7 +338,8 @@ public sealed class SortingScenario : IDisposable
                 resolvedTuning.PathSmoothingMode ??
                 (resolvedTuning.EnablePathSmoothing == false
                     ? PathSmoothingMode.Off
-                    : PathSmoothingMode.ObjectiveOnly));
+                    : PathSmoothingMode.ObjectiveOnly),
+            realtimeEtaOptions: RealtimeEtaShadow.Options);
 
         AdmitRobots(
             robotCount,

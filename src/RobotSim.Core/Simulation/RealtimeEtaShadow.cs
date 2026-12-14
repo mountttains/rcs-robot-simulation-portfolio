@@ -121,6 +121,39 @@ public sealed record RealtimeEtaShadowDiagnostics(
     IReadOnlyDictionary<RealtimeEtaInvalidationReason, int>
         InvalidationCounts);
 
+/// <summary>实时 ETA 与时空租约共用的尾部上界估算。</summary>
+internal static class RealtimeEtaUncertaintyModel
+{
+    public static long EstimateUpperDeltaTicks(
+        RealtimeEtaShadowOptions options,
+        long waitingTicks,
+        bool blockedOrRecovery)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        long waitingUncertainty =
+            options.WaitingUncertaintyDivisor == 0
+                ? 0
+                : Math.Max(0, waitingTicks) /
+                    options.WaitingUncertaintyDivisor;
+        long blockedUncertainty = blockedOrRecovery
+            ? options.BlockedOrRecoveryUncertaintyTicks
+            : 0;
+        long uncertainty = Math.Min(
+            options.MaxUncertaintyTicks,
+            SaturatingAdd(
+                options.BaseUncertaintyTicks,
+                SaturatingAdd(
+                    waitingUncertainty,
+                    blockedUncertainty)));
+        return SaturatingAdd(
+            options.SafetyBufferTicks,
+            uncertainty);
+    }
+
+    private static long SaturatingAdd(long left, long right) =>
+        left > long.MaxValue - right ? long.MaxValue : left + right;
+}
+
 /// <summary>
 /// 实时 ETA 只读影子层：刷新带版本、有效期和 P95 上界的短视窗预测。
 /// </summary>
@@ -381,28 +414,16 @@ public sealed class RealtimeEtaShadowTracker
         long waitingTicks = context.WaitingSinceTick >= 0
             ? Math.Max(0, context.TickCount - context.WaitingSinceTick)
             : 0;
-        long waitingUncertainty =
-            _options.WaitingUncertaintyDivisor == 0
-                ? 0
-                : waitingTicks /
-                    _options.WaitingUncertaintyDivisor;
-        long blockedUncertainty =
+        bool blockedOrRecovery =
             context.WaitingForRobotId is not null ||
             context.BlockedCell is not null ||
             context.DispatchState is
-                DispatchState.Waiting or DispatchState.Recovering
-                ? _options.BlockedOrRecoveryUncertaintyTicks
-                : 0;
-        long uncertainty = Math.Min(
-            _options.MaxUncertaintyTicks,
-            SaturatingAdd(
-                _options.BaseUncertaintyTicks,
-                SaturatingAdd(
-                    waitingUncertainty,
-                    blockedUncertainty)));
-        long upperDelta = SaturatingAdd(
-            _options.SafetyBufferTicks,
-            uncertainty);
+                DispatchState.Waiting or DispatchState.Recovering;
+        long upperDelta =
+            RealtimeEtaUncertaintyModel.EstimateUpperDeltaTicks(
+                _options,
+                waitingTicks,
+                blockedOrRecovery);
         long version = _latestVersions.GetValueOrDefault(context.RobotId) + 1;
         long validUntil = SaturatingAdd(
             context.TickCount,

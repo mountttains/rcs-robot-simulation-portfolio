@@ -192,6 +192,62 @@ public sealed record TaskRepositoryTrafficWait(
     [property: JsonRequired]
         IReadOnlyList<string> BlockingRobotIds);
 
+public sealed record TaskRepositoryTimeWindowLease(
+    [property: JsonRequired] string Token,
+    [property: JsonRequired] string RobotId,
+    [property: JsonRequired] TaskRepositoryCell Cell,
+    [property: JsonRequired] long StartTick,
+    [property: JsonRequired] long EndTick,
+    [property: JsonRequired] long IssuedTick,
+    [property: JsonRequired] long ValidUntilTick,
+    [property: JsonRequired] long PathRevision,
+    [property: JsonRequired] long Version);
+
+public sealed record TaskRepositoryTimeWindowLeaseCheckpoint(
+    [property: JsonRequired]
+        IReadOnlyList<TaskRepositoryTimeWindowLease> Leases)
+{
+    public static TaskRepositoryTimeWindowLeaseCheckpoint Capture(
+        TimeWindowLeaseCheckpoint checkpoint) =>
+        new(Array.AsReadOnly(checkpoint.Leases
+            .Select(lease => new TaskRepositoryTimeWindowLease(
+                lease.Token,
+                lease.RobotId,
+                new TaskRepositoryCell(
+                    lease.Cell.Row,
+                    lease.Cell.Column),
+                lease.StartTick,
+                lease.EndTick,
+                lease.IssuedTick,
+                lease.ValidUntilTick,
+                lease.PathRevision,
+                lease.Version))
+            .ToArray()));
+
+    public TimeWindowLeaseCheckpoint RestoreRuntime()
+    {
+        ArgumentNullException.ThrowIfNull(Leases);
+        return new TimeWindowLeaseCheckpoint(Array.AsReadOnly(
+            Leases.Select(lease =>
+            {
+                ArgumentNullException.ThrowIfNull(lease);
+                ArgumentNullException.ThrowIfNull(lease.Cell);
+                return new TimeWindowLease(
+                    lease.Token,
+                    lease.RobotId,
+                    new GridPosition(
+                        lease.Cell.Row,
+                        lease.Cell.Column),
+                    lease.StartTick,
+                    lease.EndTick,
+                    lease.IssuedTick,
+                    lease.ValidUntilTick,
+                    lease.PathRevision,
+                    lease.Version);
+            }).ToArray()));
+    }
+}
+
 public sealed record TaskRepositoryRobotExecutionCheckpoint(
     [property: JsonRequired] string RobotId,
     [property: JsonRequired] TaskRepositoryCell CurrentCell,
@@ -229,7 +285,8 @@ public sealed record TaskRepositoryExecutionCheckpoint(
     [property: JsonRequired]
         TaskRepositoryTrafficCheckpoint Traffic,
     [property: JsonRequired]
-        IReadOnlyList<TaskRepositoryRobotExecutionCheckpoint> Robots)
+        IReadOnlyList<TaskRepositoryRobotExecutionCheckpoint> Robots,
+    TaskRepositoryTimeWindowLeaseCheckpoint? TimeWindowLeases = null)
 {
     public const int MaxRobots = 10_000;
     public const int MaxPathCells = 200_000;
@@ -285,7 +342,11 @@ public sealed record TaskRepositoryExecutionCheckpoint(
             checkpoint.SimulatedSeconds,
             TaskRepositoryTrafficCheckpoint.Capture(
                 checkpoint.Traffic),
-            Array.AsReadOnly(robots));
+            Array.AsReadOnly(robots),
+            checkpoint.TimeWindowLeases is null
+                ? null
+                : TaskRepositoryTimeWindowLeaseCheckpoint.Capture(
+                    checkpoint.TimeWindowLeases));
     }
 
     public FleetExecutionCheckpoint RestoreRuntime()
@@ -400,7 +461,8 @@ public sealed record TaskRepositoryExecutionCheckpoint(
             TickCount,
             SimulatedSeconds,
             Traffic.RestoreRuntime(),
-            Array.AsReadOnly(robots));
+            Array.AsReadOnly(robots),
+            TimeWindowLeases?.RestoreRuntime());
     }
 
     private static TaskRepositoryCell CaptureCell(GridPosition cell) =>

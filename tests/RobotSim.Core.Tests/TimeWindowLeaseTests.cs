@@ -1,5 +1,6 @@
 using RobotSim.Core.Algorithms;
 using RobotSim.Core.Map;
+using RobotSim.Core.Persistence;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Traffic;
@@ -144,6 +145,44 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void WaitingAge_PromotesLowPriorityRobotAndPreventsStarvation()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 1,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 20));
+        TrafficSchedulingRobotContext high = Context(
+            "R01",
+            new GridPosition(0, 0),
+            new GridPosition(1, 0),
+            taskPriority: 9);
+        TrafficSchedulingRobotContext low = Context(
+            "R02",
+            new GridPosition(0, 1),
+            new GridPosition(1, 0),
+            taskPriority: 1);
+        scheduler.Schedule(Request(tick: 0, high, low));
+
+        TrafficSchedulingRobotContext waitingLow = Context(
+            "R02",
+            new GridPosition(0, 1),
+            new GridPosition(1, 0),
+            taskPriority: 1,
+            schedulingWaitSinceTick: 0);
+        TrafficSchedulingPlan promoted = scheduler.Schedule(
+            Request(tick: 1, high, waitingLow));
+
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(promoted, "R02").Action);
+        Assert.Equal(
+            TrafficSchedulingAction.DeferReservation,
+            Decision(promoted, "R01").Action);
+    }
+
+    [Fact]
     public void Scheduler_RenewsStablePathAcrossTicks()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -188,7 +227,8 @@ public sealed class TimeWindowLeaseTests
                 new TrafficCellTimeEstimate(
                     new GridPosition(1, 0),
                     PredictedEntryTick: 50,
-                    PathOffset: 1),
+                    PathOffset: 1,
+                    P95UpperEntryTick: 73),
             });
 
         scheduler.Schedule(Request(tick: 0, context));
@@ -196,6 +236,7 @@ public sealed class TimeWindowLeaseTests
         TimeWindowLease lease = Assert.Single(
             scheduler.LeaseTable.CaptureLeases());
         Assert.Equal(50, lease.StartTick);
+        Assert.Equal(73, lease.EndTick);
     }
 
     [Fact]
@@ -274,6 +315,57 @@ public sealed class TimeWindowLeaseTests
         Assert.Null(scenario.TimeWindowLeaseScheduler);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
+    }
+
+    [Fact]
+    public void ExecutionCheckpoint_RestoresLeaseTokensAndVersions()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+        scenario.ConfigureAutoIssue(false);
+        scenario.Dispatcher.CreateTask(
+            scenario.Stations.GetByKind(StationKind.Pickup)[0].Id,
+            scenario.Stations.GetByKind(StationKind.Drop)[0].Id,
+            0.0);
+        for (int tick = 0; tick < 100; tick++)
+        {
+            scenario.Step();
+        }
+
+        FleetExecutionCheckpoint checkpoint =
+            scenario.Fleet.CaptureExecutionCheckpoint();
+        TimeWindowLease[] expected = Assert.IsType<
+                TimeWindowLeaseCheckpoint>(
+                checkpoint.TimeWindowLeases)
+            .Leases.ToArray();
+        Assert.NotEmpty(expected);
+        TaskRepositoryExecutionCheckpoint document =
+            TaskRepositoryExecutionCheckpoint.Capture(checkpoint);
+        FleetExecutionCheckpoint restored =
+            document.RestoreRuntime();
+        scenario.TimeWindowLeaseScheduler!.RestoreCheckpoint(
+            restored.TimeWindowLeases!);
+
+        TimeWindowLease[] actual =
+            scenario.TimeWindowLeaseScheduler.LeaseTable
+                .CaptureLeases()
+                .ToArray();
+        Assert.Equal(expected.Length, actual.Length);
+        Assert.All(
+            expected,
+            lease => Assert.Contains(
+                actual,
+                candidate =>
+                    candidate.Token == lease.Token &&
+                    candidate.Version == lease.Version &&
+                    candidate.PathRevision == lease.PathRevision));
     }
 
     private static IReadOnlyList<TimeWindowLeaseWindow> Window(

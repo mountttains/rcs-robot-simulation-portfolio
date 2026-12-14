@@ -24,7 +24,8 @@ public sealed record FleetExecutionCheckpoint
         long TickCount,
         double SimulatedSeconds,
         TrafficCheckpoint Traffic,
-        IReadOnlyList<RobotExecutionCheckpoint> Robots)
+        IReadOnlyList<RobotExecutionCheckpoint> Robots,
+        TimeWindowLeaseCheckpoint? TimeWindowLeases = null)
     {
         ArgumentNullException.ThrowIfNull(Traffic);
         ArgumentNullException.ThrowIfNull(Robots);
@@ -135,6 +136,14 @@ public sealed record FleetExecutionCheckpoint
         this.SimulatedSeconds = SimulatedSeconds;
         this.Traffic = Traffic;
         this.Robots = Array.AsReadOnly(robots);
+        if (TimeWindowLeases is { } leases &&
+            leases.Leases.Any(lease =>
+                !robotIds.Contains(lease.RobotId)))
+        {
+            throw new ArgumentException(
+                "时间窗租约检查点包含执行检查点之外的机器人。");
+        }
+        this.TimeWindowLeases = TimeWindowLeases;
     }
 
     public long TickCount { get; }
@@ -144,6 +153,8 @@ public sealed record FleetExecutionCheckpoint
     public TrafficCheckpoint Traffic { get; }
 
     public IReadOnlyList<RobotExecutionCheckpoint> Robots { get; }
+
+    public TimeWindowLeaseCheckpoint? TimeWindowLeases { get; }
 
     private static bool IsValidRobotId(string? value) =>
         !string.IsNullOrWhiteSpace(value)

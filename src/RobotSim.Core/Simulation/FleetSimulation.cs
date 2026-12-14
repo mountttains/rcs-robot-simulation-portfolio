@@ -364,6 +364,7 @@ public sealed class FleetSimulation : IDisposable
     private readonly DeadlockRecoveryEpisodeTracker
         _deadlockRecoveryEpisodes = new();
     private readonly FleetTuningOptions _tuning;
+    private readonly RealtimeEtaShadowOptions _realtimeEtaOptions;
     private readonly IPathPlanner _pathPlanner;
     private readonly string _pathPlannerAlgorithmId;
     private readonly PathSmoothingMode _pathSmoothingMode;
@@ -457,7 +458,8 @@ public sealed class FleetSimulation : IDisposable
         IExecutionPreparationFrontierPolicy? executionPreparationFrontierPolicy = null,
         ITrafficScheduler? trafficScheduler = null,
         PathSmoothingMode pathSmoothingMode =
-            PathSmoothingMode.ObjectiveOnly)
+            PathSmoothingMode.ObjectiveOnly,
+        RealtimeEtaShadowOptions? realtimeEtaOptions = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(intersections);
@@ -470,6 +472,9 @@ public sealed class FleetSimulation : IDisposable
 
         _tuning = tuning ?? FleetTuningOptions.Default;
         _tuning.Validate();
+        _realtimeEtaOptions =
+            realtimeEtaOptions ?? RealtimeEtaShadowOptions.Default;
+        _realtimeEtaOptions.Validate();
 
         _map = map;
         _mapFingerprint = GridMapFingerprint.Compute(map);
@@ -767,7 +772,9 @@ public sealed class FleetSimulation : IDisposable
             snapshot.TickCount,
             snapshot.SimulatedSeconds,
             checkpointTraffic.CaptureCheckpoint(),
-            Array.AsReadOnly(robots.ToArray()));
+            Array.AsReadOnly(robots.ToArray()),
+            (_trafficScheduler as ITimeWindowLeaseCheckpointPort)?
+                .CaptureCheckpoint());
     }
 
     /// <summary>
@@ -897,7 +904,17 @@ public sealed class FleetSimulation : IDisposable
         }
 
         checkpointTraffic.RestoreCheckpoint(checkpoint.Traffic);
-        if (_trafficScheduler is ITrafficSchedulerReset resettable)
+        if (checkpoint.TimeWindowLeases is { } leaseCheckpoint)
+        {
+            if (_trafficScheduler is not
+                ITimeWindowLeaseCheckpointPort leaseCheckpointPort)
+            {
+                throw new InvalidOperationException(
+                    "执行检查点包含时间窗租约，但当前调度器不支持租约恢复。");
+            }
+            leaseCheckpointPort.RestoreCheckpoint(leaseCheckpoint);
+        }
+        else if (_trafficScheduler is ITrafficSchedulerReset resettable)
         {
             resettable.Reset();
         }
@@ -4935,7 +4952,17 @@ public sealed class FleetSimulation : IDisposable
                         robot,
                         activePath,
                         pathIndex,
-                        estimateHorizon)
+                        estimateHorizon,
+                        plan.Execution.TryGetWaiting(
+                            out ExecutionWaitObservation estimateWait) &&
+                        estimateWait.SinceTick >= 0
+                            ? Math.Max(
+                                0,
+                                _tickCount - estimateWait.SinceTick)
+                            : 0,
+                        plan.State is
+                            DispatchState.Waiting or
+                            DispatchState.Recovering)
                     : Array.Empty<TrafficCellTimeEstimate>();
             bool hasManualIntent =
                 plan.Execution.HasManualForwardRun ||
@@ -5036,7 +5063,9 @@ public sealed class FleetSimulation : IDisposable
             AgvRobot robot,
             IReadOnlyList<GridPosition> activePath,
             int pathIndex,
-            int horizonCells)
+            int horizonCells,
+            long waitingTicks,
+            bool blockedOrRecovery)
     {
         if (pathIndex < 0 ||
             pathIndex >= activePath.Count ||
@@ -5067,10 +5096,22 @@ public sealed class FleetSimulation : IDisposable
 
         return Array.AsReadOnly(timings
             .Skip(1)
-            .Select(timing => new TrafficCellTimeEstimate(
-                timing.Cell,
-                timing.PredictedEnterTick,
-                timing.PathIndex))
+            .Select(timing =>
+            {
+                long upperDelta =
+                    RealtimeEtaUncertaintyModel
+                        .EstimateUpperDeltaTicks(
+                            _realtimeEtaOptions,
+                            waitingTicks,
+                            blockedOrRecovery);
+                return new TrafficCellTimeEstimate(
+                    timing.Cell,
+                    timing.PredictedEnterTick,
+                    timing.PathIndex,
+                    P95UpperEntryTick:
+                        timing.PredictedEnterTick +
+                        upperDelta);
+            })
             .ToArray());
     }
 

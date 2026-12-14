@@ -90,7 +90,8 @@ public sealed record TrafficRouteCandidate
 public readonly record struct TrafficCellTimeEstimate(
     GridPosition Cell,
     long PredictedEntryTick,
-    int PathOffset);
+    int PathOffset,
+    long? P95UpperEntryTick = null);
 
 /// <summary>需要 Fleet 提供动态未来格 ETA 的调度器端口。</summary>
 public interface ITrafficCellEstimateConsumer
@@ -215,7 +216,9 @@ public sealed record TrafficSchedulingRobotContext
                 estimate.Cell.Row < 0 ||
                 estimate.Cell.Column < 0 ||
                 estimate.PredictedEntryTick < 0 ||
-                estimate.PathOffset < 1) ||
+                estimate.PathOffset < 1 ||
+                estimate.P95UpperEntryTick is { } upper &&
+                upper < estimate.PredictedEntryTick) ||
             estimateSnapshot
                 ?.GroupBy(estimate => estimate.PathOffset)
                 .Any(group => group.Count() > 1) == true)

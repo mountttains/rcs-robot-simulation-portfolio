@@ -83,7 +83,9 @@ public static class TaskRepositoryInspectionFormatter
                 lines,
                 $"交通版本：{document.ExecutionCheckpoint.Traffic.Revision} · " +
                 $"持有项 {document.ExecutionCheckpoint.Traffic.Holds.Count} · " +
-                $"等待边 {document.ExecutionCheckpoint.Traffic.WaitFor.Count}");
+                $"等待边 {document.ExecutionCheckpoint.Traffic.WaitFor.Count} · " +
+                $"时间窗租约 " +
+                $"{document.ExecutionCheckpoint.TimeWindowLeases?.Leases.Count ?? 0}");
             foreach (TaskRepositoryRobotExecutionCheckpoint robot in
                      document.ExecutionCheckpoint.Robots
                          .Take(MaxLines))
