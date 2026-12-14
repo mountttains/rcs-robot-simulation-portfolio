@@ -95,6 +95,37 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         Assert.Equal(0, dynamicWindow.Conflicts);
     }
 
+    [Fact]
+    public void WarehouseA_TracesDynamicEtaRecoveryDeltas()
+    {
+        ShowcaseVenue venue =
+            ShowcaseVenue.FindByIdOrFirst("warehouse-a");
+        RunResult fixedWindow = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: false);
+        RunResult dynamicWindow = Run(
+            venue,
+            seed: 20261215,
+            enabled: true,
+            useDynamicEta: true);
+
+        output.WriteLine(
+            $"WAREHOUSE-A-ETA,fixed,{fixedWindow.Completed}," +
+            $"{fixedWindow.Throughput:0.###}," +
+            $"{fixedWindow.WaitingRobotTicks},{fixedWindow.Recoveries}," +
+            $"events={string.Join('|', fixedWindow.RecoveryEvents)}");
+        output.WriteLine(
+            $"WAREHOUSE-A-ETA,dynamic,{dynamicWindow.Completed}," +
+            $"{dynamicWindow.Throughput:0.###}," +
+            $"{dynamicWindow.WaitingRobotTicks}," +
+            $"{dynamicWindow.Recoveries}," +
+            $"events={string.Join('|', dynamicWindow.RecoveryEvents)}");
+        Assert.Equal(0, fixedWindow.Conflicts);
+        Assert.Equal(0, dynamicWindow.Conflicts);
+    }
+
     private static RunResult Run(
         ShowcaseVenue venue,
         int seed,
@@ -135,11 +166,22 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
 
         var supervisor = new InvariantSupervisor();
         int conflicts = 0;
+        var recoveryEvents = new List<string>();
         for (int tick = 0; tick < TickLimit; tick++)
         {
+            int recoveryCountBefore =
+                scenario.Fleet.DeadlockRecoveryCount;
             scenario.Step();
-            conflicts += supervisor.Check(
-                scenario.Fleet.GetSnapshot()).Count;
+            FleetSnapshot snapshot = scenario.Fleet.GetSnapshot();
+            conflicts += supervisor.Check(snapshot).Count;
+            if (scenario.Fleet.DeadlockRecoveryCount >
+                recoveryCountBefore)
+            {
+                recoveryEvents.Add(
+                    $"{tick}:{string.Join(
+                        '>',
+                        snapshot.DeadlockCycle)}");
+            }
             if (tasks.All(task => task.IsTerminal))
             {
                 break;
@@ -168,6 +210,7 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             lease.IssuedCount,
             lease.RenewedCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
+            Array.AsReadOnly(recoveryEvents.ToArray()),
             conflicts);
     }
 
@@ -183,5 +226,6 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int LeaseIssued,
         int LeaseRenewed,
         int LeaseDeferred,
+        IReadOnlyList<string> RecoveryEvents,
         int Conflicts);
 }
