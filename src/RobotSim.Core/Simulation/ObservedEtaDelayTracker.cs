@@ -2,6 +2,21 @@ using RobotSim.Core.Map;
 
 namespace RobotSim.Core.Simulation;
 
+public sealed record RobotObservedEtaDelayDiagnostic(
+    string RobotId,
+    long DelayBiasTicks,
+    long LastObservedDelayTicks,
+    long MaximumObservedDelayTicks,
+    int SampleCount);
+
+public sealed record ObservedEtaDelayDiagnostics(
+    IReadOnlyList<RobotObservedEtaDelayDiagnostic> Robots)
+{
+    public long MaximumObservedDelayTicks => Robots.Count == 0
+        ? 0
+        : Robots.Max(robot => robot.MaximumObservedDelayTicks);
+}
+
 /// <summary>按车保留的实测 ETA 延迟结转，只用于后续预测修正。</summary>
 internal sealed class ObservedEtaDelayTracker
 {
@@ -22,6 +37,17 @@ internal sealed class ObservedEtaDelayTracker
             ? track.BiasTicks
             : 0;
     }
+
+    public ObservedEtaDelayDiagnostics CaptureDiagnostics() =>
+        new(Array.AsReadOnly(_tracks
+            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .Select(pair => new RobotObservedEtaDelayDiagnostic(
+                pair.Key,
+                pair.Value.BiasTicks,
+                pair.Value.LastObservedDelayTicks,
+                pair.Value.MaximumObservedDelayTicks,
+                pair.Value.SampleCount))
+            .ToArray()));
 
     public void RegisterPrediction(
         string robotId,
@@ -72,11 +98,23 @@ internal sealed class ObservedEtaDelayTracker
         long observedDelay = Math.Min(
             _options.MaxObservedDelayTicks,
             Math.Max(0, currentTick - predictedTick));
+        track.LastObservedDelayTicks = observedDelay;
+        track.MaximumObservedDelayTicks = Math.Max(
+            track.MaximumObservedDelayTicks,
+            observedDelay);
+        track.SampleCount = track.SampleCount == int.MaxValue
+            ? int.MaxValue
+            : track.SampleCount + 1;
         if (observedDelay > 0)
         {
+            int gainPercent =
+                observedDelay >=
+                _options.ObservedDelayAdaptiveThresholdTicks
+                    ? _options.ObservedDelayGainPercent
+                    : _options.ObservedDelayLowGainPercent;
             long gainAdjusted =
                 (observedDelay *
-                     _options.ObservedDelayGainPercent +
+                     gainPercent +
                  99) /
                 100;
             track.BiasTicks = Math.Min(
@@ -115,6 +153,12 @@ internal sealed class ObservedEtaDelayTracker
     private sealed class Track
     {
         public long BiasTicks { get; set; }
+
+        public long LastObservedDelayTicks { get; set; }
+
+        public long MaximumObservedDelayTicks { get; set; }
+
+        public int SampleCount { get; set; }
 
         public GridPosition? PendingCell { get; set; }
 

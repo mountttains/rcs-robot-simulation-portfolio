@@ -14,6 +14,8 @@ public sealed record RealtimeEtaShadowOptions(
     int BlockedOrRecoveryUncertaintyTicks = 20,
     int MaxUncertaintyTicks = 120,
     int ObservedDelayGainPercent = 0,
+    int ObservedDelayLowGainPercent = 0,
+    int ObservedDelayAdaptiveThresholdTicks = 10,
     int ObservedDelayDecayPercent = 25,
     int MaxObservedDelayTicks = 120)
 {
@@ -58,11 +60,25 @@ public sealed record RealtimeEtaShadowOptions(
                 "等待误差折算除数必须在 0..100 内；0 表示不计等待历史。");
         }
         if (ObservedDelayGainPercent is < 0 or > 100 ||
+            ObservedDelayLowGainPercent is < 0 or > 100 ||
             ObservedDelayDecayPercent is < 0 or > 100)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(ObservedDelayGainPercent),
                 "实测延迟增益和衰减百分比必须在 0..100 内。");
+        }
+        if (ObservedDelayLowGainPercent >
+            ObservedDelayGainPercent)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ObservedDelayLowGainPercent),
+                "小延迟增益不得高于长尾增益。");
+        }
+        if (ObservedDelayAdaptiveThresholdTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ObservedDelayAdaptiveThresholdTicks),
+                "自适应延迟阈值必须在 0..10000 tick 内。");
         }
         if (MaxObservedDelayTicks is < 0 or > 10_000)
         {

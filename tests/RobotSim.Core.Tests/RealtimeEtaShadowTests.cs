@@ -252,6 +252,28 @@ public sealed class RealtimeEtaShadowTests
         Assert.Equal(0, tracker.GetDelayBiasTicks("R01"));
     }
 
+    [Fact]
+    public void ObservedDelayTracker_AppliesGainOnlyToLongTail()
+    {
+        var tracker = new ObservedEtaDelayTracker(
+            new RealtimeEtaShadowOptions(
+                ObservedDelayGainPercent: 100,
+                ObservedDelayLowGainPercent: 0,
+                ObservedDelayAdaptiveThresholdTicks: 10,
+                MaxObservedDelayTicks: 20));
+        var first = new GridPosition(5, 6);
+        tracker.RegisterPrediction("R01", first, 10, 1);
+        tracker.Observe("R01", first, 15, 1);
+
+        Assert.Equal(0, tracker.GetDelayBiasTicks("R01"));
+
+        var second = new GridPosition(5, 7);
+        tracker.RegisterPrediction("R01", second, 20, 1);
+        tracker.Observe("R01", second, 35, 1);
+
+        Assert.Equal(15, tracker.GetDelayBiasTicks("R01"));
+    }
+
     private static FleetArrivalPredictionContext CreateContext(
         GridMap map,
         long tick,

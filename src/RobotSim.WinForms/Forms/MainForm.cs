@@ -7805,7 +7805,15 @@ public sealed class MainForm : Form
                          RealtimeEtaShadowOptions.Default)
                         .MaxObservedDelayTicks,
                     ObservedDelayGainPercent:
-                        (int)_observedDelayGainInput.Value),
+                        (int)_observedDelayGainInput.Value,
+                    ObservedDelayLowGainPercent:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayLowGainPercent,
+                    ObservedDelayAdaptiveThresholdTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayAdaptiveThresholdTicks),
             EnableTimeWindowLease:
                 _timeWindowLeaseCheck.Checked,
             TimeWindowLease:

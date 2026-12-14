@@ -25,3 +25,5 @@ sorting-center,delay-feedback-0,40,0,17.798,5403,17,,,,739,0
 sorting-center,delay-feedback-25,40,0,16.644,5181,16,,,,577,0
 sorting-center,delay-feedback-50,40,0,16.365,4927,15,,,,559,0
 sorting-center,delay-feedback-100,40,0,16.552,4692,13,,,,428,0
+sorting-center,delay-feedback-adaptive-10,40,0,16.552,4692,13,,,,428,0
+sorting-center,delay-feedback-adaptive-50,40,0,16.151,4640,13,,,,380,0

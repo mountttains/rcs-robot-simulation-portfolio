@@ -1096,6 +1096,9 @@ public sealed class FleetSimulation : IDisposable
         Array.AsReadOnly(
             _deadlockCycleRecoveryObservations.ToArray());
 
+    public ObservedEtaDelayDiagnostics CaptureObservedEtaDelayDiagnostics() =>
+        _observedEtaDelayTracker.CaptureDiagnostics();
+
     /// <summary>读取累计运行指标。</summary>
     public FleetRuntimeMetrics GetRuntimeMetrics() =>
         new(

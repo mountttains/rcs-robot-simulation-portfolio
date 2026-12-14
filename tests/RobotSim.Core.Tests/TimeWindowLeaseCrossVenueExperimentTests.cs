@@ -303,6 +303,58 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_ComparesFixedAndAdaptiveDelayFeedback()
+    {
+        RunResult fixedGain = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 100,
+            observedDelayLowGainPercent: 100);
+        RunResult adaptiveGain = Run(
+            ShowcaseVenue.Default,
+            seed: 20261214,
+            enabled: true,
+            useDynamicEta: true,
+            observedDelayGainPercent: 100,
+            observedDelayLowGainPercent: 0,
+            observedDelayAdaptiveThresholdTicks: 50);
+
+        output.WriteLine(
+            $"SORTING-CENTER-ADAPTIVE-FEEDBACK,fixed," +
+            $"{fixedGain.Completed},{fixedGain.Throughput:0.###}," +
+            $"{fixedGain.WaitingRobotTicks},{fixedGain.Recoveries}," +
+            $"{fixedGain.LeaseDeferred}," +
+            $"maxDelay={fixedGain.MaximumObservedDelayTicks}," +
+            $"{fixedGain.Conflicts}");
+        output.WriteLine(
+            $"SORTING-CENTER-ADAPTIVE-FEEDBACK,adaptive," +
+            $"{adaptiveGain.Completed}," +
+            $"{adaptiveGain.Throughput:0.###}," +
+            $"{adaptiveGain.WaitingRobotTicks}," +
+            $"{adaptiveGain.Recoveries}," +
+            $"{adaptiveGain.LeaseDeferred}," +
+            $"maxDelay={adaptiveGain.MaximumObservedDelayTicks}," +
+            $"{adaptiveGain.Conflicts}");
+        output.WriteLine(
+            "SORTING-CENTER-ETA-DELAY-ROBOTS," +
+            string.Join(
+                '|',
+                adaptiveGain.ObservedEtaRobots
+                    .Where(robot => robot.SampleCount > 0)
+                    .OrderByDescending(robot =>
+                        robot.MaximumObservedDelayTicks)
+                    .Select(robot =>
+                        $"{robot.RobotId}:max=" +
+                        $"{robot.MaximumObservedDelayTicks}," +
+                        $"bias={robot.DelayBiasTicks}," +
+                        $"samples={robot.SampleCount}")));
+        Assert.Equal(0, fixedGain.Conflicts);
+        Assert.Equal(0, adaptiveGain.Conflicts);
+    }
+
+    [Fact]
     public void WarehouseB_ComparesActivationOffset0And4()
     {
         ShowcaseVenue warehouseA =
@@ -444,7 +496,9 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         bool useDynamicEta = true,
         int validityTicks = 5,
         int activationOffsetTicks = 0,
-        int observedDelayGainPercent = 0)
+        int observedDelayGainPercent = 0,
+        int observedDelayLowGainPercent = 0,
+        int observedDelayAdaptiveThresholdTicks = 10)
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -461,7 +515,11 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
                     EnableTimeWindowLease: enabled,
                     RealtimeEtaShadow: new RealtimeEtaShadowOptions(
                         ObservedDelayGainPercent:
-                            observedDelayGainPercent),
+                            observedDelayGainPercent,
+                        ObservedDelayLowGainPercent:
+                            observedDelayLowGainPercent,
+                        ObservedDelayAdaptiveThresholdTicks:
+                            observedDelayAdaptiveThresholdTicks),
                     TimeWindowLease: new TimeWindowLeaseOptions(
                         HorizonCells: 4,
                         SafetyBufferTicks: 2,
@@ -508,6 +566,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             scenario.Fleet
                 .CaptureDeadlockCycleRecoveryObservations()
                 .ToArray();
+        ObservedEtaDelayDiagnostics delayDiagnostics =
+            scenario.Fleet.CaptureObservedEtaDelayDiagnostics();
         return new RunResult(
             venue.Id,
             enabled,
@@ -522,6 +582,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
             lease.IssuedCount,
             lease.RenewedCount,
             scenario.TimeWindowLeaseScheduler?.DeferredConflictCount ?? 0,
+            delayDiagnostics.MaximumObservedDelayTicks,
+            Array.AsReadOnly(delayDiagnostics.Robots.ToArray()),
             Array.AsReadOnly(recoveryObservations),
             Array.AsReadOnly(
                 recoveryObservations
@@ -545,6 +607,8 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
         int LeaseIssued,
         int LeaseRenewed,
         int LeaseDeferred,
+        long MaximumObservedDelayTicks,
+        IReadOnlyList<RobotObservedEtaDelayDiagnostic> ObservedEtaRobots,
         IReadOnlyList<DeadlockCycleRecoveryObservation>
             RecoveryObservations,
         IReadOnlyList<string> RecoveryEvents,
