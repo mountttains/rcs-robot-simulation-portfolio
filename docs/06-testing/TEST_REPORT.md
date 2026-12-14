@@ -9689,6 +9689,7 @@ Passed! - Failed: 0, Passed: 528, Skipped: 0, Total: 528
 | 上界反馈第二种子 | Release；分拣中心、种子 20261215、关闭/仅上界 | **通过；开启后吞吐14.189、等待6,264、恢复23，冲突0** |
 | 推荐租约车队上界定向 | `FleetScaleStrategyPresetTests` + 租约场景推荐覆盖 | **11 / 11 通过**；sorting-center 30 默认推荐、31/40 不推荐；warehouse-a 20 推荐、30 不推荐；场景上限 40 可放宽，0 关闭推荐，显式开关优先 |
 | 推荐预设 30/40 车复核 | Debug；分拣中心、30/40 车、40 单、2 种子、关闭/Recommended | **8 / 8 个样本不变量冲突 0、失败 0、均完成 40/40**；30 车吞吐 18.314→18.634、17.229→17.335；40 车 17.745→15.233、16.416→15.219；见 EXP-0105 |
+| 40 车租约前视 1/2/4 复核 | Debug；分拣中心、40 车、40 单、2 种子、关闭/前视1/前视2进展/前视4进展 | **8 / 8 个样本不变量冲突 0、失败 0、均完成 40/40**；前视1吞吐 17.745→21.090 但另一种子 16.416→14.888，前视2均低于关闭，不设密集默认；见 EXP-0105 |
 | 车队上界改动后 Core Fast | `.\tools\run-core-tests.ps1 -Mode Fast -Configuration Debug -NoRestore` | **1182 / 1182 通过，0 失败、0 跳过** |
 | 车队上界改动后解决方案构建 | `dotnet build RcsRobotSimulation.sln --no-restore --nologo` | **通过，0 警告 / 0 错误** |
 | ETA 延迟结转定向 | `RealtimeEtaShadowTests` + `TimeWindowLeaseTests` | **18 / 18 通过**，含按车隔离、上限、衰减、路径版本失效 |

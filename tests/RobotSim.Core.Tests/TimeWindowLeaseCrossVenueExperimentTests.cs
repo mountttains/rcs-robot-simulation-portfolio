@@ -55,6 +55,71 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_40Robots_ComparesLeaseHorizons()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261214, 20261215 };
+        var arms = new[]
+        {
+            new
+            {
+                Name = "off",
+                Enabled = false,
+                Horizon = 4,
+                ProgressDriven = false,
+            },
+            new
+            {
+                Name = "horizon1",
+                Enabled = true,
+                Horizon = 1,
+                ProgressDriven = true,
+            },
+            new
+            {
+                Name = "horizon2-progress",
+                Enabled = true,
+                Horizon = 2,
+                ProgressDriven = true,
+            },
+            new
+            {
+                Name = "horizon4-progress",
+                Enabled = true,
+                Horizon = 4,
+                ProgressDriven = true,
+            },
+        };
+        foreach (int seed in seeds)
+        {
+            foreach (var arm in arms)
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    arm.Enabled,
+                    robotCount: 40,
+                    horizonCells: arm.Horizon,
+                    enableProgressDrivenHorizon: arm.ProgressDriven,
+                    minProgressStalledConflictRobots: 3);
+                output.WriteLine(
+                    $"DENSE-LEASE-HORIZON,{venue.Id},robots=40,{seed}," +
+                    $"{arm.Name},completed={result.Completed}," +
+                    $"{result.Failed},throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"gateRejected={result.LeaseGateRejections}," +
+                    $"shrinks={result.ProgressDrivenHorizonShrinks}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(0, result.Failed);
+            }
+        }
+    }
+
+    [Fact]
     public void SelectableVenues_ComparePersistentLeaseAdmission()
     {
         int[] seeds = { 20261214, 20261215, 20261216 };
