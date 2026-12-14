@@ -946,6 +946,12 @@ public sealed class MainForm : Form
                 _scenarioTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
                 _host.Venue.RecommendedTimeWindowLeaseMaxRobotCount,
                 "租约推荐车队上限；0 表示关闭推荐");
+            _leaseRecommendationMaxRobotInput.Enabled =
+                _host.Venue.RecommendsTimeWindowLease;
+            _leaseRecommendationMaxRobotInput.AccessibleDescription =
+                _host.Venue.RecommendsTimeWindowLease
+                    ? "场地存在自动推荐区间时可调整上限；显式租约开关优先。"
+                    : "当前场地没有自动推荐租约区间；此项不生效，请使用跨拍时间窗租约开关显式启用。";
             RealtimeEtaShadowOptions eta =
                 _scenarioTuning.RealtimeEtaShadow ??
                 RealtimeEtaShadowOptions.Default;
@@ -4241,7 +4247,7 @@ public sealed class MainForm : Form
         AddScenarioTuningRow(
             tuningGrid,
             6,
-            "租约推荐车队上限",
+            "租约自动推荐上限",
             _leaseRecommendationMaxRobotInput);
         AddScenarioTuningRow(
             tuningGrid,
