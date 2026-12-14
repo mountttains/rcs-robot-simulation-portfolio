@@ -1532,7 +1532,7 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
-    public void VenueRecommendation_ResolvesLeaseUnlessExplicitlyOverridden()
+    public void VenueRecommendation_DefaultsOffAndRequiresExplicitOverride()
     {
         using SortingScenario scenario =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1542,14 +1542,7 @@ public sealed class TimeWindowLeaseTests
                 SortingScenario.DefaultAngularSpeedDegPerSec,
                 AlgorithmProfile.SortingApplicationDefault);
 
-        Assert.NotNull(scenario.TimeWindowLeaseScheduler);
-        Assert.True(
-            scenario.TimeWindowLeaseScheduler!.Options
-                .EnableProgressDrivenHorizon);
-        Assert.Equal(
-            3,
-            scenario.TimeWindowLeaseScheduler.Options
-                .MinProgressStalledConflictRobots);
+        Assert.Null(scenario.TimeWindowLeaseScheduler);
         ShowcaseVenue warehouseA = ShowcaseVenue.Selectable.Single(
             venue => venue.Id == "warehouse-a");
         ShowcaseVenue warehouseB = ShowcaseVenue.Selectable.Single(
@@ -1559,14 +1552,23 @@ public sealed class TimeWindowLeaseTests
         Assert.False(warehouseA.RecommendsTimeWindowLease);
         Assert.False(warehouseB.RecommendsTimeWindowLease);
         Assert.False(warehouseC.RecommendsTimeWindowLease);
-        using SortingScenario belowRecommendedRange =
+        using SortingScenario explicitlyEnabled =
             ScenarioCompositionRoot.CreateSortingScenario(
                 ShowcaseVenue.Default,
-                robotCount: 20,
+                robotCount: 30,
                 SortingScenario.DefaultAccelerationMps2,
                 SortingScenario.DefaultAngularSpeedDegPerSec,
-                AlgorithmProfile.SortingApplicationDefault);
-        Assert.Null(belowRecommendedRange.TimeWindowLeaseScheduler);
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+        Assert.NotNull(explicitlyEnabled.TimeWindowLeaseScheduler);
+        Assert.True(
+            explicitlyEnabled.TimeWindowLeaseScheduler!.Options
+                .EnableProgressDrivenHorizon);
+        Assert.Equal(
+            3,
+            explicitlyEnabled.TimeWindowLeaseScheduler.Options
+                .MinProgressStalledConflictRobots);
         using SortingScenario explicitlyDisabled =
             ScenarioCompositionRoot.CreateSortingScenario(
                 ShowcaseVenue.Default,
@@ -1674,7 +1676,7 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
-    public void FleetScaleRecommendation_IsBoundedAndExplicitOverrideWins()
+    public void FleetScaleRecommendation_DefaultsOffAndExplicitOverrideWins()
     {
         using SortingScenario recommendedRange =
             ScenarioCompositionRoot.CreateSortingScenario(
@@ -1718,10 +1720,10 @@ public sealed class TimeWindowLeaseTests
                 scenarioTuning: new ScenarioTuningOptions(
                     RecommendedTimeWindowLeaseMaxRobotCount: 0));
 
-        Assert.NotNull(recommendedRange.TimeWindowLeaseScheduler);
+        Assert.Null(recommendedRange.TimeWindowLeaseScheduler);
         Assert.Null(aboveRecommendedRange.TimeWindowLeaseScheduler);
         Assert.NotNull(explicitEnable.TimeWindowLeaseScheduler);
-        Assert.NotNull(raisedRecommendationLimit.TimeWindowLeaseScheduler);
+        Assert.Null(raisedRecommendationLimit.TimeWindowLeaseScheduler);
         Assert.Null(disabledRecommendation.TimeWindowLeaseScheduler);
     }
 

@@ -133,6 +133,43 @@ public sealed class TimeWindowLeaseCrossVenueExperimentTests(
     }
 
     [Fact]
+    public void SortingCenter_30Robots_AdditionalFiveSeeds_ValidateRecommendedLease()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        int[] seeds = { 20261219, 20261220, 20261221, 20261222, 20261223 };
+        foreach (int seed in seeds)
+        {
+            foreach (bool enabled in new[] { false, true })
+            {
+                RunResult result = Run(
+                    venue,
+                    seed,
+                    enabled,
+                    robotCount: 30,
+                    enableProgressDrivenHorizon: enabled,
+                    minProgressStalledConflictRobots: 3);
+                output.WriteLine(
+                    $"RECOMMENDED-LEASE-SORTING-30-EXTRA,{venue.Id}," +
+                    $"robots=30,{seed}," +
+                    $"{(enabled ? "recommended-on" : "off")}," +
+                    $"completed={result.Completed},{result.Failed}," +
+                    $"throughput={result.Throughput:0.###}," +
+                    $"wait={result.WaitingRobotTicks}," +
+                    $"recovery={result.Recoveries}," +
+                    $"plans={result.PathPlans}," +
+                    $"deferred={result.LeaseDeferred}," +
+                    $"progressShrinks={result.ProgressDrivenHorizonShrinks}," +
+                    $"maxStalledConflict={result.MaxProgressStalledConflictRobots}," +
+                    $"conflicts={result.Conflicts}");
+                Assert.Equal(0, result.Conflicts);
+                Assert.Equal(
+                    40,
+                    result.Completed + result.Failed);
+            }
+        }
+    }
+
+    [Fact]
     public void SortingCenter_40Robots_ComparesLeaseHorizons()
     {
         ShowcaseVenue venue = ShowcaseVenue.Default;

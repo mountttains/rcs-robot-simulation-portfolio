@@ -693,11 +693,7 @@ public sealed class ShowcaseVenue
                     ("P4", new GridPosition(6, 27), new GridPosition(8, 27)),
                     ("P5", new GridPosition(20, 27), new GridPosition(22, 27))),
                 dropQueues),
-            recommendsTimeWindowLease: !withReturnAisle,
-            recommendedTimeWindowLeaseMinRobotCount:
-                withReturnAisle ? 0 : 30,
-            recommendedTimeWindowLeaseMaxRobotCount:
-                withReturnAisle ? 0 : 30);
+            recommendsTimeWindowLease: false);
     }
 
     // ------------------------------------------------------------------ 场地 B：门字形

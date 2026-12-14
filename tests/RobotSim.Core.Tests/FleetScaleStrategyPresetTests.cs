@@ -90,37 +90,33 @@ public sealed class FleetScaleStrategyPresetTests
     }
 
     [Theory]
-    [InlineData(20, 30, false)]
-    [InlineData(30, 30, true)]
-    [InlineData(31, 30, false)]
-    [InlineData(40, 30, false)]
-    [InlineData(40, 40, true)]
-    public void TimeWindowLeaseRecommendation_UsesConfiguredFleetLimit(
-        int robotCount,
-        int maxRecommendedRobotCount,
-        bool expected)
+    [InlineData(20)]
+    [InlineData(30)]
+    [InlineData(40)]
+    public void TimeWindowLeaseRecommendation_RequiresVenueRecommendation(
+        int robotCount)
     {
         bool recommended =
             FleetScaleStrategyPresets.RecommendsTimeWindowLease(
                 ShowcaseVenue.Default,
                 robotCount,
-                maxRecommendedRobotCount);
+                maxRecommendedRobotCount: 100);
 
-        Assert.Equal(expected, recommended);
+        Assert.False(recommended);
     }
 
     [Fact]
-    public void TimeWindowLeaseRecommendation_UsesVenueVerifiedLimit()
+    public void TimeWindowLeaseRecommendations_DefaultOffAfterSeedReview()
     {
         ShowcaseVenue warehouseA = ShowcaseVenue.Selectable.Single(
             venue => venue.Id == "warehouse-a");
 
         Assert.Equal(
-            30,
+            0,
             ShowcaseVenue.Default
                 .RecommendedTimeWindowLeaseMaxRobotCount);
         Assert.Equal(
-            30,
+            0,
             ShowcaseVenue.Default
                 .RecommendedTimeWindowLeaseMinRobotCount);
         Assert.Equal(
@@ -129,11 +125,7 @@ public sealed class FleetScaleStrategyPresetTests
         Assert.Equal(
             0,
             warehouseA.RecommendedTimeWindowLeaseMinRobotCount);
-        Assert.False(
-            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
-                warehouseA,
-                robotCount: 20,
-                warehouseA.RecommendedTimeWindowLeaseMaxRobotCount));
+        Assert.False(ShowcaseVenue.Default.RecommendsTimeWindowLease);
         Assert.False(warehouseA.RecommendsTimeWindowLease);
     }
 }
