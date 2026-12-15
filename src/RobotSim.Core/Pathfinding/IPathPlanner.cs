@@ -23,7 +23,10 @@ public sealed record PathPlanningRequest(
     IReadOnlySet<GridPosition>? BlockedCells = null,
     IReadOnlyDictionary<GridPosition, int>? CellPenalties = null,
     PathMotionParameters? Motion = null,
-    PathCostModel.PathCostWeights? CostWeights = null);
+    PathCostModel.PathCostWeights? CostWeights = null,
+    IReadOnlySet<(
+        GridPosition From,
+        GridPosition To)>? ForbiddenTransitions = null);
 
 /// <summary>路径执行时间估计所需的机器人运动参数。</summary>
 public readonly record struct PathMotionParameters(

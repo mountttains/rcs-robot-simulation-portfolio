@@ -12,6 +12,7 @@ internal readonly record struct RoutePlanningCacheKey(
     double? InitialHeadingRadians,
     string BlockedCellsSignature,
     string CellPenaltiesSignature,
+    string ForbiddenTransitionsSignature,
     PathMotionParameters? Motion,
     PathCostModel.PathCostWeights? CostWeights,
     long TrafficRevision,
@@ -35,6 +36,8 @@ internal readonly record struct RoutePlanningCacheKey(
             request.InitialHeadingRadians,
             CreateBlockedSignature(request.BlockedCells),
             CreatePenaltySignature(request.CellPenalties),
+            CreateForbiddenTransitionSignature(
+                request.ForbiddenTransitions),
             request.Motion,
             request.CostWeights,
             trafficRevision,
@@ -75,6 +78,28 @@ internal readonly record struct RoutePlanningCacheKey(
                 .Select(pair => string.Create(
                     CultureInfo.InvariantCulture,
                     $"{pair.Key.Row},{pair.Key.Column}={pair.Value}")));
+    }
+
+    private static string CreateForbiddenTransitionSignature(
+        IReadOnlySet<(
+            GridPosition From,
+            GridPosition To)>? transitions)
+    {
+        if (transitions is not { Count: > 0 })
+        {
+            return string.Empty;
+        }
+
+        return string.Join(
+            ';',
+            transitions
+                .OrderBy(item => item.From.Row)
+                .ThenBy(item => item.From.Column)
+                .ThenBy(item => item.To.Row)
+                .ThenBy(item => item.To.Column)
+                .Select(item => string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{item.From.Row},{item.From.Column}>{item.To.Row},{item.To.Column}")));
     }
 }
 

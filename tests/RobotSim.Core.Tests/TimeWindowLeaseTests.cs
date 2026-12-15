@@ -174,6 +174,72 @@ public sealed class TimeWindowLeaseTests
     }
 
     [Fact]
+    public void Scheduler_RecoveryCircuitBreakerBypassesAndHolds()
+    {
+        var scheduler = new PersistentTimeWindowTrafficScheduler(
+            new SequentialTrafficScheduler(),
+            new TimeWindowLeaseOptions(
+                HorizonCells: 2,
+                SafetyBufferTicks: 0,
+                ValidityTicks: 100,
+                EnableRecoveryCircuitBreaker: true,
+                RecoveryCircuitBreakerAttemptThreshold: 2,
+                RecoveryCircuitBreakerHoldTicks: 10));
+        GridPosition current = new(0, 0);
+        GridPosition next = new(1, 0);
+
+        TrafficSchedulingPlan initial = scheduler.Schedule(
+            Request(
+                tick: 0,
+                Context(
+                    "R01",
+                    current,
+                    next,
+                    recoveryAttempts: 1)));
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(initial, "R01").Action);
+        Assert.NotEmpty(scheduler.LeaseTable.CaptureLeases());
+        Assert.False(scheduler.IsRecoveryCircuitBreakerActive);
+
+        TrafficSchedulingPlan tripped = scheduler.Schedule(
+            Request(
+                tick: 1,
+                Context(
+                    "R01",
+                    current,
+                    next,
+                    recoveryAttempts: 2)));
+        Assert.Equal(
+            TrafficSchedulingAction.Proceed,
+            Decision(tripped, "R01").Action);
+        Assert.Empty(scheduler.LeaseTable.CaptureLeases());
+        Assert.True(scheduler.IsRecoveryCircuitBreakerActive);
+        Assert.Equal(1, scheduler.RecoveryCircuitBreakerActivationCount);
+
+        scheduler.Schedule(
+            Request(
+                tick: 2,
+                Context(
+                    "R01",
+                    current,
+                    next)));
+        Assert.True(scheduler.IsRecoveryCircuitBreakerActive);
+        Assert.Empty(scheduler.LeaseTable.CaptureLeases());
+
+        scheduler.Schedule(
+            Request(
+                tick: 11,
+                Context(
+                    "R01",
+                    current,
+                    next)));
+        Assert.False(scheduler.IsRecoveryCircuitBreakerActive);
+        Assert.NotEmpty(scheduler.LeaseTable.CaptureLeases());
+        Assert.Equal(1, scheduler.RecoveryCircuitBreakerActivationCount);
+    }
+
+    [Fact]
     public void WaitingAge_PromotesLowPriorityRobotAndPreventsStarvation()
     {
         var scheduler = new PersistentTimeWindowTrafficScheduler(
@@ -1569,6 +1635,17 @@ public sealed class TimeWindowLeaseTests
             3,
             explicitlyEnabled.TimeWindowLeaseScheduler.Options
                 .MinProgressStalledConflictRobots);
+        Assert.True(
+            explicitlyEnabled.TimeWindowLeaseScheduler.Options
+                .EnableRecoveryCircuitBreaker);
+        Assert.Equal(
+            2,
+            explicitlyEnabled.TimeWindowLeaseScheduler.Options
+                .RecoveryCircuitBreakerAttemptThreshold);
+        Assert.Equal(
+            480,
+            explicitlyEnabled.TimeWindowLeaseScheduler.Options
+                .RecoveryCircuitBreakerHoldTicks);
         using SortingScenario explicitlyDisabled =
             ScenarioCompositionRoot.CreateSortingScenario(
                 ShowcaseVenue.Default,
@@ -1671,6 +1748,17 @@ public sealed class TimeWindowLeaseTests
             3,
             TimeWindowLeaseOptions.Recommended
                 .MinProgressStalledConflictRobots);
+        Assert.True(
+            TimeWindowLeaseOptions.Recommended
+                .EnableRecoveryCircuitBreaker);
+        Assert.Equal(
+            2,
+            TimeWindowLeaseOptions.Recommended
+                .RecoveryCircuitBreakerAttemptThreshold);
+        Assert.Equal(
+            480,
+            TimeWindowLeaseOptions.Recommended
+                .RecoveryCircuitBreakerHoldTicks);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new TimeWindowLeaseOptions(HorizonCells: 0).Validate());
     }
@@ -1871,7 +1959,8 @@ public sealed class TimeWindowLeaseTests
         GridPosition next,
         int taskPriority = 1,
         IReadOnlyList<TrafficCellTimeEstimate>? timeEstimates = null,
-        long schedulingWaitSinceTick = -1) =>
+        long schedulingWaitSinceTick = -1,
+        int recoveryAttempts = 0) =>
         new(
             robotId,
             current,
@@ -1886,7 +1975,8 @@ public sealed class TimeWindowLeaseTests
             remainingPathCells: new[] { current, next },
             estimatedTicksPerCell: 5,
             pathRevision: 1,
-            cellTimeEstimates: timeEstimates);
+            cellTimeEstimates: timeEstimates,
+            recoveryAttempts: recoveryAttempts);
 
     private static TrafficSchedulingDecision Decision(
         TrafficSchedulingPlan plan,

@@ -17,6 +17,10 @@ internal static class PathSmoother
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(path);
+        if (request.ForbiddenTransitions is { Count: > 0 })
+        {
+            return path;
+        }
 
         IReadOnlyList<GridPosition> simplified =
             SimplifyWithoutObjectiveRegression(request, path);

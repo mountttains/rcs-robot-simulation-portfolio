@@ -21,6 +21,11 @@ public enum ReservationOutcome
     /// 自动执行段未持有覆盖全部未来格的有效时间窗租约，因此在写入 TRAF 前被拒绝。
     /// </summary>
     RejectedByTimeWindowLease = 4,
+
+    /// <summary>
+    /// 路径包含固定车道逆向边，在写入TRAF或下发移动前被统一运行时门禁拒绝。
+    /// </summary>
+    RejectedByFixedLaneDirection = 5,
 }
 
 /// <summary>一次通行申请的结果详情。</summary>

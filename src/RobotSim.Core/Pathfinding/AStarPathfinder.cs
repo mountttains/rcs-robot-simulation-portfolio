@@ -149,6 +149,12 @@ public static class AStarPathfinder
             {
                 GridPosition neighbor = neighbors[i];
 
+                if (request.ForbiddenTransitions?.Contains(
+                        (current.Cell, neighbor)) == true)
+                {
+                    continue;
+                }
+
                 // 额外障碍：其它车当前占着的格。终点例外（见方法注释）。
                 if (blocked is not null && neighbor != goal && blocked.Contains(neighbor))
                 {

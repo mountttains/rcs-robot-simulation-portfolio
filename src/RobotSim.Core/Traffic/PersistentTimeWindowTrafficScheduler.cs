@@ -30,19 +30,27 @@ public sealed record TimeWindowLeaseOptions(
     int MinPressureLeaseDeferredRobots = 3,
     int MinPressureLeaseDeferredTicks = 1,
     int PressureLeaseSuspensionTicks = 100,
-    int PressureLeaseSuspensionProbeTicks = 0)
+    int PressureLeaseSuspensionProbeTicks = 0,
+    bool EnableRecoveryCircuitBreaker = false,
+    int RecoveryCircuitBreakerAttemptThreshold = 2,
+    int RecoveryCircuitBreakerHoldTicks = 0)
 {
     public static TimeWindowLeaseOptions Default { get; } = new();
 
     /// <summary>
     /// 租约被显式启用且未覆盖参数时使用的候选配置：并发无进展冲突车达到 3 时
-    /// 才对该车启用拥塞短窗。该配置本身不启用租约；是否装配由场地/车队推荐
-    /// 或显式开关决定。压力驱动退场保持默认关闭。
+    /// 才对该车启用拥塞短窗。同一机器人连续恢复两次后，租约让位纯空间调度并
+    /// 至少保持 480 tick，避免预测性准入继续扰动已经反复退让的交通上下文。
+    /// 该配置本身不启用租约；是否装配由场地/车队推荐或显式开关决定。
+    /// 压力驱动退场保持默认关闭。
     /// </summary>
     public static TimeWindowLeaseOptions Recommended { get; } =
         Default with
         {
             EnableProgressDrivenHorizon = true,
+            EnableRecoveryCircuitBreaker = true,
+            RecoveryCircuitBreakerAttemptThreshold = 2,
+            RecoveryCircuitBreakerHoldTicks = 480
         };
 
     public void Validate()
@@ -166,6 +174,20 @@ public sealed record TimeWindowLeaseOptions(
                 nameof(PressureLeaseSuspensionProbeTicks),
                 PressureLeaseSuspensionProbeTicks,
                 "压力退场无进展回滚拍数必须在 0..100000 内；0 表示关闭。");
+        }
+        if (RecoveryCircuitBreakerAttemptThreshold is < 1 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(RecoveryCircuitBreakerAttemptThreshold),
+                RecoveryCircuitBreakerAttemptThreshold,
+                "恢复熔断开启所需的连续恢复尝试次数必须在 1..100 内。");
+        }
+        if (RecoveryCircuitBreakerHoldTicks is < 0 or > 10_000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(RecoveryCircuitBreakerHoldTicks),
+                RecoveryCircuitBreakerHoldTicks,
+                "恢复熔断最短保持拍数必须在 0..10000 内。");
         }
     }
 }
@@ -1157,7 +1179,10 @@ public sealed class TimeWindowLeaseTable
 public sealed class PersistentTimeWindowTrafficScheduler
     : ITrafficScheduler,
       ITrafficSchedulerIdentity,
+      ITrafficLayoutIdentity,
       ITrafficCellEstimateConsumer,
+      ITrafficSchedulingRouteGuidance,
+      ITrafficSchedulingTransitionGuidance,
       IFleetPlanContentOwnershipPolicy,
       ITrafficSchedulerReset,
       ITimeWindowLeaseCheckpointPort,
@@ -1190,6 +1215,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
     private long _leaseSuspensionReentryCount;
     private long _leaseSuspensionEarlyReentryCount;
     private long _leaseSuspensionAdmissionBypassCount;
+    private bool _recoveryCircuitBreakerActive;
+    private long _recoveryCircuitBreakerActivationCount;
+    private long _recoveryCircuitBreakerTickCount;
+    private long _recoveryCircuitBreakerHoldUntilTick;
     private int _maxPressureLeaseDeferredRobotsObserved;
     private int _currentPressureLeaseDeferredRobotCount;
     private TimeWindowLeaseGateRejection?
@@ -1234,6 +1263,32 @@ public sealed class PersistentTimeWindowTrafficScheduler
         nameof(PersistentTimeWindowTrafficScheduler);
 
     public bool AllocatesRoutes => _inner.AllocatesRoutes;
+
+    public ITrafficScheduler InnerScheduler => _inner;
+
+    public string? TrafficLayoutFingerprint =>
+        (_inner as ITrafficLayoutIdentity)?
+            .TrafficLayoutFingerprint;
+
+    /// <summary>
+    /// 将内层约束（例如固定车道反向代价）透传给路径规划；租约本身不生成路线代价。
+    /// </summary>
+    public IReadOnlyDictionary<GridPosition, int>
+        CreatePathCellPenalties(
+            GridPosition start,
+            GridPosition goal) =>
+        _inner is ITrafficSchedulingRouteGuidance guidance
+            ? guidance.CreatePathCellPenalties(start, goal)
+            : new Dictionary<GridPosition, int>();
+
+    public IReadOnlySet<(
+        GridPosition From,
+        GridPosition To)> CreateForbiddenTransitions() =>
+        _inner is ITrafficSchedulingTransitionGuidance guidance
+            ? guidance.CreateForbiddenTransitions()
+            : new HashSet<(
+                GridPosition From,
+                GridPosition To)>();
 
     public int RequiredCellEstimateHorizon =>
         Options.UseDynamicEta
@@ -1322,6 +1377,15 @@ public sealed class PersistentTimeWindowTrafficScheduler
 
     public long LeaseSuspensionAdmissionBypassCount =>
         _leaseSuspensionAdmissionBypassCount;
+
+    public bool IsRecoveryCircuitBreakerActive =>
+        _recoveryCircuitBreakerActive;
+
+    public long RecoveryCircuitBreakerActivationCount =>
+        _recoveryCircuitBreakerActivationCount;
+
+    public long RecoveryCircuitBreakerTickCount =>
+        _recoveryCircuitBreakerTickCount;
 
     public int MaxPressureLeaseDeferredRobotsObserved =>
         _maxPressureLeaseDeferredRobotsObserved;
@@ -1592,6 +1656,11 @@ public sealed class PersistentTimeWindowTrafficScheduler
         if (tick < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+        if (_recoveryCircuitBreakerActive)
+        {
+            leaseTokens = Array.Empty<string>();
+            return true;
         }
         if (IsLeaseSuspended(robotId, tick))
         {
@@ -1882,6 +1951,7 @@ public sealed class PersistentTimeWindowTrafficScheduler
     {
         ArgumentNullException.ThrowIfNull(request);
         _lastScheduleTick = request.Tick;
+        UpdateRecoveryCircuitBreaker(request);
         HashSet<string> presentRobotIds = request.Robots
             .Select(robot => robot.RobotId)
             .ToHashSet(StringComparer.Ordinal);
@@ -1989,6 +2059,15 @@ public sealed class PersistentTimeWindowTrafficScheduler
             _inner.Schedule(request);
         innerPlan.ValidateFor(request);
         _leaseTable.Expire(request.Tick);
+        if (_recoveryCircuitBreakerActive)
+        {
+            _deferredCountByRobot.Clear();
+            _deferralSinceByRobot.Clear();
+            _leaseConflictByRobot.Clear();
+            _progressStalledRobots.Clear();
+            _horizonProgress.Clear();
+            return innerPlan;
+        }
         Dictionary<string, int> priority = BuildPriority(request);
         var decisions = innerPlan.Decisions.ToDictionary(
             decision => decision.RobotId,
@@ -2020,6 +2099,48 @@ public sealed class PersistentTimeWindowTrafficScheduler
                 .OrderBy(robot => robot.RobotId, StringComparer.Ordinal)
                 .Select(robot => decisions[robot.RobotId])
                 .ToArray());
+    }
+
+    private void UpdateRecoveryCircuitBreaker(
+        TrafficSchedulingRequest request)
+    {
+        bool triggered =
+            Options.EnableRecoveryCircuitBreaker &&
+            request.Robots.Any(robot =>
+                robot.RecoveryAttempts >=
+                Options.RecoveryCircuitBreakerAttemptThreshold);
+        if (triggered)
+        {
+            _recoveryCircuitBreakerHoldUntilTick = Math.Max(
+                _recoveryCircuitBreakerHoldUntilTick,
+                SaturatingAdd(
+                    request.Tick,
+                    Options.RecoveryCircuitBreakerHoldTicks));
+        }
+        bool active =
+            Options.EnableRecoveryCircuitBreaker &&
+            (triggered ||
+             request.Tick < _recoveryCircuitBreakerHoldUntilTick);
+        if (active)
+        {
+            _recoveryCircuitBreakerTickCount =
+                SaturatingAdd(
+                    _recoveryCircuitBreakerTickCount,
+                    1);
+            if (!_recoveryCircuitBreakerActive)
+            {
+                _recoveryCircuitBreakerActivationCount =
+                    SaturatingAdd(
+                        _recoveryCircuitBreakerActivationCount,
+                        1);
+                foreach (TrafficSchedulingRobotContext robot in
+                         request.Robots)
+                {
+                    _leaseTable.RevokeRobot(robot.RobotId);
+                }
+            }
+        }
+        _recoveryCircuitBreakerActive = active;
     }
 
     private TrafficSchedulingDecision SelectInitialLeaseAwareRoute(
@@ -2533,6 +2654,13 @@ public sealed class PersistentTimeWindowTrafficScheduler
         IReadOnlyDictionary<string, int> priority,
         TrafficSchedulingDecision innerDecision)
     {
+        if (_recoveryCircuitBreakerActive)
+        {
+            _leaseTable.RevokeRobot(robot.RobotId);
+            _deferralSinceByRobot.Remove(robot.RobotId);
+            _leaseConflictByRobot.Remove(robot.RobotId);
+            return innerDecision;
+        }
         if (IsLeaseSuspended(robot.RobotId, tick))
         {
             _leaseTable.RevokeRobot(robot.RobotId);
@@ -2817,6 +2945,10 @@ public sealed class PersistentTimeWindowTrafficScheduler
         _leaseSuspensionReentryCount = 0;
         _leaseSuspensionEarlyReentryCount = 0;
         _leaseSuspensionAdmissionBypassCount = 0;
+        _recoveryCircuitBreakerActive = false;
+        _recoveryCircuitBreakerActivationCount = 0;
+        _recoveryCircuitBreakerTickCount = 0;
+        _recoveryCircuitBreakerHoldUntilTick = 0;
         _maxPressureLeaseDeferredRobotsObserved = 0;
         _currentPressureLeaseDeferredRobotCount = 0;
         _horizonProgress.Clear();

@@ -10,6 +10,15 @@ public interface ITrafficSchedulerIdentity : IPolicyIdentity
 }
 
 /// <summary>
+/// 调度策略消费的静态交通布局身份。外层包装器必须透传内层身份，
+/// 使 Fleet 的请求、实验记录与实际车道布局绑定。
+/// </summary>
+public interface ITrafficLayoutIdentity
+{
+    string? TrafficLayoutFingerprint { get; }
+}
+
+/// <summary>
 /// 一次全局交通调度对单台机器人的处理决定。
 /// </summary>
 public enum TrafficSchedulingAction
@@ -122,7 +131,9 @@ public sealed record TrafficSchedulingRobotContext
         string? waitForRobotId = null,
         IReadOnlyList<string>? waitForRobotIds = null,
         long pathRevision = -1,
-        IReadOnlyList<TrafficCellTimeEstimate>? cellTimeEstimates = null)
+        IReadOnlyList<TrafficCellTimeEstimate>? cellTimeEstimates = null,
+        int recoveryAttempts = 0,
+        bool isRecovering = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
         if (robotId.Length > 128
@@ -208,6 +219,12 @@ public sealed record TrafficSchedulingRobotContext
                 nameof(pathRevision),
                 pathRevision,
                 "交通调度路径版本只能为 -1 或非负整数。");
+        }
+        if (recoveryAttempts < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(recoveryAttempts),
+                "交通调度恢复尝试次数不能为负。");
         }
         TrafficCellTimeEstimate[]? estimateSnapshot =
             cellTimeEstimates?.ToArray();
@@ -327,6 +344,8 @@ public sealed record TrafficSchedulingRobotContext
                 ? Array.AsReadOnly(new[] { waitForRobotId })
                 : Array.Empty<string>();
         PathRevision = pathRevision;
+        RecoveryAttempts = recoveryAttempts;
+        IsRecovering = isRecovering;
         CellTimeEstimates = estimateSnapshot is null
             ? Array.Empty<TrafficCellTimeEstimate>()
             : Array.AsReadOnly(estimateSnapshot);
@@ -377,6 +396,15 @@ public sealed record TrafficSchedulingRobotContext
     /// <summary>当前活动路径版本；-1 表示调用方未提供。</summary>
     public long PathRevision { get; }
 
+    /// <summary>
+    /// 当前目标路径上下文的连续死锁恢复尝试次数。取得真实路径进展或更换路径
+    /// 上下文后由恢复状态机重置；用于让预测性租约在恢复受阻时主动退让。
+    /// </summary>
+    public int RecoveryAttempts { get; }
+
+    /// <summary>当前是否处于死锁恢复、退让或协作侧让。</summary>
+    public bool IsRecovering { get; }
+
     /// <summary>当前拍动态预测的未来格进入时刻；为空表示未提供。</summary>
     public IReadOnlyList<TrafficCellTimeEstimate> CellTimeEstimates { get; }
 
@@ -395,7 +423,8 @@ public sealed record TrafficSchedulingRequest
         long tick,
         IReadOnlyList<TrafficSchedulingRobotContext> robots,
         string mapFingerprint = "unknown-map",
-        long trafficRevision = 0)
+        long trafficRevision = 0,
+        string? trafficLayoutFingerprint = null)
     {
         if (tick < 0)
         {
@@ -404,6 +433,19 @@ public sealed record TrafficSchedulingRequest
                 "交通调度 tick 不能为负。");
         }
         ArgumentException.ThrowIfNullOrWhiteSpace(mapFingerprint);
+        if (trafficLayoutFingerprint is { } layoutFingerprint
+            && (string.IsNullOrWhiteSpace(layoutFingerprint)
+                || layoutFingerprint.Length > 256
+                || layoutFingerprint.Any(char.IsControl)
+                || !string.Equals(
+                    layoutFingerprint,
+                    layoutFingerprint.Trim(),
+                    StringComparison.Ordinal)))
+        {
+            throw new ArgumentException(
+                "交通布局指纹必须是非空、无控制字符且无首尾空白的规范文本。",
+                nameof(trafficLayoutFingerprint));
+        }
         if (trafficRevision < 0)
         {
             throw new ArgumentOutOfRangeException(
@@ -454,6 +496,7 @@ public sealed record TrafficSchedulingRequest
         Robots = Array.AsReadOnly(snapshot);
         MapFingerprint = mapFingerprint;
         TrafficRevision = trafficRevision;
+        TrafficLayoutFingerprint = trafficLayoutFingerprint;
     }
 
     public long Tick { get; }
@@ -463,6 +506,8 @@ public sealed record TrafficSchedulingRequest
     public string MapFingerprint { get; }
 
     public long TrafficRevision { get; }
+
+    public string? TrafficLayoutFingerprint { get; }
 }
 
 /// <summary>
@@ -653,6 +698,48 @@ public interface ITrafficSchedulingRouteGuidance
     IReadOnlyDictionary<GridPosition, int> CreatePathCellPenalties(
         GridPosition start,
         GridPosition goal);
+}
+
+/// <summary>
+/// 供路径规划器使用的硬有向边约束；规划器不得生成集合中的相邻转移。
+/// </summary>
+public interface ITrafficSchedulingTransitionGuidance
+{
+    IReadOnlySet<(
+        GridPosition From,
+        GridPosition To)> CreateForbiddenTransitions();
+}
+
+internal static class TrafficTransitionRules
+{
+    public static bool IsAllowed(
+        ITrafficScheduler? scheduler,
+        GridPosition from,
+        GridPosition to) =>
+        scheduler is not ITrafficSchedulingTransitionGuidance guidance
+        || !guidance.CreateForbiddenTransitions()
+            .Contains((from, to));
+
+    public static bool IsHistoricalRetreatAllowed(
+        ITrafficScheduler? scheduler,
+        IReadOnlyList<GridPosition> route,
+        int routeIndex,
+        int targetIndex)
+    {
+        for (int index = routeIndex;
+             index > targetIndex;
+             index--)
+        {
+            if (!IsAllowed(
+                    scheduler,
+                    route[index],
+                    route[index - 1]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 /// <summary>
