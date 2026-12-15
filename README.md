@@ -4,7 +4,7 @@
 
 > 项目目标不是“把机器人画出来”，而是让一组调度决策在可控条件下跑出可比较、可归因的结果。
 
-![运行中的分拣中心 v3 多机器人仿真](docs/screenshots/monitor-running.jpg)
+![运行中的分拣中心 v3 多机器人仿真](docs/screenshots/monitor-running-v3.jpg)
 
 以上界面均来自最新 WinForms 程序的**分拣中心 v3**地图：20 台机器人运行 6 秒，任务看板、路径保留、车辆状态和实时吞吐同时可见。v3 地图快照见 [sorting-center-v3.json](docs/maps/sorting-center-v3.json)。
 
@@ -12,7 +12,7 @@
 
 | 设置总览：地图版本、规划算法与车队参数 | 交通控制：预约、租约、ETA 与固定车道 |
 | --- | --- |
-| ![设置总览](docs/screenshots/settings-overview.jpg) | ![交通控制参数](docs/screenshots/settings-traffic-controls.jpg) |
+| ![设置总览](docs/screenshots/settings-overview-v3.jpg) | ![交通控制参数](docs/screenshots/settings-traffic-controls-v3.jpg) |
 
 ## 展示重点
 
