@@ -37,7 +37,8 @@ public sealed class ShowcaseVenue
         string? sourceVariantId = null,
         bool recommendsTimeWindowLease = false,
         int recommendedTimeWindowLeaseMinRobotCount = 0,
-        int recommendedTimeWindowLeaseMaxRobotCount = 0)
+        int recommendedTimeWindowLeaseMaxRobotCount = 0,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentNullException.ThrowIfNull(lanes);
         ArgumentNullException.ThrowIfNull(standbyCells);
@@ -47,6 +48,7 @@ public sealed class ShowcaseVenue
         Map = map;
         Stations = stations;
         Zones = zones;
+        TrafficLayout = trafficLayout;
         Lanes = Array.AsReadOnly(lanes.ToArray());
         StandbyCells = Array.AsReadOnly(standbyCells.ToArray());
         GenerationSeed = generationSeed;
@@ -135,6 +137,11 @@ public sealed class ShowcaseVenue
 
     /// <summary>区域表。只用于展示。</summary>
     public ZoneMap Zones { get; }
+
+    /// <summary>
+    /// 随该地图版本保存的可选固定交通布局。null 表示未声明固定车道能力。
+    /// </summary>
+    public MapTrafficLayout? TrafficLayout { get; }
 
     /// <summary>
     /// 工作区域范围。内建场地用它约束可通行格，同时作为浅青区域绘制；
@@ -372,7 +379,8 @@ public sealed class ShowcaseVenue
         string? name,
         GridMap map,
         StationMap stations,
-        ZoneMap zones)
+        ZoneMap zones,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(map);
@@ -389,7 +397,8 @@ public sealed class ShowcaseVenue
             zones,
             Array.Empty<ZoneRect>(),
             generationSeed: null,
-            requireChargingStation: false);
+            requireChargingStation: false,
+            trafficLayout: trafficLayout);
     }
 
     /// <summary>
@@ -411,7 +420,8 @@ public sealed class ShowcaseVenue
         StationMap stations,
         ZoneMap zones,
         IReadOnlyList<ZoneRect> lanes,
-        int? generationSeed)
+        int? generationSeed,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -438,7 +448,8 @@ public sealed class ShowcaseVenue
             mapFamilyName,
             $"v{mapVariantNumber}",
             mapVariantNumber,
-            sourceVariantId);
+            sourceVariantId,
+            trafficLayout: trafficLayout);
     }
 
     /// <summary>
@@ -461,6 +472,44 @@ public sealed class ShowcaseVenue
         ArgumentNullException.ThrowIfNull(zones);
         ArgumentNullException.ThrowIfNull(lanes);
 
+        MapTrafficLayout? trafficLayout = source.TrafficLayout;
+        if (trafficLayout is not null &&
+            string.Equals(
+                source.MapFamilyId,
+                Default.MapFamilyId,
+                StringComparison.Ordinal))
+        {
+            MapTrafficLayout previousGenerated =
+                ShowcaseFixedLaneLayouts
+                    .CreateSortingCenterColumnAlternatingV5(
+                        source.Map);
+            if (string.Equals(
+                    trafficLayout.LayoutFingerprint,
+                    previousGenerated.LayoutFingerprint,
+                    StringComparison.Ordinal))
+            {
+                trafficLayout =
+                    ShowcaseFixedLaneLayouts
+                        .CreateSortingCenterColumnAlternatingV5(map);
+            }
+            else
+            {
+                MapTrafficLayout previousV6 =
+                    ShowcaseFixedLaneLayouts
+                        .CreateSortingCenterColumnAlternatingV6(
+                            source.Map);
+                if (string.Equals(
+                        trafficLayout.LayoutFingerprint,
+                        previousV6.LayoutFingerprint,
+                        StringComparison.Ordinal))
+                {
+                    trafficLayout =
+                        ShowcaseFixedLaneLayouts
+                            .CreateSortingCenterColumnAlternatingV6(map);
+                }
+            }
+        }
+
         return Assemble(
             $"{source.MapFamilyId}-draft",
             $"{source.MapFamilyName} · 编辑中",
@@ -476,7 +525,8 @@ public sealed class ShowcaseVenue
             mapFamilyName: source.MapFamilyName,
             mapVariantLabel: "编辑中",
             mapVariantNumber: source.MapVariantNumber,
-            sourceVariantId: source.Id);
+            sourceVariantId: source.Id,
+            trafficLayout: trafficLayout);
     }
 
     /// <summary>
@@ -981,6 +1031,25 @@ public sealed class ShowcaseVenue
                 new GridPosition(22, 2),
                 new GridPosition(22, 27),
             ]);
+        var ringQueues =
+            new Dictionary<string, IReadOnlyList<GridPosition>>(
+                layout.QueueCells,
+                StringComparer.Ordinal);
+        int[] leftRows = { 9, 15, 20 };
+        for (int index = 0; index < leftRows.Length; index++)
+        {
+            int row = leftRows[index];
+            ringQueues[$"P{index + 1}"] =
+            [
+                new GridPosition(row + 1, 1),
+                new GridPosition(row + 2, 1),
+            ];
+            ringQueues[$"P{index + leftRows.Length + 1}"] =
+            [
+                new GridPosition(row - 1, 28),
+                new GridPosition(row - 2, 28),
+            ];
+        }
 
         return Build(
             "warehouse-a",
@@ -990,7 +1059,7 @@ public sealed class ShowcaseVenue
             layout.Stations,
             ZoneMap.Empty,
             new[] { new ZoneRect(6, 1, 18, 28) },
-            queueCells: layout.QueueCells,
+            queueCells: ringQueues,
             recommendsTimeWindowLease: false);
     }
 
@@ -1031,6 +1100,25 @@ public sealed class ShowcaseVenue
                 new GridPosition(27, 2),
                 new GridPosition(27, 27),
             ]);
+        var ringQueues =
+            new Dictionary<string, IReadOnlyList<GridPosition>>(
+                layout.QueueCells,
+                StringComparer.Ordinal);
+        int[] ringRows = { 4, 15, 26 };
+        for (int index = 0; index < ringRows.Length; index++)
+        {
+            int row = ringRows[index];
+            ringQueues[$"P{index + 1}"] =
+            [
+                new GridPosition(row + 1, 1),
+                new GridPosition(row + 2, 1),
+            ];
+            ringQueues[$"P{index + ringRows.Length + 1}"] =
+            [
+                new GridPosition(row - 1, 28),
+                new GridPosition(row - 2, 28),
+            ];
+        }
 
         return Build(
             "warehouse-b",
@@ -1040,7 +1128,7 @@ public sealed class ShowcaseVenue
             layout.Stations,
             ZoneMap.Empty,
             new[] { new ZoneRect(1, 1, 28, 28) },
-            queueCells: layout.QueueCells);
+            queueCells: ringQueues);
     }
 
     /// <summary>仓库 C：两个大仓区与中部连廊，仓架块尺寸固定种子可复现。</summary>
@@ -1397,7 +1485,8 @@ public sealed class ShowcaseVenue
             queueCells = null,
         bool recommendsTimeWindowLease = false,
         int recommendedTimeWindowLeaseMinRobotCount = 0,
-        int recommendedTimeWindowLeaseMaxRobotCount = 0)
+        int recommendedTimeWindowLeaseMaxRobotCount = 0,
+        MapTrafficLayout? trafficLayout = null)
     {
         var stationMap = new StationMap(stations, queueCells);
 
@@ -1416,7 +1505,8 @@ public sealed class ShowcaseVenue
             recommendedTimeWindowLeaseMinRobotCount:
                 recommendedTimeWindowLeaseMinRobotCount,
             recommendedTimeWindowLeaseMaxRobotCount:
-                recommendedTimeWindowLeaseMaxRobotCount);
+                recommendedTimeWindowLeaseMaxRobotCount,
+            trafficLayout: trafficLayout);
     }
 
     private static ShowcaseVenue Assemble(
@@ -1437,7 +1527,8 @@ public sealed class ShowcaseVenue
         string? sourceVariantId = null,
         bool recommendsTimeWindowLease = false,
         int recommendedTimeWindowLeaseMinRobotCount = 0,
-        int recommendedTimeWindowLeaseMaxRobotCount = 0)
+        int recommendedTimeWindowLeaseMaxRobotCount = 0,
+        MapTrafficLayout? trafficLayout = null)
     {
         var problems = new List<string>();
         problems.AddRange(stationMap.Validate(
@@ -1468,6 +1559,23 @@ public sealed class ShowcaseVenue
         if (generationSeed is null)
         {
             map = RestrictMovementToWorkAreas(map, lanes);
+        }
+
+        if (trafficLayout is not null)
+        {
+            try
+            {
+                trafficLayout = new MapTrafficLayout(
+                    map,
+                    trafficLayout.Lanes,
+                    trafficLayout.Crossings);
+            }
+            catch (ArgumentException exception)
+            {
+                throw new InvalidOperationException(
+                    $"场地 {name} 的固定交通布局不能绑定到最终通行地图：{exception.Message}",
+                    exception);
+            }
         }
 
         foreach (Station station in stationMap.Stations)
@@ -1567,7 +1675,8 @@ public sealed class ShowcaseVenue
             sourceVariantId,
             recommendsTimeWindowLease,
             recommendedTimeWindowLeaseMinRobotCount,
-            recommendedTimeWindowLeaseMaxRobotCount);
+            recommendedTimeWindowLeaseMaxRobotCount,
+            trafficLayout);
     }
 
     private static GridPosition? FindFirstWalkable(GridMap map)

@@ -43,6 +43,35 @@ public class MapFileServiceTests
     }
 
     [Fact]
+    public void SerializeThenParse_MakesBoundaryStationCellsWalkable()
+    {
+        var stationCell = new GridPosition(2, 2);
+        var structuralObstacle = new GridPosition(4, 4);
+        var map = new GridMap(
+            6,
+            6,
+            0.55,
+            new[] { stationCell, structuralObstacle });
+        var stations = new StationMap(new[]
+        {
+            Station.Create(
+                "P1",
+                StationKind.Pickup,
+                stationCell),
+        });
+
+        string json = MapFileService.Serialize(map, stations);
+        MapLoadResult result = MapFileService.Parse(json);
+
+        Assert.True(
+            result.Success,
+            string.Join("；", result.Problems));
+        Assert.True(result.Map!.IsWalkable(stationCell));
+        Assert.True(result.Map.IsObstacle(structuralObstacle));
+        Assert.Equal(1, result.Map.ObstacleCount);
+    }
+
+    [Fact]
     public void SerializeThenParse_PreservesStationServiceCapacity()
     {
         GridMap map = CreateMap();

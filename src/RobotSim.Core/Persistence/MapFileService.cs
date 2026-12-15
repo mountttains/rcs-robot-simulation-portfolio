@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -48,6 +49,11 @@ public sealed class MapFileDto
     /// <summary>区域列表。仅 schemaVersion ≥ 2 有效。</summary>
     [JsonPropertyName("zones")]
     public List<ZoneDto>? Zones { get; set; }
+
+    /// <summary>固定车道与交叉资源。仅 schemaVersion ≥ 2 有效。</summary>
+    [JsonPropertyName("trafficLayout")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TrafficLayoutDto? TrafficLayout { get; set; }
 }
 
 /// <summary>
@@ -159,6 +165,66 @@ public sealed class StationQueueCellDto
         new() { Row = cell.Row, Column = cell.Column };
 }
 
+/// <summary>地图文件中的固定交通布局。</summary>
+public sealed class TrafficLayoutDto
+{
+    [JsonPropertyName("lanes")]
+    public List<TrafficLaneDto>? Lanes { get; set; }
+
+    [JsonPropertyName("crossings")]
+    public List<TrafficCrossingResourceDto>? Crossings { get; set; }
+}
+
+public sealed class TrafficLaneDto
+{
+    [JsonPropertyName("id")]
+    public string? Id { get; set; }
+
+    [JsonPropertyName("axis")]
+    public string? Axis { get; set; }
+
+    [JsonPropertyName("coordinate")]
+    public int? Coordinate { get; set; }
+
+    [JsonPropertyName("minimum")]
+    public int? Minimum { get; set; }
+
+    [JsonPropertyName("maximum")]
+    public int? Maximum { get; set; }
+
+    [JsonPropertyName("direction")]
+    public int? Direction { get; set; }
+
+    [JsonPropertyName("maxVehicles")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxVehicles { get; set; }
+
+    [JsonPropertyName("clearAheadCells")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ClearAheadCells { get; set; }
+}
+
+public sealed class TrafficCrossingResourceDto
+{
+    [JsonPropertyName("id")]
+    public string? Id { get; set; }
+
+    [JsonPropertyName("capacity")]
+    public int? Capacity { get; set; }
+
+    [JsonPropertyName("cells")]
+    public List<TrafficLayoutCellDto>? Cells { get; set; }
+}
+
+public sealed class TrafficLayoutCellDto
+{
+    [JsonPropertyName("row")]
+    public int? Row { get; set; }
+
+    [JsonPropertyName("column")]
+    public int? Column { get; set; }
+}
+
 /// <summary>
 /// 地图加载结果。失败时携带全部问题描述，成功时携带可用的地图、站点与区域。
 /// </summary>
@@ -181,7 +247,8 @@ public sealed record MapLoadResult(
     ZoneMap? Zones,
     string? Name,
     int SchemaVersion,
-    IReadOnlyList<string> Problems)
+    IReadOnlyList<string> Problems,
+    MapTrafficLayout? TrafficLayout = null)
 {
     /// <summary>
     /// 是否为旧版本文件（低于 <see cref="MapFileService.CurrentSchemaVersion"/> 且已成功加载）。
@@ -198,8 +265,17 @@ public sealed record MapLoadResult(
         StationMap stations,
         ZoneMap zones,
         string? name,
-        int schemaVersion) =>
-        new(true, map, stations, zones, name, schemaVersion, Array.Empty<string>());
+        int schemaVersion,
+        MapTrafficLayout? trafficLayout = null) =>
+        new(
+            true,
+            map,
+            stations,
+            zones,
+            name,
+            schemaVersion,
+            Array.Empty<string>(),
+            trafficLayout);
 
     public static MapLoadResult Fail(IReadOnlyList<string> problems)
     {
@@ -285,6 +361,8 @@ public static class MapFileService
 
     public const int MaxStations = 10_000;
     public const int MaxZones = 10_000;
+    public const int MaxTrafficLanes = 10_000;
+    public const int MaxCrossingResources = 10_000;
 
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
@@ -302,11 +380,23 @@ public static class MapFileService
     /// <summary>把地图、站点与区域序列化为 JSON 文本。始终写出 <see cref="CurrentSchemaVersion"/>。</summary>
     /// <param name="zones">区域表。为 null 视为无区域。</param>
     /// <param name="name">场地名。</param>
-    public static string Serialize(GridMap map, StationMap stations, string? name = null, ZoneMap? zones = null)
+    /// <param name="trafficLayout">可选固定交通布局；null 表示文件不声明该能力。</param>
+    public static string Serialize(
+        GridMap map,
+        StationMap stations,
+        string? name = null,
+        ZoneMap? zones = null,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
+        // 内置地图允许把站点标记放在深色边界格；普通地图文件则要求站点格
+        // 本身可通行。导出时移除站点格的障碍标记，使保存文件能够按普通地图
+        // 重新导入；站点坐标、队列格和其他结构障碍保持不变。
+        HashSet<GridPosition> stationCells = stations.Stations
+            .Select(station => station.Cell)
+            .ToHashSet();
         var dto = new MapFileDto
         {
             SchemaVersion = CurrentSchemaVersion,
@@ -315,6 +405,7 @@ public static class MapFileService
             Columns = map.Columns,
             CellSizeMeters = map.CellSizeMeters,
             Obstacles = map.Obstacles
+                .Where(obstacle => !stationCells.Contains(obstacle))
                 .OrderBy(o => o.Row)
                 .ThenBy(o => o.Column)
                 .Select(CellDto.From)
@@ -342,9 +433,139 @@ public static class MapFileService
                 .OrderBy(z => z.Id, StringComparer.Ordinal)
                 .Select(ToZoneDto)
                 .ToList(),
+            TrafficLayout = trafficLayout is null
+                ? null
+                : ToTrafficLayoutDto(trafficLayout),
         };
 
         return JsonSerializer.Serialize(dto, SerializerOptions);
+    }
+
+    private static TrafficLayoutDto ToTrafficLayoutDto(
+        MapTrafficLayout layout) =>
+        new()
+        {
+            Lanes = layout.Lanes
+                .OrderBy(
+                    lane => lane.LaneId,
+                    StringComparer.Ordinal)
+                .Select(lane => new TrafficLaneDto
+                {
+                    Id = lane.LaneId,
+                    Axis = lane.Axis.ToString(),
+                    Coordinate = lane.Coordinate,
+                    Minimum = lane.Minimum,
+                    Maximum = lane.Maximum,
+                    Direction = lane.Direction,
+                    MaxVehicles = lane.MaxVehicles ==
+                            int.MaxValue
+                        ? null
+                        : lane.MaxVehicles,
+                    ClearAheadCells =
+                        lane.ClearAheadCells == 1
+                            ? null
+                            : lane.ClearAheadCells,
+                })
+                .ToList(),
+            Crossings = layout.Crossings
+                .OrderBy(
+                    crossing => crossing.CrossingId,
+                    StringComparer.Ordinal)
+                .Select(crossing =>
+                    new TrafficCrossingResourceDto
+                    {
+                        Id = crossing.CrossingId,
+                        Capacity = crossing.Capacity,
+                        Cells = crossing.Cells
+                            .Select(cell =>
+                                new TrafficLayoutCellDto
+                                {
+                                    Row = cell.Row,
+                                    Column = cell.Column,
+                                })
+                            .ToList(),
+                    })
+                .ToList(),
+        };
+
+    private static MapTrafficLayout ParseTrafficLayout(
+        TrafficLayoutDto dto,
+        GridMap map)
+    {
+        var lanes = new List<FixedTrafficLane>();
+        foreach (
+            (TrafficLaneDto? lane, int index) in
+            (dto.Lanes ??
+                new List<TrafficLaneDto>())
+            .Select((lane, index) => (lane, index)))
+        {
+            if (lane is null
+                || lane.Axis is null
+                || lane.Coordinate is not { } coordinate
+                || lane.Minimum is not { } minimum
+                || lane.Maximum is not { } maximum
+                || lane.Direction is not { } direction
+                || !Enum.TryParse(
+                    lane.Axis,
+                    ignoreCase: false,
+                    out FixedTrafficLaneAxis axis)
+                || !Enum.IsDefined(axis))
+            {
+                throw new ArgumentException(
+                    $"第 {index + 1} 条固定车道缺少必需字段，或 axis 不是 Row/Column。");
+            }
+            lanes.Add(new FixedTrafficLane(
+                lane.Id ?? string.Empty,
+                axis,
+                coordinate,
+                minimum,
+                maximum,
+                direction,
+                lane.MaxVehicles,
+                lane.ClearAheadCells ??
+                    1));
+        }
+
+        var crossings =
+            new List<TrafficCrossingResource>();
+        foreach (
+            (TrafficCrossingResourceDto? crossing, int index) in
+            (dto.Crossings ??
+                new List<TrafficCrossingResourceDto>())
+            .Select((crossing, index) => (crossing, index)))
+        {
+            if (crossing is null
+                || crossing.Capacity is not { } capacity
+                || crossing.Cells is null
+                || crossing.Cells.Count == 0)
+            {
+                throw new ArgumentException(
+                    $"第 {index + 1} 个交叉资源缺少 capacity、cells，或列表为空。");
+            }
+            var cells = new List<GridPosition>(
+                crossing.Cells.Count);
+            foreach (TrafficLayoutCellDto? cell in
+                     crossing.Cells)
+            {
+                if (cell?.Row is not { } row
+                    || cell.Column is not { } column)
+                {
+                    throw new ArgumentException(
+                        $"交叉资源 {crossing.Id ?? index.ToString(CultureInfo.InvariantCulture)} 包含缺失 row/column 的格。");
+                }
+                cells.Add(new GridPosition(row, column));
+            }
+            crossings.Add(
+                new TrafficCrossingResource(
+                    crossing.Id ?? string.Empty,
+                    cells,
+                    capacity));
+        }
+
+        return new MapTrafficLayout(
+            map,
+            lanes,
+            crossings);
     }
 
     /// <summary>
@@ -438,8 +659,13 @@ public static class MapFileService
         }
         catch (JsonException ex)
         {
-            // 只透出位置信息，不回显全文：坏文件可能很大，整段塞进提示没有意义。
-            return MapLoadResult.Fail(new[] { $"JSON 格式错误（第 {ex.LineNumber + 1} 行）：{ex.Message}" });
+            string? schemaProblem =
+                DescribeSchemaVersionTypeProblem(json);
+            return MapLoadResult.Fail(new[]
+            {
+                schemaProblem
+                ?? $"JSON 格式错误（第 {ex.LineNumber + 1} 行）：{ex.Message}",
+            });
         }
 
         if (dto is null)
@@ -501,6 +727,11 @@ public static class MapFileService
         {
             problems.Add("schemaVersion=1 的文件不得包含 zones 字段：该版本没有区域概念，请把 schemaVersion 改成 2。");
         }
+        if (version == 1 && dto.TrafficLayout is not null)
+        {
+            problems.Add(
+                "schemaVersion=1 的文件不得包含 trafficLayout 字段：该版本没有固定交通布局概念，请把 schemaVersion 改成 2。");
+        }
 
         if ((dto.Obstacles?.Count ?? 0) > totalCells)
         {
@@ -531,6 +762,39 @@ public static class MapFileService
         {
             problems.Add("区域列表包含 null 元素。");
         }
+        if (dto.TrafficLayout is { } trafficLayoutDto)
+        {
+            if (trafficLayoutDto.Lanes is null
+                || trafficLayoutDto.Lanes.Count == 0)
+            {
+                problems.Add(
+                    "trafficLayout.lanes 缺失或为空。");
+            }
+            else if (trafficLayoutDto.Lanes.Count >
+                     MaxTrafficLanes)
+            {
+                problems.Add(
+                    $"固定车道数量超过 {MaxTrafficLanes} 上限。");
+            }
+            if (trafficLayoutDto.Lanes?.Any(
+                    lane => lane is null) == true)
+            {
+                problems.Add(
+                    "trafficLayout.lanes 包含 null 元素。");
+            }
+            if ((trafficLayoutDto.Crossings?.Count ?? 0) >
+                MaxCrossingResources)
+            {
+                problems.Add(
+                    $"交叉资源数量超过 {MaxCrossingResources} 上限。");
+            }
+            if (trafficLayoutDto.Crossings?.Any(
+                    crossing => crossing is null) == true)
+            {
+                problems.Add(
+                    "trafficLayout.crossings 包含 null 元素。");
+            }
+        }
 
         // 结构性字段有问题时不再往下走：继续解析只会在错误前提上产生更多噪声错误。
         if (problems.Count > 0)
@@ -550,6 +814,24 @@ public static class MapFileService
         catch (Exception ex) when (ex is ArgumentException or ArgumentOutOfRangeException)
         {
             return MapLoadResult.Fail(new[] { $"障碍格无效：{ex.Message}" });
+        }
+
+        MapTrafficLayout? loadedTrafficLayout = null;
+        if (dto.TrafficLayout is { } layoutDto)
+        {
+            try
+            {
+                loadedTrafficLayout = ParseTrafficLayout(
+                    layoutDto,
+                    map);
+            }
+            catch (ArgumentException ex)
+            {
+                return MapLoadResult.Fail(new[]
+                {
+                    $"固定交通布局无效：{ex.Message}",
+                });
+            }
         }
 
         var stationList = new List<Station>();
@@ -754,7 +1036,13 @@ public static class MapFileService
             return MapLoadResult.Fail(compatibility);
         }
 
-        return MapLoadResult.Ok(map, stations, zones, dto.Name, version);
+        return MapLoadResult.Ok(
+            map,
+            stations,
+            zones,
+            dto.Name,
+            version,
+            loadedTrafficLayout);
     }
 
     /// <summary>
@@ -887,13 +1175,19 @@ public static class MapFileService
         GridMap map,
         StationMap stations,
         string? name = null,
-        ZoneMap? zones = null)
+        ZoneMap? zones = null,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
-        string json = SerializeForSave(map, stations, name, zones);
+        string json = SerializeForSave(
+            map,
+            stations,
+            name,
+            zones,
+            trafficLayout);
 
         string fullPath = Path.GetFullPath(path);
         string? directory = Path.GetDirectoryName(fullPath);
@@ -936,14 +1230,20 @@ public static class MapFileService
         StationMap stations,
         string? name = null,
         ZoneMap? zones = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        MapTrafficLayout? trafficLayout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
         string json = await Task.Run(
-            () => SerializeForSave(map, stations, name, zones),
+            () => SerializeForSave(
+                map,
+                stations,
+                name,
+                zones,
+                trafficLayout),
             cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -989,7 +1289,8 @@ public static class MapFileService
         GridMap map,
         StationMap stations,
         string? name,
-        ZoneMap? zones)
+        ZoneMap? zones,
+        MapTrafficLayout? trafficLayout)
     {
         long totalCells = (long)map.Rows * map.Columns;
         if (totalCells > MaxCells)
@@ -998,7 +1299,12 @@ public static class MapFileService
                 $"地图总格数 {totalCells} 超过 {MaxCells} 上限，拒绝保存不可加载文件。");
         }
 
-        string json = Serialize(map, stations, name, zones);
+        string json = Serialize(
+            map,
+            stations,
+            name,
+            zones,
+            trafficLayout);
         if (Utf8NoBom.GetByteCount(json) > MaxFileBytes)
         {
             throw new InvalidOperationException(
@@ -1006,6 +1312,43 @@ public static class MapFileService
         }
 
         return json;
+    }
+
+    private static string? DescribeSchemaVersionTypeProblem(
+        string json)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(
+                json,
+                new JsonDocumentOptions
+                {
+                    CommentHandling =
+                        JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
+            if (document.RootElement.ValueKind !=
+                    JsonValueKind.Object
+                || !document.RootElement.TryGetProperty(
+                    "schemaVersion",
+                    out JsonElement version)
+                || version.ValueKind is
+                    JsonValueKind.Number)
+            {
+                return null;
+            }
+            string actual = version.ValueKind ==
+                    JsonValueKind.String
+                ? $"字符串“{version.GetString()}”"
+                : version.ValueKind.ToString();
+            return
+                $"schemaVersion 必须是整数 {CurrentSchemaVersion}，当前是{actual}。" +
+                "普通地图文件应直接以数字 schemaVersion 开头；若这是 rcs-map-variant-v1 版本文档，请使用地图版本恢复入口并保留工作区和版本身份。";
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static void TryDeleteTemporaryFile(string path)

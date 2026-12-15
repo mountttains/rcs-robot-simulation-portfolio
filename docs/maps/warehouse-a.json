@@ -1628,11 +1628,11 @@
       "serviceCapacity": 3,
       "queueCells": [
         {
-          "row": 8,
+          "row": 10,
           "column": 1
         },
         {
-          "row": 10,
+          "row": 11,
           "column": 1
         }
       ]
@@ -1646,11 +1646,11 @@
       "serviceCapacity": 3,
       "queueCells": [
         {
-          "row": 14,
+          "row": 16,
           "column": 1
         },
         {
-          "row": 16,
+          "row": 17,
           "column": 1
         }
       ]
@@ -1664,11 +1664,11 @@
       "serviceCapacity": 3,
       "queueCells": [
         {
-          "row": 19,
+          "row": 21,
           "column": 1
         },
         {
-          "row": 21,
+          "row": 22,
           "column": 1
         }
       ]
@@ -1686,7 +1686,7 @@
           "column": 28
         },
         {
-          "row": 10,
+          "row": 7,
           "column": 28
         }
       ]
@@ -1704,7 +1704,7 @@
           "column": 28
         },
         {
-          "row": 16,
+          "row": 13,
           "column": 28
         }
       ]
@@ -1722,7 +1722,7 @@
           "column": 28
         },
         {
-          "row": 21,
+          "row": 18,
           "column": 28
         }
       ]
