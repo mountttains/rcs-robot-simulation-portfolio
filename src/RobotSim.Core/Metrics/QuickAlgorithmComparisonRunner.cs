@@ -307,7 +307,9 @@ public static class QuickAlgorithmComparisonRunner
             MapFamilyName: options.Venue.MapFamilyName,
             MapVariantLabel: options.Venue.MapVariantLabel,
             MapVariantNumber: options.Venue.MapVariantNumber,
-            SourceMapVariantId: options.Venue.SourceVariantId);
+            SourceMapVariantId: options.Venue.SourceVariantId,
+            TrafficLayoutFingerprint:
+                fleet.TrafficLayoutFingerprint);
     }
 
     private static CandidateDefinition[] CreateCandidates(

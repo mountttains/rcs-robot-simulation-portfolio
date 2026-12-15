@@ -40,8 +40,16 @@ public class ApplicationDefaultsTests
                 LeastAssignedTrafficAwareIdleRobotAssignmentPolicy),
             snapshot.ExecutionProfile.TaskPolicies.AssignmentPolicy);
         Assert.Equal(
-            nameof(AcyclicTrafficScheduler),
+            nameof(FixedLaneTrafficScheduler),
             scenario.Fleet.TrafficSchedulerPolicyId);
+        MapTrafficLayout expectedFixedLayout =
+            ShowcaseFixedLaneLayouts
+                .CreateSortingCenterColumnAlternatingV5(
+                    ShowcaseVenue.Default);
+        Assert.Equal(
+            expectedFixedLayout.LayoutFingerprint,
+            scenario.Fleet.TrafficLayoutFingerprint);
+        Assert.Null(scenario.TimeWindowLeaseScheduler);
         Assert.True(
             snapshot.ExecutionProfile.FleetTuning.CooperativeEvacuation);
         Assert.False(
@@ -54,13 +62,18 @@ public class ApplicationDefaultsTests
         Assert.True(
             snapshot.ExecutionProfile.FleetTuning
                 .AvoidDeadlockReentry);
-        Assert.False(
+        Assert.True(
             snapshot.ExecutionProfile.FleetTuning
                 .EventDrivenReplanning);
         Assert.Equal(
-            0,
+            1,
             snapshot.ExecutionProfile.FleetTuning
                 .MaxEventReplansPerGoal);
+        Assert.Equal(
+            EventReplanTrigger.Blocked,
+            snapshot.ExecutionProfile.FleetTuning.EventReplanTrigger);
+        Assert.True(
+            ScenarioTuningOptions.Default.EnableBlockedEventReplanning);
         Assert.Equal(
             1,
             snapshot.ExecutionProfile.FleetTuning
@@ -119,6 +132,149 @@ public class ApplicationDefaultsTests
         // 上料侧提供 5×3 个槽位；10 个格口各有服务位 + 队列位，
         // 因此格口预占准入不再把首批并行度压到 10。
         Assert.Equal(15, assigned);
+    }
+
+    [Fact]
+    public void SortingApplication_AppliesConfigurableCapacityAndTaskDepth()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    PickupServiceCapacity: 2,
+                    DropServiceCapacity: 2,
+                    TaskQueueDepthPerRobot: 3,
+                    TrafficAwarePlanning: true,
+                    UseHardTrafficBlockers: false,
+                    RetreatIntoPeersPath: false,
+                    AvoidDeadlockReentry: false,
+                    CooperativeEvacuation: false,
+                    ResetRecoveryBudgetAfterFailure: true,
+                    EnablePathSmoothing: false,
+                    RelayAfterDrop: true,
+                    EnableGoalReleaseReplanning: false));
+
+        Assert.All(
+            scenario.Stations.GetByKind(StationKind.Pickup),
+            station => Assert.Equal(2, station.ServiceCapacity));
+        Assert.All(
+            scenario.Stations.GetByKind(StationKind.Drop),
+            station => Assert.Equal(2, station.ServiceCapacity));
+
+        ExperimentTaskProfile taskProfile =
+            scenario.CaptureRuntimeSnapshot(version: 1)
+                .ExecutionProfile.Task;
+        Assert.Equal(2, taskProfile.MinimumPickupServiceCapacity);
+        Assert.Equal(2, taskProfile.MaximumPickupServiceCapacity);
+        Assert.Equal(2, taskProfile.MinimumDropServiceCapacity);
+        Assert.Equal(2, taskProfile.MaximumDropServiceCapacity);
+        Assert.Equal(3, taskProfile.TaskQueueDepthPerRobot);
+        Assert.Equal(
+            SortingScenario.DefaultRobotCount * 3,
+            taskProfile.MaxOpenTasks);
+        FleetTuningOptions fleetTuning =
+            scenario.Fleet.Tuning;
+        Assert.True(fleetTuning.TrafficAwarePlanning);
+        Assert.False(fleetTuning.UseHardTrafficBlockers);
+        Assert.False(fleetTuning.RetreatIntoPeersPath);
+        Assert.False(fleetTuning.AvoidDeadlockReentry);
+        Assert.False(fleetTuning.CooperativeEvacuation);
+        Assert.True(fleetTuning.ResetRecoveryBudgetAfterFailure);
+        Assert.False(scenario.Fleet.EnablePathSmoothing);
+        Assert.True(taskProfile.RelayAfterDrop);
+        Assert.False(fleetTuning.EventDrivenReplanning);
+        Assert.Equal(0, fleetTuning.MaxEventReplansPerGoal);
+    }
+
+    [Fact]
+    public void SortingApplication_BlockedEventReplanningIsBoundedOncePerGoal()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableBlockedEventReplanning: true));
+
+        FleetTuningOptions tuning = scenario.Fleet.Tuning;
+        Assert.Equal(
+            RobotDefaults.SimulationStepSeconds,
+            scenario.Fleet.StepSeconds);
+        Assert.True(tuning.EventDrivenReplanning);
+        Assert.Equal(EventReplanTrigger.Blocked, tuning.EventReplanTrigger);
+        Assert.Equal(1, tuning.MaxEventReplansPerGoal);
+        Assert.Equal(5, tuning.EventReplanCooldownTicks);
+        Assert.Equal(
+            EventReplanReplacementPolicy.SkipUnchanged,
+            tuning.EventReplanReplacementPolicy);
+        Assert.Equal(
+            EventReplanQualityPolicy.RequireLowerObjectiveCost,
+            tuning.EventReplanQualityPolicy);
+        Assert.True(tuning.AllowBoundedEventReplanDetour);
+        Assert.True(tuning.WaitForShortBlockerBeforeDetour);
+    }
+
+    [Fact]
+    public void SortingApplication_RejectsTwoEventReplanModesAtOnce()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableGoalReleaseReplanning: true,
+                    EnableBlockedEventReplanning: true)));
+    }
+
+    [Fact]
+    public void SortingApplication_GoalReleaseRemainsSelectableAlone()
+    {
+        Assert.False(
+            new ScenarioTuningOptions()
+                .EnableBlockedEventReplanning);
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableGoalReleaseReplanning: true));
+
+        FleetTuningOptions tuning = scenario.Fleet.Tuning;
+        Assert.True(tuning.EventDrivenReplanning);
+        Assert.Equal(
+            EventReplanTrigger.TargetGoalCellCleared,
+            tuning.EventReplanTrigger);
+        Assert.Equal(1, tuning.MaxEventReplansPerGoal);
+        Assert.Equal(
+            RobotDefaults.SimulationStepSeconds,
+            scenario.Fleet.StepSeconds);
+    }
+
+    [Fact]
+    public void SortingApplication_RejectsCapacityWithoutEnoughMapQueueCells()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                SortingScenario.DefaultRobotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    DropServiceCapacity: 3)));
     }
 
     [Fact]
@@ -302,5 +458,143 @@ public class ApplicationDefaultsTests
             previousRoute = route.ToArray();
             scenario.Step();
         }
+    }
+
+    [Theory]
+    [InlineData(8, nameof(AcyclicTrafficScheduler))]
+    [InlineData(20, nameof(FixedLaneTrafficScheduler))]
+    [InlineData(30, nameof(AcyclicTrafficScheduler))]
+    [InlineData(40, nameof(AcyclicTrafficScheduler))]
+    public void SortingApplication_WaitsForAlternatingFixedPresetAdmission(
+        int robotCount,
+        string expectedScheduler)
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault);
+
+        Assert.Equal(
+            expectedScheduler,
+            scenario.Fleet.TrafficSchedulerPolicyId);
+    }
+
+    [Fact]
+    public void SortingApplication_ExplicitEnableUsesColumnAlternatingCandidate()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 20,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableFixedLaneTraffic: true));
+
+        Assert.Equal(
+            nameof(FixedLaneTrafficScheduler),
+            scenario.Fleet.TrafficSchedulerPolicyId);
+        MapTrafficLayout expected =
+            ShowcaseFixedLaneLayouts
+                .CreateSortingCenterColumnAlternatingV5(
+                    ShowcaseVenue.Default);
+        Assert.Equal(
+            expected.LayoutFingerprint,
+            scenario.Fleet.TrafficLayoutFingerprint);
+    }
+
+    [Fact]
+    public void SortingApplication_ExplicitLeaseReplacesAutomaticFixedPreset()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 20,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableTimeWindowLease: true));
+
+        Assert.NotNull(
+            scenario.TimeWindowLeaseScheduler);
+        Assert.IsType<AcyclicTrafficScheduler>(
+            scenario.TimeWindowLeaseScheduler!
+                .InnerScheduler);
+        Assert.Null(
+            scenario.Fleet.TrafficLayoutFingerprint);
+    }
+
+    [Fact]
+    public void FixedLanePresetCatalog_CarriesScaleAndEvidenceMetadata()
+    {
+        TrafficLayoutPreset? preset =
+            TrafficLayoutPresetCatalog.Resolve(
+                ShowcaseVenue.Default,
+                robotCount: 20);
+
+        Assert.NotNull(preset);
+        TrafficLayoutPreset candidate =
+            Assert.Single(TrafficLayoutPresetCatalog.All);
+        Assert.True(candidate.AutomaticallyRecommended);
+        Assert.Equal(
+            ShowcaseFixedLaneLayouts.SortingCenterCandidateV5Id,
+            candidate.PresetId);
+        Assert.Equal(20, candidate.MinimumRobotCount);
+        Assert.Equal(20, candidate.MaximumRobotCount);
+        Assert.Equal("EXP-0110", candidate.EvidenceId);
+        Assert.Null(
+            TrafficLayoutPresetCatalog.Resolve(
+                ShowcaseVenue.Default,
+                robotCount: 40));
+        Assert.Null(
+            TrafficLayoutPresetCatalog.Resolve(
+                ShowcaseVenue.Selectable.Single(venue =>
+                    venue.Id == "warehouse-a"),
+                robotCount: 20));
+    }
+
+    [Fact]
+    public void ManualTrafficLaneDirections_CreateIndependentLayoutIdentity()
+    {
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 20,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                AlgorithmProfile.SortingApplicationDefault,
+                scenarioTuning: new ScenarioTuningOptions(
+                    ManualTrafficLaneDirections: new[]
+                    {
+                        new ManualTrafficLaneDirection(
+                            FixedTrafficLaneAxis.Column,
+                            2,
+                            1),
+                        new ManualTrafficLaneDirection(
+                            FixedTrafficLaneAxis.Column,
+                            5,
+                            1),
+                        new ManualTrafficLaneDirection(
+                            FixedTrafficLaneAxis.Row,
+                            6,
+                            -1),
+                    }));
+
+        Assert.Equal(
+            nameof(FixedLaneTrafficScheduler),
+            scenario.Fleet.TrafficSchedulerPolicyId);
+        Assert.NotNull(
+            scenario.Fleet.TrafficLayoutFingerprint);
+        Assert.NotEqual(
+            ShowcaseFixedLaneLayouts
+                .CreateSortingCenterColumnAlternatingV5(
+                    ShowcaseVenue.Default)
+                .LayoutFingerprint,
+            scenario.Fleet.TrafficLayoutFingerprint);
     }
 }

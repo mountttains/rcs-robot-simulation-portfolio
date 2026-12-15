@@ -34,7 +34,10 @@ public sealed record TaskRepositoryDispatchOptions(
     double? NoProgressTimeoutSeconds,
     [property: JsonRequired]
         IReadOnlyList<TaskRepositoryCell> StandbyCells,
-    [property: JsonRequired] bool RelayAfterDrop);
+    [property: JsonRequired] bool RelayAfterDrop,
+    bool EnableIdleEvacuation = true,
+    int IdleEvacuationDelayTicks = 100,
+    int IdleEvacuationBufferRadiusCells = 12);
 
 public sealed record TaskRepositoryFleetPolicyProfile(
     [property: JsonRequired] string PathPlanner,
@@ -341,7 +344,10 @@ public sealed record TaskRepositoryDocument
             DispatchOptions.MaxTasksPerRobot,
             DispatchOptions.NoProgressTimeoutSeconds,
             Array.AsReadOnly(standbyCells),
-            DispatchOptions.RelayAfterDrop);
+            DispatchOptions.RelayAfterDrop,
+            DispatchOptions.EnableIdleEvacuation,
+            DispatchOptions.IdleEvacuationDelayTicks,
+            DispatchOptions.IdleEvacuationBufferRadiusCells);
         this.State = State;
         this.ExecutionCheckpoint = ExecutionCheckpoint;
         this.ExecutionCheckpointError = ExecutionCheckpointError;

@@ -173,6 +173,8 @@ public sealed class TrafficSchedulerAlgorithmFactory
         nameof(JointRouteSelectionTrafficScheduler);
     public const string AcyclicPolicyId =
         nameof(AcyclicTrafficScheduler);
+    public const string PersistentTimeWindowLeasePolicyId =
+        nameof(PersistentTimeWindowTrafficScheduler);
 
     private readonly IReadOnlyDictionary<
         string,
@@ -190,6 +192,13 @@ public sealed class TrafficSchedulerAlgorithmFactory
             "等待图无环联合交通规划（当前默认）",
             AlgorithmMaturity.CurrentDefault,
             () => new AcyclicTrafficScheduler(int.MaxValue)),
+        new AlgorithmRegistration<ITrafficScheduler>(
+            PersistentTimeWindowLeasePolicyId,
+            "跨拍时间窗租约准入（实验候选）",
+            AlgorithmMaturity.ExperimentalCandidate,
+            () => new PersistentTimeWindowTrafficScheduler(
+                new AcyclicTrafficScheduler(int.MaxValue),
+                TimeWindowLeaseOptions.Recommended)),
         new AlgorithmRegistration<ITrafficScheduler>(
             LoadBalancedPolicyId,
             "阻塞后全局负载均衡选路（实验候选）",

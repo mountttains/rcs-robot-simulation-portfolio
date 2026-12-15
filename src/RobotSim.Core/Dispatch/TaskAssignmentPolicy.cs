@@ -102,6 +102,36 @@ public interface ITrafficAwareTaskAssignmentPolicy
 }
 
 /// <summary>
+/// 在公平优先策略上允许有限 ETA 追赶的参数。
+/// </summary>
+public sealed record FairnessBoundedTrafficAwareAssignmentOptions(
+    int MaxAssignmentCountLead = 1,
+    double MinimumEtaSavingSeconds = 5.0)
+{
+    public static FairnessBoundedTrafficAwareAssignmentOptions Default
+        { get; } = new();
+
+    public void Validate()
+    {
+        if (MaxAssignmentCountLead is < 0 or > 10)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxAssignmentCountLead),
+                MaxAssignmentCountLead,
+                "任务分配允许的累计派单次数领先量必须在 0..10 内。");
+        }
+        if (!double.IsFinite(MinimumEtaSavingSeconds) ||
+            MinimumEtaSavingSeconds is < 0.0 or > 10_000.0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MinimumEtaSavingSeconds),
+                MinimumEtaSavingSeconds,
+                "ETA 追赶所需最小节省秒数必须为 0..10000 内的有限值。");
+        }
+    }
+}
+
+/// <summary>
 /// 历史基线分配策略：到上货格的曼哈顿距离最近，同距离按机器人编号升序。
 /// </summary>
 /// <remarks>
@@ -241,6 +271,108 @@ public sealed class LeastAssignedTrafficAwareIdleRobotAssignmentPolicy
             .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
             .First();
         return best.RobotId;
+    }
+
+    private static double EstimatedCost(
+        TaskAssignmentRequest request,
+        AgvSnapshot robot) =>
+        request.EstimatedTravelSecondsByRobot.TryGetValue(
+            robot.RobotId,
+            out double seconds)
+            ? seconds
+            : ManhattanDistance(robot, request.PickupPosition);
+
+    private static double ManhattanDistance(
+        AgvSnapshot robot,
+        WorldPosition pickup) =>
+        Math.Abs(robot.Pose.XMeters - pickup.XMeters) +
+        Math.Abs(robot.Pose.YMeters - pickup.YMeters);
+}
+
+/// <summary>
+/// 公平有界候选：允许累计派单略多的空闲车凭显著更短的 ETA 取得一次机会。
+/// </summary>
+/// <remarks>
+/// 只在“累计次数最少”与“次数最多领先配置值”的空闲车之间比较，避免完全按 ETA
+/// 选择导致远车或低 ETA 车长期吃掉派单。只有次数领先者的预计到达时间严格节省
+/// 超过配置阈值时才越过最少次数优先；否则保持原公平策略。派单成功后计数递增，
+/// 因而领先量受分配历史和配置上界约束，不需要额外游标。
+/// </remarks>
+public sealed class FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy
+    : ITrafficAwareTaskAssignmentPolicy,
+      ITaskPolicyIdentity
+{
+    public FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+        FairnessBoundedTrafficAwareAssignmentOptions? options = null)
+    {
+        Options = options ??
+            FairnessBoundedTrafficAwareAssignmentOptions.Default;
+        Options.Validate();
+    }
+
+    public FairnessBoundedTrafficAwareAssignmentOptions Options { get; }
+
+    public string PolicyId =>
+        nameof(FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy);
+
+    public string? SelectRobot(TaskAssignmentRequest request)
+    {
+        TaskAssignmentRequestValidation.Validate(request);
+        if (request.IdleRobots.Count == 0)
+        {
+            return null;
+        }
+
+        int minimumCount = request.IdleRobots.Min(robot =>
+            request.AssignmentCounts.GetValueOrDefault(robot.RobotId));
+        AgvSnapshot baseline = request.IdleRobots
+            .Where(robot =>
+                request.AssignmentCounts.GetValueOrDefault(
+                    robot.RobotId) == minimumCount)
+            .OrderBy(robot => EstimatedCost(request, robot))
+            .ThenBy(robot => ManhattanDistance(
+                robot,
+                request.PickupPosition))
+            .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
+            .First();
+        if (Options.MaxAssignmentCountLead == 0 ||
+            !request.EstimatedTravelSecondsByRobot.TryGetValue(
+                baseline.RobotId,
+                out double baselineSeconds))
+        {
+            return baseline.RobotId;
+        }
+
+        AgvSnapshot[] chasers = request.IdleRobots
+            .Where(robot =>
+            {
+                int count = request.AssignmentCounts.GetValueOrDefault(
+                    robot.RobotId);
+                return count > minimumCount &&
+                    count <= minimumCount +
+                        Options.MaxAssignmentCountLead &&
+                    request.EstimatedTravelSecondsByRobot.ContainsKey(
+                        robot.RobotId);
+            })
+            .OrderBy(robot => EstimatedCost(request, robot))
+            .ThenBy(robot => ManhattanDistance(
+                robot,
+                request.PickupPosition))
+            .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
+            .Take(1)
+            .ToArray();
+        if (chasers.Length == 0)
+        {
+            return baseline.RobotId;
+        }
+
+        AgvSnapshot chasing = chasers[0];
+        double chasingSeconds = request
+            .EstimatedTravelSecondsByRobot[chasing.RobotId];
+        return baselineSeconds - chasingSeconds >
+            Options.MinimumEtaSavingSeconds
+                ? chasing.RobotId
+                : baseline.RobotId;
     }
 
     private static double EstimatedCost(

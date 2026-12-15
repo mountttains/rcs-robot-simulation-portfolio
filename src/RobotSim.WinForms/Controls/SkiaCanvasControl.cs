@@ -49,6 +49,19 @@ internal sealed class SkiaCanvasControl : SKControl
     private readonly SkiaSiteRenderer _siteRenderer = new();
     private readonly SkiaOverlayRenderer _overlayRenderer = new();
     private readonly ViewTransform _view = new();
+    private readonly SKPaint _cellSelectionFillPaint = new()
+    {
+        Style = SKPaintStyle.Fill,
+        Color = SkiaPalette.Of(UiTheme.NavigationAccent).WithAlpha(54),
+        IsAntialias = true,
+    };
+    private readonly SKPaint _cellSelectionStrokePaint = new()
+    {
+        Style = SKPaintStyle.Stroke,
+        StrokeWidth = 2f,
+        Color = SkiaPalette.Of(UiTheme.NavigationAccent).WithAlpha(235),
+        IsAntialias = true,
+    };
 
     private GridPosition? _hoveredCell;
     private Point _lastPanPointer;
@@ -93,6 +106,9 @@ internal sealed class SkiaCanvasControl : SKControl
     private StationMap _stations = StationMap.Empty;
     private ZoneMap _zones = ZoneMap.Empty;
     private IReadOnlyList<ZoneRect> _lanes = Array.Empty<ZoneRect>();
+    private IReadOnlyList<GridPosition> _selectedEditCells =
+        Array.Empty<GridPosition>();
+    private bool _cellSelectionMode;
     private bool _showPaths = true;
     private bool _showDynamicReservations = true;
     private WorldBounds? _viewContentBounds;
@@ -207,6 +223,9 @@ internal sealed class SkiaCanvasControl : SKControl
     /// <summary>在停止态点击地图格时触发，供站点编辑菜单使用。</summary>
     public event EventHandler<GridCellEventArgs>? CellRightClicked;
 
+    /// <summary>多选修改状态下，普通左键单击某格时触发。</summary>
+    public event EventHandler<GridCellEventArgs>? EditCellClicked;
+
     /// <summary>普通左键单击机器人时触发。</summary>
     public event EventHandler<string>? RobotSelected;
 
@@ -221,6 +240,24 @@ internal sealed class SkiaCanvasControl : SKControl
 
     /// <summary>当前显示的地图。</summary>
     public GridMap Map { get; private set; }
+
+    /// <summary>
+    /// 更新地图编辑已被右键选中的格子高亮。
+    /// </summary>
+    public void SetSelectedMapCells(IEnumerable<GridPosition>? selectedCells)
+    {
+        _selectedEditCells = selectedCells?.Distinct().ToArray()
+            ?? Array.Empty<GridPosition>();
+        Invalidate();
+    }
+
+    /// <summary>设置多选修改状态；拖动仍然只用于平移地图。</summary>
+    public void SetCellSelectionMode(bool enabled)
+    {
+        _cellSelectionMode = enabled;
+        Cursor = enabled ? Cursors.Cross : Cursors.Default;
+        Invalidate();
+    }
 
     /// <summary>当前缩放倍数。</summary>
     public double Zoom => _view.Zoom;
@@ -362,6 +399,8 @@ internal sealed class SkiaCanvasControl : SKControl
                 _zones,
                 _lanes);
         }
+
+        DrawMapCellSelection(canvas);
 
         if (_showPaths)
         {
@@ -581,6 +620,16 @@ internal sealed class SkiaCanvasControl : SKControl
         _isLeftButtonHeld = false;
         _leftDragExceededThreshold = false;
         Cursor = Cursors.Default;
+
+        if (wasClick && _cellSelectionMode)
+        {
+            GridCellEventArgs cell = CreateCellEventArgs(e.Location);
+            if (cell.Cell is not null)
+            {
+                EditCellClicked?.Invoke(this, cell);
+            }
+            return;
+        }
 
         if (wasClick && HitTestRobot(e.Location) is { } robotId)
         {
@@ -873,6 +922,10 @@ internal sealed class SkiaCanvasControl : SKControl
     protected override void OnDoubleClick(EventArgs e)
     {
         base.OnDoubleClick(e);
+        if (_cellSelectionMode)
+        {
+            return;
+        }
         ResetView();
     }
 
@@ -883,9 +936,39 @@ internal sealed class SkiaCanvasControl : SKControl
             _renderer.Dispose();
             _robotRenderer.Dispose();
             _overlayRenderer.Dispose();
+            _cellSelectionFillPaint.Dispose();
+            _cellSelectionStrokePaint.Dispose();
         }
 
         base.Dispose(disposing);
+    }
+
+    private void DrawMapCellSelection(SKCanvas canvas)
+    {
+        foreach (GridPosition cell in _selectedEditCells)
+        {
+            if (!Map.IsWithinBounds(cell))
+            {
+                continue;
+            }
+
+            double cellSize = Map.CellSizeMeters;
+            float left = (float)_view.WorldXToScreenX(cell.Column * cellSize);
+            float right = (float)_view.WorldXToScreenX(
+                (cell.Column + 1) * cellSize);
+            float top = (float)_view.WorldYToScreenY(cell.Row * cellSize);
+            float bottom = (float)_view.WorldYToScreenY(
+                (cell.Row + 1) * cellSize);
+            SKRect rect = new(left, top, right, bottom);
+            rect.Inflate(-1.5f, -1.5f);
+            if (rect.Width < 2f || rect.Height < 2f)
+            {
+                continue;
+            }
+
+            canvas.DrawRect(rect, _cellSelectionFillPaint);
+            canvas.DrawRect(rect, _cellSelectionStrokePaint);
+        }
     }
 
     private void UpdateHoveredCell(Point? location)

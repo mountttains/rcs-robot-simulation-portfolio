@@ -11,6 +11,7 @@ using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 using RobotSim.WinForms.Controls;
 using RobotSim.WinForms.Rendering;
 using RobotSim.WinForms.Simulation;
@@ -41,6 +42,13 @@ namespace RobotSim.WinForms.Forms;
 /// </remarks>
 public sealed class MainForm : Form
 {
+    /// <summary>用户保存该版本后，应用默认从分拣中心基准切换到它。</summary>
+    private const string DefaultStartupVariantId =
+        "sorting-center-v1";
+
+    private const string DefaultMapLegendHint =
+        "单击机器人选车 · 空格+左键设目的地 · 左键拖动平移";
+
     /// <summary>UI 刷新间隔，约 30FPS。</summary>
     private const int RenderIntervalMs = 33;
 
@@ -156,6 +164,8 @@ public sealed class MainForm : Form
     private readonly ToolStripStatusLabel _taskLabel = new();
     private readonly ToolStripStatusLabel _clockLabel = new();
     private readonly ToolStripStatusLabel _robotLabel = new();
+    private readonly ToolStripStatusLabel _leaseLabel = new();
+    private readonly ToolStripStatusLabel _etaDelayLabel = new();
     private readonly ToolStripStatusLabel _zoomLabel = new();
     private readonly ToolStripStatusLabel _cursorLabel = new();
 
@@ -307,6 +317,8 @@ public sealed class MainForm : Form
     private bool _mapImportRequired;
     private bool _mapVariantLoadStarted;
     private bool _mapVariantsLoaded;
+    private readonly HashSet<GridPosition> _mapSelectedCells = new();
+    private bool _mapCellSelectionMode;
     private bool _mapVariantEditInFlight;
     private bool _syncingMapVariantControls;
     private ShowcaseVenue? _mapEditSource;
@@ -318,6 +330,69 @@ public sealed class MainForm : Form
     private readonly Label _fleetNote = new();
     private readonly UiSlider _robotCountTrackBar = new();
     private readonly NumericUpDown _robotCountInput = new();
+    private readonly NumericUpDown _pickupCapacityInput = new();
+    private readonly NumericUpDown _dropCapacityInput = new();
+    private readonly NumericUpDown _taskQueueDepthInput = new();
+    private readonly NumericUpDown _assignmentFairnessLeadInput = new();
+    private readonly NumericUpDown _assignmentEtaSavingInput = new();
+    private readonly NumericUpDown _idleEvacuationDelayInput = new();
+    private readonly NumericUpDown _idleEvacuationRadiusInput = new();
+    private readonly NumericUpDown _routeCacheCapacityInput = new();
+    private readonly NumericUpDown _denseFleetThresholdInput = new();
+    private readonly NumericUpDown _leaseRecommendationMaxRobotInput = new();
+    private readonly NumericUpDown _etaHorizonInput = new();
+    private readonly NumericUpDown _etaValidityInput = new();
+    private readonly NumericUpDown _etaSafetyBufferInput = new();
+    private readonly NumericUpDown _leaseHorizonInput = new();
+    private readonly NumericUpDown _leaseValidityInput = new();
+    private readonly NumericUpDown _leaseSafetyBufferInput = new();
+    private readonly NumericUpDown _leaseActivationOffsetInput = new();
+    private readonly NumericUpDown _leaseRerouteMaxInput = new();
+    private readonly NumericUpDown _jointLeaseRouteRobotsInput = new();
+    private readonly NumericUpDown _contendedHorizonInput = new();
+    private readonly NumericUpDown _contendedHorizonLimitInput = new();
+    private readonly NumericUpDown _contendedHorizonCooldownInput = new();
+    private readonly NumericUpDown _minProgressConflictInput = new();
+    private readonly NumericUpDown _minPressureDeferredRobotsInput = new();
+    private readonly NumericUpDown _minPressureDeferredTicksInput = new();
+    private readonly NumericUpDown _pressureLeaseSuspensionTicksInput = new();
+    private readonly NumericUpDown _pressureLeaseSuspensionProbeInput = new();
+    private readonly NumericUpDown _observedDelayGainInput = new();
+    private readonly UiSwitch _trafficAwarePlanningCheck = new();
+    private readonly UiSwitch _hardTrafficBlockersCheck = new();
+    private readonly UiSwitch _retreatIntoPeersPathCheck = new();
+    private readonly UiSwitch _avoidDeadlockReentryCheck = new();
+    private readonly UiSwitch _cooperativeEvacuationCheck = new();
+    private readonly UiSwitch _resetRecoveryBudgetCheck = new();
+    private readonly UiSwitch _pathSmoothingCheck = new();
+    private readonly UiSwitch _relayAfterDropCheck = new();
+    private readonly UiSwitch _goalReleaseReplanningCheck = new();
+    private readonly UiSwitch _blockedEventReplanningCheck = new();
+    private readonly UiSwitch _idleEvacuationCheck = new();
+    private readonly UiSwitch _routePlanningCacheCheck = new();
+    private readonly UiSwitch _fleetScalePresetCheck = new();
+    private readonly UiSwitch _fixedLaneTrafficCheck = new();
+    private readonly UiSwitch _realtimeEtaShadowCheck = new();
+    private readonly UiSwitch _timeWindowLeaseCheck = new();
+    private readonly UiSwitch _leasePrefixAdmissionCheck = new();
+    private readonly UiSwitch _selectiveLeasePreemptionCheck = new();
+    private readonly UiSwitch _adaptiveLeaseConflictCheck = new();
+    private readonly UiSwitch _leaseConflictRerouteCheck = new();
+    private readonly UiSwitch _initialLeaseRouteSelectionCheck = new();
+    private readonly UiSwitch _jointLeaseRouteSelectionCheck = new();
+    private readonly UiSwitch _contentionAdaptiveHorizonCheck = new();
+    private readonly UiSwitch _progressDrivenHorizonCheck = new();
+    private readonly UiSwitch _pressureLeaseSuspensionCheck = new();
+    private readonly UiButton _applyScenarioTuningButton = new();
+    private readonly UiButton _editTrafficLanesButton = new();
+    private readonly Label _scenarioTuningNote = new();
+    private readonly Label _trafficLaneNote = new();
+    private bool _syncingScenarioTuning;
+    private IReadOnlyList<ManualTrafficLaneDirection>
+        _manualTrafficLaneDirections =
+            Array.Empty<ManualTrafficLaneDirection>();
+    private ScenarioTuningOptions _scenarioTuning =
+        ScenarioTuningOptions.Default;
 
     /// <summary>
     /// 车数上限。滑杆与数字框共用这一个值。
@@ -745,6 +820,401 @@ public sealed class MainForm : Form
         {
             _syncingMapVariantControls = false;
         }
+
+        SyncScenarioTuningControls(_host.Stations);
+    }
+
+    private void SyncScenarioTuningControls(StationMap stations)
+    {
+        _syncingScenarioTuning = true;
+        try
+        {
+            (int pickupValue, int pickupMaximum) =
+                ResolveStationCapacityBounds(stations, StationKind.Pickup);
+            (int dropValue, int dropMaximum) =
+                ResolveStationCapacityBounds(stations, StationKind.Drop);
+            ConfigureIntegerInput(
+                _pickupCapacityInput,
+                1,
+                pickupMaximum,
+                pickupValue,
+                "上料容量");
+            ConfigureIntegerInput(
+                _dropCapacityInput,
+                1,
+                dropMaximum,
+                dropValue,
+                "格口容量");
+            ConfigureIntegerInput(
+                _taskQueueDepthInput,
+                1,
+                100,
+                _scenarioTuning.TaskQueueDepthPerRobot,
+                "每车任务队列深度");
+            ConfigureIntegerInput(
+                _assignmentFairnessLeadInput,
+                0,
+                10,
+                _scenarioTuning
+                    .AssignmentFairnessMaxAssignmentCountLead,
+                "有界 ETA 追赶允许的累计派单次数领先量");
+            ConfigureDecimalInput(
+                _assignmentEtaSavingInput,
+                0m,
+                10_000m,
+                (decimal)_scenarioTuning
+                    .AssignmentMinimumEtaSavingSeconds,
+                increment: 0.5m,
+                decimalPlaces: 1,
+                "有界 ETA 追赶所需最小节省秒数");
+            ConfigureIntegerInput(
+                _idleEvacuationDelayInput,
+                0,
+                600,
+                _scenarioTuning.IdleEvacuationDelayTicks,
+                "空闲车离场等待拍数");
+            ConfigureIntegerInput(
+                _idleEvacuationRadiusInput,
+                1,
+                100,
+                _scenarioTuning.IdleEvacuationBufferRadiusCells,
+                "空闲车缓冲格搜索半径");
+            ConfigureIntegerInput(
+                _routeCacheCapacityInput,
+                0,
+                100_000,
+                _scenarioTuning.RoutePlanningCacheCapacity,
+                "路径缓存容量");
+            FleetTuningOptions fleetTuning =
+                _host.Snapshot.ExecutionProfile.FleetTuning;
+            bool trafficAwarePlanning =
+                _scenarioTuning.TrafficAwarePlanning ??
+                fleetTuning.TrafficAwarePlanning;
+            bool automaticStrategy =
+                _scenarioTuning.EnableFleetScaleStrategyPreset;
+            if (automaticStrategy &&
+                _scenarioTuning.TrafficAwarePlanning is null)
+            {
+                trafficAwarePlanning =
+                    FleetScaleStrategyPresets.Resolve(
+                        _host.Venue,
+                        _host.Snapshot.Fleet.Robots.Count,
+                        fleetTuning,
+                        enabled: true,
+                        _scenarioTuning.DenseFleetThreshold)
+                    .Tuning.TrafficAwarePlanning;
+            }
+            _trafficAwarePlanningCheck.Checked =
+                trafficAwarePlanning;
+            _trafficAwarePlanningCheck.Enabled = !automaticStrategy;
+            _hardTrafficBlockersCheck.Checked =
+                _scenarioTuning.UseHardTrafficBlockers ??
+                fleetTuning.UseHardTrafficBlockers;
+            _hardTrafficBlockersCheck.Enabled =
+                !automaticStrategy &&
+                _trafficAwarePlanningCheck.Checked;
+            _retreatIntoPeersPathCheck.Checked =
+                _scenarioTuning.RetreatIntoPeersPath ??
+                fleetTuning.RetreatIntoPeersPath;
+            _avoidDeadlockReentryCheck.Checked =
+                _scenarioTuning.AvoidDeadlockReentry ??
+                fleetTuning.AvoidDeadlockReentry;
+            _cooperativeEvacuationCheck.Checked =
+                _scenarioTuning.CooperativeEvacuation ??
+                fleetTuning.CooperativeEvacuation;
+            _resetRecoveryBudgetCheck.Checked =
+                _scenarioTuning.ResetRecoveryBudgetAfterFailure ??
+                fleetTuning.ResetRecoveryBudgetAfterFailure;
+            _pathSmoothingCheck.Checked =
+                _scenarioTuning.EnablePathSmoothing ??
+                true;
+            _relayAfterDropCheck.Checked =
+                _scenarioTuning.RelayAfterDrop ??
+                _host.Snapshot.ExecutionProfile.Task.RelayAfterDrop;
+            _goalReleaseReplanningCheck.Checked =
+                _scenarioTuning.EnableGoalReleaseReplanning &&
+                fleetTuning.EventDrivenReplanning &&
+                fleetTuning.EventReplanTrigger ==
+                    EventReplanTrigger.TargetGoalCellCleared &&
+                fleetTuning.MaxEventReplansPerGoal >= 1;
+            _blockedEventReplanningCheck.Checked =
+                _scenarioTuning.EnableBlockedEventReplanning &&
+                fleetTuning.EventDrivenReplanning &&
+                fleetTuning.EventReplanTrigger ==
+                    EventReplanTrigger.Blocked &&
+                fleetTuning.MaxEventReplansPerGoal >= 1;
+            _idleEvacuationCheck.Checked =
+                _scenarioTuning.EnableIdleEvacuation;
+            _idleEvacuationDelayInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _idleEvacuationRadiusInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _routePlanningCacheCheck.Checked =
+                _scenarioTuning.EnableRoutePlanningCache;
+            _routeCacheCapacityInput.Enabled =
+                _routePlanningCacheCheck.Checked;
+            _fleetScalePresetCheck.Checked = automaticStrategy;
+            ConfigureIntegerInput(
+                _denseFleetThresholdInput,
+                1,
+                10_000,
+                _scenarioTuning.DenseFleetThreshold,
+                "密集车队规模阈值");
+            _denseFleetThresholdInput.Enabled = automaticStrategy;
+            ConfigureIntegerInput(
+                _leaseRecommendationMaxRobotInput,
+                0,
+                10_000,
+                _scenarioTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                _host.Venue.RecommendedTimeWindowLeaseMaxRobotCount,
+                "租约推荐车队上限；0 表示关闭推荐");
+            _leaseRecommendationMaxRobotInput.Enabled =
+                _host.Venue.RecommendsTimeWindowLease;
+            _leaseRecommendationMaxRobotInput.AccessibleDescription =
+                _host.Venue.RecommendsTimeWindowLease
+                    ? "场地存在自动推荐区间时可调整上限；显式租约开关优先。"
+                    : "当前场地没有自动推荐租约区间；此项不生效，请使用跨拍时间窗租约开关显式启用。";
+            RealtimeEtaShadowOptions eta =
+                _scenarioTuning.RealtimeEtaShadow ??
+                RealtimeEtaShadowOptions.Default;
+            ConfigureIntegerInput(
+                _etaHorizonInput,
+                1,
+                64,
+                eta.HorizonCells,
+                "实时 ETA 短视窗格数");
+            ConfigureIntegerInput(
+                _etaValidityInput,
+                1,
+                600,
+                eta.ValidityTicks,
+                "实时 ETA 预测有效期");
+            ConfigureIntegerInput(
+                _etaSafetyBufferInput,
+                0,
+                600,
+                eta.SafetyBufferTicks,
+                "实时 ETA 安全缓冲拍数");
+            _realtimeEtaShadowCheck.Checked = eta.Enabled;
+            _etaHorizonInput.Enabled = eta.Enabled;
+            _etaValidityInput.Enabled = eta.Enabled;
+            _etaSafetyBufferInput.Enabled = eta.Enabled;
+            TimeWindowLeaseOptions lease =
+                _scenarioTuning.TimeWindowLease ??
+                TimeWindowLeaseOptions.Recommended;
+            ConfigureIntegerInput(
+                _leaseHorizonInput,
+                1,
+                64,
+                lease.HorizonCells,
+                "时间窗租约前视格数");
+            ConfigureIntegerInput(
+                _leaseValidityInput,
+                1,
+                600,
+                lease.ValidityTicks,
+                "时间窗租约有效期");
+            ConfigureIntegerInput(
+                _leaseSafetyBufferInput,
+                0,
+                600,
+                lease.SafetyBufferTicks,
+                "时间窗租约安全缓冲");
+            ConfigureIntegerInput(
+                _leaseActivationOffsetInput,
+                0,
+                600,
+                lease.ActivationOffsetTicks,
+                "时间窗租约激活偏移");
+            ConfigureIntegerInput(
+                _leaseRerouteMaxInput,
+                0,
+                100,
+                lease.MaxConflictReroutesPerGoal,
+                "每目标租约冲突重规划次数");
+            ConfigureIntegerInput(
+                _jointLeaseRouteRobotsInput,
+                0,
+                16,
+                lease.MaxJointLeaseRouteRobots,
+                "联合租约选路车辆数上限");
+            ConfigureIntegerInput(
+                _contendedHorizonInput,
+                1,
+                lease.HorizonCells,
+                lease.ContendedHorizonCells,
+                "租约拥塞前视格数");
+            ConfigureIntegerInput(
+                _contendedHorizonLimitInput,
+                0,
+                10_000,
+                lease.MaxContendedHorizonTicks,
+                "连续拥塞前视上限；0 表示不限");
+            ConfigureIntegerInput(
+                _contendedHorizonCooldownInput,
+                0,
+                10_000,
+                lease.ContendedHorizonCooldownTicks,
+                "拥塞前视冷却；0 表示不冷却");
+            ConfigureIntegerInput(
+                _minProgressConflictInput,
+                1,
+                100,
+                lease.MinProgressStalledConflictRobots,
+                "进展收缩所需最小并发冲突车辆数");
+            ConfigureIntegerInput(
+                _minPressureDeferredRobotsInput,
+                1,
+                1_000,
+                lease.MinPressureLeaseDeferredRobots,
+                "压力退场所需最小并发租约暂缓车辆数");
+            ConfigureIntegerInput(
+                _minPressureDeferredTicksInput,
+                1,
+                10_000,
+                lease.MinPressureLeaseDeferredTicks,
+                "压力退场前最小连续暂缓拍数");
+            ConfigureIntegerInput(
+                _pressureLeaseSuspensionTicksInput,
+                1,
+                100_000,
+                lease.PressureLeaseSuspensionTicks,
+                "压力触发租约退场持续拍数");
+            ConfigureIntegerInput(
+                _pressureLeaseSuspensionProbeInput,
+                0,
+                100_000,
+                lease.PressureLeaseSuspensionProbeTicks,
+                "压力退场无进展提前回滚拍数；0 表示关闭");
+            _timeWindowLeaseCheck.Checked =
+                _scenarioTuning.EnableTimeWindowLease ??
+                FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                    _host.Venue,
+                    _host.Snapshot.Fleet.Robots.Count,
+                    _scenarioTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                    _host.Venue.RecommendedTimeWindowLeaseMaxRobotCount);
+            _fixedLaneTrafficCheck.Checked =
+                _scenarioTuning.EnableFixedLaneTraffic ??
+                (!_timeWindowLeaseCheck.Checked
+                 && TrafficLayoutPresetCatalog.Resolve(
+                     _host.Venue,
+                     _host.Snapshot.Fleet.Robots.Count)
+                    is not null);
+            _fixedLaneTrafficCheck.Enabled =
+                !_timeWindowLeaseCheck.Checked;
+            _manualTrafficLaneDirections =
+                _scenarioTuning.ManualTrafficLaneDirections ??
+                Array.Empty<ManualTrafficLaneDirection>();
+            UpdateTrafficLaneNote();
+            _leasePrefixAdmissionCheck.Checked =
+                lease.EnableFarConflictPrefixAdmission;
+            _selectiveLeasePreemptionCheck.Checked =
+                lease.EnableSelectivePriorityPreemption;
+            _adaptiveLeaseConflictCheck.Checked =
+                lease.EnableAdaptiveLeaseConflictResolution;
+            _leaseConflictRerouteCheck.Checked =
+                lease.EnableConflictAwareRerouting;
+            _initialLeaseRouteSelectionCheck.Checked =
+                lease.EnableInitialLeaseAwareRouteSelection;
+            _jointLeaseRouteSelectionCheck.Checked =
+                lease.EnableJointLeaseAwareRouteSelection;
+            _contentionAdaptiveHorizonCheck.Checked =
+                lease.EnableContentionAdaptiveHorizon;
+            _progressDrivenHorizonCheck.Checked =
+                lease.EnableProgressDrivenHorizon;
+            _pressureLeaseSuspensionCheck.Checked =
+                lease.EnablePressureDrivenLeaseSuspension;
+            _leaseHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseValidityInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseActivationOffsetInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leasePrefixAdmissionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _selectiveLeasePreemptionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _adaptiveLeaseConflictCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _initialLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _jointLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _contentionAdaptiveHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _pressureLeaseSuspensionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _progressDrivenHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
+            _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            RealtimeEtaShadowOptions observedEta =
+                _scenarioTuning.RealtimeEtaShadow ??
+                RealtimeEtaShadowOptions.Default;
+            ConfigureIntegerInput(
+                _observedDelayGainInput,
+                0,
+                100,
+                observedEta.ObservedDelayGainPercent,
+                "ETA 实测延迟反馈增益");
+            _observedDelayGainInput.Enabled = eta.Enabled;
+            _scenarioTuningNote.Text =
+                $"当前地图可配置上料 1..{pickupMaximum}、格口 1..{dropMaximum}；" +
+                "值受服务格与队列格总数约束。";
+        }
+        finally
+        {
+            _syncingScenarioTuning = false;
+        }
+    }
+
+    private static (int Value, int Maximum) ResolveStationCapacityBounds(
+        StationMap stations,
+        StationKind kind)
+    {
+        IReadOnlyList<Station> selected = stations.GetByKind(kind);
+        if (selected.Count == 0)
+        {
+            return (1, 1);
+        }
+
+        int value = selected.Min(station => station.ServiceCapacity);
+        int maximum = selected.Min(station =>
+            1 + stations.GetQueueCells(station.Id).Count);
+        return (Math.Clamp(value, 1, maximum), maximum);
     }
 
     private IReadOnlyList<ShowcaseVenue> GetVenueFamilies()
@@ -1049,6 +1519,16 @@ public sealed class MainForm : Form
         _robotLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
         _robotLabel.BorderStyle = Border3DStyle.Etched;
 
+        ConfigureStatusLabel(_leaseLabel, UiTheme.TextMuted);
+        _leaseLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _leaseLabel.BorderStyle = Border3DStyle.Etched;
+        _leaseLabel.Visible = false;
+
+        ConfigureStatusLabel(_etaDelayLabel, UiTheme.TextMuted);
+        _etaDelayLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
+        _etaDelayLabel.BorderStyle = Border3DStyle.Etched;
+        _etaDelayLabel.Visible = false;
+
         ConfigureStatusLabel(_zoomLabel, UiTheme.TextMuted);
         _zoomLabel.BorderSides = ToolStripStatusLabelBorderSides.Left;
 
@@ -1058,7 +1538,14 @@ public sealed class MainForm : Form
         _statusBar.Height = TextRenderer.MeasureText("监控", UiTheme.FontSmall).Height + UiTheme.Scale(14);
         _statusBar.Items.AddRange(new ToolStripItem[]
         {
-            _hintLabel, _taskLabel, _clockLabel, _robotLabel, _zoomLabel, _cursorLabel,
+            _hintLabel,
+            _taskLabel,
+            _clockLabel,
+            _robotLabel,
+            _leaseLabel,
+            _etaDelayLabel,
+            _zoomLabel,
+            _cursorLabel,
         });
         _statusBar.Resize += (_, _) => UpdateHintText();
     }
@@ -1421,7 +1908,7 @@ public sealed class MainForm : Form
                 "预约"),
             new MapLegend.Item("阻塞格", UiTheme.StateFault, true, "阻塞"),
         });
-        _mapLegend.SetHint("单击机器人选车 · 空格+左键设目的地 · 左键拖动平移");
+        _mapLegend.SetHint(DefaultMapLegendHint);
 
         // 运行记录：横贯监控页底部，完整保留事件流，不塞进右侧业务栏。
         // 高度按「表头 + N 行实测行高」反推，写死像素在 144 DPI 下必然算错。
@@ -1761,7 +2248,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 15,
             BackColor = UiTheme.Shell,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
@@ -2519,7 +3006,6 @@ public sealed class MainForm : Form
             }
 
             _mapVariantsLoaded = true;
-            SyncVenueSelection();
             if (added > 0)
             {
                 _eventLog.Append(
@@ -2532,6 +3018,25 @@ public sealed class MainForm : Form
             {
                 _eventLog.Append("警示", $"地图版本读取失败 · {problem}");
             }
+
+            ShowcaseVenue? startupVariant =
+                string.Equals(
+                    _host.Venue.Id,
+                    ShowcaseVenue.Default.Id,
+                    StringComparison.Ordinal)
+                    ? result.Variants.FirstOrDefault(variant =>
+                        string.Equals(
+                            variant.Id,
+                            DefaultStartupVariantId,
+                            StringComparison.Ordinal))
+                    : null;
+            if (startupVariant is not null)
+            {
+                SwitchVenue(startupVariant);
+                return;
+            }
+
+            SyncVenueSelection();
         }
         catch (Exception exception)
         {
@@ -2560,6 +3065,12 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_mapCellSelectionMode)
+        {
+            ShowMapCellBatchContextMenu(cell);
+            return;
+        }
+
         Station? existing = _host.Stations.FindByCell(cell);
         var menu = new ContextMenuStrip
         {
@@ -2585,6 +3096,25 @@ public sealed class MainForm : Form
             cell,
             StationKind.Drop,
             existing?.Kind == StationKind.Drop);
+        if (existing is
+            { Kind: StationKind.Pickup or StationKind.Drop })
+        {
+            var capacity = new ToolStripMenuItem(
+                $"修改{DescribeStationKind(existing.Kind)}容量" +
+                $"（当前 {existing.ServiceCapacity}）…");
+            capacity.Click += (_, _) =>
+                RunGuardedUiAction(
+                    "修改站点容量",
+                    () => PromptStationCapacity(cell));
+            menu.Items.Add(capacity);
+            var removeStation = new ToolStripMenuItem(
+                $"取消{DescribeStationKind(existing.Kind)}（恢复普通工作格）");
+            removeStation.Click += (_, _) =>
+                RunGuardedUiAction(
+                    $"取消{DescribeStationKind(existing.Kind)}",
+                    () => ApplyStationRemovalToDraft(cell, existing.Kind));
+            menu.Items.Add(removeStation);
+        }
         menu.Items.Add(new ToolStripSeparator());
         var workArea = new ToolStripMenuItem("设为工作区域");
         workArea.Click += (_, _) =>
@@ -2592,6 +3122,25 @@ public sealed class MainForm : Form
                 "扩展工作区域",
                 () => ApplyWorkAreaEditToDraft(cell));
         menu.Items.Add(workArea);
+        ShowcaseVenue editSource = _mapEditDraft ?? _host.Venue;
+        var nonWorkArea = new ToolStripMenuItem(
+            "设为非工作区域（深色）")
+        {
+            Enabled = WorkAreaEditor.Contains(editSource, cell),
+        };
+        nonWorkArea.Click += (_, _) =>
+            RunGuardedUiAction(
+                "设为非工作区域",
+                () => ApplyNonWorkAreaEditToDraft(cell));
+        menu.Items.Add(nonWorkArea);
+        menu.Items.Add(new ToolStripSeparator());
+        var startBatch = new ToolStripMenuItem(
+            "多选修改格子类型…");
+        startBatch.Click += (_, _) =>
+            RunGuardedUiAction(
+                "开始多选修改地图格子",
+                () => BeginMapCellBatchSelection(cell));
+        menu.Items.Add(startBatch);
         menu.Items.Add(new ToolStripSeparator());
         var cancel = new ToolStripMenuItem("取消当前目的地")
         {
@@ -2605,6 +3154,348 @@ public sealed class MainForm : Form
             _canvas,
             _canvas.PointToClient(Cursor.Position));
     }
+
+    private void BeginMapCellBatchSelection(GridPosition cell)
+    {
+        if (!_host.Map.IsWithinBounds(cell))
+        {
+            return;
+        }
+
+        _mapSelectedCells.Clear();
+        _mapSelectedCells.Add(cell);
+        _mapCellSelectionMode = true;
+        _canvas.SetCellSelectionMode(true);
+        _mapLegend.SetHint(
+            "多选修改：左键追加/取消 · 右键统一改类型 · Esc 结束");
+        SyncMapCellSelectionControls();
+        _eventLog.Append(
+            "地图",
+            "已进入多选修改 · 左键逐个追加或取消格子 · 右键一次统一改类型 · Esc 结束");
+    }
+
+    private void ShowMapCellBatchContextMenu(GridPosition cell)
+    {
+        if (_mapSelectedCells.Add(cell))
+        {
+            SyncMapCellSelectionControls();
+        }
+
+        var menu = new ContextMenuStrip
+        {
+            ShowImageMargin = false,
+            ShowCheckMargin = true,
+        };
+        menu.Items.Add(new ToolStripMenuItem(
+            $"已选 {_mapSelectedCells.Count} 格 · 左键继续追加/取消")
+        {
+            Enabled = false,
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        foreach ((MapCellType type, string label) in new[]
+                 {
+                     (MapCellType.WorkArea, "工作区域"),
+                     (MapCellType.NonWorkArea, "非工作区域（深色障碍）"),
+                     (MapCellType.Pickup, "上料口"),
+                     (MapCellType.Drop, "格口"),
+                 })
+        {
+            var item = new ToolStripMenuItem(
+                $"将所选 {_mapSelectedCells.Count} 格设为{label}");
+            item.Click += (_, _) =>
+                RunGuardedUiAction(
+                    "批量修改地图格子类型",
+                    () => ApplyMapCellBatchEditToDraft(type));
+            menu.Items.Add(item);
+        }
+        ShowcaseVenue editSource = _mapEditDraft ?? _host.Venue;
+        int selectedPickups = _mapSelectedCells.Count(cell =>
+            editSource.Stations.FindByCell(cell)?.Kind ==
+            StationKind.Pickup);
+        int selectedDrops = _mapSelectedCells.Count(cell =>
+            editSource.Stations.FindByCell(cell)?.Kind ==
+            StationKind.Drop);
+        if (selectedPickups > 0 || selectedDrops > 0)
+        {
+            menu.Items.Add(new ToolStripSeparator());
+        }
+        if (selectedPickups > 0)
+        {
+            var clearPickup = new ToolStripMenuItem(
+                $"取消所选上料口（{selectedPickups} 个，恢复普通工作格）");
+            clearPickup.Click += (_, _) =>
+                RunGuardedUiAction(
+                    "批量取消上料口",
+                    () => ApplyMapCellBatchEditToDraft(MapCellType.ClearPickup));
+            menu.Items.Add(clearPickup);
+        }
+        if (selectedDrops > 0)
+        {
+            var clearDrop = new ToolStripMenuItem(
+                $"取消所选格口（{selectedDrops} 个，恢复普通工作格）");
+            clearDrop.Click += (_, _) =>
+                RunGuardedUiAction(
+                    "批量取消格口",
+                    () => ApplyMapCellBatchEditToDraft(MapCellType.ClearDrop));
+            menu.Items.Add(clearDrop);
+        }
+        menu.Items.Add(new ToolStripSeparator());
+        var removeSelection = new ToolStripMenuItem(
+            $"取消本格选择（余 {Math.Max(0, _mapSelectedCells.Count - 1)} 格）");
+        removeSelection.Click += (_, _) =>
+            RunGuardedUiAction(
+                "取消地图格子选择",
+                () => ToggleMapEditCellSelection(cell));
+        menu.Items.Add(removeSelection);
+        var clearSelection = new ToolStripMenuItem("清空选择并结束多选");
+        clearSelection.Click += (_, _) =>
+            RunGuardedUiAction(
+                "结束地图多选",
+                ClearMapCellSelection);
+        menu.Items.Add(clearSelection);
+        menu.Show(
+            _canvas,
+            _canvas.PointToClient(Cursor.Position));
+    }
+
+    private void ToggleMapEditCellSelection(GridPosition cell)
+    {
+        if (!_mapCellSelectionMode ||
+            !_host.Map.IsWithinBounds(cell))
+        {
+            return;
+        }
+
+        if (!_mapSelectedCells.Add(cell))
+        {
+            _mapSelectedCells.Remove(cell);
+        }
+        SyncMapCellSelectionControls();
+    }
+
+    private void ClearMapCellSelection()
+    {
+        if (_mapCellSelectionMode)
+        {
+            EndMapCellBatchSelection();
+            return;
+        }
+        _mapSelectedCells.Clear();
+        SyncMapCellSelectionControls();
+    }
+
+    private void EndMapCellBatchSelection()
+    {
+        bool wasSelecting = _mapCellSelectionMode;
+        _mapCellSelectionMode = false;
+        _mapSelectedCells.Clear();
+        _canvas.SetCellSelectionMode(false);
+        _mapLegend.SetHint(DefaultMapLegendHint);
+        SyncMapCellSelectionControls();
+        if (wasSelecting)
+        {
+            _eventLog.Append("地图", "已结束多选修改");
+        }
+    }
+
+    private void HandleCanvasCancelRequested(CancelRequestedEventArgs e)
+    {
+        if (_mapCellSelectionMode &&
+            e.Source is ManualCancelSource.Escape
+                or ManualCancelSource.RightClick)
+        {
+            EndMapCellBatchSelection();
+            return;
+        }
+
+        CancelAllDestinations(e.Source);
+    }
+
+    private void SyncMapCellSelectionControls()
+    {
+        _canvas.SetSelectedMapCells(_mapSelectedCells);
+    }
+
+    private void ApplyMapCellBatchEditToDraft(MapCellType type)
+    {
+        if (_mapSelectedCells.Count == 0)
+        {
+            return;
+        }
+
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        GridPosition[] selected = _mapSelectedCells
+            .OrderBy(cell => cell.Row)
+            .ThenBy(cell => cell.Column)
+            .ToArray();
+        StationKind? targetStationKind = type switch
+        {
+            MapCellType.Pickup => StationKind.Pickup,
+            MapCellType.Drop => StationKind.Drop,
+            _ => null,
+        };
+        Station[] replaced = targetStationKind is null
+            ? Array.Empty<Station>()
+            : selected
+                .Select(source.Stations.FindByCell)
+                .Where(station =>
+                    station is not null &&
+                    station.Kind != targetStationKind)
+                .Cast<Station>()
+                .ToArray();
+        if (replaced.Length > 0)
+        {
+            string stationList = string.Join(
+                "、",
+                replaced.Take(6).Select(station =>
+                    $"{station.Id} ({station.Cell.Row},{station.Cell.Column})"));
+            if (replaced.Length > 6)
+            {
+                stationList += $" 等 {replaced.Length} 个";
+            }
+            DialogResult confirmation = MessageBox.Show(
+                this,
+                $"所选格中有 {replaced.Length} 个已有站点将被替换：" +
+                $"{stationList}。\n\n继续统一设为{DescribeMapCellType(type)}吗？",
+                "确认批量修改站点类型",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (confirmation != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+
+        MapCellBatchEditResult edit = MapCellBatchEditor.Apply(
+            source,
+            selected,
+            type);
+        if (!edit.Success)
+        {
+            _eventLog.Append(
+                "警示",
+                edit.Problem ?? "批量格子类型修改未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? "批量格子类型修改未应用。",
+                "批量修改格子类型",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                edit.Map!,
+                edit.Stations!,
+                source.Zones,
+                edit.Lanes!);
+            ActivateMapEditDraft(
+                draft,
+                $"{DescribeMapCellType(type)} · {selected.Length} 格");
+            EndMapCellBatchSelection();
+            ReportRemainingStationConflicts(edit.RemainingConflicts);
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append(
+                "警示",
+                $"批量地图编辑装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "批量地图编辑装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ApplyStationRemovalToDraft(
+        GridPosition cell,
+        StationKind kind)
+    {
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        MapCellType type = kind == StationKind.Pickup
+            ? MapCellType.ClearPickup
+            : MapCellType.ClearDrop;
+        string operation = $"取消{DescribeStationKind(kind)}";
+        MapCellBatchEditResult edit = MapCellBatchEditor.Apply(
+            source,
+            new[] { cell },
+            type);
+        if (!edit.Success)
+        {
+            _eventLog.Append(
+                "警示",
+                edit.Problem ?? $"{operation}未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? $"{operation}未应用。",
+                operation,
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                edit.Map!,
+                edit.Stations!,
+                source.Zones,
+                edit.Lanes!);
+            ActivateMapEditDraft(
+                draft,
+                $"{operation} ({cell.Row}, {cell.Column})");
+            ReportRemainingStationConflicts(edit.RemainingConflicts);
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append(
+                "警示",
+                $"{operation}装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                $"{operation}装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ReportRemainingStationConflicts(
+        IReadOnlyList<string>? conflicts)
+    {
+        if (conflicts is not { Count: > 0 })
+        {
+            return;
+        }
+
+        _eventLog.Append(
+            "警示",
+            $"草稿仍有 {conflicts.Count} 项已有站点冲突 · 本次修改未新增冲突 · " +
+            $"解决前不能保存版本或开始仿真 · {conflicts[0]}");
+    }
+
+    private static string DescribeMapCellType(MapCellType type) =>
+        type switch
+        {
+            MapCellType.WorkArea => "工作区域",
+            MapCellType.NonWorkArea => "非工作区域",
+            MapCellType.Pickup => "上料口",
+            MapCellType.Drop => "格口",
+            MapCellType.ClearPickup => "取消上料口",
+            MapCellType.ClearDrop => "取消格口",
+            _ => type.ToString(),
+        };
 
     private void AddStationEditMenuItem(
         ContextMenuStrip menu,
@@ -2668,12 +3559,82 @@ public sealed class MainForm : Form
             ActivateMapEditDraft(
                 draft,
                 $"{DescribeStationKind(kind)} ({cell.Row}, {cell.Column})");
+            ReportRemainingStationConflicts(edit.RemainingConflicts);
         }
         catch (Exception exception) when (
             exception is ArgumentException
             or InvalidOperationException)
         {
             _eventLog.Append("警示", $"地图版本装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "地图版本装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void PromptStationCapacity(GridPosition cell)
+    {
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        Station? existing = source.Stations.FindByCell(cell);
+        if (existing is not
+            { Kind: StationKind.Pickup or StationKind.Drop })
+        {
+            return;
+        }
+
+        int? capacity = StationCapacityDialog.Prompt(
+            this,
+            existing.Id,
+            existing.Kind,
+            existing.ServiceCapacity);
+        if (capacity is not { } requested)
+        {
+            return;
+        }
+
+        StationLayoutEditResult edit =
+            StationLayoutEditor.SetCapacity(
+                source,
+                cell,
+                requested);
+        if (!edit.Success)
+        {
+            _eventLog.Append(
+                "警示",
+                edit.Problem ?? "站点容量修改未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? "站点容量修改未应用。",
+                "修改站点容量",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                source.Map,
+                edit.Stations!,
+                source.Zones,
+                source.Lanes);
+            ActivateMapEditDraft(
+                draft,
+                $"{DescribeStationKind(existing.Kind)} {existing.Id} " +
+                $"容量 {existing.ServiceCapacity}→{requested}");
+            ReportRemainingStationConflicts(edit.RemainingConflicts);
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append(
+                "警示",
+                $"地图版本装配失败 · {exception.Message}");
             MessageBox.Show(
                 this,
                 exception.Message,
@@ -2718,6 +3679,52 @@ public sealed class MainForm : Form
                 this,
                 exception.Message,
                 "工作区域装配失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ApplyNonWorkAreaEditToDraft(GridPosition cell)
+    {
+        ShowcaseVenue source = _mapEditDraft ?? _host.Venue;
+        WorkAreaEditResult edit = WorkAreaEditor.Remove(source, cell);
+        if (!edit.Success)
+        {
+            _eventLog.Append(
+                "警示",
+                edit.Problem ?? "非工作区域编辑未应用。");
+            MessageBox.Show(
+                this,
+                edit.Problem ?? "非工作区域编辑未应用。",
+                "非工作区域编辑",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        try
+        {
+            ShowcaseVenue draft = ShowcaseVenue.CreateEditingDraft(
+                source,
+                edit.Map!,
+                source.Stations,
+                source.Zones,
+                edit.Lanes!);
+            ActivateMapEditDraft(
+                draft,
+                $"非工作区域 ({cell.Row}, {cell.Column})");
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException
+            or InvalidOperationException)
+        {
+            _eventLog.Append(
+                "警示",
+                $"地图版本装配失败 · {exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "地图版本装配失败",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
         }
@@ -2774,6 +3781,33 @@ public sealed class MainForm : Form
             return;
         }
 
+        IReadOnlyList<string> conflicts =
+            StationGeometryValidator.FindConflicts(
+                draft.Map,
+                draft.Stations);
+        if (conflicts.Count > 0)
+        {
+            string detail = string.Join(
+                "\n",
+                conflicts.Take(5).Select(conflict => $"· {conflict}"));
+            string more = conflicts.Count > 5
+                ? $"\n…另有 {conflicts.Count - 5} 项"
+                : string.Empty;
+            _eventLog.Append(
+                "警示",
+                $"地图版本保存被拒绝 · 仍有 {conflicts.Count} 项站点冲突 · " +
+                conflicts[0]);
+            MessageBox.Show(
+                this,
+                $"当前草稿仍有 {conflicts.Count} 项站点服务格/队列冲突：" +
+                $"\n\n{detail}{more}\n\n" +
+                "请取消或移走相关站点，直到冲突清空后再保存。",
+                "暂不能保存地图版本",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
         int variantNumber = _venues
             .Where(venue => !ReferenceEquals(venue, draft) &&
                 string.Equals(
@@ -2808,7 +3842,8 @@ public sealed class MainForm : Form
                 draft.Stations,
                 draft.Zones,
                 draft.Lanes,
-                draft.GenerationSeed);
+                draft.GenerationSeed,
+                draft.TrafficLayout);
         }
         catch (Exception exception) when (
             exception is ArgumentException
@@ -2968,25 +4003,43 @@ public sealed class MainForm : Form
                 return;
             }
 
+            ShowcaseVenue? restoredVariant = null;
             if (!loaded.Success)
             {
-                ReportMapFileFailure("地图文件未加载", loaded.Problems);
-                return;
+                MapVariantDocumentReadResult variant =
+                    await JsonMapVariantStore
+                        .ReadPortableDocumentAsync(path);
+                if (!IsCurrentScene(sceneGeneration))
+                {
+                    return;
+                }
+                if (!variant.Success || variant.Venue is null)
+                {
+                    ReportMapFileFailure(
+                        "地图文件未加载",
+                        loaded.Problems);
+                    return;
+                }
+                restoredVariant = variant.Venue;
             }
 
             ShowcaseVenue venue;
             bool addedVenueFamily = false;
             try
             {
-                venue = ShowcaseVenue.FindEquivalentBuiltIn(
-                    loaded.Map!,
-                    loaded.Stations!,
-                    loaded.Zones!) ?? ShowcaseVenue.CreateLoaded(
+                venue = restoredVariant
+                    ?? (loaded.TrafficLayout is null
+                    ? ShowcaseVenue.FindEquivalentBuiltIn(
+                        loaded.Map!,
+                        loaded.Stations!,
+                        loaded.Zones!)
+                    : null) ?? ShowcaseVenue.CreateLoaded(
                         CreateLoadedVenueId(path),
                         loaded.Name,
                         loaded.Map!,
                         loaded.Stations!,
-                        loaded.Zones!);
+                        loaded.Zones!,
+                        loaded.TrafficLayout);
                 addedVenueFamily = !_venues.Any(candidate =>
                     string.Equals(
                         candidate.Id,
@@ -3037,10 +4090,17 @@ public sealed class MainForm : Form
 
             _eventLog.Append(
                 "地图",
-                $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
-                $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
-                $"障碍 {venue.Map.ObstacleCount} · 站点 {venue.Stations.Count} · " +
-                $"区域 {venue.Zones.Count}");
+                restoredVariant is null
+                    ? $"已加载 {path} · {loaded.Map!.Rows}×{loaded.Map.Columns} · " +
+                      $"v{loaded.SchemaVersion}{(loaded.IsLegacyVersion ? "（旧版本）" : string.Empty)} · " +
+                      $"障碍 {venue.Map.ObstacleCount} · 站点 {venue.Stations.Count} · " +
+                      $"区域 {venue.Zones.Count} · 固定布局 " +
+                      $"{(venue.TrafficLayout is null ? "未声明" : venue.TrafficLayout.LayoutFingerprint[..12])}"
+                    : $"已恢复地图版本 {venue.Id} · " +
+                      $"{venue.Map.Rows}×{venue.Map.Columns} · " +
+                      $"工作区 {venue.Lanes.Count} · 障碍 {venue.Map.ObstacleCount} · " +
+                      $"站点 {venue.Stations.Count} · 来源 {venue.SourceVariantId ?? "基准"} · " +
+                      $"固定布局 {(venue.TrafficLayout is null ? "未声明" : venue.TrafficLayout.LayoutFingerprint[..12])}");
             if (_mapImportRequired)
             {
                 _mapImportRequired = false;
@@ -3093,7 +4153,9 @@ public sealed class MainForm : Form
                     map,
                     stations,
                     venueName,
-                    zones);
+                    zones,
+                    trafficLayout:
+                        _host.Venue.TrafficLayout);
                 if (!IsCurrentScene(sceneGeneration))
                 {
                     return;
@@ -3171,6 +4233,10 @@ public sealed class MainForm : Form
         AlgorithmProfile? algorithmProfile = null,
         int? robotCount = null)
     {
+        if (_mapCellSelectionMode || _mapSelectedCells.Count > 0)
+        {
+            ClearMapCellSelection();
+        }
         if (_sceneGeneration == long.MaxValue)
         {
             throw new InvalidOperationException(
@@ -3626,7 +4692,8 @@ public sealed class MainForm : Form
                         failureCount: _testDeviceFailureCount),
                 robotPlacements: robotPlacements,
                 initialPlacementOptions:
-                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+                    InitialRobotPlacementOptions.StratifiedByWorkArea,
+                scenarioTuning: _scenarioTuning);
         }
 #endif
         return ScenarioCompositionRoot.CreateSortingScenario(
@@ -3638,7 +4705,8 @@ public sealed class MainForm : Form
             _algorithmCatalog,
             robotPlacements: robotPlacements,
             initialPlacementOptions:
-                InitialRobotPlacementOptions.StratifiedByWorkArea);
+                InitialRobotPlacementOptions.StratifiedByWorkArea,
+            scenarioTuning: _scenarioTuning);
     }
 
     private void UpdateMapFileNote(string? failure = null)
@@ -3698,7 +4766,9 @@ public sealed class MainForm : Form
 
     private CardPanel BuildFleetSettingsCard()
     {
-        var card = new CardPanel("车队", "拖动滑杆或直接输入车辆数；运行中也能改")
+        var card = new CardPanel(
+            "车队与吞吐",
+            "车辆数可即时调整；站点容量和任务队列深度应用后重建场景")
         {
             Dock = DockStyle.Fill,
             Margin = new Padding(0, 0, 0, UiTheme.Scale(10)),
@@ -3744,6 +4814,312 @@ public sealed class MainForm : Form
         countRow.Controls.Add(_robotCountTrackBar, 1, 0);
         countRow.Controls.Add(_robotCountInput, 2, 0);
 
+        var tuningGrid = new TableLayoutPanel
+        {
+            ColumnCount = 4,
+            RowCount = 14,
+            AutoSize = true,
+            Dock = DockStyle.Top,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, 0, 0, UiTheme.Scale(4)),
+            Padding = Padding.Empty,
+        };
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 34f));
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 16f));
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 34f));
+        tuningGrid.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 16f));
+        AddScenarioTuningRow(
+            tuningGrid,
+            0,
+            "上料容量",
+            _pickupCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            1,
+            "格口容量",
+            _dropCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            2,
+            "每车任务深度",
+            _taskQueueDepthInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            3,
+            "空闲离场等待(拍)",
+            _idleEvacuationDelayInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            4,
+            "路径缓存容量",
+            _routeCacheCapacityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            5,
+            "密集车队阈值",
+            _denseFleetThresholdInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            6,
+            "租约自动推荐上限",
+            _leaseRecommendationMaxRobotInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            7,
+            "空闲缓冲半径(格)",
+            _idleEvacuationRadiusInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            8,
+            "ETA 短视窗(格)",
+            _etaHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            9,
+            "ETA 有效期(拍)",
+            _etaValidityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            10,
+            "ETA 安全缓冲(拍)",
+            _etaSafetyBufferInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            11,
+            "租约短视窗(格)",
+            _leaseHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            12,
+            "租约有效期(拍)",
+            _leaseValidityInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            13,
+            "租约安全缓冲(拍)",
+            _leaseSafetyBufferInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            14,
+            "租约激活偏移(拍)",
+            _leaseActivationOffsetInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            15,
+            "ETA 延迟反馈(%)",
+            _observedDelayGainInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            16,
+            "租约冲突改路上限",
+            _leaseRerouteMaxInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            17,
+            "联合租约选路车辆",
+            _jointLeaseRouteRobotsInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            18,
+            "拥塞租约前视(格)",
+            _contendedHorizonInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            19,
+            "拥塞前视上限(拍)",
+            _contendedHorizonLimitInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            20,
+            "拥塞前视冷却(拍)",
+            _contendedHorizonCooldownInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            21,
+            "进展收缩最少冲突车",
+            _minProgressConflictInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            22,
+            "压力退场最少暂缓车",
+            _minPressureDeferredRobotsInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            23,
+            "压力退场暂缓拍数",
+            _minPressureDeferredTicksInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            24,
+            "租约退场持续(拍)",
+            _pressureLeaseSuspensionTicksInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            25,
+            "退场无进展回滚(拍)",
+            _pressureLeaseSuspensionProbeInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            26,
+            "派单公平领先量",
+            _assignmentFairnessLeadInput);
+        AddScenarioTuningRow(
+            tuningGrid,
+            27,
+            "ETA 追赶阈值(秒)",
+            _assignmentEtaSavingInput);
+
+        var strategyPanel = new TableLayoutPanel
+        {
+            ColumnCount = 2,
+            RowCount = 12,
+            AutoSize = false,
+            BackColor = UiTheme.Card,
+            Margin = new Padding(0, UiTheme.Scale(2), 0, UiTheme.Scale(6)),
+            Padding = Padding.Empty,
+        };
+        strategyPanel.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 50f));
+        strategyPanel.ColumnStyles.Add(
+            new ColumnStyle(SizeType.Percent, 50f));
+        UiSwitch[] strategyChecks =
+        [
+            _trafficAwarePlanningCheck,
+            _hardTrafficBlockersCheck,
+            _retreatIntoPeersPathCheck,
+            _avoidDeadlockReentryCheck,
+            _cooperativeEvacuationCheck,
+            _resetRecoveryBudgetCheck,
+            _pathSmoothingCheck,
+            _relayAfterDropCheck,
+            _goalReleaseReplanningCheck,
+            _blockedEventReplanningCheck,
+            _idleEvacuationCheck,
+            _routePlanningCacheCheck,
+            _fleetScalePresetCheck,
+            _fixedLaneTrafficCheck,
+            _realtimeEtaShadowCheck,
+            _timeWindowLeaseCheck,
+            _leasePrefixAdmissionCheck,
+            _selectiveLeasePreemptionCheck,
+            _adaptiveLeaseConflictCheck,
+            _leaseConflictRerouteCheck,
+            _initialLeaseRouteSelectionCheck,
+            _jointLeaseRouteSelectionCheck,
+            _contentionAdaptiveHorizonCheck,
+            _progressDrivenHorizonCheck,
+            _pressureLeaseSuspensionCheck,
+        ];
+        string[] strategyLabels =
+        [
+            "交通感知规划",
+            "使用硬占用格",
+            "允许向同伴路径退让",
+            "避免死锁重入",
+            "无任务车协作让位",
+            "失败后重置恢复预算",
+            "启用路径平滑",
+            "卸货后接力",
+            "目标释放回切",
+            "首次受阻受控改道",
+            "任务后空闲离场",
+            "路径规划缓存",
+            "按车队规模自动装配",
+            "固定车道约束",
+            "实时 ETA 只读影子层",
+            "跨拍时间窗租约",
+            "租约远期冲突前缀准入",
+            "租约选择性优先级抢占",
+            "租约自适应冲突治理",
+            "租约冲突感知改路",
+            "租约感知首次多候选选路",
+            "租约感知车队联合选路",
+            "租约拥塞自适应前视",
+            "租约进展驱动前视",
+            "租约压力驱动退场/重入",
+        ];
+        for (int index = 0; index < strategyChecks.Length; index++)
+        {
+            UiSwitch check = strategyChecks[index];
+            int row = index / 2;
+            int column = index % 2;
+            ConfigureCheckBox(check, strategyLabels[index], isChecked: false);
+            check.Width =
+                TextRenderer.MeasureText(
+                    strategyLabels[index],
+                    check.Font).Width +
+                UiTheme.Scale(96);
+            check.Margin = new Padding(
+                0,
+                0,
+                UiTheme.Scale(8),
+                UiTheme.Scale(3));
+            if (column == 0)
+            {
+                strategyPanel.RowStyles.Add(
+                    new RowStyle(SizeType.AutoSize));
+            }
+            strategyPanel.Controls.Add(check, column, row);
+        }
+
+        strategyPanel.Height = Enumerable.Range(
+                0,
+                (strategyChecks.Length + 1) / 2)
+            .Sum(row => Enumerable.Range(0, 2)
+                .Where(column =>
+                    row * 2 + column < strategyChecks.Length)
+                .Select(column =>
+                {
+                    UiSwitch check =
+                        strategyChecks[row * 2 + column];
+                    return check.Height + check.Margin.Vertical;
+                })
+                .Max());
+
+        StyleGhostButton(
+            _editTrafficLanesButton,
+            "编辑固定车道方向…",
+            168);
+        _editTrafficLanesButton.AccessibleName =
+            "编辑每列和每行的固定行驶方向";
+        _editTrafficLanesButton.Margin =
+            new Padding(0, 0, 0, UiTheme.Scale(4));
+        _trafficLaneNote.Text = "当前固定车道：无";
+        _trafficLaneNote.Font = UiTheme.FontSmall;
+        _trafficLaneNote.ForeColor = UiTheme.TextMuted;
+        _trafficLaneNote.BackColor = UiTheme.Card;
+        _trafficLaneNote.AutoSize = false;
+        _trafficLaneNote.Height =
+            TextRenderer.MeasureText(
+                "国",
+                UiTheme.FontSmall).Height * 2 +
+            UiTheme.Scale(12);
+        _trafficLaneNote.Margin = Padding.Empty;
+
+        StyleGhostButton(
+            _applyScenarioTuningButton,
+            "应用参数并重建",
+            148);
+        _applyScenarioTuningButton.AccessibleName =
+            "应用效率参数与策略开关并重建场景";
+        _applyScenarioTuningButton.Margin =
+            new Padding(0, 0, 0, UiTheme.Scale(4));
+
+        _scenarioTuningNote.Text =
+            "容量上限由地图队列格决定；修改会重建场景并清空运行数据。";
+        _scenarioTuningNote.Font = UiTheme.FontSmall;
+        _scenarioTuningNote.ForeColor = UiTheme.TextMuted;
+        _scenarioTuningNote.BackColor = UiTheme.Card;
+        _scenarioTuningNote.AutoSize = false;
+        _scenarioTuningNote.Height =
+            TextRenderer.MeasureText("国", UiTheme.FontSmall).Height * 2 +
+            UiTheme.Scale(12);
+        _scenarioTuningNote.Margin = Padding.Empty;
+
         _fleetNote.Text = "当前操作车辆：—";
         _fleetNote.Font = UiTheme.FontSmall;
         _fleetNote.ForeColor = UiTheme.TextMuted;
@@ -3769,12 +5145,27 @@ public sealed class MainForm : Form
         monitorActions.Height = _openMonitorButton.Height + UiTheme.Scale(6);
 
         stack.Controls.Add(countRow);
+        stack.Controls.Add(tuningGrid);
+        stack.Controls.Add(strategyPanel);
+        stack.Controls.Add(_editTrafficLanesButton);
+        stack.Controls.Add(_trafficLaneNote);
+        stack.Controls.Add(_applyScenarioTuningButton);
+        stack.Controls.Add(_scenarioTuningNote);
         stack.Controls.Add(_fleetNote);
         stack.Controls.Add(monitorActions);
 
         // 高度显式累加：Dock 之后 AutoSize 不参与尺寸计算，见 BuildDisplaySettingsCard 的同一条注解。
         stack.Height = stack.Padding.Vertical +
             countRow.Height + countRow.Margin.Vertical +
+            tuningGrid.PreferredSize.Height + tuningGrid.Margin.Vertical +
+            strategyPanel.Height + strategyPanel.Margin.Vertical +
+            _editTrafficLanesButton.Height +
+                _editTrafficLanesButton.Margin.Vertical +
+            _trafficLaneNote.Height +
+                _trafficLaneNote.Margin.Vertical +
+            _applyScenarioTuningButton.Height +
+                _applyScenarioTuningButton.Margin.Vertical +
+            _scenarioTuningNote.Height + _scenarioTuningNote.Margin.Vertical +
             _fleetNote.Height + _fleetNote.Margin.Vertical +
             monitorActions.Height + monitorActions.Margin.Vertical;
 
@@ -3796,6 +5187,21 @@ public sealed class MainForm : Form
             if (_fleetNote.Width != available)
             {
                 _fleetNote.Width = available;
+            }
+
+            if (tuningGrid.Width != available)
+            {
+                tuningGrid.Width = available;
+            }
+
+            if (strategyPanel.Width != available)
+            {
+                strategyPanel.Width = available;
+            }
+
+            if (_scenarioTuningNote.Width != available)
+            {
+                _scenarioTuningNote.Width = available;
             }
 
             if (monitorActions.Width != available)
@@ -3936,7 +5342,7 @@ public sealed class MainForm : Form
         var note = new Label
         {
             Text = "关闭自动补单时，程序装载场景但不会派发任务，直接控制车辆即可。\r\n" +
-                   "格口容量与电量模型尚未实现，统计页对应指标不显示推算值。\r\n" +
+                   "格口容量由设置页按地图队列上限配置；电量模型尚未实现。\r\n" +
                    "任务流自动归档不包含车辆位姿、交通预约或运行状态，不能直接恢复现场。",
             Dock = DockStyle.Fill,
             Font = UiTheme.FontSmall,
@@ -4043,6 +5449,90 @@ public sealed class MainForm : Form
         input.Margin = new Padding(0, UiTheme.Scale(12), UiTheme.Scale(8), UiTheme.Scale(12));
     }
 
+    private static void AddScenarioTuningRow(
+        TableLayoutPanel grid,
+        int row,
+        string caption,
+        NumericUpDown input)
+    {
+        ConfigureIntegerInput(input, 1, 1, 1, caption);
+        int gridRow = row / 2;
+        int column = row % 2 == 0 ? 0 : 2;
+        if (column == 0)
+        {
+            grid.RowStyles.Add(
+                new RowStyle(
+                    SizeType.Absolute,
+                    UiTheme.Scale(36)));
+        }
+        grid.Controls.Add(
+            CreateCaption(caption),
+            column,
+            gridRow);
+        grid.Controls.Add(input, column + 1, gridRow);
+    }
+
+    private static void ConfigureIntegerInput(
+        NumericUpDown input,
+        int minimum,
+        int maximum,
+        int value,
+        string accessibleName)
+    {
+        input.Minimum = Math.Min(minimum, maximum);
+        input.Maximum = Math.Max(minimum, maximum);
+        input.Increment = 1;
+        input.Value = Math.Clamp(
+            value,
+            (int)input.Minimum,
+            (int)input.Maximum);
+        input.Font = UiTheme.FontBody;
+        input.AccessibleName = accessibleName;
+        input.ForeColor = UiTheme.TextPrimary;
+        input.BackColor = UiTheme.Card;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.TextAlign = HorizontalAlignment.Center;
+        input.AutoSize = false;
+        input.Dock = DockStyle.Fill;
+        input.Margin = new Padding(
+            UiTheme.Scale(6),
+            UiTheme.Scale(2),
+            0,
+            UiTheme.Scale(2));
+    }
+
+    private static void ConfigureDecimalInput(
+        NumericUpDown input,
+        decimal minimum,
+        decimal maximum,
+        decimal value,
+        decimal increment,
+        int decimalPlaces,
+        string accessibleName)
+    {
+        input.DecimalPlaces = decimalPlaces;
+        input.Minimum = Math.Min(minimum, maximum);
+        input.Maximum = Math.Max(minimum, maximum);
+        input.Increment = increment;
+        input.Value = Math.Clamp(
+            value,
+            input.Minimum,
+            input.Maximum);
+        input.Font = UiTheme.FontBody;
+        input.AccessibleName = accessibleName;
+        input.ForeColor = UiTheme.TextPrimary;
+        input.BackColor = UiTheme.Card;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        input.TextAlign = HorizontalAlignment.Center;
+        input.AutoSize = false;
+        input.Dock = DockStyle.Fill;
+        input.Margin = new Padding(
+            UiTheme.Scale(6),
+            UiTheme.Scale(2),
+            0,
+            UiTheme.Scale(2));
+    }
+
     private static void ConfigureCheckBox(UiSwitch box, string text, bool isChecked)
     {
         box.Text = text;
@@ -4131,7 +5621,14 @@ public sealed class MainForm : Form
         _canvas.HoveredCellChanged += (_, e) => UpdateCursorStatus(e);
         _canvas.RobotSelected += (_, robotId) => SelectRobot(robotId);
         _canvas.CellClicked += (_, e) => HandleCellClicked(e);
-        _canvas.CancelRequested += (_, e) => CancelAllDestinations(e.Source);
+        _canvas.EditCellClicked += (_, e) =>
+        {
+            if (e.Cell is { } cell)
+            {
+                ToggleMapEditCellSelection(cell);
+            }
+        };
+        _canvas.CancelRequested += (_, e) => HandleCanvasCancelRequested(e);
         _canvas.CellRightClicked += (_, e) =>
         {
             if (e.Cell is { } cell)
@@ -4241,6 +5738,14 @@ public sealed class MainForm : Form
             RunGuardedUiAction(
                 "切换到监控页",
                 () => SwitchView(ViewMonitor));
+        _applyScenarioTuningButton.Click += (_, _) =>
+            RunGuardedUiAction(
+                "应用场景效率参数",
+                ApplyScenarioTuning);
+        _editTrafficLanesButton.Click += (_, _) =>
+            RunGuardedUiAction(
+                "编辑固定车道方向",
+                EditTrafficLaneDirections);
 
         _taskTable.TaskSelected += (_, taskId) =>
             RunGuardedUiAction("选择任务", () =>
@@ -4272,6 +5777,176 @@ public sealed class MainForm : Form
         _speedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _accelerationTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
         _angularSpeedTrackBar.ValueChanged += (_, _) => ApplyMotionConfiguration();
+        _trafficAwarePlanningCheck.CheckedChanged += (_, _) =>
+            _hardTrafficBlockersCheck.Enabled =
+                !_fleetScalePresetCheck.Checked &&
+                _trafficAwarePlanningCheck.Checked;
+        _routePlanningCacheCheck.CheckedChanged += (_, _) =>
+            _routeCacheCapacityInput.Enabled =
+                _routePlanningCacheCheck.Checked;
+        _goalReleaseReplanningCheck.CheckedChanged += (_, _) =>
+        {
+            if (!_syncingScenarioTuning &&
+                _goalReleaseReplanningCheck.Checked)
+            {
+                _blockedEventReplanningCheck.Checked = false;
+            }
+        };
+        _blockedEventReplanningCheck.CheckedChanged += (_, _) =>
+        {
+            if (!_syncingScenarioTuning &&
+                _blockedEventReplanningCheck.Checked)
+            {
+                _goalReleaseReplanningCheck.Checked = false;
+            }
+        };
+        _idleEvacuationCheck.CheckedChanged += (_, _) =>
+        {
+            _idleEvacuationDelayInput.Enabled =
+                _idleEvacuationCheck.Checked;
+            _idleEvacuationRadiusInput.Enabled =
+                _idleEvacuationCheck.Checked;
+        };
+        _fleetScalePresetCheck.CheckedChanged += (_, _) =>
+        {
+            _denseFleetThresholdInput.Enabled =
+                _fleetScalePresetCheck.Checked;
+            _trafficAwarePlanningCheck.Enabled =
+                !_fleetScalePresetCheck.Checked;
+            _hardTrafficBlockersCheck.Enabled =
+                !_fleetScalePresetCheck.Checked &&
+                _trafficAwarePlanningCheck.Checked;
+        };
+        _realtimeEtaShadowCheck.CheckedChanged += (_, _) =>
+        {
+            _etaHorizonInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _etaValidityInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _etaSafetyBufferInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+            _observedDelayGainInput.Enabled =
+                _realtimeEtaShadowCheck.Checked;
+        };
+        _timeWindowLeaseCheck.CheckedChanged += (_, _) =>
+        {
+            if (_timeWindowLeaseCheck.Checked)
+            {
+                _fixedLaneTrafficCheck.Checked = false;
+            }
+            _fixedLaneTrafficCheck.Enabled =
+                !_timeWindowLeaseCheck.Checked;
+            UpdateTrafficLaneNote();
+            _leaseHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseValidityInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseSafetyBufferInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseActivationOffsetInput.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leasePrefixAdmissionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _selectiveLeasePreemptionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _adaptiveLeaseConflictCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseConflictRerouteCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _initialLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _jointLeaseRouteSelectionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _contentionAdaptiveHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _progressDrivenHorizonCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _pressureLeaseSuspensionCheck.Enabled =
+                _timeWindowLeaseCheck.Checked;
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
+            _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+        };
+        _fixedLaneTrafficCheck.CheckedChanged += (_, _) =>
+            UpdateTrafficLaneNote();
+        _leaseConflictRerouteCheck.CheckedChanged += (_, _) =>
+        {
+            _leaseRerouteMaxInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _leaseConflictRerouteCheck.Checked;
+        };
+        _jointLeaseRouteSelectionCheck.CheckedChanged += (_, _) =>
+        {
+            _jointLeaseRouteRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _jointLeaseRouteSelectionCheck.Checked;
+        };
+        _contentionAdaptiveHorizonCheck.CheckedChanged += (_, _) =>
+        {
+            _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
+            _contendedHorizonLimitInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+            _contendedHorizonCooldownInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _contentionAdaptiveHorizonCheck.Checked;
+        };
+        _progressDrivenHorizonCheck.CheckedChanged += (_, _) =>
+        {
+            _contendedHorizonInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                (_contentionAdaptiveHorizonCheck.Checked ||
+                 _progressDrivenHorizonCheck.Checked);
+            _minProgressConflictInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _progressDrivenHorizonCheck.Checked;
+        };
+        _pressureLeaseSuspensionCheck.CheckedChanged += (_, _) =>
+        {
+            _minPressureDeferredRobotsInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _minPressureDeferredTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionTicksInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+            _pressureLeaseSuspensionProbeInput.Enabled =
+                _timeWindowLeaseCheck.Checked &&
+                _pressureLeaseSuspensionCheck.Checked;
+        };
 
         _autoIssueCheck.CheckedChanged += (_, _) =>
             RunGuardedUiAction("自动补单设置", () =>
@@ -4499,6 +6174,31 @@ public sealed class MainForm : Form
             return false;
         }
 
+        IReadOnlyList<string> conflicts =
+            StationGeometryValidator.FindConflicts(
+                _host.Map,
+                _host.Stations);
+        if (conflicts.Count > 0)
+        {
+            _eventLog.Append(
+                "警示",
+                $"开始仿真被拒绝 · 地图仍有 {conflicts.Count} 项站点冲突 · " +
+                conflicts[0]);
+            MessageBox.Show(
+                this,
+                $"当前地图仍有 {conflicts.Count} 项站点服务格/队列冲突：" +
+                $"\n\n{conflicts[0]}\n\n" +
+                "请在地图右键菜单中取消或移走相关站点后再开始。",
+                "暂不能开始仿真",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return false;
+        }
+
+        if (_mapCellSelectionMode || _mapSelectedCells.Count > 0)
+        {
+            ClearMapCellSelection();
+        }
         _postResetNotice = null;
         if (_runControl.RequiresNewScene)
         {
@@ -7177,6 +8877,318 @@ public sealed class MainForm : Form
     /// 否则按一次方向键/敲一个数字就被打断，微调实际不可用。
     /// 滑杆拖拽（MouseUp）仍然回画布，因为那时用户的注意力已经转回地图。
     /// </param>
+    private void EditTrafficLaneDirections()
+    {
+        IReadOnlyList<ManualTrafficLaneDirection> current =
+            _manualTrafficLaneDirections.Any(item =>
+                item.Direction != 0)
+                ? _manualTrafficLaneDirections
+                : EffectiveAutomaticLaneDirections();
+        IReadOnlyList<ManualTrafficLaneDirection>? selected =
+            TrafficLaneDirectionDialog.Prompt(
+                this,
+                _host.Map,
+                current);
+        if (selected is null)
+        {
+            return;
+        }
+        _manualTrafficLaneDirections = selected
+            .Where(item => item.Direction != 0)
+            .ToArray();
+        _fixedLaneTrafficCheck.Checked =
+            _manualTrafficLaneDirections.Count > 0
+            && !_timeWindowLeaseCheck.Checked;
+        UpdateTrafficLaneNote();
+        _scenarioTuningNote.Text =
+            "固定车道方向已修改；点击“应用参数并重建”后生效。";
+    }
+
+    private IReadOnlyList<ManualTrafficLaneDirection>
+        EffectiveAutomaticLaneDirections()
+    {
+        TrafficLayoutPreset? preset =
+            TrafficLayoutPresetCatalog.Resolve(
+                _host.Venue,
+                _host.Snapshot.Fleet.Robots.Count);
+        MapTrafficLayout? layout =
+            preset?.CreateLayout(_host.Venue);
+        return layout is null
+            ? Array.Empty<ManualTrafficLaneDirection>()
+            : Array.AsReadOnly(layout.Lanes
+                .Select(lane =>
+                    new ManualTrafficLaneDirection(
+                        lane.Axis,
+                        lane.Coordinate,
+                        lane.Direction))
+                .ToArray());
+    }
+
+    private void UpdateTrafficLaneNote()
+    {
+        if (_timeWindowLeaseCheck.Checked)
+        {
+            _trafficLaneNote.Text =
+                "固定车道关闭：当前灰度策略为跨拍时间窗租约。";
+            return;
+        }
+        IReadOnlyList<ManualTrafficLaneDirection> directions =
+            _manualTrafficLaneDirections.Any(item =>
+                item.Direction != 0)
+                ? _manualTrafficLaneDirections
+                : _fixedLaneTrafficCheck.Checked
+                    ? EffectiveAutomaticLaneDirections()
+                    : Array.Empty<
+                        ManualTrafficLaneDirection>();
+        string summary = string.Join(
+            " · ",
+            directions
+                .OrderBy(item => item.Axis)
+                .ThenBy(item => item.Coordinate)
+                .Select(item =>
+                {
+                    string kind = item.Axis ==
+                            FixedTrafficLaneAxis.Column
+                        ? "列"
+                        : "行";
+                    string arrow = item.Axis ==
+                            FixedTrafficLaneAxis.Column
+                        ? item.Direction < 0 ? "↑" : "↓"
+                        : item.Direction < 0 ? "←" : "→";
+                    return
+                        $"{kind}索引{item.Coordinate}{arrow}（第{item.Coordinate + 1}{kind}）";
+                }));
+        _trafficLaneNote.Text = summary.Length == 0
+            ? "当前固定车道：关闭（双向）"
+            : $"当前固定车道：{summary}";
+    }
+
+    private void ApplyScenarioTuning()
+    {
+        if (_syncingScenarioTuning)
+        {
+            return;
+        }
+
+        var next = new ScenarioTuningOptions(
+            PickupServiceCapacity: (int)_pickupCapacityInput.Value,
+            DropServiceCapacity: (int)_dropCapacityInput.Value,
+            TaskQueueDepthPerRobot: (int)_taskQueueDepthInput.Value,
+            AssignmentFairnessMaxAssignmentCountLead:
+                (int)_assignmentFairnessLeadInput.Value,
+            AssignmentMinimumEtaSavingSeconds:
+                (double)_assignmentEtaSavingInput.Value,
+            TrafficAwarePlanning:
+                _fleetScalePresetCheck.Checked
+                    ? null
+                    : _trafficAwarePlanningCheck.Checked,
+            UseHardTrafficBlockers:
+                _hardTrafficBlockersCheck.Checked,
+            RetreatIntoPeersPath:
+                _retreatIntoPeersPathCheck.Checked,
+            AvoidDeadlockReentry:
+                _avoidDeadlockReentryCheck.Checked,
+            CooperativeEvacuation:
+                _cooperativeEvacuationCheck.Checked,
+            ResetRecoveryBudgetAfterFailure:
+                _resetRecoveryBudgetCheck.Checked,
+            EnablePathSmoothing:
+                _pathSmoothingCheck.Checked,
+            RelayAfterDrop:
+                _relayAfterDropCheck.Checked,
+            EnableGoalReleaseReplanning:
+                _goalReleaseReplanningCheck.Checked,
+            EnableBlockedEventReplanning:
+                _blockedEventReplanningCheck.Checked,
+            EnableIdleEvacuation:
+                _idleEvacuationCheck.Checked,
+            IdleEvacuationDelayTicks:
+                (int)_idleEvacuationDelayInput.Value,
+            IdleEvacuationBufferRadiusCells:
+                (int)_idleEvacuationRadiusInput.Value,
+            EnableRoutePlanningCache:
+                _routePlanningCacheCheck.Checked,
+            RoutePlanningCacheCapacity:
+                (int)_routeCacheCapacityInput.Value,
+            EnableFleetScaleStrategyPreset:
+                _fleetScalePresetCheck.Checked,
+            DenseFleetThreshold:
+                (int)_denseFleetThresholdInput.Value,
+            RecommendedTimeWindowLeaseMaxRobotCount:
+                (int)_leaseRecommendationMaxRobotInput.Value,
+            RealtimeEtaShadow:
+                new RealtimeEtaShadowOptions(
+                    Enabled: _realtimeEtaShadowCheck.Checked,
+                    HorizonCells: (int)_etaHorizonInput.Value,
+                    ValidityTicks: (int)_etaValidityInput.Value,
+                    SafetyBufferTicks:
+                        (int)_etaSafetyBufferInput.Value,
+                    BaseUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .BaseUncertaintyTicks,
+                    WaitingUncertaintyDivisor:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .WaitingUncertaintyDivisor,
+                    BlockedOrRecoveryUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .BlockedOrRecoveryUncertaintyTicks,
+                    MaxUncertaintyTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .MaxUncertaintyTicks,
+                    ObservedDelayDecayPercent:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayDecayPercent,
+                    MaxObservedDelayTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .MaxObservedDelayTicks,
+                    ObservedDelayGainPercent:
+                        (int)_observedDelayGainInput.Value,
+                    ObservedDelayLowGainPercent:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayLowGainPercent,
+                    ObservedDelayAdaptiveThresholdTicks:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .ObservedDelayAdaptiveThresholdTicks,
+                    UseObservedDelayInIdealEta:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .UseObservedDelayInIdealEta,
+                    UseObservedDelayInWaitDecision:
+                        (_scenarioTuning.RealtimeEtaShadow ??
+                         RealtimeEtaShadowOptions.Default)
+                        .UseObservedDelayInWaitDecision),
+            EnableTimeWindowLease:
+                _timeWindowLeaseCheck.Checked,
+            EnableFixedLaneTraffic:
+                !_timeWindowLeaseCheck.Checked
+                && _fixedLaneTrafficCheck.Checked,
+            TimeWindowLease:
+                new TimeWindowLeaseOptions(
+                    HorizonCells:
+                        (int)_leaseHorizonInput.Value,
+                    SafetyBufferTicks:
+                        (int)_leaseSafetyBufferInput.Value,
+                    ActivationOffsetTicks:
+                        (int)_leaseActivationOffsetInput.Value,
+                    ValidityTicks:
+                        (int)_leaseValidityInput.Value,
+                    AdaptiveTailDivisor:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Recommended)
+                        .AdaptiveTailDivisor,
+                    MaxAdaptiveTailTicks:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Recommended)
+                        .MaxAdaptiveTailTicks,
+                    UseDynamicEta:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Recommended)
+                        .UseDynamicEta,
+                    MaxActiveLeases:
+                        (_scenarioTuning.TimeWindowLease ??
+                         TimeWindowLeaseOptions.Recommended)
+                        .MaxActiveLeases,
+                    EnableFarConflictPrefixAdmission:
+                        _leasePrefixAdmissionCheck.Checked,
+                    EnableSelectivePriorityPreemption:
+                        _selectiveLeasePreemptionCheck.Checked,
+                    EnableAdaptiveLeaseConflictResolution:
+                        _adaptiveLeaseConflictCheck.Checked,
+                    EnableConflictAwareRerouting:
+                        _leaseConflictRerouteCheck.Checked,
+                    MaxConflictReroutesPerGoal:
+                        (int)_leaseRerouteMaxInput.Value,
+                    EnableInitialLeaseAwareRouteSelection:
+                        _initialLeaseRouteSelectionCheck.Checked,
+                    EnableJointLeaseAwareRouteSelection:
+                        _jointLeaseRouteSelectionCheck.Checked,
+                    MaxJointLeaseRouteRobots:
+                        (int)_jointLeaseRouteRobotsInput.Value,
+                    EnableContentionAdaptiveHorizon:
+                        _contentionAdaptiveHorizonCheck.Checked,
+                    ContendedHorizonCells:
+                        (int)_contendedHorizonInput.Value,
+                    MaxContendedHorizonTicks:
+                        (int)_contendedHorizonLimitInput.Value,
+                    ContendedHorizonCooldownTicks:
+                        (int)_contendedHorizonCooldownInput.Value,
+                    EnableProgressDrivenHorizon:
+                        _progressDrivenHorizonCheck.Checked,
+                    MinProgressStalledConflictRobots:
+                        (int)_minProgressConflictInput.Value,
+                    EnablePressureDrivenLeaseSuspension:
+                        _pressureLeaseSuspensionCheck.Checked,
+                    MinPressureLeaseDeferredRobots:
+                        (int)_minPressureDeferredRobotsInput.Value,
+                    MinPressureLeaseDeferredTicks:
+                        (int)_minPressureDeferredTicksInput.Value,
+                    PressureLeaseSuspensionTicks:
+                        (int)_pressureLeaseSuspensionTicksInput.Value,
+                    PressureLeaseSuspensionProbeTicks:
+                        (int)_pressureLeaseSuspensionProbeInput.Value),
+            ManualTrafficLaneDirections:
+                _manualTrafficLaneDirections.Any(item =>
+                    item.Direction != 0)
+                    ? _manualTrafficLaneDirections.ToArray()
+                    : null);
+        if (next == _scenarioTuning)
+        {
+            return;
+        }
+
+        bool hasRunData =
+            _runControl.IsActive ||
+            _host.Snapshot.Fleet.SimulatedSeconds > 0.0 ||
+            _host.Snapshot.Tasks.Count > 0;
+        if (hasRunData)
+        {
+            DialogResult result = MessageBox.Show(
+                this,
+                "应用效率参数会重建场景，并清空当前任务与统计结果。\r\n是否继续？",
+                "应用效率参数",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (result != DialogResult.Yes)
+            {
+                SyncScenarioTuningControls(_host.Stations);
+                return;
+            }
+        }
+
+        ScenarioTuningOptions previous = _scenarioTuning;
+        _scenarioTuning = next;
+        try
+        {
+            ResetScenarioForNewRun(
+                _host.Venue,
+                _currentMapPath);
+        }
+        catch (Exception ex)
+        {
+            _scenarioTuning = previous;
+            SyncScenarioTuningControls(_host.Stations);
+            ReportSceneTransitionFailure(
+                "应用场景效率参数失败",
+                ex);
+            return;
+        }
+
+        _eventLog.Append(
+            "参数",
+            $"效率参数已应用 · 上料容量 {next.PickupServiceCapacity} · " +
+            $"格口容量 {next.DropServiceCapacity} · " +
+            $"每车任务深度 {next.TaskQueueDepthPerRobot}");
+    }
+
     private void ApplyRobotCount(int targetCount, bool keepFocus) =>
         RunGuardedUiOperation(
             "车队调整",
@@ -8725,6 +10737,126 @@ public sealed class MainForm : Form
     private static string FormatRobotIds(IReadOnlyList<string> robotIds) =>
         robotIds.Count == 0 ? "无" : string.Join(", ", robotIds);
 
+    private void UpdateTimeWindowLeaseStatus(
+        TimeWindowLeaseRuntimeSnapshot? leases)
+    {
+        if (leases is not { Enabled: true })
+        {
+            _leaseLabel.Visible = false;
+            _leaseLabel.Text = string.Empty;
+            return;
+        }
+
+        string window = leases.EarliestWindowStartTick is { } start &&
+                        leases.LatestP95EndTick is { } end
+            ? $" · 窗口 {start}..{end}"
+            : " · 无活动窗口";
+        _leaseLabel.Text =
+            $"租约 {leases.ActiveLeaseCount} 活跃" +
+            $" · 续签 {leases.RenewedCount:N0}" +
+            $" · 冲突 {leases.ConflictRejectionCount:N0}" +
+            $" · 暂缓 {leases.DeferredConflictCount:N0}" +
+            $" · 最长等待 {leases.MaximumDeferralTicks} tick" +
+            window;
+        string tooltip =
+            $"发放 {leases.IssuedCount:N0} · 撤销 {leases.RevokedCount:N0} · " +
+            $"过期 {leases.ExpiredCount:N0} · 消费 {leases.ConsumedCount:N0} · " +
+            $"最大版本 {leases.MaximumLeaseVersion} · " +
+            $"准入拒绝 {leases.ReservationGateRejectionCount:N0} · " +
+            $"前缀截断 {leases.ConflictPrefixTruncationCount:N0} · " +
+            $"选择性抢占 {leases.SelectivePriorityPreemptionCount:N0} · " +
+            $"联合选路 {leases.JointLeaseAwareRouteSelectionCount:N0} · " +
+            $"当前前视 {leases.CurrentEffectiveHorizonCells} · " +
+            $"拥塞拍 {leases.ContendedHorizonTickCount:N0} · " +
+            $"连续 {leases.CurrentContendedHorizonStreakTicks} · " +
+            $"上限触发 {(leases.ContendedHorizonBudgetExhausted ? "是" : "否")} · " +
+            $"冷却 {leases.CurrentContendedHorizonCooldownTicks} · " +
+            $"冷却阻止 {leases.ContendedHorizonCooldownBlockedTickCount:N0} · " +
+            $"进展收缩 {leases.ProgressDrivenHorizonShrinkCount:N0} · " +
+            $"进展冲突峰值 {leases.MaxProgressStalledConflictRobotsObserved} · " +
+            $"压力退场 {leases.CurrentLeaseSuspendedRobotCount} 当前/" +
+            $"{leases.LeaseSuspensionActivationCount:N0} 次 · " +
+            $"重入 {leases.LeaseSuspensionReentryCount:N0} · " +
+            $"无进展回滚 {leases.LeaseSuspensionEarlyReentryCount:N0} · " +
+            $"门禁退场放行 {leases.LeaseSuspensionAdmissionBypassCount:N0} · " +
+            $"压力暂缓 {leases.CurrentPressureLeaseDeferredRobotCount} 当前/" +
+            $"{leases.MaxPressureLeaseDeferredRobotsObserved} 峰值";
+        if (ActiveRobotId is { } robotId)
+        {
+            RobotTimeWindowLeaseRuntimeSnapshot? robot =
+                leases.Robots.FirstOrDefault(candidate =>
+                    string.Equals(
+                        candidate.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+            if (robot is not null)
+            {
+                tooltip += Environment.NewLine +
+                    $"{robot.RobotId}：租约 {robot.ActiveLeaseCount} · " +
+                    $"暂缓累计 {robot.DeferredConflictCount} · " +
+                    $"连续等待 {robot.CurrentDeferralTicks} tick";
+                if (robot.LeaseSuspendedUntilTick is { } suspendedUntil)
+                {
+                    tooltip += Environment.NewLine +
+                        $"压力退场至 Tick {suspendedUntil}";
+                }
+                if (robot.ActiveConflict is { } conflict)
+                {
+                    tooltip += Environment.NewLine +
+                        $"冲突格 ({conflict.Cell.Row},{conflict.Cell.Column}) · " +
+                        $"阻塞 {conflict.BlockingRobotId ?? "无"} · " +
+                        $"持续 {Math.Max(0, conflict.ObservedTick - conflict.SinceTick)} tick";
+                }
+            }
+        }
+        _leaseLabel.ToolTipText = tooltip;
+        _leaseLabel.Visible = true;
+    }
+
+    private void UpdateObservedEtaDelayStatus(
+        ObservedEtaDelayDiagnostics? diagnostics)
+    {
+        RobotObservedEtaDelayDiagnostic[] robots =
+            diagnostics?.Robots
+                .Where(robot => robot.SampleCount > 0)
+                .OrderByDescending(robot =>
+                    robot.MaximumObservedDelayTicks)
+                .ThenBy(robot => robot.RobotId, StringComparer.Ordinal)
+                .ToArray() ??
+            Array.Empty<RobotObservedEtaDelayDiagnostic>();
+        if (robots.Length == 0)
+        {
+            _etaDelayLabel.Visible = false;
+            _etaDelayLabel.Text = string.Empty;
+            return;
+        }
+
+        long sampleCount = robots.Sum(robot => (long)robot.SampleCount);
+        _etaDelayLabel.Text =
+            $"ETA 实测偏差 最大 {robots[0].MaximumObservedDelayTicks} tick" +
+            $" · 样本 {sampleCount:N0}";
+        string tooltip = "按车实测 ETA 延迟";
+        if (ActiveRobotId is { } robotId)
+        {
+            RobotObservedEtaDelayDiagnostic? selected =
+                robots.FirstOrDefault(robot =>
+                    string.Equals(
+                        robot.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+            if (selected is not null)
+            {
+                tooltip += Environment.NewLine +
+                    $"{selected.RobotId}：偏置 {selected.DelayBiasTicks} tick · " +
+                    $"最近 {selected.LastObservedDelayTicks} · " +
+                    $"最大 {selected.MaximumObservedDelayTicks} · " +
+                    $"样本 {selected.SampleCount}";
+            }
+        }
+        _etaDelayLabel.ToolTipText = tooltip;
+        _etaDelayLabel.Visible = true;
+    }
+
     /// <summary>把当前快照刷到所有视图。切页不会中断刷新，因此在任务页也能看到任务推进。</summary>
     private void RefreshEverything(SortingRuntimeSnapshot runtimeSnapshot)
     {
@@ -8743,6 +10875,8 @@ public sealed class MainForm : Form
 
         RefreshSidePanel(snapshot, visualStates);
         RefreshStatus(snapshot, visualStates);
+        UpdateTimeWindowLeaseStatus(runtimeSnapshot.TimeWindowLeases);
+        UpdateObservedEtaDelayStatus(runtimeSnapshot.ObservedEtaDelays);
         UpdateFleetNote();
         UpdatePathPlannerDisplay(runtimeSnapshot.PathPlannerId);
         UpdateCancelTaskState();

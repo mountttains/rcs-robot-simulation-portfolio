@@ -484,6 +484,8 @@ public static class ExperimentComparisonRecordDiscovery
             item.Record.Manifest.Execution.GenerationSeed?.ToString(
                 CultureInfo.InvariantCulture) ?? "missing",
             item.Record.Manifest.Execution.MapFingerprint,
+            item.Record.Manifest.Execution.TrafficLayoutFingerprint
+                ?? "no-traffic-layout",
             item.Record.Manifest.Execution.RobotCount.ToString(
                 CultureInfo.InvariantCulture),
             item.Record.Snapshot.Tasks.Count.ToString(

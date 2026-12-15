@@ -63,6 +63,10 @@ public static class TaskRepositoryInspectionFormatter
             $"调度参数：每车任务 {document.DispatchOptions.MaxTasksPerRobot} · " +
             $"超时 {(document.DispatchOptions.NoProgressTimeoutSeconds is { } timeout ? $"{timeout:0.###} s" : "未启用")} · " +
             $"接力 {(document.DispatchOptions.RelayAfterDrop ? "开" : "关")} · " +
+            $"空闲离场 " +
+            $"{(document.DispatchOptions.EnableIdleEvacuation ? "开" : "关")} " +
+            $"{document.DispatchOptions.IdleEvacuationDelayTicks} 拍/" +
+            $"{document.DispatchOptions.IdleEvacuationBufferRadiusCells} 格 · " +
             $"待命格 {document.DispatchOptions.StandbyCells.Count}");
 
         if (document.ExecutionCheckpoint is null)
@@ -79,7 +83,9 @@ public static class TaskRepositoryInspectionFormatter
                 lines,
                 $"交通版本：{document.ExecutionCheckpoint.Traffic.Revision} · " +
                 $"持有项 {document.ExecutionCheckpoint.Traffic.Holds.Count} · " +
-                $"等待边 {document.ExecutionCheckpoint.Traffic.WaitFor.Count}");
+                $"等待边 {document.ExecutionCheckpoint.Traffic.WaitFor.Count} · " +
+                $"时间窗租约 " +
+                $"{document.ExecutionCheckpoint.TimeWindowLeases?.Leases.Count ?? 0}");
             foreach (TaskRepositoryRobotExecutionCheckpoint robot in
                      document.ExecutionCheckpoint.Robots
                          .Take(MaxLines))

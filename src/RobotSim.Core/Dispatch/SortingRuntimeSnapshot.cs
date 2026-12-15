@@ -2,6 +2,7 @@ using System.Text.Json.Serialization;
 using RobotSim.Core.Metrics;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Dispatch;
 
@@ -156,7 +157,9 @@ public sealed record SortingRuntimeSnapshot
         int TaskPreemptionCount,
         bool AutoIssueEnabled,
         ExperimentExecutionProfile ExecutionProfile,
-        MetricsSnapshot Metrics)
+        MetricsSnapshot Metrics,
+        TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases = null,
+        ObservedEtaDelayDiagnostics? ObservedEtaDelays = null)
     {
         ArgumentNullException.ThrowIfNull(Fleet);
         ArgumentNullException.ThrowIfNull(Tasks);
@@ -181,6 +184,8 @@ public sealed record SortingRuntimeSnapshot
         this.AutoIssueEnabled = AutoIssueEnabled;
         this.ExecutionProfile = ExecutionProfile;
         this.Metrics = Metrics;
+        this.TimeWindowLeases = TimeWindowLeases;
+        this.ObservedEtaDelays = ObservedEtaDelays;
     }
 
     public long Version { get; }
@@ -211,6 +216,10 @@ public sealed record SortingRuntimeSnapshot
 
     public MetricsSnapshot Metrics { get; }
 
+    public TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases { get; }
+
+    public ObservedEtaDelayDiagnostics? ObservedEtaDelays { get; }
+
     /// <summary>
     /// 在仿真所有者线程上采集一份完整场景投影。
     /// </summary>
@@ -219,7 +228,9 @@ public sealed record SortingRuntimeSnapshot
         FleetSimulation fleet,
         SortingDispatcher dispatcher,
         bool autoIssueEnabled,
-        ExperimentExecutionProfile executionProfile)
+        ExperimentExecutionProfile executionProfile,
+        PersistentTimeWindowTrafficScheduler?
+            timeWindowLeaseScheduler = null)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -279,6 +290,8 @@ public sealed record SortingRuntimeSnapshot
                 throughput,
                 runtime,
                 completedFacts,
-                taskPreemptionCount: dispatcher.PreemptionCount));
+                taskPreemptionCount: dispatcher.PreemptionCount),
+            timeWindowLeaseScheduler?.CaptureRuntimeSnapshot(),
+            fleet.CaptureObservedEtaDelayDiagnostics());
     }
 }

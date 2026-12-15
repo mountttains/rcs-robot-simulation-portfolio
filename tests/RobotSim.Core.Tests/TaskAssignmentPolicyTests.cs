@@ -1,3 +1,4 @@
+using RobotSim.Core.Algorithms;
 using RobotSim.Core.Dispatch;
 using RobotSim.Core.Map;
 using RobotSim.Core.Robots;
@@ -175,6 +176,108 @@ public class TaskAssignmentPolicyTests
                     ["R03"] = 2,
                 },
             }));
+    }
+
+    [Fact]
+    public void FairnessBoundedPolicy_AllowsOnlySignificantBoundedEtaCatchUp()
+    {
+        var policy =
+            new FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                new FairnessBoundedTrafficAwareAssignmentOptions(
+                    MaxAssignmentCountLead: 1,
+                    MinimumEtaSavingSeconds: 5.0));
+        var task = new SortingTask("T0001", "P1", "D1", 0.0);
+        var request = new TaskAssignmentRequest(
+            task,
+            new WorldPosition(5.0, 5.0),
+            new[]
+            {
+                CreateRobot("R01", 5.0, 6.0),
+                CreateRobot("R02", 20.0, 20.0),
+            })
+        {
+            AssignmentCounts = new Dictionary<string, int>
+            {
+                ["R01"] = 1,
+                ["R02"] = 2,
+            },
+            EstimatedTravelSecondsByRobot =
+                new Dictionary<string, double>
+                {
+                    ["R01"] = 20.0,
+                    ["R02"] = 4.0,
+                },
+        };
+
+        Assert.Equal("R02", policy.SelectRobot(request));
+        Assert.Equal(
+            "R01",
+            policy.SelectRobot(request with
+            {
+                AssignmentCounts = new Dictionary<string, int>
+                {
+                    ["R01"] = 1,
+                    ["R02"] = 3,
+                },
+            }));
+        Assert.Equal(
+            "R01",
+            new FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                new FairnessBoundedTrafficAwareAssignmentOptions(
+                    MaxAssignmentCountLead: 1,
+                    MinimumEtaSavingSeconds: 20.0))
+                .SelectRobot(request));
+        Assert.Equal(
+            "R01",
+            new FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                new FairnessBoundedTrafficAwareAssignmentOptions(
+                    MaxAssignmentCountLead: 0,
+                    MinimumEtaSavingSeconds: 5.0))
+                .SelectRobot(request));
+    }
+
+    [Fact]
+    public void FairnessBoundedPolicy_IsCreatableByStableId()
+    {
+        var options =
+            new FairnessBoundedTrafficAwareAssignmentOptions(
+                MaxAssignmentCountLead: 2,
+                MinimumEtaSavingSeconds: 7.5);
+        FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy policy =
+            Assert.IsType<
+                FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy>(
+            TaskAssignmentPolicyFactory.CreateById(
+                nameof(FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy),
+                options));
+
+        Assert.Equal(options, policy.Options);
+    }
+
+    [Fact]
+    public void ScenarioComposition_PassesTuningToBoundedFairnessPolicy()
+    {
+        AlgorithmProfile profile =
+            AlgorithmProfile.SortingApplicationDefault
+                .WithTaskAssignmentPolicyId(
+                    nameof(
+                        FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy));
+        using SortingScenario scenario =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                ShowcaseVenue.Default,
+                robotCount: 4,
+                SortingScenario.DefaultAccelerationMps2,
+                SortingScenario.DefaultAngularSpeedDegPerSec,
+                profile,
+                scenarioTuning: new ScenarioTuningOptions(
+                    AssignmentFairnessMaxAssignmentCountLead: 2,
+                    AssignmentMinimumEtaSavingSeconds: 7.5));
+
+        FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy policy =
+            Assert.IsType<
+                FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy>(
+                scenario.Dispatcher.AssignmentPolicy);
+        Assert.Equal(2, policy.Options.MaxAssignmentCountLead);
+        Assert.Equal(7.5, policy.Options.MinimumEtaSavingSeconds);
     }
 
     [Fact]

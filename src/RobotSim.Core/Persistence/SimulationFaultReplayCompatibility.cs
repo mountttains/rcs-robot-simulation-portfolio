@@ -299,6 +299,24 @@ public static class SimulationFaultReplayCompatibility
             expected.RelayAfterDrop.ToString(),
             current.RelayAfterDrop.ToString(),
             "卸货后接力");
+        CompareWarning(
+            differences,
+            "IDLE_EVACUATION",
+            $"{expected.EnableIdleEvacuation}:" +
+            $"{expected.IdleEvacuationDelayTicks}:" +
+            $"{expected.IdleEvacuationBufferRadiusCells}",
+            $"{current.EnableIdleEvacuation}:" +
+            $"{current.IdleEvacuationDelayTicks}:" +
+            $"{current.IdleEvacuationBufferRadiusCells}",
+            "任务后空闲离场");
+        CompareWarning(
+            differences,
+            "TIME_WINDOW_LEASE",
+            $"{expected.TimeWindowLeaseEnabled}:" +
+            $"{expected.TimeWindowLease?.ToString() ?? "-"}",
+            $"{current.TimeWindowLeaseEnabled}:" +
+            $"{current.TimeWindowLease?.ToString() ?? "-"}",
+            "跨拍时间窗租约");
 
         return new SimulationFaultReplayCompatibilityResult(
             differences.All(difference =>

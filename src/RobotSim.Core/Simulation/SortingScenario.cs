@@ -103,6 +103,7 @@ public sealed class SortingScenario : IDisposable
     private readonly string _mapFingerprint;
     private readonly string _algorithmProfileId;
     private readonly int? _maxOpenTasksOverride;
+    private readonly int _taskQueueDepthPerRobot;
     private readonly bool _usesGlobalTrafficPlanning;
 
     private double _maxSpeedMps;
@@ -128,7 +129,8 @@ public sealed class SortingScenario : IDisposable
         ITaskReturnPolicy? returnPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
         FleetTuningOptions? fleetTuning = null,
-        int? maxOpenTasks = null)
+        int? maxOpenTasks = null,
+        ScenarioTuningOptions? scenarioTuning = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanner);
         ArgumentNullException.ThrowIfNull(trafficPolicy);
@@ -151,7 +153,31 @@ public sealed class SortingScenario : IDisposable
         Venue = venue ?? ShowcaseVenue.Default;
         Map = Venue.Map;
         _mapFingerprint = GridMapFingerprint.Compute(Map);
-        Stations = Venue.Stations;
+        ScenarioTuningOptions resolvedTuning =
+            scenarioTuning ?? ScenarioTuningOptions.Default;
+        resolvedTuning.Validate();
+        RealtimeEtaShadow = new RealtimeEtaShadowTracker(
+            Map,
+            resolvedTuning.RealtimeEtaShadow ??
+            RealtimeEtaShadowOptions.Default);
+        StationMap stations = Venue.Stations;
+        if (resolvedTuning.PickupServiceCapacity is { } pickupCapacity)
+        {
+            stations = stations.WithServiceCapacity(
+                StationKind.Pickup,
+                pickupCapacity);
+        }
+
+        if (resolvedTuning.DropServiceCapacity is { } dropCapacity)
+        {
+            stations = stations.WithServiceCapacity(
+                StationKind.Drop,
+                dropCapacity);
+        }
+
+        Stations = stations;
+        _taskQueueDepthPerRobot =
+            resolvedTuning.TaskQueueDepthPerRobot;
 
         _standbyCells = Venue.StandbyCells.ToArray();
         _standbyCellsView = Array.AsReadOnly(_standbyCells);
@@ -164,7 +190,31 @@ public sealed class SortingScenario : IDisposable
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
         _maxOpenTasksOverride = maxOpenTasks;
         _usesGlobalTrafficPlanning =
-            trafficScheduler is AcyclicTrafficScheduler;
+            UsesAcyclicTrafficScheduler(trafficScheduler);
+        ITrafficScheduler resolvedTrafficScheduler =
+            trafficScheduler ?? new SequentialTrafficScheduler();
+        bool enableTimeWindowLease =
+            resolvedTuning.EnableTimeWindowLease ??
+            FleetScaleStrategyPresets.RecommendsTimeWindowLease(
+                Venue,
+                robotCount,
+                resolvedTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
+                Venue.RecommendedTimeWindowLeaseMaxRobotCount) &&
+            UsesAcyclicTrafficScheduler(
+                resolvedTrafficScheduler);
+        if (enableTimeWindowLease &&
+            resolvedTrafficScheduler is not
+                PersistentTimeWindowTrafficScheduler)
+        {
+            resolvedTrafficScheduler =
+                new PersistentTimeWindowTrafficScheduler(
+                    resolvedTrafficScheduler,
+                    resolvedTuning.TimeWindowLease ??
+                    TimeWindowLeaseOptions.Recommended);
+        }
+        TimeWindowLeaseScheduler =
+            resolvedTrafficScheduler as
+                PersistentTimeWindowTrafficScheduler;
         _algorithmProfileId = PolicyIdentityText.Normalize(
             algorithmProfileId,
             nameof(algorithmProfileId));
@@ -182,15 +232,105 @@ public sealed class SortingScenario : IDisposable
         // 转弯/路口仍扩展为入口、控制点、出口的原子保护区。
         // 以上仍是暂定候选，数据与限制见 FleetTuningOptions 和 ADR-0022。
         SortingDispatcher? dispatcher = null;
+        bool eventReplanEnabled =
+            resolvedTuning.EnableGoalReleaseReplanning ||
+            resolvedTuning.EnableBlockedEventReplanning;
         FleetTuningOptions resolvedFleetTuning =
             fleetTuning
             ?? (_usesGlobalTrafficPlanning
                 ? FleetTuningOptions.IntersectionAwareFallback with
                 {
-                    EventDrivenReplanning = false,
-                    MaxEventReplansPerGoal = 0,
+                    EventDrivenReplanning =
+                        eventReplanEnabled,
+                    MaxEventReplansPerGoal =
+                        eventReplanEnabled ? 1 : 0,
+                    EventReplanTrigger =
+                        resolvedTuning.EnableBlockedEventReplanning
+                            ? EventReplanTrigger.Blocked
+                            : EventReplanTrigger.TargetGoalCellCleared,
                 }
                 : FleetTuningOptions.IntersectionAwareFallback);
+        FleetScaleStrategyResolution strategyPreset =
+            FleetScaleStrategyPresets.Resolve(
+                Venue,
+                robotCount,
+                resolvedFleetTuning,
+                resolvedTuning.EnableFleetScaleStrategyPreset,
+                resolvedTuning.DenseFleetThreshold);
+        resolvedFleetTuning = strategyPreset.Tuning;
+        if (resolvedTuning.TrafficAwarePlanning is { } trafficAware)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with { TrafficAwarePlanning = trafficAware };
+        }
+
+        if (resolvedTuning.UseHardTrafficBlockers is { } hardTrafficBlockers)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with
+                {
+                    UseHardTrafficBlockers = hardTrafficBlockers,
+                };
+        }
+
+        if (resolvedTuning.RetreatIntoPeersPath is { } retreatIntoPeersPath)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with
+                {
+                    RetreatIntoPeersPath = retreatIntoPeersPath,
+                };
+        }
+
+        if (resolvedTuning.AvoidDeadlockReentry is { } avoidDeadlockReentry)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with
+                {
+                    AvoidDeadlockReentry = avoidDeadlockReentry,
+                };
+        }
+
+        if (resolvedTuning.CooperativeEvacuation is { } cooperativeEvacuation)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with
+                {
+                    CooperativeEvacuation = cooperativeEvacuation,
+                };
+        }
+
+        if (resolvedTuning.ResetRecoveryBudgetAfterFailure is
+            { } resetRecoveryBudget)
+        {
+            resolvedFleetTuning =
+                resolvedFleetTuning with
+                {
+                    ResetRecoveryBudgetAfterFailure = resetRecoveryBudget,
+                };
+        }
+
+        resolvedFleetTuning = resolvedFleetTuning with
+        {
+            EnableRoutePlanningCache =
+                resolvedTuning.EnableRoutePlanningCache,
+            RoutePlanningCacheCapacity =
+                resolvedTuning.RoutePlanningCacheCapacity,
+        };
+        if (resolvedTuning.TrafficAwarePlanning is not null)
+        {
+            FleetScaleStrategyPresetId =
+                FleetScaleStrategyPresets.ExplicitOverridePresetId;
+            FleetScaleStrategyPresetExplanation =
+                "显式交通感知开关覆盖了车队规模预设。";
+        }
+        else
+        {
+            FleetScaleStrategyPresetId = strategyPreset.PresetId;
+            FleetScaleStrategyPresetExplanation =
+                strategyPreset.Explanation;
+        }
+
         Fleet = new FleetSimulation(
             Map,
             new IntersectionMap(Map),
@@ -207,7 +347,13 @@ public sealed class SortingScenario : IDisposable
             devicePortFactory: devicePortFactory,
             executionPreparationFrontierPolicy:
                 executionPreparationFrontierPolicy,
-            trafficScheduler: trafficScheduler);
+            trafficScheduler: resolvedTrafficScheduler,
+            pathSmoothingMode:
+                resolvedTuning.PathSmoothingMode ??
+                (resolvedTuning.EnablePathSmoothing == false
+                    ? PathSmoothingMode.Off
+                    : PathSmoothingMode.ObjectiveOnly),
+            realtimeEtaOptions: RealtimeEtaShadow.Options);
 
         AdmitRobots(
             robotCount,
@@ -225,7 +371,12 @@ public sealed class SortingScenario : IDisposable
             // 关闭接力完成 21 单、每单 43.3 m；开启接力完成 20 单、每单 39.2 m。
             // 「少跑」与「多完成」在本场景不是同一个目标，没有足够依据把它设为默认，
             // 因此先回到关闭（每单完成后经回流再到下一单），代码能力保留为候选。
-            RelayAfterDrop: false);
+            RelayAfterDrop: resolvedTuning.RelayAfterDrop ?? false,
+            EnableIdleEvacuation: resolvedTuning.EnableIdleEvacuation,
+            IdleEvacuationDelayTicks:
+                resolvedTuning.IdleEvacuationDelayTicks,
+            IdleEvacuationBufferRadiusCells:
+                resolvedTuning.IdleEvacuationBufferRadiusCells);
 
         dispatcher = new SortingDispatcher(
             Fleet,
@@ -242,6 +393,17 @@ public sealed class SortingScenario : IDisposable
 
     /// <summary>当前场地。</summary>
     public ShowcaseVenue Venue { get; }
+
+    public string FleetScaleStrategyPresetId { get; }
+
+    public string FleetScaleStrategyPresetExplanation { get; }
+
+    /// <summary>启用的跨拍时间窗租约调度器；未启用时为 null。</summary>
+    public PersistentTimeWindowTrafficScheduler?
+        TimeWindowLeaseScheduler { get; }
+
+    /// <summary>只读实时 ETA 影子层；不参与授权、预约或任务控制。</summary>
+    public RealtimeEtaShadowTracker RealtimeEtaShadow { get; }
 
     /// <summary>场地地图。与画布的 <c>Map</c> 是同一个实例。</summary>
     public GridMap Map { get; }
@@ -394,7 +556,17 @@ public sealed class SortingScenario : IDisposable
                 _dispatchOptions.StandbyCells?.ToArray()
                 ?? Array.Empty<GridPosition>()),
             TaskRepositoryState: repositoryState,
-            TaskRepositoryStateError: repositoryStateError);
+            TaskRepositoryStateError: repositoryStateError,
+            EnableIdleEvacuation:
+                _dispatchOptions.EnableIdleEvacuation,
+            IdleEvacuationDelayTicks:
+                _dispatchOptions.IdleEvacuationDelayTicks,
+            IdleEvacuationBufferRadiusCells:
+                _dispatchOptions.IdleEvacuationBufferRadiusCells,
+            TimeWindowLeaseEnabled:
+                TimeWindowLeaseScheduler is not null,
+            TimeWindowLease:
+                TimeWindowLeaseScheduler?.Options);
     }
 
     /// <summary>采集当前 TASK 任务与有界事件轨迹的持久化快照。</summary>
@@ -618,6 +790,12 @@ public sealed class SortingScenario : IDisposable
                 != currentTimeout
             || document.DispatchOptions.RelayAfterDrop
                 != _dispatchOptions.RelayAfterDrop
+            || document.DispatchOptions.EnableIdleEvacuation
+                != _dispatchOptions.EnableIdleEvacuation
+            || document.DispatchOptions.IdleEvacuationDelayTicks
+                != _dispatchOptions.IdleEvacuationDelayTicks
+            || document.DispatchOptions.IdleEvacuationBufferRadiusCells
+                != _dispatchOptions.IdleEvacuationBufferRadiusCells
             || document.DispatchOptions.StandbyCells.Count
                 != currentStandbyCells.Length
             || document.DispatchOptions.StandbyCells
@@ -1282,6 +1460,27 @@ public sealed class SortingScenario : IDisposable
             snapshot.Robots,
             deltaSeconds,
             snapshot.SimulatedSeconds);
+        ObserveRealtimeEta();
+    }
+
+    private void ObserveRealtimeEta()
+    {
+        var phases = new Dictionary<string, string>(
+            StringComparer.Ordinal);
+        foreach (SortingTask task in _dispatcher.Tasks)
+        {
+            if (!task.IsTerminal &&
+                task.AssignedRobotId is { } robotId)
+            {
+                phases[robotId] = task.State.ToString();
+            }
+        }
+
+        RealtimeEtaShadow.Observe(
+            Fleet.CaptureArrivalPredictionContexts(),
+            Fleet.CurrentTrafficRevision,
+            Fleet.CurrentPlanRevision,
+            phases);
     }
 
     /// <summary>采集当前场景的完整不可变投影。必须在场景所有者线程调用。</summary>
@@ -1291,7 +1490,8 @@ public sealed class SortingScenario : IDisposable
             Fleet,
             _dispatcher,
             AutoIssueEnabled,
-            CaptureExecutionProfile());
+            CaptureExecutionProfile(),
+            TimeWindowLeaseScheduler);
 
     /// <summary>采集当前实际生效的配置，供实验记录与后续实验比较使用。</summary>
     private ExperimentExecutionProfile CaptureExecutionProfile()
@@ -1311,6 +1511,12 @@ public sealed class SortingScenario : IDisposable
         int[] pickupQueueCellCounts = Stations.GetByKind(StationKind.Pickup)
             .Select(station => Stations.GetQueueCells(station.Id).Count)
             .ToArray();
+        int[] dropCapacities = Stations.GetByKind(StationKind.Drop)
+            .Select(station => station.ServiceCapacity)
+            .ToArray();
+        int[] dropQueueCellCounts = Stations.GetByKind(StationKind.Drop)
+            .Select(station => Stations.GetQueueCells(station.Id).Count)
+            .ToArray();
         var taskProfile = new ExperimentTaskProfile(
             _dispatchOptions.MaxTasksPerRobot,
             _dispatchOptions.NoProgressTimeoutSeconds is { } timeout && double.IsFinite(timeout)
@@ -1327,12 +1533,38 @@ public sealed class SortingScenario : IDisposable
             pickupQueueCellCounts.Length == 0
                 ? null
                 : pickupQueueCellCounts.Max(),
+            MinimumDropServiceCapacity:
+                dropCapacities.Length == 0 ? null : dropCapacities.Min(),
+            MaximumDropServiceCapacity:
+                dropCapacities.Length == 0 ? null : dropCapacities.Max(),
+            MinimumDropQueueCellCount:
+                dropQueueCellCounts.Length == 0
+                    ? null
+                    : dropQueueCellCounts.Min(),
+            MaximumDropQueueCellCount:
+                dropQueueCellCounts.Length == 0
+                    ? null
+                    : dropQueueCellCounts.Max(),
             InitialRobotPlacementPolicy:
                 _initialPlacementOptions.PolicyId,
             InitialRobotPlacementSeed:
                 _initialPlacementOptions.Seed,
             MaxOpenTasks:
-                _maxOpenTasksOverride);
+                MaxOpenTasksFor(Fleet.RobotCount),
+            TaskQueueDepthPerRobot:
+                _taskQueueDepthPerRobot,
+            IdleEvacuationEnabled:
+                _dispatchOptions.EnableIdleEvacuation,
+            IdleEvacuationDelayTicks:
+                _dispatchOptions.IdleEvacuationDelayTicks,
+            IdleEvacuationBufferRadiusCells:
+                _dispatchOptions.IdleEvacuationBufferRadiusCells,
+            RealtimeEtaShadow:
+                RealtimeEtaShadow.Options,
+            TimeWindowLeaseEnabled:
+                TimeWindowLeaseScheduler is not null,
+            TimeWindowLease:
+                TimeWindowLeaseScheduler?.Options);
         TaskPolicyProfile taskPolicies = CaptureTaskPolicyProfile();
 
         return new ExperimentExecutionProfile(
@@ -1360,7 +1592,11 @@ public sealed class SortingScenario : IDisposable
             MapFamilyName: Venue.MapFamilyName,
             MapVariantLabel: Venue.MapVariantLabel,
             MapVariantNumber: Venue.MapVariantNumber,
-            SourceMapVariantId: Venue.SourceVariantId);
+            SourceMapVariantId: Venue.SourceVariantId,
+            FleetScaleStrategyPresetId:
+                FleetScaleStrategyPresetId,
+            TrafficLayoutFingerprint:
+                Fleet.TrafficLayoutFingerprint);
     }
 
     private TaskPolicyProfile CaptureTaskPolicyProfile() =>
@@ -1421,7 +1657,9 @@ public sealed class SortingScenario : IDisposable
     /// </remarks>
     private int MaxOpenTasksFor(int robotCount) =>
         _maxOpenTasksOverride
-        ?? Math.Max(MaxOpenTasks, robotCount * QueueDepthPerRobot);
+        ?? Math.Max(
+            MaxOpenTasks,
+            robotCount * _taskQueueDepthPerRobot);
 
     /// <summary>
     /// 补一单；站点表为空等构造性错误时返回 false 而不是抛出，避免打断仿真帧。
@@ -1881,4 +2119,18 @@ public sealed class SortingScenario : IDisposable
                 result.Reason);
         }
     }
+
+    private static bool UsesAcyclicTrafficScheduler(
+        ITrafficScheduler? scheduler) =>
+        scheduler switch
+        {
+            AcyclicTrafficScheduler => true,
+            FixedLaneTrafficScheduler fixedLane =>
+                UsesAcyclicTrafficScheduler(
+                    fixedLane.InnerScheduler),
+            PersistentTimeWindowTrafficScheduler lease =>
+                UsesAcyclicTrafficScheduler(
+                    lease.InnerScheduler),
+            _ => false,
+        };
 }

@@ -40,6 +40,7 @@ public enum ExecutionPathStepStatus
     NoActivePath,
     Waiting,
     Deferred,
+    TimeWindowLeaseDeferred,
     Executing,
     PrefixReached,
     Arrived,
@@ -96,19 +97,24 @@ public sealed class PathExecutionController
     private readonly GridMap _map;
     private readonly IPathExecutionPlanner _planner;
     private readonly IRobotDevicePort? _devicePort;
+    private readonly ITimeWindowLeaseReservationValidator?
+        _timeWindowLeaseValidator;
     private readonly ManualRunScanner _manualRunScanner = new();
     private PreparedPathPlan? _preparedPath;
 
     public PathExecutionController(
         GridMap map,
         IPathExecutionPlanner planner,
-        IRobotDevicePort? devicePort = null)
+        IRobotDevicePort? devicePort = null,
+        ITimeWindowLeaseReservationValidator?
+            timeWindowLeaseValidator = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(planner);
         _map = map;
         _planner = planner;
         _devicePort = devicePort;
+        _timeWindowLeaseValidator = timeWindowLeaseValidator;
     }
 
     /// <summary>该机器人唯一的活动执行状态；只允许 Core 内部访问。</summary>
@@ -318,10 +324,11 @@ public sealed class PathExecutionController
             protectedCells,
             maxReservationCells);
         ValidateSegmentPlan(segment, route, State.PathIndex);
-        ReservationResult reservation = ReserveTraffic(
+        ReservationResult reservation = ReserveAutomaticTraffic(
             traffic,
             robotId,
-            segment.Cells);
+            segment.Cells,
+            tick);
 
         // 整段成功时保持原有一次性锁段；只有确实被阻时才尝试较小窗口。
         // 这样无冲突车流不承担持续换约成本，远距阻塞仍可先推进到保护区之前。
@@ -354,10 +361,12 @@ public sealed class PathExecutionController
             if (fallback.EffectiveReservationEndIndex <
                 segment.EffectiveReservationEndIndex)
             {
-                ReservationResult fallbackReservation = ReserveTraffic(
-                    traffic,
-                    robotId,
-                    fallback.Cells);
+                ReservationResult fallbackReservation =
+                    ReserveAutomaticTraffic(
+                        traffic,
+                        robotId,
+                        fallback.Cells,
+                        tick);
                 segment = fallback;
                 reservation = fallbackReservation;
             }
@@ -365,9 +374,20 @@ public sealed class PathExecutionController
 
         if (!reservation.IsGranted)
         {
-            State.BeginWaiting(tick);
-            State.RecordWaitingFor(reservation.BlockingRobotId);
-            State.ObserveBlockedCell(reservation.BlockingCell, tick);
+            if (reservation.Outcome ==
+                ReservationOutcome.RejectedByTimeWindowLease)
+            {
+                // 租约缺失是条件准入暂缓，不是已经观测到某台车占用；
+                // 不能伪造等待归因或阻塞格，否则会破坏等待元数据不变量。
+                State.ClearWaiting();
+                State.ClearBlockedCell();
+            }
+            else
+            {
+                State.BeginWaiting(tick);
+                State.RecordWaitingFor(reservation.BlockingRobotId);
+                State.ObserveBlockedCell(reservation.BlockingCell, tick);
+            }
             return new SegmentReservationAttempt(segment, reservation);
         }
 
@@ -499,10 +519,11 @@ public sealed class PathExecutionController
             return false;
         }
 
-        ReservationResult reservation = ReserveTraffic(
+        ReservationResult reservation = ReserveAutomaticTraffic(
             traffic,
             robotId,
             continuation.Cells,
+            tick,
             recordWaitRelation: false);
         if (!reservation.IsGranted ||
             !State.TryExtendMovingSegment(
@@ -1077,7 +1098,10 @@ public sealed class PathExecutionController
             if (!reservation.IsGranted)
             {
                 return new ExecutionPathStepResult(
-                    ExecutionPathStepStatus.Waiting);
+                    reservation.Result.Outcome ==
+                        ReservationOutcome.RejectedByTimeWindowLease
+                        ? ExecutionPathStepStatus.TimeWindowLeaseDeferred
+                        : ExecutionPathStepStatus.Waiting);
             }
         }
 
@@ -2576,12 +2600,90 @@ public sealed class PathExecutionController
         ITrafficPolicy traffic,
         string robotId,
         IReadOnlyList<GridPosition> segment,
+        bool recordWaitRelation = true) =>
+        ReserveTrafficCore(
+            traffic,
+            robotId,
+            segment,
+            recordWaitRelation,
+            Array.Empty<string>());
+
+    /// <summary>
+    /// 自动段进入 TRAF 的硬门禁；人工、退让、恢复和当前格收缩继续走
+    /// <see cref="ReserveTraffic"/>，不要求伪造自动租约。
+    /// </summary>
+    private ReservationResult ReserveAutomaticTraffic(
+        ITrafficPolicy traffic,
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        long tick,
         bool recordWaitRelation = true)
+    {
+        if (tick < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(tick));
+        }
+        ArgumentNullException.ThrowIfNull(segment);
+        if (segment.Count == 0)
+        {
+            throw new ArgumentException(
+                "自动预约段不能为空。",
+                nameof(segment));
+        }
+
+        IReadOnlyList<string> leaseTokens =
+            Array.Empty<string>();
+        if (_timeWindowLeaseValidator is { } leaseValidator &&
+            !leaseValidator.TryValidateReservation(
+                robotId,
+                segment[0],
+                segment,
+                State.PathRevision,
+                tick,
+                out leaseTokens))
+        {
+            return new ReservationResult(
+                ReservationOutcome.RejectedByTimeWindowLease);
+        }
+        if (leaseTokens is null)
+        {
+            throw new InvalidOperationException(
+                "时间窗租约校验器通过后返回了 null 令牌集合。");
+        }
+        if (leaseTokens.Count > 0)
+        {
+            new ReservationResult(
+                ReservationOutcome.Granted,
+                LeaseTokens: leaseTokens)
+                .ValidateFor(robotId, nameof(leaseTokens));
+        }
+
+        return ReserveTrafficCore(
+            traffic,
+            robotId,
+            segment,
+            recordWaitRelation,
+            leaseTokens);
+    }
+
+    private ReservationResult ReserveTrafficCore(
+        ITrafficPolicy traffic,
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        bool recordWaitRelation,
+        IReadOnlyList<string> leaseTokens)
     {
         ReservationResult reservation = traffic.TryReserve(
             robotId,
             segment,
             recordWaitRelation);
+        if (reservation.IsGranted && leaseTokens.Count > 0)
+        {
+            reservation = reservation with
+            {
+                LeaseTokens = leaseTokens,
+            };
+        }
         reservation.ValidateFor(robotId, nameof(reservation));
         if (reservation.BlockingCell is { } blockingCell)
         {

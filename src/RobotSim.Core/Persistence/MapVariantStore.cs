@@ -10,6 +10,11 @@ public sealed record MapVariantCatalogResult(
     IReadOnlyList<ShowcaseVenue> Variants,
     IReadOnlyList<string> Problems);
 
+public sealed record MapVariantDocumentReadResult(
+    bool Success,
+    ShowcaseVenue? Venue,
+    string? Problem);
+
 /// <summary>应用托管的不可变地图版本存储。</summary>
 public interface IMapVariantStore
 {
@@ -56,6 +61,45 @@ public sealed class JsonMapVariantStore : IMapVariantStore
         "map-variants");
 
     public string Directory { get; }
+
+    /// <summary>
+    /// 读取单个正式地图版本文档，保留版本标识、工作区和来源版本。
+    /// 这用于用户显式选择已保存版本文档时的恢复，不等同于普通地图导入。
+    /// </summary>
+    public static async Task<MapVariantDocumentReadResult>
+        ReadPortableDocumentAsync(
+            string path,
+            CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        try
+        {
+            string json = await BoundedTextFileReader
+                .ReadAllTextAsync(
+                    path,
+                    MaxDocumentBytes,
+                    "地图版本文件",
+                    cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new MapVariantDocumentReadResult(
+                true,
+                Read(json, expectedFilePath: path),
+                null);
+        }
+        catch (Exception exception) when (
+            exception is IOException
+            or UnauthorizedAccessException
+            or InvalidDataException
+            or ArgumentException
+            or InvalidOperationException)
+        {
+            return new MapVariantDocumentReadResult(
+                false,
+                null,
+                exception.Message);
+        }
+    }
 
     public async Task<MapVariantCatalogResult> LoadAllAsync(
         CancellationToken cancellationToken = default)
@@ -180,7 +224,8 @@ public sealed class JsonMapVariantStore : IMapVariantStore
             variant.Map,
             variant.Stations,
             variant.Name,
-            variant.Zones);
+            variant.Zones,
+            variant.TrafficLayout);
         MapFileDto map = JsonSerializer.Deserialize<MapFileDto>(
                 mapJson,
                 SerializerOptions)
@@ -339,7 +384,9 @@ public sealed class JsonMapVariantStore : IMapVariantStore
                 mapResult.Stations!,
                 mapResult.Zones!,
                 lanes,
-                generationSeed: null);
+                generationSeed: null,
+                trafficLayout:
+                    mapResult.TrafficLayout);
         }
         catch (Exception exception) when (
             exception is ArgumentException

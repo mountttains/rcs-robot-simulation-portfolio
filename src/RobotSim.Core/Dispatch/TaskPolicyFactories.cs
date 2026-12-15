@@ -13,7 +13,9 @@ public static class TaskAssignmentPolicyFactory
 
     public static ITaskAssignmentPolicy CreateDefault() => Create();
 
-    public static ITaskAssignmentPolicy CreateById(string policyId)
+    public static ITaskAssignmentPolicy CreateById(
+        string policyId,
+        FairnessBoundedTrafficAwareAssignmentOptions? fairnessOptions = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(policyId);
         ITaskAssignmentPolicy policy = policyId.Trim() switch
@@ -26,6 +28,9 @@ public static class TaskAssignmentPolicyFactory
                 new LeastAssignedNearestIdleRobotAssignmentPolicy(),
             nameof(LeastAssignedTrafficAwareIdleRobotAssignmentPolicy) =>
                 new LeastAssignedTrafficAwareIdleRobotAssignmentPolicy(),
+            nameof(FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy) =>
+                new FairnessBoundedTrafficAwareIdleRobotAssignmentPolicy(
+                    fairnessOptions),
             _ => throw new ArgumentException(
                 $"未知任务分配策略 {policyId}。",
                 nameof(policyId)),
