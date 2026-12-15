@@ -57,9 +57,10 @@ public sealed class StrategyDefaultAblationExperimentTests(
                 new ScenarioTuningOptions(
                     RelayAfterDrop: true)),
             new(
-                "goal-release-replan-off",
+                "blocked-event-replan-off",
                 new ScenarioTuningOptions(
-                    EnableGoalReleaseReplanning: false)),
+                    EnableGoalReleaseReplanning: false,
+                    EnableBlockedEventReplanning: false)),
         ];
         var results = new List<StrategyResult>();
 

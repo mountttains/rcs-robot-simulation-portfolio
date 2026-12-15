@@ -209,7 +209,8 @@ public sealed record ExperimentExecutionProfile
         string? MapVariantLabel = null,
         int? MapVariantNumber = null,
         string? SourceMapVariantId = null,
-        string? FleetScaleStrategyPresetId = null)
+        string? FleetScaleStrategyPresetId = null,
+        string? TrafficLayoutFingerprint = null)
     {
         ArgumentNullException.ThrowIfNull(Map);
         ArgumentNullException.ThrowIfNull(FleetTuning);
@@ -361,6 +362,17 @@ public sealed record ExperimentExecutionProfile
         this.SourceMapVariantId = SourceMapVariantId;
         this.FleetScaleStrategyPresetId =
             FleetScaleStrategyPresetId;
+        if (TrafficLayoutFingerprint is not null
+            && (TrafficLayoutFingerprint.Length != 64
+                || !TrafficLayoutFingerprint.All(
+                    char.IsAsciiHexDigit)))
+        {
+            throw new ArgumentException(
+                "固定交通布局指纹必须是 SHA-256 十六进制文本。",
+                nameof(TrafficLayoutFingerprint));
+        }
+        this.TrafficLayoutFingerprint =
+            TrafficLayoutFingerprint;
 
         ValidatePolicyIdentities();
         FleetTuning.Validate();
@@ -415,6 +427,9 @@ public sealed record ExperimentExecutionProfile
     public string? SourceMapVariantId { get; }
 
     public string? FleetScaleStrategyPresetId { get; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TrafficLayoutFingerprint { get; }
 
     internal void ValidatePolicyIdentities()
     {

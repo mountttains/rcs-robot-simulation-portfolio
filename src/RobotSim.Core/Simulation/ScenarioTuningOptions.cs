@@ -1,3 +1,4 @@
+using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Traffic;
 
@@ -33,9 +34,19 @@ public sealed record ScenarioTuningOptions(
     int? RecommendedTimeWindowLeaseMaxRobotCount = null,
     RealtimeEtaShadowOptions? RealtimeEtaShadow = null,
     bool? EnableTimeWindowLease = null,
-    TimeWindowLeaseOptions? TimeWindowLease = null)
+    TimeWindowLeaseOptions? TimeWindowLease = null,
+    bool? EnableFixedLaneTraffic = null,
+    IReadOnlyList<ManualTrafficLaneDirection>?
+        ManualTrafficLaneDirections = null,
+    bool EnableBlockedEventReplanning = false)
 {
-    public static ScenarioTuningOptions Default { get; } = new();
+    /// <summary>
+    /// 排序应用默认配置。显式构造 <see cref="ScenarioTuningOptions"/> 且未指定
+    /// <see cref="EnableBlockedEventReplanning"/> 时仍保持 false，避免改变既有实验
+    /// 调参基线；应用入口通过本属性默认启用首次受阻受控改道。
+    /// </summary>
+    public static ScenarioTuningOptions Default { get; } =
+        new(EnableBlockedEventReplanning: true);
 
     internal void Validate()
     {
@@ -104,6 +115,17 @@ public sealed record ScenarioTuningOptions(
         }
 
         TimeWindowLease?.Validate();
+        if (ManualTrafficLaneDirections?.Any(item =>
+                item is null) == true
+            || ManualTrafficLaneDirections
+                ?.GroupBy(item =>
+                    (item.Axis, item.Coordinate))
+                .Any(group => group.Count() > 1) == true)
+        {
+            throw new ArgumentException(
+                "人工固定车道方向不得包含 null 或重复的行/列。",
+                nameof(ManualTrafficLaneDirections));
+        }
 
         if (EnablePathSmoothing is { } enabled &&
             PathSmoothingMode is { } mode &&
@@ -113,6 +135,13 @@ public sealed record ScenarioTuningOptions(
             throw new ArgumentException(
                 "EnablePathSmoothing 与 PathSmoothingMode 的开关语义冲突。",
                 nameof(PathSmoothingMode));
+        }
+
+        if (EnableGoalReleaseReplanning &&
+            EnableBlockedEventReplanning)
+        {
+            throw new ArgumentException(
+                "目标释放回切与首次受阻受控改道不能同时启用。");
         }
     }
 

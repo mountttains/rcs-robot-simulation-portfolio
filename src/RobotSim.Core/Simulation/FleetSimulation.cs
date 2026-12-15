@@ -425,6 +425,7 @@ public sealed class FleetSimulation : IDisposable
     private Dictionary<string, IReadOnlyList<GridPosition>>? _batchPlanningShadow;
     private Dictionary<GridPosition, string>? _batchPlanningSegmentOwners;
     private long _tickCount;
+    private long _fixedLaneDirectionRejectionCount;
     private double _simulatedSeconds;
     private int _deadlockRecoveryCount;
     private int _deadlockAutoRetryCount;
@@ -715,6 +716,7 @@ public sealed class FleetSimulation : IDisposable
         }
 
         _tickCount = tickCount;
+        _fixedLaneDirectionRejectionCount = 0;
         _simulatedSeconds = simulatedSeconds;
     }
 
@@ -1194,6 +1196,13 @@ public sealed class FleetSimulation : IDisposable
     /// <summary>当前全局交通调度策略稳定标识。</summary>
     public string TrafficSchedulerPolicyId => _trafficSchedulerPolicyId;
 
+    public string? TrafficLayoutFingerprint =>
+        (_trafficScheduler as ITrafficLayoutIdentity)?
+            .TrafficLayoutFingerprint;
+
+    public long FixedLaneDirectionRejectionCount =>
+        _fixedLaneDirectionRejectionCount;
+
     /// <summary>当前死锁受害者选择策略。</summary>
     internal IDeadlockVictimPolicy DeadlockVictimPolicy =>
         _deadlockVictimPolicy;
@@ -1327,7 +1336,11 @@ public sealed class FleetSimulation : IDisposable
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
-                robot.Rotation.AngularSpeedDegPerSec));
+                robot.Rotation.AngularSpeedDegPerSec),
+            ForbiddenTransitions:
+                (_trafficScheduler as
+                    ITrafficSchedulingTransitionGuidance)?
+                    .CreateForbiddenTransitions());
         if (!_tuning.TrafficAwarePlanning)
         {
             PathResult plain = PlanWithPathPort(request);
@@ -4616,7 +4629,11 @@ public sealed class FleetSimulation : IDisposable
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
-                robot.Rotation.AngularSpeedDegPerSec));
+                robot.Rotation.AngularSpeedDegPerSec),
+            ForbiddenTransitions:
+                (_trafficScheduler as
+                    ITrafficSchedulingTransitionGuidance)?
+                    .CreateForbiddenTransitions());
     }
 
     private IReadOnlyDictionary<GridPosition, int>?
@@ -5155,7 +5172,10 @@ public sealed class FleetSimulation : IDisposable
             _tickCount,
             robots.AsReadOnly(),
             _mapFingerprint,
-            _traffic.Revision);
+            _traffic.Revision,
+            trafficLayoutFingerprint:
+                (_trafficScheduler as ITrafficLayoutIdentity)?
+                    .TrafficLayoutFingerprint);
     }
 
     private TrafficSchedulingRobotContext
@@ -5288,7 +5308,11 @@ public sealed class FleetSimulation : IDisposable
                 : null,
             pathRevision:
                 plan.Execution.PathRevision,
-            cellTimeEstimates: cellTimeEstimates);
+            cellTimeEstimates: cellTimeEstimates,
+            recoveryAttempts: plan.Deadlock.RecoveryAttempts,
+            isRecovering:
+                plan.State == DispatchState.Recovering
+                || plan.Execution.HasDeadlockRetreat);
     }
 
     private int EstimatedTicksPerCell(AgvRobot robot)
@@ -5756,14 +5780,21 @@ public sealed class FleetSimulation : IDisposable
     /// 前车预计在退让冷却窗内离开时，先保持等待，不启动逐格退让。
     /// </summary>
     /// <remarks>
-    /// 等待窗复用 <see cref="FleetTuningOptions.RetreatCooldownTicks"/>：它与应用默认
-    /// 一秒冷却一致。窗口耗尽后仍按原死锁策略选受害者，不会无限等待。
+    /// 普通策略最多复用退让冷却窗；固定车道恢复需要尽快释放单列，观察窗最多
+    /// 4 tick（0.2秒）。窗口耗尽后仍按原死锁策略选受害者，不会无限等待。
     /// </remarks>
     private bool ShouldWaitForQuickBlockerRelease(
         IReadOnlyList<string> cycle)
     {
+        int quickReleaseWaitTicks =
+            _trafficScheduler is
+                ITrafficSchedulingTransitionGuidance
+                ? Math.Min(
+                    _tuning.RetreatCooldownTicks,
+                    4)
+                : _tuning.RetreatCooldownTicks;
         double maximumReleaseSeconds =
-            _tuning.RetreatCooldownTicks * StepSeconds;
+            quickReleaseWaitTicks * StepSeconds;
         foreach (string robotId in cycle)
         {
             RobotPlan plan = _plans[robotId];
@@ -5788,7 +5819,7 @@ public sealed class FleetSimulation : IDisposable
                 plan.BeginDeadlockRetreatWait(_tickCount);
             }
             if (_tickCount - plan.DeadlockRetreatWaitSinceTick <
-                _tuning.RetreatCooldownTicks)
+                quickReleaseWaitTicks)
             {
                 return true;
             }
@@ -6040,10 +6071,23 @@ public sealed class FleetSimulation : IDisposable
             {
                 GridPosition first = route[routeIndex - 1];
                 if (IsAdjacent(currentCell, first) &&
+                    TrafficTransitionRules.IsAllowed(
+                        _trafficScheduler,
+                        currentCell,
+                        first) &&
                     IsCandidate(first))
                 {
                     for (int i = routeIndex - 1; i >= 0; i--)
                     {
+                        if (!TrafficTransitionRules
+                                .IsHistoricalRetreatAllowed(
+                                    _trafficScheduler,
+                                    route,
+                                    routeIndex,
+                                    i))
+                        {
+                            continue;
+                        }
                         GridPosition cell = route[i];
                         if (!IsCandidate(cell))
                         {
@@ -6083,7 +6127,11 @@ public sealed class FleetSimulation : IDisposable
 
             foreach (GridPosition neighbor in neighbors)
             {
-                if (!IsCandidate(neighbor) ||
+                if (!TrafficTransitionRules.IsAllowed(
+                        _trafficScheduler,
+                        currentCell,
+                        neighbor) ||
+                    !IsCandidate(neighbor) ||
                     IsOnRouteAhead(route, routeIndex, neighbor))
                 {
                     continue;
@@ -6272,7 +6320,11 @@ public sealed class FleetSimulation : IDisposable
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
-                robot.Rotation.AngularSpeedDegPerSec));
+                robot.Rotation.AngularSpeedDegPerSec),
+            ForbiddenTransitions:
+                (_trafficScheduler as
+                    ITrafficSchedulingTransitionGuidance)?
+                    .CreateForbiddenTransitions());
         PathResult result = PlanWithPathPort(request);
 
         if (_tuning.TrafficAwarePlanning)
@@ -6450,6 +6502,18 @@ public sealed class FleetSimulation : IDisposable
         if (currentCell == retreat.Target)
         {
             CompleteRetreat(robot, plan, retreat);
+            return false;
+        }
+
+        if (!TrafficTransitionRules.IsAllowed(
+                _trafficScheduler,
+                currentCell,
+                step))
+        {
+            AbortRetreat(
+                robot.RobotId,
+                plan,
+                currentCell);
             return false;
         }
 
@@ -6794,11 +6858,35 @@ public sealed class FleetSimulation : IDisposable
         }
     }
 
-    private ReservationResult TryReserveTraffic(
+    internal ReservationResult TryReserveTraffic(
         string robotId,
         IReadOnlyList<GridPosition> segment,
         bool recordWaitRelation = true)
     {
+        if (_trafficScheduler is
+                ITrafficSchedulingTransitionGuidance guidance)
+        {
+            IReadOnlySet<(
+                GridPosition From,
+                GridPosition To)> forbidden =
+                    guidance.CreateForbiddenTransitions();
+            for (int index = 1;
+                 index < segment.Count;
+                 index++)
+            {
+                if (forbidden.Contains(
+                        (segment[index - 1],
+                         segment[index])))
+                {
+                    _fixedLaneDirectionRejectionCount =
+                        SaturatingIncrement(
+                            _fixedLaneDirectionRejectionCount);
+                    return new ReservationResult(
+                        ReservationOutcome
+                            .RejectedByFixedLaneDirection);
+                }
+            }
+        }
         ReservationResult result = _traffic.TryReserve(
             robotId,
             segment,
@@ -7620,7 +7708,11 @@ public sealed class FleetSimulation : IDisposable
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
-                robot.Rotation.AngularSpeedDegPerSec));
+                robot.Rotation.AngularSpeedDegPerSec),
+            ForbiddenTransitions:
+                (_trafficScheduler as
+                    ITrafficSchedulingTransitionGuidance)?
+                    .CreateForbiddenTransitions());
         PathResult? shortestBaseline = null;
         if (maxExtraPathCells is not null)
         {
@@ -8712,7 +8804,11 @@ public sealed class FleetSimulation : IDisposable
             Motion: new PathMotionParameters(
                 robot.LinearMotion.MaxSpeedMps,
                 robot.LinearMotion.AccelerationMps2,
-                robot.Rotation.AngularSpeedDegPerSec));
+                robot.Rotation.AngularSpeedDegPerSec),
+            ForbiddenTransitions:
+                (_trafficScheduler as
+                    ITrafficSchedulingTransitionGuidance)?
+                    .CreateForbiddenTransitions());
         int currentCost = PathCostModel.EvaluatePathCost(
             request,
             currentRemaining);

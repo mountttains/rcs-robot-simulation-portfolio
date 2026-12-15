@@ -386,6 +386,14 @@ public static class ExperimentRecordReader
             throw new InvalidDataException(
                 "实验执行配置包含无效地图指纹算法或 SHA-256 指纹。");
         }
+        if (profile.TrafficLayoutFingerprint is { } layoutFingerprint
+            && (layoutFingerprint.Length != 64
+                || !layoutFingerprint.All(
+                    char.IsAsciiHexDigit)))
+        {
+            throw new InvalidDataException(
+                "实验执行配置包含无效的固定交通布局 SHA-256 指纹。");
+        }
 
         long totalCells =
             (long)profile.Map.Rows * profile.Map.Columns;

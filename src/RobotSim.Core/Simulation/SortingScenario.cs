@@ -190,7 +190,7 @@ public sealed class SortingScenario : IDisposable
         _angularSpeedDegPerSec = angularSpeedDegPerSec;
         _maxOpenTasksOverride = maxOpenTasks;
         _usesGlobalTrafficPlanning =
-            trafficScheduler is AcyclicTrafficScheduler;
+            UsesAcyclicTrafficScheduler(trafficScheduler);
         ITrafficScheduler resolvedTrafficScheduler =
             trafficScheduler ?? new SequentialTrafficScheduler();
         bool enableTimeWindowLease =
@@ -200,7 +200,8 @@ public sealed class SortingScenario : IDisposable
                 robotCount,
                 resolvedTuning.RecommendedTimeWindowLeaseMaxRobotCount ??
                 Venue.RecommendedTimeWindowLeaseMaxRobotCount) &&
-            resolvedTrafficScheduler is AcyclicTrafficScheduler;
+            UsesAcyclicTrafficScheduler(
+                resolvedTrafficScheduler);
         if (enableTimeWindowLease &&
             resolvedTrafficScheduler is not
                 PersistentTimeWindowTrafficScheduler)
@@ -231,17 +232,22 @@ public sealed class SortingScenario : IDisposable
         // 转弯/路口仍扩展为入口、控制点、出口的原子保护区。
         // 以上仍是暂定候选，数据与限制见 FleetTuningOptions 和 ADR-0022。
         SortingDispatcher? dispatcher = null;
+        bool eventReplanEnabled =
+            resolvedTuning.EnableGoalReleaseReplanning ||
+            resolvedTuning.EnableBlockedEventReplanning;
         FleetTuningOptions resolvedFleetTuning =
             fleetTuning
             ?? (_usesGlobalTrafficPlanning
                 ? FleetTuningOptions.IntersectionAwareFallback with
                 {
                     EventDrivenReplanning =
-                        resolvedTuning.EnableGoalReleaseReplanning,
+                        eventReplanEnabled,
                     MaxEventReplansPerGoal =
-                        resolvedTuning.EnableGoalReleaseReplanning ? 1 : 0,
+                        eventReplanEnabled ? 1 : 0,
                     EventReplanTrigger =
-                        EventReplanTrigger.TargetGoalCellCleared,
+                        resolvedTuning.EnableBlockedEventReplanning
+                            ? EventReplanTrigger.Blocked
+                            : EventReplanTrigger.TargetGoalCellCleared,
                 }
                 : FleetTuningOptions.IntersectionAwareFallback);
         FleetScaleStrategyResolution strategyPreset =
@@ -1588,7 +1594,9 @@ public sealed class SortingScenario : IDisposable
             MapVariantNumber: Venue.MapVariantNumber,
             SourceMapVariantId: Venue.SourceVariantId,
             FleetScaleStrategyPresetId:
-                FleetScaleStrategyPresetId);
+                FleetScaleStrategyPresetId,
+            TrafficLayoutFingerprint:
+                Fleet.TrafficLayoutFingerprint);
     }
 
     private TaskPolicyProfile CaptureTaskPolicyProfile() =>
@@ -2111,4 +2119,18 @@ public sealed class SortingScenario : IDisposable
                 result.Reason);
         }
     }
+
+    private static bool UsesAcyclicTrafficScheduler(
+        ITrafficScheduler? scheduler) =>
+        scheduler switch
+        {
+            AcyclicTrafficScheduler => true,
+            FixedLaneTrafficScheduler fixedLane =>
+                UsesAcyclicTrafficScheduler(
+                    fixedLane.InnerScheduler),
+            PersistentTimeWindowTrafficScheduler lease =>
+                UsesAcyclicTrafficScheduler(
+                    lease.InnerScheduler),
+            _ => false,
+        };
 }

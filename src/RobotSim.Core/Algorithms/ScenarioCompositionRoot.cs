@@ -1,5 +1,6 @@
 using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Dispatch;
+using RobotSim.Core.Map;
 using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Robots;
 using RobotSim.Core.Simulation;
@@ -64,6 +65,55 @@ public static class ScenarioCompositionRoot
         ITrafficScheduler resolvedTrafficScheduler =
             trafficScheduler
             ?? catalog.CreateTrafficScheduler(profile.Traffic);
+        bool explicitlyEnablesLease =
+            scenarioTuning?.EnableTimeWindowLease == true;
+        MapTrafficLayout? automaticFixedLayout =
+            explicitlyEnablesLease
+                ? null
+                : TrafficLayoutPresetCatalog
+                    .ResolveAutomaticLayout(
+                    resolvedVenue,
+                    robotCount);
+        IReadOnlyList<ManualTrafficLaneDirection>? manualLanes =
+            scenarioTuning?.ManualTrafficLaneDirections;
+        bool hasManualLanes =
+            manualLanes?.Any(item =>
+                item.Direction != 0) == true;
+        bool useFixedLaneTraffic =
+            scenarioTuning?.EnableFixedLaneTraffic == false
+                ? false
+                : hasManualLanes
+                    || scenarioTuning?.EnableFixedLaneTraffic == true
+                    || automaticFixedLayout is not null;
+        if (trafficScheduler is null
+            && useFixedLaneTraffic)
+        {
+            if (resolvedTrafficScheduler is not
+                AcyclicTrafficScheduler)
+            {
+                throw new InvalidOperationException(
+                    "固定车道约束要求内层为 Acyclic 全局交通调度器。");
+            }
+            MapTrafficLayout? layout =
+                hasManualLanes
+                    ? CreateManualTrafficLayout(
+                        resolvedVenue.Map,
+                        manualLanes!)
+                : automaticFixedLayout is not null
+                    ? automaticFixedLayout
+                : scenarioTuning?.EnableFixedLaneTraffic == true
+                    ? resolvedVenue.TrafficLayout
+                        ?? TrafficLayoutPresetCatalog
+                            .CreateExplicitLayout(
+                                resolvedVenue)
+                    : null;
+            resolvedTrafficScheduler =
+                new FixedLaneTrafficScheduler(
+                    resolvedTrafficScheduler,
+                    layout
+                    ?? throw new InvalidOperationException(
+                        "没有适用于当前场地和车数的固定交通布局预设。"));
+        }
         IDeadlockVictimPolicy deadlockVictimPolicy =
             catalog.CreateDeadlockVictimPolicy(profile.Deadlock);
         IPathExecutionPlanner executionPlanner =
@@ -209,4 +259,59 @@ public static class ScenarioCompositionRoot
         runState == SimulationRunState.Stopped
             ? null
             : $"路径算法只能在 Stopped 状态切换，当前状态为 {runState}。";
+
+    private static MapTrafficLayout CreateManualTrafficLayout(
+        GridMap map,
+        IReadOnlyList<ManualTrafficLaneDirection> directions)
+    {
+        var lanes = new List<FixedTrafficLane>();
+        foreach (ManualTrafficLaneDirection direction in
+                 directions.Where(item =>
+                     item.Direction != 0))
+        {
+            int limit = direction.Axis ==
+                    FixedTrafficLaneAxis.Column
+                ? map.Columns
+                : map.Rows;
+            if (direction.Coordinate < 0
+                || direction.Coordinate >= limit)
+            {
+                throw new InvalidOperationException(
+                    $"人工固定车道序号 {direction.Coordinate} 超出当前地图。");
+            }
+            int length = direction.Axis ==
+                    FixedTrafficLaneAxis.Column
+                ? map.Rows
+                : map.Columns;
+            var walkable = Enumerable.Range(0, length)
+                .Where(offset => direction.Axis ==
+                        FixedTrafficLaneAxis.Column
+                    ? map.IsWalkable(
+                        offset,
+                        direction.Coordinate)
+                    : map.IsWalkable(
+                        direction.Coordinate,
+                        offset))
+                .ToArray();
+            if (walkable.Length == 0
+                || walkable[^1] - walkable[0] + 1 !=
+                    walkable.Length)
+            {
+                throw new InvalidOperationException(
+                    $"人工固定的{(direction.Axis == FixedTrafficLaneAxis.Column ? "列" : "行")} " +
+                    $"{direction.Coordinate} 不是连续可通行通道，不能整条设为单向。");
+            }
+            lanes.Add(new FixedTrafficLane(
+                $"manual-{direction.Axis.ToString().ToLowerInvariant()}-{direction.Coordinate}",
+                direction.Axis,
+                direction.Coordinate,
+                walkable[0],
+                walkable[^1],
+                direction.Direction));
+        }
+        return new MapTrafficLayout(
+            map,
+            lanes,
+            Array.Empty<TrafficCrossingResource>());
+    }
 }
