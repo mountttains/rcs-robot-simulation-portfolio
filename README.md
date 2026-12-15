@@ -4,9 +4,9 @@
 
 > 项目目标不是“把机器人画出来”，而是让一组调度决策在可控条件下跑出可比较、可归因的结果。
 
-![运行中的 RCS 多机器人分拣仿真](docs/screenshots/monitor-running.jpg)
+![运行中的分拣中心 v3 多机器人仿真](docs/screenshots/monitor-running.jpg)
 
-上图来自最新 WinForms 程序：20 台机器人、运行 6 秒，任务看板、路径保留、车辆状态和实时吞吐同时可见。
+以上界面均来自最新 WinForms 程序的**分拣中心 v3**地图：20 台机器人运行 6 秒，任务看板、路径保留、车辆状态和实时吞吐同时可见。v3 地图快照见 [sorting-center-v3.json](docs/maps/sorting-center-v3.json)。
 
 ### 界面预览
 
