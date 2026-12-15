@@ -1,0 +1,13 @@
+robots,seeds,arm,completed,waiting_robot_ticks,recoveries,failed,conflicts,decision
+2,6,B,108,31,0,0,0,reject
+2,6,F,105,317,2,0,0,reject
+5,6,B,245,5596,32,0,0,mixed
+5,6,F,247,2470,13,0,0,mixed
+8,6,B,376,12928,60,0,0,reject
+8,6,F,364,9254,37,0,0,reject
+20,6,B,605,146093,433,0,0,baseline
+20,6,F,723,84479,233,0,0,candidate
+30,6,B,687,201459,492,0,0,baseline
+30,6,F,811,147207,293,0,0,candidate
+40,6,B,717,253541,548,0,0,baseline
+40,6,F,764,212848,316,4,0,reject

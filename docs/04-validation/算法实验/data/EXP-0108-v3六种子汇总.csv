@@ -1,0 +1,7 @@
+phase,arm,seeds,completed,waiting_robot_ticks,recoveries,failed,conflicts
+design,C0,20261240-20261242,28,836,5,0,0
+design,C2-v3,20261240-20261242,27,444,2,0,0
+independent,C0,20261243-20261245,27,1135,7,0,0
+independent,C2-v3,20261243-20261245,29,438,3,0,0
+all,C0,6-seeds,55,1971,12,0,0
+all,C2-v3,6-seeds,56,882,5,0,0

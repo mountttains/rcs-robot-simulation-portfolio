@@ -1,0 +1,16 @@
+phase,arm,fixed_lane,sliding_window,time_window_lease,seeds,completed,waiting_robot_ticks,recoveries,failed,conflicts
+design,B,0,0,0,3,25,910,3,0,0
+design,F,1,0,0,3,27,465,2,0,0
+design,W,0,1,0,3,25,2190,7,0,0
+design,T,0,0,1,3,26,422,1,0,0
+design,FW,1,1,0,3,28,1383,3,0,0
+design,FT,1,0,1,3,27,256,1,0,0
+design,WT,0,1,1,3,26,1762,4,0,0
+design,FWT,1,1,1,3,29,861,2,0,0
+independent,B,0,0,0,3,27,754,4,0,0
+independent,F,1,0,0,3,29,287,1,0,0
+independent,W,0,1,0,3,27,2334,9,0,0
+independent,T,0,0,1,3,29,125,0,0,0
+independent,FWT,1,1,1,3,31,960,1,0,0
+all,B,0,0,0,6,52,1664,7,0,0
+all,FWT,1,1,1,6,60,1821,3,0,0
