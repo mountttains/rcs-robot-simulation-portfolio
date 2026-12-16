@@ -1,0 +1,7 @@
+"arm","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","confirmed_progress","last_reason"
+"r3-5-direction-claim","20261290","6000","83","2","33687","50","0","61",""
+"r3-5-direction-claim","20261291","6000","97","0","28692","54","0","53",""
+"r3-5-direction-claim","20261292","6000","95","0","27739","58","0","61","dynamic-batch-entry-against-direction"
+"r3-5-direction-claim","20261293","6000","95","0","28834","47","0","48",""
+"r3-5-direction-claim","20261294","6000","94","0","31159","55","0","55",""
+"r3-5-direction-claim","20261295","6000","98","1","27325","50","0","55",""

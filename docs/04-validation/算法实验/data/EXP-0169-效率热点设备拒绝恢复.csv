@@ -1,0 +1,4 @@
+"arm","robots","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","confirmed_progress","execution_failures","injected_faults","final_members","failed_tasks"
+"efficiency-fault-20","20","20261290","6000","101","0","25219","50","0","58","1","1","R11@(5,3):Active->(4,3)",""
+"efficiency-fault-30","30","20261290","6000","102","0","37320","65","0","83","1","1","R13@(20,3):Active->",""
+"efficiency-fault-40","40","20261290","6000","110","0","44389","69","0","84","1","1","",""

@@ -1,0 +1,13 @@
+group,arm,completed,completed_by_seed,failed,waiting_robot_ticks,recovery_episodes,planned,granted,denied,released,active_end,path_reserved_deferred,cost_rejected,candidate_accepted,conflicts
+design,hard12,343,110/117/116,0,42064,235,0,0,0,0,0,0,0,0,0
+design,weight4,338,117/110/111,0,40581,231,0,0,0,0,0,0,0,0,0
+design,weight8,326,110/110/106,0,50195,270,0,0,0,0,0,0,0,0,0
+design,exempt4,328,111/116/101,0,47411,241,25,20,10,18,2,1183,0,73,0
+design,exempt8,341,117/109/115,0,40407,235,25,28,10,28,0,207,0,72,0
+design,exempt12,345,117/111/117,0,37146,224,26,30,13,30,0,206,0,81,0
+independent,hard12,347,122/115/110,0,39223,223,0,0,0,0,0,0,0,0,0
+independent,weight4,339,116/115/108,0,44077,237,0,0,0,0,0,0,0,0,0
+independent,weight8,347,122/115/110,0,39223,223,0,0,0,0,0,0,0,0,0
+independent,exempt4,341,111/116/114,0,40772,232,43,28,19,27,1,467,0,93,0
+independent,exempt8,332,108/113/111,0,45042,228,46,39,22,37,2,1803,0,100,0
+independent,exempt12,332,108/113/111,0,45042,228,46,39,22,37,2,1803,0,100,0

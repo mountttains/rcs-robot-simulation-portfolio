@@ -1,0 +1,3 @@
+experiment,scope,arm,ticks,seeds,completed,failed,waitingRobotTicks,recoveries,conflicts,shrinkGranted,releasedTailCells,shrinkSuppressed
+EXP0205,design-independent-6,production-leaf,6000,6,587,4,332616,445,0,2440,2440,121520
+EXP0205,design-independent-6,leaf-allow-reciprocal-blocker,6000,6,558,6,340699,386,0,2452,2452,73750

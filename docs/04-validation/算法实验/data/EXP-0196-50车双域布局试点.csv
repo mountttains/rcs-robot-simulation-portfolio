@@ -1,0 +1,7 @@
+experiment,arm,seed,ticks,completed,failed,waitingRobotTicks,recoveries,conflicts,confirmed,shrinkGranted,releasedTailCells,shrinkSuppressed
+EXP0196,single-r19-production,20261290,6000,82,0,64636,91,0,68,405,405,25581
+EXP0196,composite-r3-r19,20261290,6000,82,0,64636,91,0,120,405,405,25581
+EXP0196,single-r19-production,20261291,6000,101,0,52663,80,0,86,466,466,17780
+EXP0196,composite-r3-r19,20261291,6000,101,0,52663,80,0,143,466,466,17780
+EXP0196,single-r19-production,20261292,6000,92,2,55581,83,0,60,367,367,21760
+EXP0196,composite-r3-r19,20261292,6000,92,2,55581,83,0,121,367,367,21760

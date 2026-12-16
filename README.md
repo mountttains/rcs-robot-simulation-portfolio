@@ -47,6 +47,8 @@
 - 点击导航、路径高亮、右键或 `Esc` 取消
 - 视图缩放、平移、复位
 - 多机交通原子授予、换约、等待关系、死锁环检测与告警
+- **生产交通热点门控（2026-12-16）**：排序应用在分拣中心 20 车使用 `r3–5`，30–60 车使用 `r19–22` 受控瓶颈动态批次；40/50/60 车同时启用入口方向 claim。批次合同只约束真实 TRAF 预约的提交与物理确认，不产生第二套空间所有权；越界、场地不符或监督违例自动回退基线
+- **生产失败收窗（2026-12-16）**：自动车辆的新段申请被真实占用拒绝时，只在资格允许时把申请者自身预约尾部收缩到当前格，不把释放格授予其他车。20 车使用原失败收窗；30–50 车只允许不被其他车辆等待的叶等待者；60 车额外允许唯一入向等待者就是当前阻塞方的闭合互等特例。其它第三方依赖仍禁止收缩
 - 普通走廊 2 格移动预约窗口；转弯和路口保护区仍整块锁定。EXP-0052 单场景 20 车中完成数 12→18、等待下降 7,074 tick、死锁恢复 26→9
 - 局部时空准入候选：按运行中/待申请车辆最近 2 格预计 tick 暂缓重叠申请；实验完成数 18→16、等待 20,591→23,483，并出现 1 个失败与 912 次暂缓，未设为默认
 - 交通感知首次规划（暂定）：其他车辆当前持有格作为硬障碍、既定路线作为软拥堵代价；封路时自动回退；多种子实验仍有完成数回退，ADR-0008 保持 Proposed
@@ -179,7 +181,13 @@ EXP-0046 验证保序稳定前沿：完成数 144/144 与 fixed-first 持平，�
 | [ADR-0026](docs/01-architecture/adr/ADR-0026-运动时间转向代价与无碰撞路径平滑.md) | 运动时间转向代价与无碰撞路径平滑 | **Provisional** |
 | [ADR-0027](docs/01-architecture/adr/ADR-0027-自动分拣暂不回流.md) | 自动分拣暂不回流 | **Provisional** |
 | [ADR-0028](docs/01-architecture/adr/ADR-0028-局部移动预约窗口与短时窗准入.md) | 局部移动预约窗口与短时窗准入 | **Provisional**（应用 2 格窗口；时空准入为候选） |
+| [ADR-0034](docs/01-architecture/adr/ADR-0034-车队级联合交通规划策略.md) | 车队级联合交通规划策略 | **Accepted**（排序应用瓶颈感知全局准入） |
 | [ADR-0036](docs/01-architecture/adr/ADR-0036-卸货口预占容量准入.md) | 卸货口预占容量与队列准入 | **Provisional**（容量 2；离场控制待建） |
+| [ADR-0045](docs/01-architecture/adr/ADR-0045-固定车道与交叉资源地图契约.md) | 固定车道与交叉资源地图契约 | **Provisional**（硬单向能力；有限逆豁免暂停） |
+| [ADR-0058](docs/01-architecture/adr/ADR-0058-TRAF批次推进所有权.md) | TRAF 批次推进所有权 | **Accepted**（分拣中心 20–60 车生产默认） |
+| [ADR-0059](docs/01-architecture/adr/ADR-0059-可回收预约窗口尾部.md) | 可回收预约窗口尾部 | **Accepted**（分拣中心 20–60 车失败收窗生产默认） |
+| [ADR-0060](docs/01-architecture/adr/ADR-0060-固定豁免安装前进展证明.md) | 固定豁免安装前进展证明 | **Rejected／用户暂停**（默认关闭） |
+| [ADR-0061](docs/01-architecture/adr/ADR-0061-互不重叠动态批次控制域组合.md) | 互不重叠动态批次控制域组合 | **Proposed**（未生产装配） |
 
 ---
 
@@ -283,6 +291,14 @@ cd D:\Projects\RcsRobotSimulation
 
 # 运行
 & "C:\Program Files\dotnet\dotnet.exe" run --project src\RobotSim.WinForms\RobotSim.WinForms.csproj
+
+# 默认已启用分拣中心20–60车生产交通配置；如需按车数回退：
+# 30–60车失败收窗回退（50/60车回退到原基线）
+& "C:\Program Files\dotnet\dotnet.exe" run --project src\RobotSim.WinForms\RobotSim.WinForms.csproj -- `
+  --disable-traffic-leaf-waiter-shrink-gray
+# 20车生产动态批次回退
+& "C:\Program Files\dotnet\dotnet.exe" run --project src\RobotSim.WinForms\RobotSim.WinForms.csproj -- `
+  --disable-traffic-batch-gray
 
 # 日常联调：启动 RCS；WES 页面与接入服务在同一程序内
 & "C:\Program Files\dotnet\dotnet.exe" run --project src\RobotSim.WinForms\RobotSim.WinForms.csproj
@@ -394,7 +410,8 @@ cd D:\Projects\RcsRobotSimulation
 - **测试数量不等于系统质量。** 单元测试通过只描述被断言的部分，不描述未覆盖的部分。
 - **界面层零自动化判据。** `tests/` 项目不引用 WinForms。
 - **已知未通过项**：`tools/verify-v3-path-stable.ps1` 的像素单调不增判据实测出现一次上升，最可疑原因是判据前提本身错误。该脚本**不作验收依据**。
-- **2026-12-09 当前全量已验证**：Release 解决方案构建 0 警告/0 错误；Release Core Fast 1007/1007、Full 1097/1097 通过（0 失败、0 跳过，35 分 11 秒）；M6 真实窗口分拣闭环 15/15 ALL PASS。排序应用当前采用最小派单 + 最近车、无回流、取货前失败改派、无任务静态车协作让位和失败后新恢复周期；路径使用运动时间转向、前方 8 格交通软代价和无碰撞目标不变差平滑。历史窗口与跨场地实验记录继续保留；WES 生产网络与跨场地长跑仍未验证。
+- **2026-12-09 历史全量已验证**：该日 Release Core Full 1097/1097、M6 窗口 15/15；这是历史批次，不代表 2026-12-16 当前工作区全量结果。
+- **2026-12-16 当前验证边界**：Release 全解构建 0 警告/0 错误；受控瓶颈与失败收窗的生产解析、故障注入、回退、6000/12000 tick 及组合检查点均有定向证据。完整 Core 套件已知仍有路径贴边取证断言、两个旧矩阵数量硬编码、一个等待严格相等旧断言和已暂停豁免的历史失败预期，未重跑到全量绿色；不得引用历史 Full 通过覆盖这些当前失败。按用户要求，后续只运行受影响的最小定向测试集。
 - **2026-12-02 已运行构建、Core 单元测试与窗口级回归**：构建 `0` 警告/`0` 错误；SIM 六态/单步、UI 阻塞隔离、STAT、MAP、WES 回环、路径导航、格网/自由朝向连续转向、真实空格+左键人工直连、Esc/右键取消和失焦释放均已执行。
 
 - **2026-12-04 状态更正**：上一条历史摘要中“没有自动执行重放器”的记录形成于重放器接线前；当前已开发仅支持 `InvariantViolation` 来源的受限逻辑故障重放、可配置 tick 上限、审计落盘和故障证据反向引用，但尚无构建或运行验证。EXP-0026 仍是未执行方案，不构成实验结论。

@@ -1,0 +1,13 @@
+group,arm,seed,completed,failed,waiting_robot_ticks,recovery_episodes,revoked_expired,conflicts
+design,direction,20261290,86,1,32787,65,0,0
+design,v13,20261290,68,5,29618,32,2,0
+design,direction,20261291,101,1,25247,51,0,0
+design,v13,20261291,69,6,24830,32,1,0
+design,direction,20261292,58,1,49764,70,0,0
+design,v13,20261292,77,4,27825,49,4,0
+independent,direction,20261293,87,0,32753,49,0,0
+independent,v13,20261293,69,6,24442,33,4,0
+independent,direction,20261294,100,0,28861,57,0,0
+independent,v13,20261294,63,3,35076,48,1,0
+independent,direction,20261295,98,0,26018,54,0,0
+independent,v13,20261295,76,4,22781,32,2,0

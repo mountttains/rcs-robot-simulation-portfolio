@@ -1,0 +1,7 @@
+arm,seed,completed,failed,waiting_robot_ticks,recovery_episodes,window_resolved,window_extended,max_window_cells,extension_attempts,extension_granted,conflicts
+single,20261280,18,0,1850,10,0,0,0,13292,854,0
+adaptive,20261280,16,0,5352,7,29449,2838,4,10354,361,0
+single,20261281,21,0,1290,4,0,0,0,13675,905,0
+adaptive,20261281,17,0,4061,7,30611,3812,4,11535,413,0
+single,20261282,18,0,1586,8,0,0,0,13611,902,0
+adaptive,20261282,12,0,5612,2,28999,2780,4,9980,373,0

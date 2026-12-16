@@ -1,0 +1,8 @@
+experiment,scope,arm,ticks,seeds,completed,failed,waitingRobotTicks,recoveries,conflicts
+EXP0197,design-independent-6,production-baseline,6000,6,427,17,449336,409,0
+EXP0197,design-independent-6,leaf-waiter-shrink,6000,6,456,15,426316,407,0
+EXP0197,design-independent-6,blocker-progress-shrink,6000,6,469,13,428725,362,0
+EXP0198,design-3,production-baseline,12000,3,369,26,515101,371,0
+EXP0198,design-3,blocker-progress-shrink,12000,3,408,24,483471,355,0
+EXP0199,independent-3,production-baseline,12000,3,431,14,476945,342,0
+EXP0199,independent-3,blocker-progress-shrink,12000,3,403,30,500422,351,0

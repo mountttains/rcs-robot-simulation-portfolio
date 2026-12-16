@@ -1,0 +1,7 @@
+"arm","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","confirmed_progress","last_reason","final_members"
+"production-r14-16","20261290","6000","106","0","35061","61","0","82","",""
+"candidate-r3-5","20261290","6000","103","1","35519","70","0","71","dynamic-batch-entry-against-direction","R23@(4,3):Active->(3,3)"
+"production-r14-16","20261291","6000","114","2","35850","59","0","83","",""
+"candidate-r3-5","20261291","6000","114","2","35850","59","0","58","",""
+"production-r14-16","20261292","6000","89","0","50738","65","0","73","dynamic-batch-entry-against-direction",""
+"candidate-r3-5","20261292","6000","87","0","51577","65","0","66","",""

@@ -1,0 +1,7 @@
+"arm","robot_count","seed","ticks","completed","failed","waiting_robot_ticks","deadlock_recoveries","conflicts","batch_deferrals","confirmed_progress","last_reason"
+"baseline","40","20261290","6000","110","0","47694","70","0","0","0",""
+"dynamic-batch","40","20261290","6000","108","0","49807","74","0","1","78","dynamic-batch-entry-against-direction"
+"baseline","40","20261291","6000","116","0","47628","65","0","0","0",""
+"dynamic-batch","40","20261291","6000","116","0","47628","65","0","0","89",""
+"baseline","40","20261292","6000","116","0","47654","73","0","0","0",""
+"dynamic-batch","40","20261292","6000","100","0","51636","77","0","1","68","dynamic-batch-direction-changed-before-entry"

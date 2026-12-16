@@ -1,0 +1,13 @@
+group,arm,seed,completed,waiting_robot_ticks,recovery_episodes,extension_attempts,extension_granted,demand_resolved,demand_extended,demand_max_cells,conflicts
+design,single,20261280,18,1850,10,13292,854,0,0,0,0
+design,demand,20261280,19,2182,7,12950,554,32120,7031,16,0
+design,single,20261281,21,1290,4,13675,905,0,0,0,0
+design,demand,20261281,15,3901,11,11295,462,30076,5716,22,0
+design,single,20261282,18,1586,8,13611,902,0,0,0,0
+design,demand,20261282,18,2999,9,12441,542,31511,6528,22,0
+independent,single,20261283,19,1512,2,13810,922,0,0,0,0
+independent,demand,20261283,17,2932,12,11996,543,30971,5234,22,0
+independent,single,20261284,23,981,5,14088,939,0,0,0,0
+independent,demand,20261284,18,2374,7,12961,639,32184,5325,18,0
+independent,single,20261285,18,1822,12,12992,798,0,0,0,0
+independent,demand,20261285,19,2697,11,12378,535,31280,6383,23,0

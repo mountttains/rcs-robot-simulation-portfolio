@@ -1,0 +1,7 @@
+"arm","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","released_prefixes","released_cells","last_outcome"
+"single","20261283","1000","19","0","1512","2","0","0","0",""
+"release","20261283","1000","19","0","1512","2","0","97","97","post-physical-prefix-released"
+"single","20261284","1000","23","0","981","5","0","0","0",""
+"release","20261284","1000","23","0","981","5","0","125","125","post-physical-prefix-released"
+"single","20261285","1000","18","0","1822","12","0","0","0",""
+"release","20261285","1000","18","0","1822","12","0","81","81","post-physical-prefix-released"

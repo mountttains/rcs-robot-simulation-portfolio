@@ -1,0 +1,17 @@
+experiment,verification,domains,robots,confirmedProgress,conflicts,result
+EXP0195,distinct-domain-concurrent-grant,2,2,0,0,pass
+EXP0195,spanning-request-rejected-before-write,2,1,0,0,pass
+EXP0195,overlapping-domains-rejected,2,0,0,0,pass
+EXP0195,observation-delivered-to-both-contracts,2,2,2,0,pass
+EXP0195,rollback-preserves-traf-holds,2,2,0,0,pass
+EXP0195,two-robot-fleet-smoke,2,2,4,0,pass
+EXP0195,composite-checkpoint-initial-boundary-roundtrip,2,2,0,0,pass
+EXP0195,corrupt-later-domain-rolls-back-earlier-domain,2,2,0,0,pass
+EXP0195,missing-domain-rejected-before-mutation,2,1,0,0,pass
+EXP0195,fleet-metrics-aggregate-domain-progress,2,2,4,0,pass
+EXP0195,metrics-aggregate-leaf-tail-shrink-counters,2,1,0,0,pass
+EXP0195,fleet-checkpoint-json-roundtrip-preserves-two-domains,2,2,0,0,pass
+EXP0195,persisted-composite-missing-domain-rejected,0,0,0,0,pass
+EXP0195,persisted-composite-applies-to-target-fleet,2,2,0,0,pass
+EXP0195,target-restore-corrupt-later-domain-leaves-state-unchanged,2,2,0,0,pass
+EXP0195,scenario-auto-rollback-all-domains-reports-reason,2,20,0,0,pass

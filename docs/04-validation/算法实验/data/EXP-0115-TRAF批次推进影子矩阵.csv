@@ -1,0 +1,7 @@
+group,seed,observed_ticks,joined,proposed,committed,exited,first_divergence,divergences,owner_mismatch,observer_failures,invariant_violations
+design,20261290,1000,36,36,36,32,TargetNotAllowed,1101,0,0,0
+design,20261291,1000,30,34,34,26,TargetNotAllowed,1590,0,0,0
+design,20261292,1000,27,30,30,24,TargetNotAllowed,1475,0,0,0
+independent,20261293,1000,28,33,33,25,WouldOvertakeExistingMember,2241,0,0,0
+independent,20261294,1000,28,23,23,23,TargetNotAllowed,2465,0,0,0
+independent,20261295,1000,24,21,21,18,TargetNotAllowed,4414,0,0,0

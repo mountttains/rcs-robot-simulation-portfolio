@@ -1,0 +1,7 @@
+"arm","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","confirmed_progress","last_reason","final_members"
+"legacy-r14-claim","20261290","12000","181","4","102520","124","0","132","",""
+"production-r19-claim","20261290","12000","204","1","89994","119","0","162","dynamic-batch-entry-against-direction",""
+"legacy-r14-claim","20261291","12000","198","0","97578","144","0","163","","R29@(16,3):Active->(16,2)"
+"production-r19-claim","20261291","12000","180","2","105676","109","0","141","dynamic-batch-TargetAgainstBatchDirection:(21: 3)","R17@(20,3):Active->;R05@(21,3):Active->"
+"legacy-r14-claim","20261292","12000","213","1","83177","131","0","145","","R10@(14,3):Active->"
+"production-r19-claim","20261292","12000","213","1","83177","131","0","166","",""

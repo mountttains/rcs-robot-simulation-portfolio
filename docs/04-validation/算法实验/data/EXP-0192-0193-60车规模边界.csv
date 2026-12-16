@@ -1,0 +1,5 @@
+experiment,scope,arm,ticks,seeds,completed,failed,waitingRobotTicks,recoveries,conflicts,shrinkGranted,releasedTailCells,shrinkSuppressed
+EXP0192,design-3,baseline,6000,3,190,14,235325,200,0,0,0,0
+EXP0192,design-3,r19-claim-leaf-shrink,6000,3,237,6,203852,207,0,1174,1174,67489
+EXP0193,independent-3,baseline,6000,3,237,3,214011,209,0,0,0,0
+EXP0193,independent-3,r19-claim-leaf-shrink,6000,3,219,9,222464,200,0,1084,1084,77281

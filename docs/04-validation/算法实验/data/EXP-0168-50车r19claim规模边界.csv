@@ -1,0 +1,7 @@
+"arm","robot_count","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","confirmed_progress","last_reason","final_members"
+"baseline","50","20261290","6000","85","0","69137","99","0","0","",""
+"r19-claim","50","20261290","6000","85","0","69137","99","0","68","","R07@(21,3):Active->"
+"baseline","50","20261291","6000","81","2","67724","63","0","0","",""
+"r19-claim","50","20261291","6000","81","2","67724","63","0","75","",""
+"baseline","50","20261292","6000","109","1","50404","82","0","0","",""
+"r19-claim","50","20261292","6000","71","3","66687","72","0","56","dynamic-batch-TargetAgainstBatchDirection:(21: 3)",""

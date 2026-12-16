@@ -1,0 +1,11 @@
+experiment,scope,arm,ticks,seeds,completed,failed,waitingRobotTicks,recoveries,conflicts,shrinkGranted,releasedTailCells,shrinkSuppressed
+EXP0200,design-independent-6,production-baseline,6000,6,427,17,449336,409,0,0,0,0
+EXP0200,design-independent-6,leaf-waiter-shrink,6000,6,456,15,426316,407,0,2258,2258,144770
+EXP0200,design-independent-6,reciprocal-blocker-shrink,6000,6,476,15,418749,381,0,2415,2415,107372
+EXP0201,design-3,production-baseline,12000,3,369,26,515101,371,0,0,0,0
+EXP0201,design-3,reciprocal-blocker-shrink,12000,3,421,25,470876,349,0,2197,2197,145474
+EXP0202,independent-3,production-baseline,12000,3,431,14,476945,342,0,0,0,0
+EXP0202,independent-3,reciprocal-blocker-shrink,12000,3,446,22,458251,384,0,2157,2157,132716
+EXP0203,production-resolver-6,production-baseline,6000,6,427,17,449336,409,0,0,0,0
+EXP0203,production-resolver-6,sixty-reciprocal-resolver,6000,6,476,15,418749,381,0,2415,2415,107372
+EXP0204,injected-fault-1,one-device-rejection,6000,1,78,4,67258,39,0,386,386,21552

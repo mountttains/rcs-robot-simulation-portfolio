@@ -1,0 +1,13 @@
+experiment,scope,arm,ticks,seeds,completed,failed,waitingRobotTicks,recoveries,conflicts,shrinkGranted,releasedTailCells,shrinkSuppressed
+EXP0186,design-3,baseline,6000,3,275,3,187265,244,0,0,0,0
+EXP0186,design-3,r19-claim,6000,3,237,5,203548,234,0,0,0,0
+EXP0186,design-3,r19-claim-leaf-shrink,6000,3,275,2,172880,254,0,1238,1238,65121
+EXP0187,independent-3,baseline,6000,3,278,3,183781,220,0,0,0,0
+EXP0187,independent-3,r19-claim-leaf-shrink,6000,3,312,2,159736,191,0,1202,1202,56399
+EXP0188,design-3,baseline,12000,3,511,9,397718,430,0,0,0,0
+EXP0188,design-3,r19-claim-leaf-shrink,12000,3,540,6,358600,446,0,2348,2348,130874
+EXP0189,independent-3,baseline,12000,3,504,9,389668,418,0,0,0,0
+EXP0189,independent-3,r19-claim-leaf-shrink,12000,3,600,4,332957,399,0,2463,2463,108820
+EXP0190,production-resolver-6,baseline,6000,6,553,6,371046,464,0,0,0,0
+EXP0190,production-resolver-6,fifty-leaf-resolver,6000,6,587,4,332616,445,0,2440,2440,121520
+EXP0191,injected-fault-1,one-device-rejection,6000,1,91,0,67408,71,0,375,375,25607

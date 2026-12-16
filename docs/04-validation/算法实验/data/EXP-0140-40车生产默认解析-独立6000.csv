@@ -1,0 +1,7 @@
+"arm","robot_count","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","batch_deferrals","confirmed_progress","last_reason","final_members","failed_tasks"
+"baseline","40","20261293","6000","106","1","48354","68","0","0","0","","","T0009:TASK_NO_PROGRESS_TIMEOUT"
+"forty-production-gray","40","20261293","6000","106","1","48354","68","0","0","51","","","T0009:TASK_NO_PROGRESS_TIMEOUT"
+"baseline","40","20261294","6000","97","0","51329","63","0","0","0","","",""
+"forty-production-gray","40","20261294","6000","97","0","51329","63","0","0","64","","",""
+"baseline","40","20261295","6000","82","2","60058","55","0","0","0","","","T0009:TASK_NO_PROGRESS_TIMEOUT;T0011:TASK_NO_PROGRESS_TIMEOUT"
+"forty-production-gray","40","20261295","6000","82","2","60058","55","0","0","47","","","T0009:TASK_NO_PROGRESS_TIMEOUT;T0011:TASK_NO_PROGRESS_TIMEOUT"

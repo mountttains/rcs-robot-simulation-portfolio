@@ -1,0 +1,13 @@
+group,arm,seed,completed,failed,waiting_robot_ticks,recovery_episodes,retained_admissions,spatial_denied,conflicts
+design,direction,20261290,86,1,32787,65,0,0,0
+design,retain_v16,20261290,68,3,26304,61,11,1880,0
+design,direction,20261291,101,1,25247,51,0,0,0
+design,retain_v16,20261291,72,5,32625,37,10,0,0
+design,direction,20261292,58,1,49764,70,0,0,0
+design,retain_v16,20261292,62,4,34738,51,13,2676,0
+independent,direction,20261293,87,0,32753,49,0,0,0
+independent,retain_v16,20261293,78,3,26667,55,18,763,0
+independent,direction,20261294,100,0,28861,57,0,0,0
+independent,retain_v16,20261294,62,5,32617,20,11,128,0
+independent,direction,20261295,98,0,26018,54,0,0,0
+independent,retain_v16,20261295,78,4,24524,30,16,91,0

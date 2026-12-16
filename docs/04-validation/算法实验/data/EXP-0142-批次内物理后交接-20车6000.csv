@@ -1,0 +1,7 @@
+"arm","robot_count","seed","ticks","completed","failed","waiting_robot_ticks","recoveries","conflicts","batch_confirmed","handoff_attempts","handoffs_granted"
+"production-batch","20","20261290","6000","109","0","20791","77","0","90","0","0"
+"batch-front-handoff","20","20261290","6000","109","0","20791","77","0","90","0","0"
+"production-batch","20","20261291","6000","105","0","23009","70","0","83","0","0"
+"batch-front-handoff","20","20261291","6000","105","0","23009","70","0","83","0","0"
+"production-batch","20","20261292","6000","106","0","20913","72","0","105","0","0"
+"batch-front-handoff","20","20261292","6000","106","0","20913","72","0","105","0","0"

@@ -1,0 +1,13 @@
+group,arm,seed,completed,waiting_robot_ticks,recovery_episodes,permitted,revoked_expired_unentered,conflicts
+design,direction,20261290,16,2830,10,0,0,0
+design,slots_v13,20261290,16,2400,8,8,2,0
+design,direction,20261291,14,4128,7,0,0,0
+design,slots_v13,20261291,16,2293,6,6,1,0
+design,direction,20261292,20,2799,7,0,0,0
+design,slots_v13,20261292,13,4586,8,4,1,0
+independent,direction,20261293,16,3450,9,0,0,0
+independent,slots_v13,20261293,17,2495,5,4,1,0
+independent,direction,20261294,16,3546,9,0,0,0
+independent,slots_v13,20261294,17,2470,3,8,1,0
+independent,direction,20261295,16,3989,7,0,0,0
+independent,slots_v13,20261295,18,1926,5,8,1,0

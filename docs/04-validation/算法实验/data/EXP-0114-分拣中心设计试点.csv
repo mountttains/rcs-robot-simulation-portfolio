@@ -1,0 +1,7 @@
+arm,seed,completed,failed,waiting_robot_ticks,recovery_episodes,permitted,expired,direction_switches,max_wait_ticks,max_entry_delay_ticks,conflicts
+direction,20261290,19,0,2784,8,0,0,0,0,0,0
+slots,20261290,15,0,3692,7,0,0,0,0,0,0
+direction,20261291,15,0,3542,9,0,0,0,0,0,0
+slots,20261291,14,0,3312,5,0,0,0,0,0,0
+direction,20261292,14,0,4687,9,0,0,0,0,0,0
+slots,20261292,13,0,4848,8,0,0,0,0,0,0
