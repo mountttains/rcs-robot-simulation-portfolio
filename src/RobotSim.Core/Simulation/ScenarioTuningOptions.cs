@@ -38,7 +38,15 @@ public sealed record ScenarioTuningOptions(
     bool? EnableFixedLaneTraffic = null,
     IReadOnlyList<ManualTrafficLaneDirection>?
         ManualTrafficLaneDirections = null,
-    bool EnableBlockedEventReplanning = false)
+    bool EnableBlockedEventReplanning = false,
+    FixedLaneExemptionOptions? FixedLaneExemption = null,
+    DynamicTrafficBatchProgressionOptions?
+        DynamicTrafficBatchProgression = null,
+    bool EnableTaskRouteDemandCommitments = false,
+    bool EnableBlockedRequesterTailShrink = false,
+    bool BlockedRequesterTailShrinkOnlyForLeafWaiter = false,
+    IReadOnlyList<DynamicTrafficBatchProgressionOptions>?
+        CompositeDynamicTrafficBatchProgression = null)
 {
     /// <summary>
     /// 排序应用默认配置。显式构造 <see cref="ScenarioTuningOptions"/> 且未指定
@@ -91,6 +99,13 @@ public sealed record ScenarioTuningOptions(
                 "空闲车低冲突缓冲格半径必须在 1..100 内。");
         }
 
+        if (BlockedRequesterTailShrinkOnlyForLeafWaiter
+            && !EnableBlockedRequesterTailShrink)
+        {
+            throw new ArgumentException(
+                "叶等待者资格边界必须与失败收窗同时启用。");
+        }
+
         if (RoutePlanningCacheCapacity is < 0 or > 100_000)
         {
             throw new ArgumentOutOfRangeException(
@@ -115,6 +130,58 @@ public sealed record ScenarioTuningOptions(
         }
 
         TimeWindowLease?.Validate();
+        DynamicTrafficBatchProgression?.Validate();
+        if (CompositeDynamicTrafficBatchProgression is { } composite)
+        {
+            if (composite.Count < 2
+                || composite.Any(options => options is null))
+            {
+                throw new ArgumentException(
+                    "组合动态批次至少需要两个非空控制域。");
+            }
+            foreach (DynamicTrafficBatchProgressionOptions options
+                     in composite)
+            {
+                options.Validate();
+                if (!options.Enabled)
+                {
+                    throw new ArgumentException(
+                        "组合动态批次的每个控制域都必须启用。");
+                }
+            }
+        }
+        if (DynamicTrafficBatchProgression?.Enabled == true
+            && CompositeDynamicTrafficBatchProgression is not null)
+        {
+            throw new ArgumentException(
+                "单域与组合动态批次不能同时启用。");
+        }
+        if (DynamicTrafficBatchProgression?.Enabled == true
+            && (EnableTimeWindowLease == true
+                || EnableFixedLaneTraffic == true))
+        {
+            throw new ArgumentException(
+                "动态批次候选必须单因素启用，不能同时显式开启固定车道或时间窗租约。",
+                nameof(DynamicTrafficBatchProgression));
+        }
+        if (FixedLaneExemption is not null
+            && FixedLaneExemption.MaxConsecutiveReverseCells
+                is < 1 or > 16)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(FixedLaneExemption),
+                FixedLaneExemption.MaxConsecutiveReverseCells,
+                "固定车道豁免距离必须在 1..16 格内。");
+        }
+        if (FixedLaneExemption is not null
+            && FixedLaneExemption.ActivationFailureCooldownTicks
+                is < 0 or > 1000)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(FixedLaneExemption),
+                FixedLaneExemption.ActivationFailureCooldownTicks,
+                "固定车道豁免激活失败冷却必须在 0..1000 tick 内。");
+        }
         if (ManualTrafficLaneDirections?.Any(item =>
                 item is null) == true
             || ManualTrafficLaneDirections

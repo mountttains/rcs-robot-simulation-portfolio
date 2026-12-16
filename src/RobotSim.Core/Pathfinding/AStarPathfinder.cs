@@ -95,7 +95,7 @@ public static class AStarPathfinder
         var origin = new PathState(start, initialDirection);
 
         var gScore = new Dictionary<PathState, int> { [origin] = 0 };
-        var cameFrom = new Dictionary<PathState, PathState>();
+        var cameFrom = new Dictionary<PathState, PathTraversal>();
         var closed = new HashSet<PathState>();
 
         // 相同 f 的节点按入队序号稳定出队。PriorityQueue 本身不承诺稳定顺序，
@@ -119,8 +119,10 @@ public static class AStarPathfinder
 
             if (current.Cell == goal)
             {
-                List<GridPosition> path = GridNeighbors.RebuildPathWithDirection(
-                    start, goal, cameFrom, current.Incoming);
+                List<GridPosition> path = RebuildPath(
+                    start,
+                    cameFrom,
+                    current);
                 double elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
                 (int turnCount, int edgeCellCount) =
                     GridNeighbors.AnalyzePath(map, path, initialDirection);
@@ -188,13 +190,57 @@ public static class AStarPathfinder
                 }
 
                 gScore[next] = tentativeG;
-                cameFrom[next] = current;
+                cameFrom[next] = new PathTraversal(
+                    current,
+                    MacroCells: null);
 
                 // 排序键是 f = g + h，不是 g。这一行正是 A* 与 Dijkstra 的实质差别。
                 int f = PathCostModel.AddSaturating(
                     tentativeG,
                     Heuristic(neighbor, goal));
                 open.Enqueue(next, (f, enqueueSequence++));
+            }
+
+            if (request.MacroTransitions?.TryGetValue(
+                    current.Cell,
+                    out IReadOnlyList<PathMacroTransition>? macros)
+                == true)
+            {
+                foreach (PathMacroTransition macro in macros)
+                {
+                    if (macro.From != current.Cell
+                        || !TryEvaluateMacro(
+                            request,
+                            goal,
+                            macro,
+                            currentG,
+                            current.Incoming,
+                            map,
+                            costWeights,
+                            out int tentativeG,
+                            out int outgoing))
+                    {
+                        continue;
+                    }
+                    var next = new PathState(macro.To, outgoing);
+                    if (closed.Contains(next))
+                    {
+                        continue;
+                    }
+                    if (gScore.TryGetValue(next, out int knownG)
+                        && tentativeG >= knownG)
+                    {
+                        continue;
+                    }
+                    gScore[next] = tentativeG;
+                    cameFrom[next] = new PathTraversal(
+                        current,
+                        macro.Cells);
+                    int f = PathCostModel.AddSaturating(
+                        tentativeG,
+                        Heuristic(macro.To, goal));
+                    open.Enqueue(next, (f, enqueueSequence++));
+                }
             }
         }
 
@@ -203,4 +249,98 @@ public static class AStarPathfinder
             expandedNodes,
             Stopwatch.GetElapsedTime(stamp).TotalMilliseconds);
     }
+
+    private static bool TryEvaluateMacro(
+        PathPlanningRequest request,
+        GridPosition goal,
+        PathMacroTransition macro,
+        int currentCost,
+        int incoming,
+        GridMap map,
+        PathCostModel.PathCostWeights weights,
+        out int totalCost,
+        out int outgoing)
+    {
+        totalCost = currentCost;
+        outgoing = incoming;
+        for (int index = 1; index < macro.Cells.Count; index++)
+        {
+            GridPosition cell = macro.Cells[index];
+            if (!map.IsWalkable(cell)
+                || request.BlockedCells?.Contains(cell) == true
+                    && cell != goal
+                || cell == goal && index < macro.Cells.Count - 1)
+            {
+                return false;
+            }
+            if (!GridNeighbors.TryGetDirection(
+                    macro.Cells[index - 1],
+                    cell,
+                    out int nextDirection))
+            {
+                return false;
+            }
+            totalCost = PathCostModel.AdvanceCost(
+                totalCost,
+                outgoing,
+                nextDirection,
+                map,
+                cell,
+                request.CellPenalties?.GetValueOrDefault(cell)
+                    ?? 0,
+                weights);
+            outgoing = nextDirection;
+        }
+        return true;
+    }
+
+    private static List<GridPosition> RebuildPath(
+        GridPosition start,
+        IReadOnlyDictionary<PathState, PathTraversal> cameFrom,
+        PathState goalState)
+    {
+        var edges = new List<(
+            PathState Previous,
+            PathState Next,
+            IReadOnlyList<GridPosition>? MacroCells)>();
+        PathState current = goalState;
+        while (cameFrom.TryGetValue(
+                   current,
+                   out PathTraversal? traversal))
+        {
+            edges.Add((
+                traversal.Previous,
+                current,
+                traversal.MacroCells));
+            current = traversal.Previous;
+        }
+        if (current.Cell != start || edges.Count == 0)
+        {
+            return new List<GridPosition>();
+        }
+        edges.Reverse();
+        var path = new List<GridPosition>
+        {
+            edges[0].Previous.Cell,
+        };
+        foreach (var edge in edges)
+        {
+            if (edge.MacroCells is null)
+            {
+                path.Add(edge.Next.Cell);
+                continue;
+            }
+            for (int index = 1;
+                 index < edge.MacroCells.Count;
+                 index++)
+            {
+                path.Add(edge.MacroCells[index]);
+            }
+        }
+        return path;
+    }
+
+    private sealed record PathTraversal(
+        PathState Previous,
+        IReadOnlyList<GridPosition>? MacroCells);
 }

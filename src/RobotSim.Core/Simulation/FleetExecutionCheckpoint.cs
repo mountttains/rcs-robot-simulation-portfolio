@@ -25,7 +25,11 @@ public sealed record FleetExecutionCheckpoint
         double SimulatedSeconds,
         TrafficCheckpoint Traffic,
         IReadOnlyList<RobotExecutionCheckpoint> Robots,
-        TimeWindowLeaseCheckpoint? TimeWindowLeases = null)
+        TimeWindowLeaseCheckpoint? TimeWindowLeases = null,
+        DynamicTrafficBatchProgressionPolicyCheckpoint?
+            DynamicTrafficBatchProgression = null,
+        CompositeDynamicTrafficBatchProgressionPolicyCheckpoint?
+            CompositeDynamicTrafficBatchProgression = null)
     {
         ArgumentNullException.ThrowIfNull(Traffic);
         ArgumentNullException.ThrowIfNull(Robots);
@@ -144,6 +148,22 @@ public sealed record FleetExecutionCheckpoint
                 "时间窗租约检查点包含执行检查点之外的机器人。");
         }
         this.TimeWindowLeases = TimeWindowLeases;
+        if (DynamicTrafficBatchProgression is not null
+            && CompositeDynamicTrafficBatchProgression is not null)
+        {
+            throw new ArgumentException(
+                "执行检查点不能同时包含单域和多域批次策略。");
+        }
+        if (CompositeDynamicTrafficBatchProgression is { } composite
+            && !ReferenceEquals(composite.Traffic, Traffic))
+        {
+            throw new ArgumentException(
+                "多域批次检查点与执行检查点的共享TRAF不是同一份现场。");
+        }
+        this.DynamicTrafficBatchProgression =
+            DynamicTrafficBatchProgression;
+        this.CompositeDynamicTrafficBatchProgression =
+            CompositeDynamicTrafficBatchProgression;
     }
 
     public long TickCount { get; }
@@ -155,6 +175,12 @@ public sealed record FleetExecutionCheckpoint
     public IReadOnlyList<RobotExecutionCheckpoint> Robots { get; }
 
     public TimeWindowLeaseCheckpoint? TimeWindowLeases { get; }
+
+    public DynamicTrafficBatchProgressionPolicyCheckpoint?
+        DynamicTrafficBatchProgression { get; }
+
+    public CompositeDynamicTrafficBatchProgressionPolicyCheckpoint?
+        CompositeDynamicTrafficBatchProgression { get; }
 
     private static bool IsValidRobotId(string? value) =>
         !string.IsNullOrWhiteSpace(value)

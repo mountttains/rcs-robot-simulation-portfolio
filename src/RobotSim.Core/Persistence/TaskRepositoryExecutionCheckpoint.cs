@@ -279,6 +279,238 @@ public sealed record TaskRepositoryRobotExecutionCheckpoint(
     long LastEventReplanTick = -1,
     int EventReplanCount = 0);
 
+public sealed record TaskRepositoryDynamicTrafficBatchProposal(
+    long Token,
+    string RobotId,
+    TaskRepositoryCell FromCell,
+    TaskRepositoryCell ToCell,
+    string ProposedDirection,
+    bool IsExit,
+    long ContractRevision,
+    long ExpectedPositionVersion);
+
+public sealed record TaskRepositoryDynamicTrafficBatchMember(
+    string RobotId,
+    TaskRepositoryCell CurrentCell,
+    int Order,
+    string State,
+    long PositionVersion);
+
+public sealed record TaskRepositoryDynamicTrafficBatchPending(
+    long Token,
+    TaskRepositoryDynamicTrafficBatchProposal Proposal);
+
+public sealed record TaskRepositoryDynamicTrafficBatchEntryClaim(
+    string RobotId,
+    string Direction);
+
+public sealed record TaskRepositoryDynamicTrafficBatchContract(
+    string BatchId,
+    string Direction,
+    long Revision,
+    long NextToken,
+    long LastCompletedToken,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchMember> Members,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchPending> Pending,
+    bool PreserveDirectionWhileMultipleMembers = false,
+    bool DeferDirectionFlipUntilEntryDrain = false,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchEntryClaim>?
+        EntryClaims = null);
+
+public sealed record TaskRepositoryDynamicTrafficBatchApproved(
+    TaskRepositoryDynamicTrafficBatchProposal Proposal,
+    IReadOnlyList<TaskRepositoryCell> Targets,
+    IReadOnlyList<TaskRepositoryCell> OriginalSegment);
+
+public sealed record TaskRepositoryDynamicTrafficBatchPreEntry(
+    string RobotId,
+    IReadOnlyList<TaskRepositoryCell> Cells,
+    string Direction);
+
+public sealed record TaskRepositoryDynamicTrafficBatchPolicy(
+    string PolicyId,
+    TaskRepositoryDynamicTrafficBatchContract Contract,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchApproved> Approved,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchPreEntry> PreEntry,
+    string? PendingEntryRobotId,
+    string PendingEntryDirection,
+    IReadOnlyList<string> RecoveryBypassRobotIds,
+    bool RollbackApplied = false,
+    string? LastLifecycleReason = null)
+{
+    public DynamicTrafficBatchProgressionPolicyCheckpoint RestoreRuntime()
+    {
+        ArgumentNullException.ThrowIfNull(Contract);
+        ArgumentNullException.ThrowIfNull(Approved);
+        ArgumentNullException.ThrowIfNull(PreEntry);
+        ArgumentNullException.ThrowIfNull(RecoveryBypassRobotIds);
+        if (!TryDirection(
+                Contract.Direction,
+                out TrafficBatchDirection direction)
+            || !TryDirection(
+                PendingEntryDirection,
+                out TrafficBatchDirection pendingDirection))
+        {
+            throw new InvalidDataException(
+                "动态批次策略检查点方向枚举非法。");
+        }
+        var members = Contract.Members.Select(member =>
+        {
+            ArgumentNullException.ThrowIfNull(member);
+            if (!Enum.TryParse(
+                    member.State,
+                    ignoreCase: false,
+                    out TrafficBatchMemberState state)
+                || !Enum.IsDefined(state))
+            {
+                throw new InvalidDataException(
+                    "动态批次策略检查点成员状态非法。");
+            }
+            return new DynamicTrafficBatchMemberCheckpoint(
+                member.RobotId,
+                RequireCell(member.CurrentCell),
+                member.Order,
+                state,
+                member.PositionVersion);
+        }).ToArray();
+        var pending = Contract.Pending.Select(item =>
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            return new DynamicTrafficBatchPendingCheckpoint(
+                item.Token,
+                RestoreProposal(item.Proposal));
+        }).ToArray();
+        var entryClaims = (Contract.EntryClaims ??
+                Array.Empty<TaskRepositoryDynamicTrafficBatchEntryClaim>())
+            .Select(item =>
+            {
+                ArgumentNullException.ThrowIfNull(item);
+                if (!TryDirection(
+                        item.Direction,
+                        out TrafficBatchDirection claimDirection))
+                {
+                    throw new InvalidDataException(
+                        "动态批次策略检查点入口claim方向非法。");
+                }
+                return new DynamicTrafficBatchEntryClaimCheckpoint(
+                    item.RobotId,
+                    claimDirection);
+            })
+            .ToArray();
+        var contract = new DynamicTrafficBatchProgressionContractCheckpoint(
+            Contract.BatchId,
+            direction,
+            Contract.Revision,
+            Contract.NextToken,
+            Contract.LastCompletedToken,
+            members,
+            pending,
+            Contract.PreserveDirectionWhileMultipleMembers,
+            Contract.DeferDirectionFlipUntilEntryDrain,
+            entryClaims);
+        var approved = Approved.Select(item =>
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            return new DynamicTrafficBatchApprovedSegmentCheckpoint(
+                RestoreProposal(item.Proposal),
+                item.Targets.Select(RequireCell).ToArray(),
+                item.OriginalSegment.Select(RequireCell).ToArray());
+        }).ToArray();
+        var preEntry = PreEntry.Select(item =>
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            if (!TryDirection(
+                    item.Direction,
+                    out TrafficBatchDirection preEntryDirection))
+            {
+                throw new InvalidDataException(
+                    "动态批次策略检查点入口前方向枚举非法。");
+            }
+            return new DynamicTrafficBatchPreEntryCheckpoint(
+                item.RobotId,
+                item.Cells.Select(RequireCell).ToArray(),
+                preEntryDirection);
+        }).ToArray();
+        return new DynamicTrafficBatchProgressionPolicyCheckpoint(
+            PolicyId,
+            contract,
+            approved,
+            preEntry,
+            PendingEntryRobotId,
+            pendingDirection,
+            RecoveryBypassRobotIds.ToArray(),
+            RollbackApplied,
+            LastLifecycleReason);
+    }
+
+    private static DynamicTrafficBatchAdvanceProposal RestoreProposal(
+        TaskRepositoryDynamicTrafficBatchProposal proposal)
+    {
+        ArgumentNullException.ThrowIfNull(proposal);
+        if (!TryDirection(
+                proposal.ProposedDirection,
+                out TrafficBatchDirection direction))
+        {
+            throw new InvalidDataException(
+                "动态批次策略检查点提案方向非法。");
+        }
+        return new DynamicTrafficBatchAdvanceProposal(
+            proposal.Token,
+            proposal.RobotId,
+            RequireCell(proposal.FromCell),
+            RequireCell(proposal.ToCell),
+            direction,
+            proposal.IsExit,
+            proposal.ContractRevision,
+            proposal.ExpectedPositionVersion);
+    }
+
+    private static bool TryDirection(
+        string value,
+        out TrafficBatchDirection direction) =>
+        Enum.TryParse(value, ignoreCase: false, out direction)
+        && Enum.IsDefined(direction);
+
+    private static GridPosition RequireCell(
+        TaskRepositoryCell? cell)
+    {
+        if (cell is null || cell.Row < 0 || cell.Column < 0)
+        {
+            throw new InvalidDataException(
+                "动态批次策略检查点包含空或负格坐标。");
+        }
+        return new GridPosition(cell.Row, cell.Column);
+    }
+}
+
+public sealed record TaskRepositoryCompositeDynamicTrafficBatchPolicy(
+    string PolicyId,
+    IReadOnlyList<TaskRepositoryDynamicTrafficBatchPolicy> Domains)
+{
+    public CompositeDynamicTrafficBatchProgressionPolicyCheckpoint
+        RestoreRuntime(TrafficCheckpoint traffic)
+    {
+        ArgumentNullException.ThrowIfNull(traffic);
+        ArgumentNullException.ThrowIfNull(Domains);
+        if (Domains.Count < 2
+            || Domains.Any(domain => domain is null)
+            || Domains
+                .Select(domain => domain.PolicyId)
+                .Distinct(StringComparer.Ordinal)
+                .Count() != Domains.Count)
+        {
+            throw new InvalidDataException(
+                "多域批次检查点的域数量或策略身份非法。");
+        }
+        return new CompositeDynamicTrafficBatchProgressionPolicyCheckpoint(
+            PolicyId,
+            traffic,
+            Domains
+                .Select(domain => domain.RestoreRuntime())
+                .ToArray());
+    }
+}
+
 public sealed record TaskRepositoryExecutionCheckpoint(
     [property: JsonRequired] long TickCount,
     [property: JsonRequired] double SimulatedSeconds,
@@ -286,7 +518,11 @@ public sealed record TaskRepositoryExecutionCheckpoint(
         TaskRepositoryTrafficCheckpoint Traffic,
     [property: JsonRequired]
         IReadOnlyList<TaskRepositoryRobotExecutionCheckpoint> Robots,
-    TaskRepositoryTimeWindowLeaseCheckpoint? TimeWindowLeases = null)
+    TaskRepositoryTimeWindowLeaseCheckpoint? TimeWindowLeases = null,
+    TaskRepositoryDynamicTrafficBatchPolicy?
+        DynamicTrafficBatchProgression = null,
+    TaskRepositoryCompositeDynamicTrafficBatchPolicy?
+        CompositeDynamicTrafficBatchProgression = null)
 {
     public const int MaxRobots = 10_000;
     public const int MaxPathCells = 200_000;
@@ -346,7 +582,16 @@ public sealed record TaskRepositoryExecutionCheckpoint(
             checkpoint.TimeWindowLeases is null
                 ? null
                 : TaskRepositoryTimeWindowLeaseCheckpoint.Capture(
-                    checkpoint.TimeWindowLeases));
+                    checkpoint.TimeWindowLeases),
+            checkpoint.DynamicTrafficBatchProgression is null
+                ? null
+                : CaptureDynamicTrafficBatchPolicy(
+                    checkpoint.DynamicTrafficBatchProgression),
+            checkpoint.CompositeDynamicTrafficBatchProgression is null
+                ? null
+                : CaptureCompositeDynamicTrafficBatchPolicy(
+                    checkpoint
+                        .CompositeDynamicTrafficBatchProgression));
     }
 
     public FleetExecutionCheckpoint RestoreRuntime()
@@ -457,16 +702,116 @@ public sealed record TaskRepositoryExecutionCheckpoint(
                     device);
             })
             .ToArray();
+        TrafficCheckpoint restoredTraffic = Traffic.RestoreRuntime();
+        CompositeDynamicTrafficBatchProgressionPolicyCheckpoint?
+            compositeProgressions =
+                CompositeDynamicTrafficBatchProgression?
+                    .RestoreRuntime(restoredTraffic);
         return new FleetExecutionCheckpoint(
             TickCount,
             SimulatedSeconds,
-            Traffic.RestoreRuntime(),
+            restoredTraffic,
             Array.AsReadOnly(robots),
-            TimeWindowLeases?.RestoreRuntime());
+            TimeWindowLeases?.RestoreRuntime(),
+            DynamicTrafficBatchProgression?.RestoreRuntime(),
+            compositeProgressions);
     }
 
     private static TaskRepositoryCell CaptureCell(GridPosition cell) =>
         new(cell.Row, cell.Column);
+
+    private static TaskRepositoryDynamicTrafficBatchPolicy
+        CaptureDynamicTrafficBatchPolicy(
+            DynamicTrafficBatchProgressionPolicyCheckpoint checkpoint) =>
+        new(
+            checkpoint.PolicyId,
+            CaptureDynamicContract(checkpoint.Contract),
+            Array.AsReadOnly(checkpoint.Approved
+                .Select(item => new TaskRepositoryDynamicTrafficBatchApproved(
+                    CaptureDynamicProposal(item.Proposal),
+                    Array.AsReadOnly(item.Targets
+                        .Select(CaptureCell)
+                        .ToArray()),
+                    Array.AsReadOnly(item.OriginalSegment
+                        .Select(CaptureCell)
+                        .ToArray())))
+                .ToArray()),
+            Array.AsReadOnly(checkpoint.PreEntry
+                .Select(item =>
+                    new TaskRepositoryDynamicTrafficBatchPreEntry(
+                        item.RobotId,
+                        Array.AsReadOnly(item.Cells
+                            .Select(CaptureCell)
+                            .ToArray()),
+                        item.Direction.ToString()))
+                .ToArray()),
+            checkpoint.PendingEntryRobotId,
+            checkpoint.PendingEntryDirection.ToString(),
+            Array.AsReadOnly(
+                checkpoint.RecoveryBypassRobotIds.ToArray()),
+            checkpoint.RollbackApplied,
+            checkpoint.LastLifecycleReason);
+
+    private static TaskRepositoryCompositeDynamicTrafficBatchPolicy
+        CaptureCompositeDynamicTrafficBatchPolicy(
+            CompositeDynamicTrafficBatchProgressionPolicyCheckpoint
+                checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        ArgumentNullException.ThrowIfNull(checkpoint.DomainProgressions);
+        return new(
+            checkpoint.PolicyId,
+            Array.AsReadOnly(checkpoint.DomainProgressions
+                .Select(CaptureDynamicTrafficBatchPolicy)
+                .ToArray()));
+    }
+
+    private static TaskRepositoryDynamicTrafficBatchContract
+        CaptureDynamicContract(
+            DynamicTrafficBatchProgressionContractCheckpoint checkpoint) =>
+        new(
+            checkpoint.BatchId,
+            checkpoint.Direction.ToString(),
+            checkpoint.Revision,
+            checkpoint.NextToken,
+            checkpoint.LastCompletedToken,
+            Array.AsReadOnly(checkpoint.Members
+                .Select(member =>
+                    new TaskRepositoryDynamicTrafficBatchMember(
+                        member.RobotId,
+                        CaptureCell(member.CurrentCell),
+                        member.Order,
+                        member.State.ToString(),
+                        member.PositionVersion))
+                .ToArray()),
+            Array.AsReadOnly(checkpoint.Pending
+                .Select(item =>
+                    new TaskRepositoryDynamicTrafficBatchPending(
+                        item.Token,
+                        CaptureDynamicProposal(item.Proposal)))
+                .ToArray()),
+            checkpoint.PreserveDirectionWhileMultipleMembers,
+            checkpoint.DeferDirectionFlipUntilEntryDrain,
+            Array.AsReadOnly((checkpoint.EntryClaims ??
+                    Array.Empty<DynamicTrafficBatchEntryClaimCheckpoint>())
+                .Select(claim =>
+                    new TaskRepositoryDynamicTrafficBatchEntryClaim(
+                        claim.RobotId,
+                        claim.Direction.ToString()))
+                .ToArray()));
+
+    private static TaskRepositoryDynamicTrafficBatchProposal
+        CaptureDynamicProposal(
+            DynamicTrafficBatchAdvanceProposal proposal) =>
+        new(
+            proposal.Token,
+            proposal.RobotId,
+            CaptureCell(proposal.FromCell),
+            CaptureCell(proposal.ToCell),
+            proposal.ProposedDirection.ToString(),
+            proposal.IsExit,
+            proposal.ContractRevision,
+            proposal.ExpectedPositionVersion);
 
     private static TaskRepositoryDeadlockRecoveryCheckpoint
         CaptureDeadlockRecovery(

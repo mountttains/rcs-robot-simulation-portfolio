@@ -173,6 +173,29 @@ public class PathExecutionPlannerTests
     }
 
     [Fact]
+    public void PlanSegment_RetainedCellOverridesRollingWindowHardLimit()
+    {
+        var planner = new DefaultPathExecutionPlanner();
+        GridPosition[] route = Enumerable.Range(0, 7)
+            .Select(column => new GridPosition(5, column))
+            .ToArray();
+
+        ExecutionSegmentPlan segment = planner.PlanSegment(
+            route,
+            startIndex: 0,
+            reservationWindowCells: 1,
+            protectedCells: new HashSet<GridPosition> { route[2] },
+            maxReservationCells: 2,
+            retainedReservationCells:
+                new HashSet<GridPosition> { route[5] });
+
+        Assert.Equal(5, segment.EndIndex);
+        Assert.Equal(5, segment.EffectiveReservationEndIndex);
+        Assert.Equal(route[..6], segment.Cells);
+        Assert.Equal(route[5], segment.ReservationDestinationCell);
+    }
+
+    [Fact]
     public void PlanNextCommand_AlignedHeadingProducesAxialMove()
     {
         GridMap map = PathfindingTestMaps.CreateEmpty();
@@ -258,7 +281,9 @@ public class PathExecutionPlannerTests
             int startIndex,
             int reservationWindowCells = 0,
             IReadOnlySet<GridPosition>? protectedCells = null,
-            int maxReservationCells = 0)
+            int maxReservationCells = 0,
+            IReadOnlySet<GridPosition>? retainedReservationCells = null,
+            int maxExecutionCells = 0)
         {
             SegmentPlans++;
             return _inner.PlanSegment(
@@ -266,7 +291,9 @@ public class PathExecutionPlannerTests
                 startIndex,
                 reservationWindowCells,
                 protectedCells,
-                maxReservationCells);
+                maxReservationCells,
+                retainedReservationCells,
+                maxExecutionCells);
         }
 
         public ExecutionCommandPlan PlanNextCommand(

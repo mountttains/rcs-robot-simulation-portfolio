@@ -41,6 +41,37 @@ public sealed class PathSmoothnessTests
         return turns;
     }
 
+    [Fact]
+    public void ObjectiveSmoothing_PreservesHardForbiddenTransitions()
+    {
+        GridMap map = PathfindingTestMaps.CreateWallWithGap();
+        GridPosition[] path =
+        {
+            new(0, 0),
+            new(1, 0),
+            new(1, 1),
+            new(1, 2),
+            new(2, 2),
+            new(2, 3),
+        };
+        var request = new PathPlanningRequest(
+            map,
+            path[0],
+            path[^1],
+            ForbiddenTransitions:
+                new HashSet<(GridPosition From, GridPosition To)>
+                {
+                    (new GridPosition(0, 0), new GridPosition(0, 1)),
+                });
+
+        IReadOnlyList<GridPosition> smoothed =
+            PathSmoother.SimplifyWithoutObjectiveRegression(
+                request,
+                path);
+
+        Assert.Same(path, smoothed);
+    }
+
     [Theory]
     // 跨墙对角：必须绕到第 9 列缺口，几何上至少要两次转向（进缺口前、出缺口后）。
     [InlineData(4, 4, 25, 25, 2)]

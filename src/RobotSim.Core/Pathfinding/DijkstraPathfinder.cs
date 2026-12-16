@@ -97,7 +97,7 @@ public static class DijkstraPathfinder
         var gScore = new Dictionary<PathState, int> { [origin] = 0 };
 
         // cameFrom：用于从终点回溯路径。
-        var cameFrom = new Dictionary<PathState, PathState>();
+        var cameFrom = new Dictionary<PathState, PathTraversal>();
 
         // Close 集：已确定最短代价的状态。弹出后不再更新，Dijkstra 的正确性依赖这一点。
         var closed = new HashSet<PathState>();
@@ -131,8 +131,10 @@ public static class DijkstraPathfinder
 
             if (current.Cell == goal)
             {
-                List<GridPosition> path = GridNeighbors.RebuildPathWithDirection(
-                    start, goal, cameFrom, current.Incoming);
+                List<GridPosition> path = RebuildPath(
+                    start,
+                    cameFrom,
+                    current);
                 double elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
                 (int turnCount, int edgeCellCount) =
                     GridNeighbors.AnalyzePath(map, path, initialDirection);
@@ -200,8 +202,49 @@ public static class DijkstraPathfinder
                 }
 
                 gScore[next] = tentative;
-                cameFrom[next] = current;
+                cameFrom[next] = new PathTraversal(
+                    current,
+                    MacroCells: null);
                 open.Enqueue(next, (tentative, enqueueSequence++));
+            }
+
+            if (request.MacroTransitions?.TryGetValue(
+                    current.Cell,
+                    out IReadOnlyList<PathMacroTransition>? macros)
+                == true)
+            {
+                foreach (PathMacroTransition macro in macros)
+                {
+                    if (macro.From != current.Cell
+                        || !TryEvaluateMacro(
+                            request,
+                            goal,
+                            macro,
+                            bestKnown,
+                            current.Incoming,
+                            map,
+                            costWeights,
+                            out int tentative,
+                            out int outgoing))
+                    {
+                        continue;
+                    }
+                    var next = new PathState(macro.To, outgoing);
+                    if (closed.Contains(next))
+                    {
+                        continue;
+                    }
+                    if (gScore.TryGetValue(next, out int known)
+                        && tentative >= known)
+                    {
+                        continue;
+                    }
+                    gScore[next] = tentative;
+                    cameFrom[next] = new PathTraversal(
+                        current,
+                        macro.Cells);
+                    open.Enqueue(next, (tentative, enqueueSequence++));
+                }
             }
         }
 
@@ -211,4 +254,98 @@ public static class DijkstraPathfinder
             expandedNodes,
             Stopwatch.GetElapsedTime(stamp).TotalMilliseconds);
     }
+
+    private static bool TryEvaluateMacro(
+        PathPlanningRequest request,
+        GridPosition goal,
+        PathMacroTransition macro,
+        int currentCost,
+        int incoming,
+        GridMap map,
+        PathCostModel.PathCostWeights weights,
+        out int totalCost,
+        out int outgoing)
+    {
+        totalCost = currentCost;
+        outgoing = incoming;
+        for (int index = 1; index < macro.Cells.Count; index++)
+        {
+            GridPosition cell = macro.Cells[index];
+            if (!map.IsWalkable(cell)
+                || request.BlockedCells?.Contains(cell) == true
+                    && cell != goal
+                || cell == goal && index < macro.Cells.Count - 1)
+            {
+                return false;
+            }
+            if (!GridNeighbors.TryGetDirection(
+                    macro.Cells[index - 1],
+                    cell,
+                    out int nextDirection))
+            {
+                return false;
+            }
+            totalCost = PathCostModel.AdvanceCost(
+                totalCost,
+                outgoing,
+                nextDirection,
+                map,
+                cell,
+                request.CellPenalties?.GetValueOrDefault(cell)
+                    ?? 0,
+                weights);
+            outgoing = nextDirection;
+        }
+        return true;
+    }
+
+    private static List<GridPosition> RebuildPath(
+        GridPosition start,
+        IReadOnlyDictionary<PathState, PathTraversal> cameFrom,
+        PathState goalState)
+    {
+        var edges = new List<(
+            PathState Previous,
+            PathState Next,
+            IReadOnlyList<GridPosition>? MacroCells)>();
+        PathState current = goalState;
+        while (cameFrom.TryGetValue(
+                   current,
+                   out PathTraversal? traversal))
+        {
+            edges.Add((
+                traversal.Previous,
+                current,
+                traversal.MacroCells));
+            current = traversal.Previous;
+        }
+        if (current.Cell != start || edges.Count == 0)
+        {
+            return new List<GridPosition>();
+        }
+        edges.Reverse();
+        var path = new List<GridPosition>
+        {
+            edges[0].Previous.Cell,
+        };
+        foreach (var edge in edges)
+        {
+            if (edge.MacroCells is null)
+            {
+                path.Add(edge.Next.Cell);
+                continue;
+            }
+            for (int index = 1;
+                 index < edge.MacroCells.Count;
+                 index++)
+            {
+                path.Add(edge.MacroCells[index]);
+            }
+        }
+        return path;
+    }
+
+    private sealed record PathTraversal(
+        PathState Previous,
+        IReadOnlyList<GridPosition>? MacroCells);
 }

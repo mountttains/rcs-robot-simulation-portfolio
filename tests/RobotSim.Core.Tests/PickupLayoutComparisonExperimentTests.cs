@@ -41,7 +41,7 @@ public sealed class PickupLayoutComparisonExperimentTests(
                 "rack-aisle",
                 new[] { 8, 12, 16 },
                 StationColumn: 29,
-                QueueColumn: 29),
+                QueueColumn: 28),
             new(
                 "loop",
                 new[] { 4, 12, 20 },
@@ -94,32 +94,51 @@ public sealed class PickupLayoutComparisonExperimentTests(
         int baselinePickupCount = baseline.Stations
             .GetByKind(StationKind.Pickup)
             .Count;
-        int minimumRightCount = Math.Min(2, venueCase.Rows.Count);
-        int balancedRightCount = Math.Min(
+        HashSet<GridPosition> occupiedStations =
+            baseline.Stations.Stations
+                .Select(station => station.Cell)
+                .ToHashSet();
+        int[] availableRows = venueCase.Rows
+            .Where(row => !occupiedStations.Contains(
+                new GridPosition(
+                    row,
+                    venueCase.StationColumn)))
+            .ToArray();
+        int maximumRightCount = Math.Min(
             venueCase.Rows.Count,
+            availableRows.Length);
+        int minimumRightCount = Math.Min(2, maximumRightCount);
+        int balancedRightCount = Math.Min(
+            maximumRightCount,
             baseline.Id == "gateway" || baseline.Id == "loop"
                 ? 3
-                : venueCase.Rows.Count);
+                : availableRows.Length);
         var variants = new List<LayoutVariant>
         {
             new(
                 "one-sided",
                 baseline,
                 baselinePickupCount),
-            new(
+        };
+        if (minimumRightCount > 0)
+        {
+            variants.Add(new(
                 $"two-sided-{minimumRightCount}",
                 CreateRightPickupVariant(
                     venueCase,
+                    availableRows,
                     baseline,
                     minimumRightCount),
-                baselinePickupCount + minimumRightCount),
-        };
-        if (balancedRightCount > minimumRightCount)
+                baselinePickupCount + minimumRightCount));
+        }
+        if (balancedRightCount > minimumRightCount
+            && balancedRightCount > 0)
         {
             variants.Add(new LayoutVariant(
                 $"two-sided-{balancedRightCount}",
                 CreateRightPickupVariant(
                     venueCase,
+                    availableRows,
                     baseline,
                     balancedRightCount),
                 baselinePickupCount + balancedRightCount));
@@ -200,6 +219,7 @@ public sealed class PickupLayoutComparisonExperimentTests(
 
     private static ShowcaseVenue CreateRightPickupVariant(
         VenueCase venueCase,
+        IReadOnlyList<int> rows,
         ShowcaseVenue baseline,
         int count)
     {
@@ -213,7 +233,7 @@ public sealed class PickupLayoutComparisonExperimentTests(
         for (int index = 0; index < count; index++)
         {
             string stationId = $"P{firstPickupNumber + index}";
-            int row = venueCase.Rows[index];
+            int row = rows[index];
             pickups.Add(Station.Create(
                 stationId,
                 StationKind.Pickup,

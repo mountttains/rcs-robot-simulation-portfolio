@@ -1,6 +1,7 @@
 using RobotSim.Core.Adapters.Devices;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Map;
+using RobotSim.Core.Simulation;
 using RobotSim.WinForms.Forms;
 
 namespace RobotSim.WinForms;
@@ -43,6 +44,14 @@ internal static class Program
         long? testDeviceFailureCount =
             ParseDeviceFailureCount(args);
         bool testInvariantFault = HasFlag(args, "--test-invariant-fault");
+        bool enableDynamicTrafficBatchGray =
+            DynamicTrafficBatchGrayRollout.IsEnabledByArguments(args);
+        bool enableDynamicTrafficBatchFortyRobotGray =
+            DynamicTrafficBatchGrayRollout
+                .IsFortyRobotEnabledByArguments(args);
+        bool enableLeafWaiterShrink =
+            DynamicTrafficBatchGrayRollout
+                .IsLeafWaiterShrinkEnabledByArguments(args);
 
         Application.Run(new MainForm(
             venue,
@@ -56,7 +65,10 @@ internal static class Program
             testInvariantFault,
             testDeviceFailure,
             testDeviceFailureCount,
-            requireInitialMapImport));
+            requireInitialMapImport,
+            enableDynamicTrafficBatchGray,
+            enableDynamicTrafficBatchFortyRobotGray,
+            enableLeafWaiterShrink));
     }
 
     private static string? ParseVenueId(string[] args)

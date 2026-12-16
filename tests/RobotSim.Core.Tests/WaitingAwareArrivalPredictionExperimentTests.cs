@@ -430,7 +430,12 @@ public sealed class WaitingAwareArrivalPredictionExperimentTests(
             }
         }
 
-        Assert.Equal(144, summaries.Count);
+        int expectedRunCount =
+            ShowcaseVenue.All.Count *
+            robotCounts.Length *
+            2 *
+            seeds.Length;
+        Assert.Equal(expectedRunCount, summaries.Count);
         Assert.Equal(0, summaries.Sum(summary =>
             summary.PredictionUnavailableCount));
         Assert.All(

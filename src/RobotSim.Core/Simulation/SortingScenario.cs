@@ -105,6 +105,8 @@ public sealed class SortingScenario : IDisposable
     private readonly int? _maxOpenTasksOverride;
     private readonly int _taskQueueDepthPerRobot;
     private readonly bool _usesGlobalTrafficPlanning;
+    private readonly InvariantSupervisor
+        _dynamicTrafficBatchInvariantSupervisor = new();
 
     private double _maxSpeedMps;
     private double _angularSpeedDegPerSec;
@@ -130,7 +132,9 @@ public sealed class SortingScenario : IDisposable
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
         FleetTuningOptions? fleetTuning = null,
         int? maxOpenTasks = null,
-        ScenarioTuningOptions? scenarioTuning = null)
+        ScenarioTuningOptions? scenarioTuning = null,
+        ITrafficBatchProgressionShadowObserver?
+            trafficBatchShadowObserver = null)
     {
         ArgumentNullException.ThrowIfNull(pathPlanner);
         ArgumentNullException.ThrowIfNull(trafficPolicy);
@@ -156,6 +160,19 @@ public sealed class SortingScenario : IDisposable
         ScenarioTuningOptions resolvedTuning =
             scenarioTuning ?? ScenarioTuningOptions.Default;
         resolvedTuning.Validate();
+        if (resolvedTuning.EnableBlockedRequesterTailShrink
+            && trafficPolicy is not
+                DynamicTrafficBatchProgressionTrafficPolicy
+            && trafficPolicy is not
+                BlockedRequesterTailShrinkTrafficPolicy)
+        {
+            trafficPolicy =
+                new BlockedRequesterTailShrinkTrafficPolicy(
+                    trafficPolicy,
+                    leafWaiterOnly:
+                        resolvedTuning
+                            .BlockedRequesterTailShrinkOnlyForLeafWaiter);
+        }
         RealtimeEtaShadow = new RealtimeEtaShadowTracker(
             Map,
             resolvedTuning.RealtimeEtaShadow ??
@@ -215,6 +232,15 @@ public sealed class SortingScenario : IDisposable
         TimeWindowLeaseScheduler =
             resolvedTrafficScheduler as
                 PersistentTimeWindowTrafficScheduler;
+        FixedLaneExemptionScheduler =
+            resolvedTrafficScheduler as
+                FixedLaneTrafficScheduler;
+        DynamicTrafficBatchPolicy =
+            trafficPolicy as
+                DynamicTrafficBatchProgressionTrafficPolicy;
+        CompositeDynamicTrafficBatchPolicy =
+            trafficPolicy as
+                CompositeDynamicTrafficBatchProgressionTrafficPolicy;
         _algorithmProfileId = PolicyIdentityText.Normalize(
             algorithmProfileId,
             nameof(algorithmProfileId));
@@ -331,6 +357,11 @@ public sealed class SortingScenario : IDisposable
                 strategyPreset.Explanation;
         }
 
+        TaskRouteDemandCommitmentRegistry?
+            taskRouteDemandCommitments =
+                resolvedTuning.EnableTaskRouteDemandCommitments
+                    ? new TaskRouteDemandCommitmentRegistry()
+                    : null;
         Fleet = new FleetSimulation(
             Map,
             new IntersectionMap(Map),
@@ -353,7 +384,10 @@ public sealed class SortingScenario : IDisposable
                 (resolvedTuning.EnablePathSmoothing == false
                     ? PathSmoothingMode.Off
                     : PathSmoothingMode.ObjectiveOnly),
-            realtimeEtaOptions: RealtimeEtaShadow.Options);
+            realtimeEtaOptions: RealtimeEtaShadow.Options,
+            trafficBatchShadowObserver: trafficBatchShadowObserver,
+            taskRouteDemandCommitments:
+                taskRouteDemandCommitments);
 
         AdmitRobots(
             robotCount,
@@ -378,6 +412,81 @@ public sealed class SortingScenario : IDisposable
             IdleEvacuationBufferRadiusCells:
                 resolvedTuning.IdleEvacuationBufferRadiusCells);
 
+        FixedLaneExemptionPendingDispatchQueue? pendingQueue = null;
+        FixedLaneExemptionPendingBindingTransaction?
+            pendingTransaction = null;
+        FixedLaneExemptionPendingRouteResolver?
+            pendingRouteResolver = null;
+        FixedLaneExemptionPendingInstallationLedger?
+            pendingLedger = null;
+        if (resolvedTrafficScheduler is FixedLaneTrafficScheduler
+                fixedLane
+            && fixedLane.ExemptionGate is { } exemptionGate
+            && fixedLane.ExemptionOptions.Enabled
+            && fixedLane.ExemptionOptions.IndependentPendingDispatch)
+        {
+            pendingQueue =
+                new FixedLaneExemptionPendingDispatchQueue();
+            pendingRouteResolver =
+                new FixedLaneExemptionPendingRouteResolver(
+                    fixedLane.Layout,
+                    pathPlanner,
+                    fixedLane.ExemptionOptions.MaxConsecutiveReverseCells);
+            pendingLedger =
+                new FixedLaneExemptionPendingInstallationLedger();
+            pendingTransaction =
+                new FixedLaneExemptionPendingBindingTransaction(
+                    exemptionGate,
+                    fixedLane.Layout,
+                    robotId => Fleet.GetSnapshot().Robots
+                        .FirstOrDefault(robot => string.Equals(
+                            robot.RobotId,
+                            robotId,
+                            StringComparison.Ordinal))
+                        .ValidCell,
+                    (demand, robotId) =>
+                    {
+                        GridPosition? current = Fleet.GetSnapshot().Robots
+                            .FirstOrDefault(robot => string.Equals(
+                                robot.RobotId,
+                                robotId,
+                                StringComparison.Ordinal))
+                            .ValidCell;
+                        return current is { } cell
+                            ? pendingRouteResolver.Resolve(
+                                demand,
+                                robotId,
+                                cell)
+                            : Array.Empty<
+                                IReadOnlyList<GridPosition>>();
+                    },
+                    laneId =>
+                    {
+                        FixedTrafficLane lane = fixedLane.Layout.Lanes
+                            .Single(item => string.Equals(
+                                item.LaneId,
+                                laneId,
+                                StringComparison.Ordinal));
+                        return Fleet.GetSnapshot().Robots
+                            .Where(robot =>
+                                lane.Contains(robot.Cell)
+                                || (robot.ReservedPath ?? [])
+                                    .Any(lane.Contains)
+                                || (fixedLane.ExemptionOptions
+                                        .YieldToExistingNormalDemand
+                                    && robot.RemainingPath.Any(
+                                        lane.Contains)))
+                            .Select(robot => robot.RobotId)
+                            .ToArray();
+                    },
+                    pendingLedger,
+                    new FleetFixedLaneExemptionPendingPathCommitPort(
+                        Fleet,
+                        Map));
+        }
+        FixedLaneExemptionPendingQueue = pendingQueue;
+        FixedLaneExemptionPendingLedger = pendingLedger;
+
         dispatcher = new SortingDispatcher(
             Fleet,
             Map,
@@ -385,7 +494,17 @@ public sealed class SortingScenario : IDisposable
             _dispatchOptions,
             assignmentPolicy,
             returnPolicy: returnPolicy,
-            executionFailurePolicy: executionFailurePolicy);
+            executionFailurePolicy: executionFailurePolicy,
+            fixedLaneExemptionPendingQueue: pendingQueue,
+            fixedLaneExemptionPendingTransaction: pendingTransaction,
+            fixedLaneExemptionRouteResolver: pendingRouteResolver,
+            taskRouteDemandCommitments:
+                taskRouteDemandCommitments,
+            commitmentPathPlanner: pathPlanner,
+            commitmentForbiddenTransitions:
+                (resolvedTrafficScheduler as
+                    FixedLaneTrafficScheduler)?
+                    .Layout.ForbiddenTransitions);
         _dispatcher = dispatcher;
         _manualControl = new ManualControlCommandService(Fleet, () => _dispatcher.Tasks);
         _commands = new SortingCommandService(Fleet, Stations, _dispatcher);
@@ -401,6 +520,32 @@ public sealed class SortingScenario : IDisposable
     /// <summary>启用的跨拍时间窗租约调度器；未启用时为 null。</summary>
     public PersistentTimeWindowTrafficScheduler?
         TimeWindowLeaseScheduler { get; }
+
+    /// <summary>固定车道调度器；是否启用反向豁免以运行快照中的 Enabled 为准。</summary>
+    public FixedLaneTrafficScheduler? FixedLaneExemptionScheduler { get; }
+
+    public FixedLaneExemptionPendingDispatchQueue?
+        FixedLaneExemptionPendingQueue { get; }
+
+    public FixedLaneExemptionPendingInstallationLedger?
+        FixedLaneExemptionPendingLedger { get; }
+
+    /// <summary>显式启用的动态批次策略；默认场景为null。</summary>
+    public DynamicTrafficBatchProgressionTrafficPolicy?
+        DynamicTrafficBatchPolicy { get; }
+
+    /// <summary>显式启用的多域动态批次；默认场景为null。</summary>
+    public CompositeDynamicTrafficBatchProgressionTrafficPolicy?
+        CompositeDynamicTrafficBatchPolicy { get; }
+
+    /// <summary>
+    /// 运行时回退到原有TRAF基线：保留全部真实持有与等待关系，只停止批次门禁。
+    /// 返回 false 表示场景没有启用候选或已经回退。
+    /// </summary>
+    public bool DisableDynamicTrafficBatch() =>
+        DynamicTrafficBatchPolicy?.TryDisableForRollback() == true
+        || CompositeDynamicTrafficBatchPolicy?
+            .TryDisableForRollback() == true;
 
     /// <summary>只读实时 ETA 影子层；不参与授权、预约或任务控制。</summary>
     public RealtimeEtaShadowTracker RealtimeEtaShadow { get; }
@@ -1416,9 +1561,34 @@ public sealed class SortingScenario : IDisposable
     public void Step()
     {
         Fleet.Step();
+        FleetSnapshot snapshot = Fleet.GetSnapshot();
+        GuardDynamicTrafficBatch(snapshot);
         AdvanceBusiness(
-            Fleet.GetSnapshot(),
+            snapshot,
             RobotDefaults.SimulationStepSeconds);
+    }
+
+    internal bool GuardDynamicTrafficBatch(FleetSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (DynamicTrafficBatchPolicy?.IsEnabled != true
+            && CompositeDynamicTrafficBatchPolicy?.IsEnabled != true)
+        {
+            return false;
+        }
+        InvariantViolation? violation =
+            _dynamicTrafficBatchInvariantSupervisor
+                .Check(snapshot)
+                .FirstOrDefault();
+        if (violation is null)
+        {
+            return false;
+        }
+        string reason = $"gray-auto-rollback:{violation.Code}";
+        return DynamicTrafficBatchPolicy?.TryDisableForRollback(reason)
+            ?? CompositeDynamicTrafficBatchPolicy?
+                .TryDisableForRollback(reason)
+            ?? false;
     }
 
     /// <summary>
@@ -1491,7 +1661,8 @@ public sealed class SortingScenario : IDisposable
             _dispatcher,
             AutoIssueEnabled,
             CaptureExecutionProfile(),
-            TimeWindowLeaseScheduler);
+            TimeWindowLeaseScheduler,
+            FixedLaneExemptionScheduler);
 
     /// <summary>采集当前实际生效的配置，供实验记录与后续实验比较使用。</summary>
     private ExperimentExecutionProfile CaptureExecutionProfile()

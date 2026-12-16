@@ -171,11 +171,29 @@ public sealed class PathEdgeHuggingDiagnosticTests
     public void TwentyRobots_DoNotTriggerDeadlockStorm()
     {
         (FleetSimulation fleet, SortingDispatcher dispatcher) = CreateTwentyRobotSortingRun();
+        var failureTransitions = new List<string>();
+        var failed = new HashSet<string>(StringComparer.Ordinal);
 
         for (int tick = 0; tick < 6000; tick++)
         {
             fleet.Step();
             FleetSnapshot snapshot = fleet.GetSnapshot();
+            foreach (string robotId in snapshot.StuckRobotIds)
+            {
+                if (!failed.Add(robotId))
+                {
+                    continue;
+                }
+                AgvSnapshot robot = snapshot.Robots.Single(item =>
+                    string.Equals(
+                        item.RobotId,
+                        robotId,
+                        StringComparison.Ordinal));
+                failureTransitions.Add(
+                    $"tick={tick},robot={robotId},cell={robot.Cell}," +
+                    $"goal={robot.GoalCell},recovery={robot.RecoveryAttempts}," +
+                    $"cycle={string.Join(">", snapshot.DeadlockCycle)}");
+            }
             dispatcher.Step(snapshot.Robots, StepSeconds, snapshot.SimulatedSeconds);
         }
 
@@ -187,7 +205,9 @@ public sealed class PathEdgeHuggingDiagnosticTests
 
         Assert.True(
             final.StuckRobotIds.Count <= 2,
-            $"失败态车数应不超过 2，实际 {final.StuckRobotIds.Count}。");
+            $"失败态车数应不超过 2，实际 {final.StuckRobotIds.Count}：" +
+            $"{string.Join(", ", final.StuckRobotIds)}；" +
+            $"{string.Join(" | ", failureTransitions)}");
     }
 
     private static (FleetSimulation Fleet, SortingDispatcher Dispatcher) CreateTwentyRobotSortingRun()

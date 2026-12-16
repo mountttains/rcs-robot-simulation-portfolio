@@ -438,14 +438,19 @@ public sealed class TrafficEventPredictionExperimentTests(
             }
         }
 
-        Assert.Equal(288, runs.Count);
+        int expectedRunsPerArm =
+            ShowcaseVenue.All.Count *
+            robotCounts.Length *
+            2 *
+            seeds.Length;
+        Assert.Equal(expectedRunsPerArm * 2, runs.Count);
         Assert.Equal(
-            144,
+            expectedRunsPerArm,
             runs.Count(run =>
                 run.Request.Arm ==
                     TrafficEventPredictionArm.ProductionDefault));
         Assert.Equal(
-            144,
+            expectedRunsPerArm,
             runs.Count(run =>
                 run.Request.Arm ==
                     TrafficEventPredictionArm

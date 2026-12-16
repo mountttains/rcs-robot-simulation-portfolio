@@ -122,6 +122,66 @@ public class SortingDispatcherTests
     }
 
     [Fact]
+    public void PendingExemptionTask_IsNotAssignedUntilBindingTransactionCommits()
+    {
+        var map = new GridMap(30, 30, 0.55);
+        var stations = new StationMap(new[]
+        {
+            Station.Create(
+                "P1",
+                StationKind.Pickup,
+                new GridPosition(5, 5),
+                2.0),
+            Station.Create(
+                "D1",
+                StationKind.Drop,
+                new GridPosition(5, 15),
+                2.0),
+        });
+        var fleet = new FleetSimulation(
+            map,
+            new IntersectionMap(map),
+            StepSeconds);
+        AddRobot(fleet, map, "R01", new GridPosition(10, 10));
+        var queue =
+            new FixedLaneExemptionPendingDispatchQueue();
+        var transaction = new TestPendingBindingTransaction();
+        var dispatcher = new SortingDispatcher(
+            fleet,
+            map,
+            stations,
+            fixedLaneExemptionPendingQueue: queue,
+            fixedLaneExemptionPendingTransaction: transaction);
+        SortingTask task = dispatcher.CreateTask("P1", "D1", 0.0);
+        dispatcher.EnqueueFixedLaneExemptionTask(task.TaskId);
+
+        fleet.Step();
+        FleetSnapshot snapshot = fleet.GetSnapshot();
+        dispatcher.Step(
+            snapshot.Robots,
+            StepSeconds,
+            snapshot.SimulatedSeconds);
+
+        Assert.Equal(TaskState.Created, task.State);
+        Assert.Null(task.AssignedRobotId);
+        Assert.Equal(1, queue.Count);
+        Assert.Equal(1, transaction.AttemptCount);
+
+        transaction.CommitNext = true;
+        fleet.Step();
+        snapshot = fleet.GetSnapshot();
+        dispatcher.Step(
+            snapshot.Robots,
+            StepSeconds,
+            snapshot.SimulatedSeconds);
+
+        Assert.Equal(TaskState.ToPickup, task.State);
+        Assert.Equal("R01", task.AssignedRobotId);
+        Assert.Equal(0, queue.Count);
+        Assert.Equal(2, transaction.AttemptCount);
+    }
+
+    [Fact]
     public void CreateTask_StartsInCreatedState()
     {
         (SortingDispatcher dispatcher, _) = CreateScenario();
@@ -1042,6 +1102,34 @@ public class SortingDispatcherTests
 
         Assert.Equal(new GridPosition(2, 1), fleet.GetSnapshot().Robots[0].Cell);
         Assert.Equal(TaskState.Picking, task.State);
+    }
+
+    private sealed class TestPendingBindingTransaction
+        : IFixedLaneExemptionPendingBindingTransaction
+    {
+        public int AttemptCount { get; private set; }
+        public bool CommitNext { get; set; }
+
+        public FixedLaneExemptionPendingBindingResult TryCommit(
+            FixedLaneExemptionPendingDemand demand,
+            string robotId,
+            long tick)
+        {
+            AttemptCount++;
+            return CommitNext
+                ? new FixedLaneExemptionPendingBindingResult(
+                    true,
+                    robotId,
+                    GrantToken: 1,
+                    Reason: null,
+                    Route: new[]
+                    {
+                        new GridPosition(10, 10),
+                        new GridPosition(5, 5),
+                    })
+                : FixedLaneExemptionPendingBindingResult.Deferred(
+                    "test-still-pending");
+        }
     }
 
     private sealed class FixedReturnPolicy(GridPosition target) : ITaskReturnPolicy

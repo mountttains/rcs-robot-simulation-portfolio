@@ -13,6 +13,7 @@ internal readonly record struct RoutePlanningCacheKey(
     string BlockedCellsSignature,
     string CellPenaltiesSignature,
     string ForbiddenTransitionsSignature,
+    string MacroTransitionsSignature,
     PathMotionParameters? Motion,
     PathCostModel.PathCostWeights? CostWeights,
     long TrafficRevision,
@@ -38,6 +39,8 @@ internal readonly record struct RoutePlanningCacheKey(
             CreatePenaltySignature(request.CellPenalties),
             CreateForbiddenTransitionSignature(
                 request.ForbiddenTransitions),
+            CreateMacroTransitionSignature(
+                request.MacroTransitions),
             request.Motion,
             request.CostWeights,
             trafficRevision,
@@ -100,6 +103,32 @@ internal readonly record struct RoutePlanningCacheKey(
                 .Select(item => string.Create(
                     CultureInfo.InvariantCulture,
                     $"{item.From.Row},{item.From.Column}>{item.To.Row},{item.To.Column}")));
+    }
+
+    private static string CreateMacroTransitionSignature(
+        IReadOnlyDictionary<
+            GridPosition,
+            IReadOnlyList<PathMacroTransition>>? transitions)
+    {
+        if (transitions is not { Count: > 0 })
+        {
+            return string.Empty;
+        }
+
+        return string.Join(
+            '|',
+            transitions
+                .OrderBy(pair => pair.Key.Row)
+                .ThenBy(pair => pair.Key.Column)
+                .SelectMany(pair => pair.Value
+                    .Select(transition =>
+                        FormattableString.Invariant(
+                            $"{pair.Key.Row},{pair.Key.Column}:{string.Join(
+                                ";",
+                                transition.Cells.Select(cell =>
+                                    string.Create(
+                                        CultureInfo.InvariantCulture,
+                                        $"{cell.Row},{cell.Column}")))}"))));
     }
 }
 

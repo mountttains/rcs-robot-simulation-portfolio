@@ -45,7 +45,9 @@ public interface IPathExecutionPlanner
         int startIndex,
         int reservationWindowCells = 0,
         IReadOnlySet<GridPosition>? protectedCells = null,
-        int maxReservationCells = 0);
+        int maxReservationCells = 0,
+        IReadOnlySet<GridPosition>? retainedReservationCells = null,
+        int maxExecutionCells = 0);
 
     ExecutionCommandPlan PlanNextCommand(
         GridMap map,
@@ -77,7 +79,9 @@ public sealed class DefaultPathExecutionPlanner
         int startIndex,
         int reservationWindowCells = 0,
         IReadOnlySet<GridPosition>? protectedCells = null,
-        int maxReservationCells = 0)
+        int maxReservationCells = 0,
+        IReadOnlySet<GridPosition>? retainedReservationCells = null,
+        int maxExecutionCells = 0)
     {
         ArgumentNullException.ThrowIfNull(route);
         if (reservationWindowCells < 0)
@@ -92,6 +96,13 @@ public sealed class DefaultPathExecutionPlanner
                 nameof(maxReservationCells),
                 maxReservationCells,
                 "单次预约格数上限不能为负；0 表示不限制。");
+        }
+        if (maxExecutionCells < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxExecutionCells),
+                maxExecutionCells,
+                "执行段格数上限不能为负；0 表示不限制。");
         }
 
         if (route.Count == 0)
@@ -146,7 +157,32 @@ public sealed class DefaultPathExecutionPlanner
                 startIndex + maxReservationCells - 1);
         }
 
+        // 强制保留格来自真实 TRAF 事务与调度契约，例如已获准进入瓶颈的车辆
+        // 必须持续持有到出口。它不是可选的保护区扩边，滚动窗口的硬上限不能
+        // 在两拍之间把它裁掉；申请仍是从当前位置到该格的连续路径。
+        if (retainedReservationCells is { Count: > 0 })
+        {
+            for (int index = startIndex;
+                 index < route.Count;
+                 index++)
+            {
+                if (retainedReservationCells.Contains(route[index]))
+                {
+                    reservationEnd = Math.Max(
+                        reservationEnd,
+                        index);
+                    break;
+                }
+            }
+        }
+
         int end = Math.Min(fullEnd, reservationEnd);
+        if (maxExecutionCells > 0)
+        {
+            end = Math.Min(
+                end,
+                startIndex + maxExecutionCells - 1);
+        }
 
         var cells = new GridPosition[reservationEnd - startIndex + 1];
         for (int i = startIndex; i <= reservationEnd; i++)

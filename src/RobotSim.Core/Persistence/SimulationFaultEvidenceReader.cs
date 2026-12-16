@@ -886,6 +886,17 @@ public static class SimulationFaultEvidenceReader
             "maxReservationCells",
             "enableRoutePlanningCache",
             "routePlanningCacheCapacity",
+            "adaptiveReservationWindow",
+            "adaptiveReservationMaxCells",
+            "adaptiveReservationBufferCells",
+            "demandAwareReservationWindow",
+            "reclaimableReservationWindow",
+            "postPhysicalHandoff",
+            "postPhysicalPrefixRelease",
+            "observedPrefixReclaim",
+            "blockerFirstTrafficDispatch",
+            "prioritizeEntryDirectionClaims",
+            "shrinkBlockedRequesterTail",
         };
 
         var errors = new List<string>();
