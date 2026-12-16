@@ -159,7 +159,8 @@ public sealed record SortingRuntimeSnapshot
         ExperimentExecutionProfile ExecutionProfile,
         MetricsSnapshot Metrics,
         TimeWindowLeaseRuntimeSnapshot? TimeWindowLeases = null,
-        ObservedEtaDelayDiagnostics? ObservedEtaDelays = null)
+        ObservedEtaDelayDiagnostics? ObservedEtaDelays = null,
+        FixedLaneExemptionRuntimeSnapshot? FixedLaneExemptions = null)
     {
         ArgumentNullException.ThrowIfNull(Fleet);
         ArgumentNullException.ThrowIfNull(Tasks);
@@ -186,6 +187,7 @@ public sealed record SortingRuntimeSnapshot
         this.Metrics = Metrics;
         this.TimeWindowLeases = TimeWindowLeases;
         this.ObservedEtaDelays = ObservedEtaDelays;
+        this.FixedLaneExemptions = FixedLaneExemptions;
     }
 
     public long Version { get; }
@@ -220,6 +222,8 @@ public sealed record SortingRuntimeSnapshot
 
     public ObservedEtaDelayDiagnostics? ObservedEtaDelays { get; }
 
+    public FixedLaneExemptionRuntimeSnapshot? FixedLaneExemptions { get; }
+
     /// <summary>
     /// 在仿真所有者线程上采集一份完整场景投影。
     /// </summary>
@@ -230,7 +234,9 @@ public sealed record SortingRuntimeSnapshot
         bool autoIssueEnabled,
         ExperimentExecutionProfile executionProfile,
         PersistentTimeWindowTrafficScheduler?
-            timeWindowLeaseScheduler = null)
+            timeWindowLeaseScheduler = null,
+        FixedLaneTrafficScheduler?
+            fixedLaneExemptionScheduler = null)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         ArgumentNullException.ThrowIfNull(dispatcher);
@@ -292,6 +298,8 @@ public sealed record SortingRuntimeSnapshot
                 completedFacts,
                 taskPreemptionCount: dispatcher.PreemptionCount),
             timeWindowLeaseScheduler?.CaptureRuntimeSnapshot(),
-            fleet.CaptureObservedEtaDelayDiagnostics());
+            fleet.CaptureObservedEtaDelayDiagnostics(),
+            fixedLaneExemptionScheduler?
+                .CaptureExemptionRuntimeSnapshot());
     }
 }

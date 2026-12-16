@@ -52,7 +52,9 @@ public static class ScenarioCompositionRoot
         FleetTuningOptions? fleetTuning = null,
         ITrafficScheduler? trafficScheduler = null,
         int? maxOpenTasks = null,
-        ScenarioTuningOptions? scenarioTuning = null)
+        ScenarioTuningOptions? scenarioTuning = null,
+        ITrafficBatchProgressionShadowObserver?
+            trafficBatchShadowObserver = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -62,6 +64,116 @@ public static class ScenarioCompositionRoot
         ITrafficPolicy trafficPolicy = catalog.CreateTrafficPolicy(
             profile.Traffic,
             intersections);
+        DynamicTrafficBatchProgressionOptions? dynamicBatchOptions =
+            scenarioTuning?.DynamicTrafficBatchProgression;
+        bool requestedDynamicBatch =
+            dynamicBatchOptions?.Enabled == true;
+        if (requestedDynamicBatch)
+        {
+            dynamicBatchOptions!.Validate();
+        }
+        bool enableDynamicBatch =
+            requestedDynamicBatch
+            && dynamicBatchOptions!.AppliesTo(
+                resolvedVenue.Id,
+                robotCount);
+        IReadOnlyList<DynamicTrafficBatchProgressionOptions>?
+            compositeBatchOptions =
+                scenarioTuning?
+                    .CompositeDynamicTrafficBatchProgression;
+        if (compositeBatchOptions is not null)
+        {
+            if (compositeBatchOptions.Count < 2
+                || compositeBatchOptions.Any(options =>
+                    options is null || !options.Enabled))
+            {
+                throw new ArgumentException(
+                    "组合动态批次至少需要两个已启用控制域。");
+            }
+            foreach (DynamicTrafficBatchProgressionOptions options
+                     in compositeBatchOptions)
+            {
+                options.Validate();
+            }
+        }
+        if (requestedDynamicBatch
+            && compositeBatchOptions is not null)
+        {
+            throw new ArgumentException(
+                "单域与组合动态批次不能同时配置。");
+        }
+        bool enableCompositeBatch =
+            compositeBatchOptions is not null
+            && compositeBatchOptions.All(options =>
+                options.AppliesTo(
+                    resolvedVenue.Id,
+                    robotCount));
+        if ((enableDynamicBatch || enableCompositeBatch)
+            && (scenarioTuning?.EnableTimeWindowLease == true
+                || scenarioTuning?.EnableFixedLaneTraffic == true))
+        {
+            throw new InvalidOperationException(
+                "动态批次候选必须单因素启用，不能同时显式开启租约或固定车道。");
+        }
+        if (enableCompositeBatch)
+        {
+            trafficPolicy =
+                new CompositeDynamicTrafficBatchProgressionTrafficPolicy(
+                    trafficPolicy,
+                    compositeBatchOptions!);
+        }
+        else if (enableDynamicBatch)
+        {
+            DynamicTrafficBatchProgressionTrafficPolicy? dynamicPolicy = null;
+            if (scenarioTuning?
+                    .EnableBlockedRequesterTailShrink == true)
+            {
+                trafficPolicy =
+                    new BlockedRequesterTailShrinkTrafficPolicy(
+                        trafficPolicy,
+                        dynamicBatchOptions!
+                            .PreserveApprovedSegmentDuringBlockedRequesterTailShrink
+                            ? robotId =>
+                                dynamicPolicy?.HasApprovedSegment(robotId)
+                                    == true
+                            : null,
+                        routeAwareTailOnly:
+                            dynamicBatchOptions!
+                                .RouteAwareBlockedRequesterTailTrim,
+                        leafWaiterOnly:
+                            dynamicBatchOptions!
+                                .BlockedRequesterTailShrinkOnlyForLeafWaiter,
+                        blockerNotWaitingOnly:
+                            dynamicBatchOptions!
+                                .BlockedRequesterTailShrinkOnlyWhenBlockerNotWaiting,
+                        allowReciprocalBlockerOnly:
+                            dynamicBatchOptions!
+                                .BlockedRequesterTailShrinkAllowReciprocalBlocker);
+            }
+            dynamicPolicy =
+                new DynamicTrafficBatchProgressionTrafficPolicy(
+                    trafficPolicy,
+                    new DynamicTrafficBatchProgressionContract(
+                        dynamicBatchOptions!.BatchId,
+                        dynamicBatchOptions.OrderedProgressionCells!,
+                        dynamicBatchOptions.EntryCells!,
+                        dynamicBatchOptions.Exits!,
+                        dynamicBatchOptions.PreserveDirectionWhileMultipleMembers,
+                        dynamicBatchOptions.DeferDirectionFlipUntilEntryDrain),
+                    dynamicBatchOptions.OrderedProgressionCells!,
+                    dynamicBatchOptions.EntryCells!,
+                    dynamicBatchOptions.RevokeBlockedPreEntryOnDirectionChange,
+                    dynamicBatchOptions.LimitPreEntryReservationToOutsidePrefix,
+                    dynamicBatchOptions.RegisterPreEntryDirectionClaim,
+                    dynamicBatchOptions.PrioritizeEntryDirectionClaims,
+                    dynamicBatchOptions.ReleaseOutsideCorridorPrefixOnObservation,
+                    dynamicBatchOptions.ReleaseOutsideCorridorPrefixOnExitOnly,
+                    dynamicBatchOptions.ReleaseOutsideCorridorPrefixOnlyWithoutWaitEdges,
+                    dynamicBatchOptions.AllowObservedFrontHandoff,
+                    dynamicBatchOptions.ReleaseOutsideCorridorPrefixOnlySingleton,
+                    dynamicBatchOptions.ReleaseOutsideCorridorPrefixOnlyExitingMember);
+            trafficPolicy = dynamicPolicy;
+        }
         ITrafficScheduler resolvedTrafficScheduler =
             trafficScheduler
             ?? catalog.CreateTrafficScheduler(profile.Traffic);
@@ -69,6 +181,9 @@ public static class ScenarioCompositionRoot
             scenarioTuning?.EnableTimeWindowLease == true;
         MapTrafficLayout? automaticFixedLayout =
             explicitlyEnablesLease
+                || trafficScheduler is not null
+                || resolvedTrafficScheduler is not
+                    AcyclicTrafficScheduler
                 ? null
                 : TrafficLayoutPresetCatalog
                     .ResolveAutomaticLayout(
@@ -80,11 +195,24 @@ public static class ScenarioCompositionRoot
             manualLanes?.Any(item =>
                 item.Direction != 0) == true;
         bool useFixedLaneTraffic =
-            scenarioTuning?.EnableFixedLaneTraffic == false
+            enableDynamicBatch || enableCompositeBatch
+                ? false
+                : scenarioTuning?.EnableFixedLaneTraffic == false
                 ? false
                 : hasManualLanes
                     || scenarioTuning?.EnableFixedLaneTraffic == true
                     || automaticFixedLayout is not null;
+        FixedLaneExemptionOptions? fixedLaneExemption =
+            scenarioTuning?.FixedLaneExemption;
+        if (fixedLaneExemption?.Enabled == true
+            && (trafficScheduler is not null
+                || !useFixedLaneTraffic
+                || explicitlyEnablesLease))
+        {
+            throw new InvalidOperationException(
+                "固定车道有限反向豁免只能由固定车道组合装配，" +
+                "不能与外部调度器覆盖、关闭固定车道或时间窗租约同时启用。");
+        }
         if (trafficScheduler is null
             && useFixedLaneTraffic)
         {
@@ -112,7 +240,8 @@ public static class ScenarioCompositionRoot
                     resolvedTrafficScheduler,
                     layout
                     ?? throw new InvalidOperationException(
-                        "没有适用于当前场地和车数的固定交通布局预设。"));
+                        "没有适用于当前场地和车数的固定交通布局预设。"),
+                    exemptionOptions: fixedLaneExemption);
         }
         IDeadlockVictimPolicy deadlockVictimPolicy =
             catalog.CreateDeadlockVictimPolicy(profile.Deadlock);
@@ -164,7 +293,8 @@ public static class ScenarioCompositionRoot
             executionFailurePolicy: resolvedExecutionFailurePolicy,
             fleetTuning: fleetTuning,
             maxOpenTasks: maxOpenTasks,
-            scenarioTuning: scenarioTuning);
+            scenarioTuning: scenarioTuning,
+            trafficBatchShadowObserver: trafficBatchShadowObserver);
     }
 
     public static SortingScenario CreateSortingScenario(
@@ -182,7 +312,9 @@ public static class ScenarioCompositionRoot
         FleetTuningOptions? fleetTuning = null,
         ITrafficScheduler? trafficScheduler = null,
         int? maxOpenTasks = null,
-        ScenarioTuningOptions? scenarioTuning = null) =>
+        ScenarioTuningOptions? scenarioTuning = null,
+        ITrafficBatchProgressionShadowObserver?
+            trafficBatchShadowObserver = null) =>
         CreateSortingScenario(
             venue,
             robotCount,
@@ -199,7 +331,8 @@ public static class ScenarioCompositionRoot
             fleetTuning,
             trafficScheduler,
             maxOpenTasks,
-            scenarioTuning);
+            scenarioTuning,
+            trafficBatchShadowObserver);
 
     /// <summary>
     /// 只允许在 Stopped 状态按 Profile 重建场景。运行、暂停、单步、停止中或故障

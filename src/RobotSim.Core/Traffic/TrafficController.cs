@@ -26,6 +26,11 @@ public enum ReservationOutcome
     /// 路径包含固定车道逆向边，在写入TRAF或下发移动前被统一运行时门禁拒绝。
     /// </summary>
     RejectedByFixedLaneDirection = 5,
+
+    /// <summary>
+    /// 动态批次推进合同尚未允许该下一段；在写入TRAF或下发动作前拒绝。
+    /// </summary>
+    RejectedByTrafficBatchProgression = 6,
 }
 
 /// <summary>一次通行申请的结果详情。</summary>
@@ -36,11 +41,16 @@ public enum ReservationOutcome
 /// 自动预约通过租约门禁后实际匹配到的租约令牌。人工、退让、恢复和非租约场景为空。
 /// 这些令牌是本次准入的审计凭证，不构成第二套空间所有权。
 /// </param>
+/// <param name="GrantedCells">
+/// 策略实际授予的连续前缀；null 表示沿用完整申请段。仅已授予结果可携带，
+/// 执行侧必须据此规划命令，不能按原始申请段越权运动。
+/// </param>
 public readonly record struct ReservationResult(
     ReservationOutcome Outcome,
     string? BlockingRobotId = null,
     GridPosition? BlockingCell = null,
-    IReadOnlyList<string>? LeaseTokens = null)
+    IReadOnlyList<string>? LeaseTokens = null,
+    IReadOnlyList<GridPosition>? GrantedCells = null)
 {
     /// <summary>是否通过。</summary>
     public bool IsGranted => Outcome == ReservationOutcome.Granted;
@@ -80,6 +90,12 @@ public readonly record struct ReservationResult(
                     "只有已授予的预约才能携带租约令牌。",
                     parameterName);
             }
+            if (GrantedCells is not null)
+            {
+                throw new ArgumentException(
+                    "占位拒绝不得携带实际授予段。",
+                    parameterName);
+            }
 
             return;
         }
@@ -88,6 +104,19 @@ public readonly record struct ReservationResult(
         {
             throw new ArgumentException(
                 "非占位拒绝结果不得携带阻塞归因。",
+                parameterName);
+        }
+
+        if (GrantedCells is not null
+            && (Outcome != ReservationOutcome.Granted
+                || GrantedCells.Count == 0
+                || GrantedCells.Any(cell =>
+                    cell.Row < 0 || cell.Column < 0)
+                || GrantedCells.Distinct().Count()
+                    != GrantedCells.Count))
+        {
+            throw new ArgumentException(
+                "只有已授予预约才能携带非空、非负且不重复的实际授予段。",
                 parameterName);
         }
 
@@ -107,6 +136,63 @@ public readonly record struct ReservationResult(
                 parameterName);
         }
     }
+}
+
+public sealed record TrafficTailRetention(
+    string OwnerRobotId,
+    IReadOnlyList<GridPosition> MandatoryCells);
+
+public readonly record struct TrafficReclaimableReservationResult(
+    ReservationResult Reservation,
+    int ReclaimedOwners,
+    int ReleasedCells);
+
+public readonly record struct TrafficPhysicalHandoffResult(
+    ReservationResult Reservation,
+    int ReleasedLeaderCells);
+
+public readonly record struct TrafficObservedPrefixReleaseResult(
+    bool Released,
+    int ReleasedCells);
+
+public interface IReclaimableTrafficTransactionPolicy
+{
+    TrafficReclaimableReservationResult TryReserveWithReclaim(
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        IReadOnlyList<TrafficTailRetention> retentions,
+        bool recordWaitRelation);
+}
+
+public interface IPhysicalTrafficHandoffPolicy
+{
+    TrafficPhysicalHandoffResult TryCommitObservedHandoff(
+        string leaderRobotId,
+        GridPosition observedCell,
+        string followerRobotId,
+        IReadOnlyList<GridPosition> followerSegment,
+        bool recordWaitRelation,
+        bool releaseOnlyRequestedPrefix = false);
+}
+
+public interface IObservedPrefixReleaseTrafficPolicy
+{
+    TrafficObservedPrefixReleaseResult TryReleaseObservedPrefix(
+        string robotId,
+        GridPosition observedCell,
+        IReadOnlySet<GridPosition>? excludedCells = null);
+}
+
+public interface IBlockedRequesterTailShrinkPolicy
+{
+    int TryShrinkBlockedRequesterToCurrent(
+        string robotId,
+        GridPosition currentCell);
+
+    int TryTrimBlockedRequesterBeyondRequestedPrefix(
+        string robotId,
+        IReadOnlyList<GridPosition> requestedSegment,
+        GridPosition blockingCell);
 }
 
 /// <summary>
@@ -138,7 +224,11 @@ public sealed class TrafficController
     : ITrafficPolicy,
       ITrafficPolicyIdentity,
       ITrafficPolicyBatchReservation,
-      ITrafficPolicyCheckpoint
+      ITrafficPolicyCheckpoint,
+      IReclaimableTrafficTransactionPolicy,
+      IPhysicalTrafficHandoffPolicy,
+      IObservedPrefixReleaseTrafficPolicy,
+      IBlockedRequesterTailShrinkPolicy
 {
     public string PolicyId => nameof(TrafficController);
 
@@ -147,6 +237,8 @@ public sealed class TrafficController
 
     /// <summary>等待关系：等待者 → 当前阻止它前进的全部机器人。用于死锁检测。</summary>
     private readonly Dictionary<string, HashSet<string>> _waitFor = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<GridPosition>>
+        _waitBlockedCells = new(StringComparer.Ordinal);
 
     /// <summary>各机器人当前持有的整段预约。</summary>
     private readonly Dictionary<string, List<GridPosition>> _holds = new();
@@ -198,6 +290,14 @@ public sealed class TrafficController
             throw new InvalidOperationException(
                 "交通控制器的持有格、等待边与占用表不一致。");
         }
+        if (_waitFor.Count != _waitBlockedCells.Count
+            || _waitBlockedCells.Any(pair =>
+                !_waitFor.ContainsKey(pair.Key)
+                || pair.Value.Count == 0))
+        {
+            throw new InvalidOperationException(
+                "交通控制器的等待边缺少阻塞格证据。");
+        }
 
         return checkpoint;
     }
@@ -211,6 +311,7 @@ public sealed class TrafficController
         if (checkpoint.Revision < _revision
             || checkpoint.Holds.Count != _holds.Count
             || _waitFor.Count != 0
+            || checkpoint.WaitFor.Count != 0
             || _holds.Any(pair =>
             {
                 GridPosition[] current = pair.Value.ToArray();
@@ -252,6 +353,7 @@ public sealed class TrafficController
         }
 
         _waitFor.Clear();
+        _waitBlockedCells.Clear();
         foreach (TrafficWaitDependency dependency in checkpoint.WaitFor)
         {
             _waitFor[dependency.WaitingRobotId] =
@@ -347,6 +449,7 @@ public sealed class TrafficController
 
         // 先全量检查，确认没有任何冲突才落表。这保证「要么全拿，要么全不拿」。
         HashSet<string>? blockers = null;
+        HashSet<GridPosition>? blockingCells = null;
         string? firstBlocker = null;
         GridPosition? firstBlockingCell = null;
 
@@ -356,7 +459,9 @@ public sealed class TrafficController
             if (owner is not null && owner != robotId)
             {
                 blockers ??= new HashSet<string>(StringComparer.Ordinal);
+                blockingCells ??= new HashSet<GridPosition>();
                 blockers.Add(owner);
+                blockingCells.Add(cell);
                 firstBlocker ??= owner;
                 firstBlockingCell ??= cell;
             }
@@ -366,11 +471,14 @@ public sealed class TrafficController
         {
             if (recordWaitRelation)
             {
-                _waitFor[robotId] = blockers;
+                RecordWaitRelation(
+                    robotId,
+                    blockers,
+                    blockingCells!);
             }
             else
             {
-                _waitFor.Remove(robotId);
+                ClearWaitRelation(robotId);
             }
 
             return new ReservationResult(
@@ -405,10 +513,797 @@ public sealed class TrafficController
         _holds[robotId] = granted;
 
         // 拿到资源后不再是等待者。
-        _waitFor.Remove(robotId);
+        ClearWaitRelation(robotId);
+        ReconcileWaitRelations();
         _revision++;
         return new ReservationResult(ReservationOutcome.Granted);
     }
+
+    /// <summary>
+    /// 在单一版本推进中收缩多个owner的未承诺尾部并把可授予格转给请求方。
+    /// 所有owner、必需前缀和目标格先只读验证；拒绝或异常时持有、等待边和版本全不变。
+    /// </summary>
+    public TrafficReclaimableReservationResult TryReserveWithReclaim(
+        string robotId,
+        IReadOnlyList<GridPosition> segment,
+        IReadOnlyList<TrafficTailRetention> retentions,
+        bool recordWaitRelation)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(segment);
+        ArgumentNullException.ThrowIfNull(retentions);
+        ValidateSegmentCells(segment);
+        if (segment.Count == 0)
+        {
+            return new(
+                new ReservationResult(ReservationOutcome.Granted),
+                0,
+                0);
+        }
+
+        _holds.TryGetValue(robotId, out List<GridPosition>? previousHold);
+        var previous = previousHold is null
+            ? new HashSet<GridPosition>()
+            : new HashSet<GridPosition>(previousHold);
+        var requested = new HashSet<GridPosition>(segment);
+        if (previous.Count > 0 && !requested.Overlaps(previous))
+        {
+            return new(
+                new ReservationResult(
+                    ReservationOutcome.DiscontinuousChange),
+                0,
+                0);
+        }
+
+        var released = new HashSet<GridPosition>();
+        var normalized =
+            new List<(string Owner, GridPosition[] Mandatory)>();
+        var owners = new HashSet<string>(StringComparer.Ordinal);
+        foreach (TrafficTailRetention retention in retentions)
+        {
+            ArgumentNullException.ThrowIfNull(retention);
+            string owner = retention.OwnerRobotId;
+            ArgumentException.ThrowIfNullOrWhiteSpace(owner);
+            ArgumentNullException.ThrowIfNull(
+                retention.MandatoryCells);
+            if (string.Equals(
+                    owner,
+                    robotId,
+                    StringComparison.Ordinal)
+                || !owners.Add(owner)
+                || !_holds.TryGetValue(
+                    owner,
+                    out List<GridPosition>? held)
+                || retention.MandatoryCells.Count == 0
+                || retention.MandatoryCells.Count >= held.Count)
+            {
+                return RejectRetention();
+            }
+            GridPosition[] mandatory =
+                retention.MandatoryCells.ToArray();
+            if (mandatory.Any(cell =>
+                    !held.Contains(cell)
+                    || !string.Equals(
+                        _table.GetOwner(cell),
+                        owner,
+                        StringComparison.Ordinal))
+                || !held.Take(mandatory.Length).SequenceEqual(mandatory))
+            {
+                return RejectRetention();
+            }
+            for (int index = mandatory.Length;
+                 index < held.Count;
+                 index++)
+            {
+                if (!released.Add(held[index])
+                    || !string.Equals(
+                        _table.GetOwner(held[index]),
+                        owner,
+                        StringComparison.Ordinal))
+                {
+                    return RejectRetention();
+                }
+            }
+            normalized.Add((owner, mandatory));
+        }
+
+        var blockers = new HashSet<string>(StringComparer.Ordinal);
+        var blockingCells = new HashSet<GridPosition>();
+        string? firstBlocker = null;
+        GridPosition? firstBlockingCell = null;
+        foreach (GridPosition cell in segment)
+        {
+            string? owner = _table.GetOwner(cell);
+            if (owner is null
+                || string.Equals(owner, robotId, StringComparison.Ordinal)
+                || released.Contains(cell))
+            {
+                continue;
+            }
+            blockers.Add(owner);
+            blockingCells.Add(cell);
+            firstBlocker ??= owner;
+            firstBlockingCell ??= cell;
+        }
+        if (blockers.Count > 0)
+        {
+            if (recordWaitRelation)
+            {
+                RecordWaitRelation(
+                    robotId,
+                    blockers,
+                    blockingCells);
+            }
+            else
+            {
+                ClearWaitRelation(robotId);
+            }
+            return new(
+                new ReservationResult(
+                    ReservationOutcome.BlockedByOccupancy,
+                    firstBlocker,
+                    firstBlockingCell),
+                0,
+                0);
+        }
+
+        EnsureRevisionCanAdvance();
+        Dictionary<string, List<GridPosition>> previousHolds =
+            _holds.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.ToList(),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<string>> previousWait =
+            _waitFor.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(
+                    pair.Value,
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<GridPosition>> previousWaitCells =
+            _waitBlockedCells.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<GridPosition>(pair.Value),
+                StringComparer.Ordinal);
+        try
+        {
+            foreach ((string owner, GridPosition[] mandatory) in normalized)
+            {
+                List<GridPosition> held = _holds[owner];
+                for (int index = mandatory.Length;
+                     index < held.Count;
+                     index++)
+                {
+                    if (!_table.Release(held[index], owner))
+                    {
+                        throw new InvalidOperationException(
+                            "多owner尾部事务无法释放已预检尾格。");
+                    }
+                }
+                _holds[owner] = mandatory.ToList();
+            }
+
+            var granted = new List<GridPosition>(segment.Count);
+            var grantedCells = new HashSet<GridPosition>();
+            foreach (GridPosition cell in segment)
+            {
+                if (!grantedCells.Add(cell))
+                {
+                    continue;
+                }
+                if (!_table.TryReserve(cell, robotId))
+                {
+                    throw new InvalidOperationException(
+                        "多owner尾部事务无法授予已预检目标格。");
+                }
+                granted.Add(cell);
+            }
+            foreach (GridPosition cell in previous)
+            {
+                if (!requested.Contains(cell))
+                {
+                    _table.Release(cell, robotId);
+                }
+            }
+            _holds[robotId] = granted;
+            ClearWaitRelation(robotId);
+            ReconcileWaitRelations();
+            _revision++;
+            return new(
+                new ReservationResult(ReservationOutcome.Granted),
+                normalized.Count,
+                released.Count);
+        }
+        catch
+        {
+            _table.Clear();
+            _holds.Clear();
+            foreach ((string owner, List<GridPosition> held) in
+                     previousHolds)
+            {
+                _holds.Add(owner, held);
+                foreach (GridPosition cell in held)
+                {
+                    _table.TryReserve(cell, owner);
+                }
+            }
+            _waitFor.Clear();
+            foreach ((string waiter, HashSet<string> ownersAfterRollback) in
+                     previousWait)
+            {
+                _waitFor.Add(waiter, ownersAfterRollback);
+            }
+            _waitBlockedCells.Clear();
+            foreach ((string waiter, HashSet<GridPosition> cellsAfterRollback) in
+                     previousWaitCells)
+            {
+                _waitBlockedCells.Add(waiter, cellsAfterRollback);
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 物理位置确认后交接：前车已实际到达observedCell，只释放其在持有序列中的
+    /// 已驶出前缀；同一Revision内保留前车余段并授予后车请求段。失败零修改。
+    /// </summary>
+    public TrafficPhysicalHandoffResult TryCommitObservedHandoff(
+        string leaderRobotId,
+        GridPosition observedCell,
+        string followerRobotId,
+        IReadOnlyList<GridPosition> followerSegment,
+        bool recordWaitRelation,
+        bool releaseOnlyRequestedPrefix = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(leaderRobotId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(followerRobotId);
+        ArgumentNullException.ThrowIfNull(followerSegment);
+        if (string.Equals(
+                leaderRobotId,
+                followerRobotId,
+                StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "物理交接的领航者与跟随者不能相同。");
+        }
+        ValidateSegmentCells(followerSegment);
+        if (followerSegment.Count == 0
+            || !_holds.TryGetValue(
+                leaderRobotId,
+                out List<GridPosition>? leaderHold)
+            || !string.Equals(
+                _table.GetOwner(observedCell),
+                leaderRobotId,
+                StringComparison.Ordinal))
+        {
+            return RejectedHandoff(
+                ReservationOutcome.BlockedByOccupancy,
+                leaderRobotId,
+                observedCell,
+                followerRobotId,
+                recordWaitRelation);
+        }
+        int observedIndex = leaderHold.IndexOf(observedCell);
+        if (observedIndex <= 0
+            || leaderHold.Take(observedIndex).Any(cell =>
+                !string.Equals(
+                    _table.GetOwner(cell),
+                    leaderRobotId,
+                    StringComparison.Ordinal)))
+        {
+            return new(
+                new ReservationResult(
+                    ReservationOutcome.DiscontinuousChange),
+                0);
+        }
+
+        int releasedCount = observedIndex;
+        if (releaseOnlyRequestedPrefix)
+        {
+            releasedCount = 0;
+            var followerRequestedCells =
+                new HashSet<GridPosition>(followerSegment);
+            for (int index = 0; index < observedIndex; index++)
+            {
+                if (followerRequestedCells.Contains(leaderHold[index]))
+                {
+                    releasedCount = index + 1;
+                }
+            }
+            if (releasedCount == 0)
+            {
+                return new(
+                    new ReservationResult(
+                        ReservationOutcome.DiscontinuousChange),
+                    0);
+            }
+        }
+        HashSet<GridPosition> released =
+            leaderHold.Take(releasedCount).ToHashSet();
+        GridPosition[] retained =
+            leaderHold.Skip(releasedCount).ToArray();
+        _holds.TryGetValue(
+            followerRobotId,
+            out List<GridPosition>? followerPreviousHold);
+        var followerPrevious = followerPreviousHold is null
+            ? new HashSet<GridPosition>()
+            : new HashSet<GridPosition>(followerPreviousHold);
+        var followerRequested =
+            new HashSet<GridPosition>(followerSegment);
+        if (followerPrevious.Count > 0
+            && !followerRequested.Overlaps(followerPrevious))
+        {
+            return new(
+                new ReservationResult(
+                    ReservationOutcome.DiscontinuousChange),
+                0);
+        }
+        var blockers = new HashSet<string>(StringComparer.Ordinal);
+        string? firstBlocker = null;
+        GridPosition? firstBlockingCell = null;
+        foreach (GridPosition cell in followerSegment)
+        {
+            string? owner = _table.GetOwner(cell);
+            if (owner is null
+                || string.Equals(
+                    owner,
+                    followerRobotId,
+                    StringComparison.Ordinal)
+                || released.Contains(cell))
+            {
+                continue;
+            }
+            blockers.Add(owner);
+            firstBlocker ??= owner;
+            firstBlockingCell ??= cell;
+        }
+        if (blockers.Count > 0)
+        {
+            return RejectedHandoff(
+                ReservationOutcome.BlockedByOccupancy,
+                firstBlocker!,
+                firstBlockingCell!.Value,
+                followerRobotId,
+                recordWaitRelation);
+        }
+
+        EnsureRevisionCanAdvance();
+        Dictionary<string, List<GridPosition>> previousHolds =
+            _holds.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.ToList(),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<string>> previousWait =
+            _waitFor.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(
+                    pair.Value,
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<GridPosition>> previousWaitCells =
+            _waitBlockedCells.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<GridPosition>(pair.Value),
+                StringComparer.Ordinal);
+        try
+        {
+            foreach (GridPosition cell in released)
+            {
+                if (!_table.Release(cell, leaderRobotId))
+                {
+                    throw new InvalidOperationException(
+                        "物理交接事务无法释放已驶出格。");
+                }
+            }
+            _holds[leaderRobotId] = retained.ToList();
+
+            var granted = new List<GridPosition>(
+                followerSegment.Count);
+            var unique = new HashSet<GridPosition>();
+            foreach (GridPosition cell in followerSegment)
+            {
+                if (!unique.Add(cell))
+                {
+                    continue;
+                }
+                if (!_table.TryReserve(cell, followerRobotId))
+                {
+                    throw new InvalidOperationException(
+                        "物理交接事务无法授予预检后的跟随段。");
+                }
+                granted.Add(cell);
+            }
+            foreach (GridPosition cell in followerPrevious)
+            {
+                if (!followerRequested.Contains(cell))
+                {
+                    _table.Release(cell, followerRobotId);
+                }
+            }
+            _holds[followerRobotId] = granted;
+            ClearWaitRelation(followerRobotId);
+            ReconcileWaitRelations();
+            _revision++;
+            return new(
+                new ReservationResult(ReservationOutcome.Granted),
+                released.Count);
+        }
+        catch
+        {
+            _table.Clear();
+            _holds.Clear();
+            foreach ((string owner, List<GridPosition> held) in
+                     previousHolds)
+            {
+                _holds.Add(owner, held);
+                foreach (GridPosition cell in held)
+                {
+                    _table.TryReserve(cell, owner);
+                }
+            }
+            _waitFor.Clear();
+            foreach ((string waiter, HashSet<string> blockersAfter) in
+                     previousWait)
+            {
+                _waitFor.Add(waiter, blockersAfter);
+            }
+            _waitBlockedCells.Clear();
+            foreach ((string waiter, HashSet<GridPosition> cellsAfterRollback) in
+                     previousWaitCells)
+            {
+                _waitBlockedCells.Add(waiter, cellsAfterRollback);
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 物理观察确认后，只收回机器人已经真实驶出的持有前缀。
+    /// 不把格授予任何后车；下一拍由正常调度和申请流程竞争，等待边按格所有权同步重算。
+    /// </summary>
+    public TrafficObservedPrefixReleaseResult TryReleaseObservedPrefix(
+        string robotId,
+        GridPosition observedCell,
+        IReadOnlySet<GridPosition>? excludedCells = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!_holds.TryGetValue(
+                robotId,
+                out List<GridPosition>? held)
+            || !string.Equals(
+                _table.GetOwner(observedCell),
+                robotId,
+                StringComparison.Ordinal))
+        {
+            return new(false, 0);
+        }
+        int observedIndex = held.IndexOf(observedCell);
+        if (observedIndex <= 0
+            || held.Take(observedIndex).Any(cell =>
+                !string.Equals(
+                    _table.GetOwner(cell),
+                    robotId,
+                    StringComparison.Ordinal)))
+        {
+            return new(false, 0);
+        }
+
+        int releaseCount = observedIndex;
+        if (excludedCells is not null)
+        {
+            releaseCount = 0;
+            while (releaseCount < observedIndex
+                && !excludedCells.Contains(held[releaseCount]))
+            {
+                releaseCount++;
+            }
+            if (releaseCount == 0)
+            {
+                return new(false, 0);
+            }
+        }
+        GridPosition[] released = held
+            .Take(releaseCount)
+            .ToArray();
+        GridPosition[] retained = held
+            .Skip(releaseCount)
+            .ToArray();
+        EnsureRevisionCanAdvance();
+        Dictionary<string, List<GridPosition>> previousHolds =
+            _holds.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.ToList(),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<string>> previousWait =
+            _waitFor.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(
+                    pair.Value,
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<GridPosition>> previousWaitCells =
+            _waitBlockedCells.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<GridPosition>(pair.Value),
+                StringComparer.Ordinal);
+        try
+        {
+            foreach (GridPosition cell in released)
+            {
+                if (!_table.Release(cell, robotId))
+                {
+                    throw new InvalidOperationException(
+                        "物理观察后收缩无法释放已驶出前缀。");
+                }
+            }
+            _holds[robotId] = retained.ToList();
+            ReconcileWaitRelations();
+            _revision++;
+            return new(true, released.Length);
+        }
+        catch
+        {
+            _table.Clear();
+            _holds.Clear();
+            foreach ((string owner, List<GridPosition> cells) in
+                     previousHolds)
+            {
+                _holds.Add(owner, cells);
+                foreach (GridPosition cell in cells)
+                {
+                    _table.TryReserve(cell, owner);
+                }
+            }
+            _waitFor.Clear();
+            foreach ((string waiter, HashSet<string> blockers) in
+                     previousWait)
+            {
+                _waitFor.Add(waiter, blockers);
+            }
+            _waitBlockedCells.Clear();
+            foreach ((string waiter, HashSet<GridPosition> cells) in
+                     previousWaitCells)
+            {
+                _waitBlockedCells.Add(waiter, cells);
+            }
+            throw;
+        }
+    }
+
+    public int TryShrinkBlockedRequesterToCurrent(
+        string robotId,
+        GridPosition currentCell)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        if (!_holds.TryGetValue(
+                robotId,
+                out List<GridPosition>? held)
+            || held.Count <= 1)
+        {
+            return 0;
+        }
+        if (!held.Contains(currentCell)
+            || !string.Equals(
+                _table.GetOwner(currentCell),
+                robotId,
+                StringComparison.Ordinal))
+        {
+            return 0;
+        }
+        EnsureRevisionCanAdvance();
+        Dictionary<string, List<GridPosition>> previousHolds =
+            _holds.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.ToList(),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<string>> previousWait =
+            _waitFor.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(
+                    pair.Value,
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<GridPosition>> previousWaitCells =
+            _waitBlockedCells.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<GridPosition>(pair.Value),
+                StringComparer.Ordinal);
+        try
+        {
+            foreach (GridPosition cell in held)
+            {
+                if (cell == currentCell)
+                {
+                    continue;
+                }
+                if (!_table.Release(cell, robotId))
+                {
+                    throw new InvalidOperationException(
+                        "失败收窗事务无法释放申请者尾部。");
+                }
+            }
+            int released = held.Count - 1;
+            _holds[robotId] = new List<GridPosition>
+            {
+                currentCell,
+            };
+            ReconcileWaitRelations();
+            _revision++;
+            return released;
+        }
+        catch
+        {
+            _table.Clear();
+            _holds.Clear();
+            foreach ((string owner, List<GridPosition> cells) in
+                     previousHolds)
+            {
+                _holds.Add(owner, cells);
+                foreach (GridPosition cell in cells)
+                {
+                    _table.TryReserve(cell, owner);
+                }
+            }
+            _waitFor.Clear();
+            foreach ((string waiter, HashSet<string> blockers) in
+                     previousWait)
+            {
+                _waitFor.Add(waiter, blockers);
+            }
+            _waitBlockedCells.Clear();
+            foreach ((string waiter, HashSet<GridPosition> cells) in
+                     previousWaitCells)
+            {
+                _waitBlockedCells.Add(waiter, cells);
+            }
+            throw;
+        }
+    }
+
+    public int TryTrimBlockedRequesterBeyondRequestedPrefix(
+        string robotId,
+        IReadOnlyList<GridPosition> requestedSegment,
+        GridPosition blockingCell)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+        ArgumentNullException.ThrowIfNull(requestedSegment);
+        if (requestedSegment.Count == 0
+            || !_holds.TryGetValue(
+                robotId,
+                out List<GridPosition>? held)
+            || held.Count <= 1
+            || held[0] != requestedSegment[0]
+            || !string.Equals(
+                _table.GetOwner(held[0]),
+                robotId,
+                StringComparison.Ordinal))
+        {
+            return 0;
+        }
+        int blockingIndex = -1;
+        for (int index = 0; index < requestedSegment.Count; index++)
+        {
+            if (requestedSegment[index] == blockingCell)
+            {
+                blockingIndex = index;
+                break;
+            }
+        }
+        if (blockingIndex <= 0)
+        {
+            return 0;
+        }
+        int retainedCount = 1;
+        while (retainedCount < held.Count
+            && retainedCount < blockingIndex
+            && held[retainedCount]
+                == requestedSegment[retainedCount])
+        {
+            retainedCount++;
+        }
+        if (retainedCount == held.Count)
+        {
+            return 0;
+        }
+        EnsureRevisionCanAdvance();
+        Dictionary<string, List<GridPosition>> previousHolds =
+            _holds.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.ToList(),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<string>> previousWait =
+            _waitFor.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<string>(
+                    pair.Value,
+                    StringComparer.Ordinal),
+                StringComparer.Ordinal);
+        Dictionary<string, HashSet<GridPosition>> previousWaitCells =
+            _waitBlockedCells.ToDictionary(
+                pair => pair.Key,
+                pair => new HashSet<GridPosition>(pair.Value),
+                StringComparer.Ordinal);
+        try
+        {
+            GridPosition[] released =
+                held.Skip(retainedCount).ToArray();
+            foreach (GridPosition cell in released)
+            {
+                if (!_table.Release(cell, robotId))
+                {
+                    throw new InvalidOperationException(
+                        "路线感知收窗事务无法释放申请者无用尾部。");
+                }
+            }
+            _holds[robotId] =
+                held.Take(retainedCount).ToList();
+            ReconcileWaitRelations();
+            _revision++;
+            return released.Length;
+        }
+        catch
+        {
+            _table.Clear();
+            _holds.Clear();
+            foreach ((string owner, List<GridPosition> cells) in
+                     previousHolds)
+            {
+                _holds.Add(owner, cells);
+                foreach (GridPosition cell in cells)
+                {
+                    _table.TryReserve(cell, owner);
+                }
+            }
+            _waitFor.Clear();
+            foreach ((string waiter, HashSet<string> blockers) in
+                     previousWait)
+            {
+                _waitFor.Add(waiter, blockers);
+            }
+            _waitBlockedCells.Clear();
+            foreach ((string waiter, HashSet<GridPosition> cells) in
+                     previousWaitCells)
+            {
+                _waitBlockedCells.Add(waiter, cells);
+            }
+            throw;
+        }
+    }
+
+    private TrafficPhysicalHandoffResult RejectedHandoff(
+        ReservationOutcome outcome,
+        string blockerId,
+        GridPosition cell,
+        string followerRobotId,
+        bool recordWaitRelation)
+    {
+        if (recordWaitRelation)
+        {
+            RecordWaitRelation(
+                followerRobotId,
+                new HashSet<string>(
+                    new[] { blockerId },
+                    StringComparer.Ordinal),
+                new HashSet<GridPosition> { cell });
+        }
+        else
+        {
+            ClearWaitRelation(followerRobotId);
+        }
+        return new(
+            new ReservationResult(
+                outcome,
+                blockerId,
+                cell),
+            0);
+    }
+
+    private static TrafficReclaimableReservationResult RejectRetention() =>
+        new(
+            new ReservationResult(
+                ReservationOutcome.DiscontinuousChange),
+            0,
+            0);
 
     /// <summary>
     /// 原子提交一组交通换约；任一请求预检失败时不改变持有格、等待边或版本。
@@ -552,9 +1447,10 @@ public sealed class TrafficController
             }
 
             _holds[operation.RobotId] = granted;
-            _waitFor.Remove(operation.RobotId);
+            ClearWaitRelation(operation.RobotId);
         }
 
+        ReconcileWaitRelations();
         _revision++;
         return TrafficBatchReservationResult.Granted;
     }
@@ -567,18 +1463,19 @@ public sealed class TrafficController
 
         if (!_holds.TryGetValue(robotId, out List<GridPosition>? cells))
         {
-            _waitFor.Remove(robotId);
+            ClearWaitRelation(robotId);
             return true;
         }
 
         EnsureRevisionCanAdvance();
-        _waitFor.Remove(robotId);
+        ClearWaitRelation(robotId);
         foreach (GridPosition cell in cells)
         {
             _table.Release(cell, robotId);
         }
 
         _holds.Remove(robotId);
+        ReconcileWaitRelations();
         _revision++;
         return true;
     }
@@ -737,7 +1634,61 @@ public sealed class TrafficController
         _table.Clear();
         _holds.Clear();
         _waitFor.Clear();
+        _waitBlockedCells.Clear();
         _revision++;
+    }
+
+    private void RecordWaitRelation(
+        string waiterRobotId,
+        IEnumerable<string> blockingRobotIds,
+        IEnumerable<GridPosition> blockingCells)
+    {
+        _waitFor[waiterRobotId] =
+            blockingRobotIds.ToHashSet(StringComparer.Ordinal);
+        _waitBlockedCells[waiterRobotId] =
+            blockingCells.ToHashSet();
+    }
+
+    private void ClearWaitRelation(string robotId)
+    {
+        _waitFor.Remove(robotId);
+        _waitBlockedCells.Remove(robotId);
+    }
+
+    /// <summary>
+    /// 在所有权变化后按真实阻塞格重算等待边；同一格转给新owner时保留等待事实，
+    /// 格被释放或改由等待者自己持有时只移除失效格。
+    /// </summary>
+    private void ReconcileWaitRelations()
+    {
+        foreach ((string waiter, HashSet<GridPosition> blockedCells) in
+                 _waitBlockedCells.ToArray())
+        {
+            var remaining = new HashSet<GridPosition>();
+            var blockers =
+                new HashSet<string>(StringComparer.Ordinal);
+            foreach (GridPosition cell in blockedCells)
+            {
+                string? owner = _table.GetOwner(cell);
+                if (owner is null
+                    || string.Equals(
+                        owner,
+                        waiter,
+                        StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                remaining.Add(cell);
+                blockers.Add(owner);
+            }
+            if (remaining.Count == 0)
+            {
+                ClearWaitRelation(waiter);
+                continue;
+            }
+            _waitBlockedCells[waiter] = remaining;
+            _waitFor[waiter] = blockers;
+        }
     }
 
     private void EnsureRevisionCanAdvance()

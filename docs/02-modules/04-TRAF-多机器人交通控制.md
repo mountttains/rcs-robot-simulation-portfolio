@@ -5,7 +5,7 @@
 | 文档编号 | MOD-04 |
 | 上级文档 | `docs/01-architecture/RCS系统总体设计方案.md` §4.4、§5.5、§5.6、§6.5（ARCH-01） |
 | 所属层 | L2 决策层 |
-| 状态 | 生效中。结构性约束多为已确认设计；策略、阈值、恢复规则为暂定采用 / 未验证 / 待实验。**相关 ADR 无一处于 Accepted** |
+| 状态 | 生效中。一格一主、原子授予、TRAF独占写等结构约束为已确认设计；ADR-0034/0058/0059 在声明范围 Accepted 并进入排序应用生产默认。死锁恢复阈值、多域组合与其它候选仍为Provisional/Proposed/Rejected，引用时必须限定范围 |
 | 不在本文范围 | 算法选型比较数据（`adr/`、`04-validation/`）、代码逐项清单（`03-implementation/`）、测试执行结果（`06-testing/`） |
 
 > 代码级细化见 [MOD-CODE-01 §3.4 TRAF](12-模块设计与当前代码映射.md#traf)。
@@ -20,7 +20,7 @@
 | 主要实现类 | `TrafficController`（裁决 + 占用与等待状态）、`GridReservationTable`（格 → 主人）、`DeadlockRecoveryPolicy`（受害者选择）、`IntersectionMap`（路口识别，零消费者） |
 | 恢复与看门狗实现位置 | `FleetSimulation.PlanDeadlockRecovery`、`TryAdvanceRetreat`、`CompleteRetreat`、`FailRobot`、`EnforceBlockedStallWatchdog`、`EnforceCycleStallWatchdog` |
 | 主要测试文件 | `TrafficControllerTests`、`DeadlockRecoveryTests`、`DeadlockRecoveryPolicyTests`、`BlockedStallTests`、`ManualCommandArbitrationTests`、`FleetSimulationTests`、`ReservationWindowExperimentTests` |
-| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0019（**Proposed**）退让后活锁屏障；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0002（**Provisional**，A* 当前运行基线）仅涉 PLAN/TRAF 互不依赖 |
+| 相关 ADR | ADR-0003（**Provisional**）仲裁策略；ADR-0004（**Provisional**）死锁检测与恢复；ADR-0019（**Proposed**）退让后活锁屏障；ADR-0005（**Provisional**）申请方归 EXEC；ADR-0007（**Provisional**）端口形式；ADR-0034/0058/0059（**Accepted**，排序应用受控准入/批次推进/失败收窗）；ADR-0061（**Proposed**）多域组合；ADR-0047/0055/0056/0060 有限豁免相关为 Rejected/Paused |
 | 成熟度基线 | 「一格一主」「原子授予」「先落表后释放」等结构性约束可作准入门禁；策略选择、恢复规则、全部阈值不可作为选型依据 |
 
 ## 2. 职责与边界
@@ -76,6 +76,20 @@ TRAF 是交通状态域的唯一写者（A11/A12）：格归属、持有集合�
 `DeadlockRecoveryState` 已开发（未验证）负 tick、时间倒退、冷却饱和边界校验和自动重试原子入口；自动重试的冷却判断、恢复尝试重置与环清理由状态所有者完成，该加固不改变恢复阈值或受害者选择。
 新目标、人工接管、单机停止和全队停止使用 `ResetForNewContext` 完整清除恢复尝试、退让冷却、环起点和失败重试截止；普通环结束仍只清环起点。该边界已开发未验证。
 
+### 3.1 当前生产交通准入层（2026-12-16）
+
+下列策略位于 TRAF 独占所有权之上或其装饰边界内，不改变“一格一主”：
+
+| 组件 | 职责与约束 | 当前资格 |
+|---|---|---|
+| `DynamicTrafficBatchProgressionTrafficPolicy` | 对受控瓶颈域内的初始与滚动申请先取得批次/方向提案，再调用真实TRAF；拍末以真实位置与owner确认推进；回退只撤销派生合同 | **Accepted**；排序应用分拣中心20–60车默认，范围外回退 |
+| `BlockedRequesterTailShrinkTrafficPolicy` | 新段被真实占用拒绝时仅收缩申请者自身未进入尾部到当前格；不授他人、不删当前格/等待边；资格抑制计数进入指标 | **Accepted**；20车原规则、30–50车叶等待者、60车闭合互等阻塞方 |
+| 方向/入口 claim | 只有旧方向仍有待推进提案或活动claim时约束相反入口；claim属于准入事实，不增加空间owner | ADR-0058 Accepted 范围：40/50/60车 |
+| `CompositeDynamicTrafficBatchProgressionTrafficPolicy` | 多个互不重叠域共享同一TRAF，每域独立合同；跨域申请写入前拒绝；观察/回退/联合检查点覆盖全部域 | ADR-0061 **Proposed**，未生产装配；50车双域试点无效率收益 |
+| `ScenarioTuningOptions.FixedLaneExemption` | 硬单向上的有限反向许可实验；当前不进入生产 | **Rejected／用户暂停**，默认关闭 |
+
+生产资格以 [`交通候选生产资格清单.md`](../05-progress/交通候选生产资格清单.md)、ADR-0058/0059及实验CSV为准。TRAF模块文档不复制6000/12000 tick性能数值；旧需求感知窗口、物理交接、前缀释放和其它失败候选仍默认关闭。
+
 ## 4. 目标设计组件与依赖
 
 | 组件 | 职责 | 状态 |
@@ -91,7 +105,7 @@ TRAF 是交通状态域的唯一写者（A11/A12）：格归属、持有集合�
 
 端口共同约束（可直接执行，不待实验）：不得以枚举成员固化实现名（V-1）、不得出现协议 DTO（V-2）、集中落位且不形成 L1 → L2 反向依赖（V-3）、核心库禁止用配置选择实现（V-4）、替换不得改变调用方代码（V-5）、所有实现跑同一组契约测试（V-6）。替换时必须同时重评：换仲裁粒度 → 死锁形态与频率、恢复策略、等待策略五维取值、申请方段粒度；换检测算法 → 「一次只报一个环」是否仍成立、检测开销；换恢复规则 → 退让幅度假设与安全格判据。
 
-当前替换点盘点（诚实结论）：交通策略已有 `ITrafficPolicy` 构造注入点，路径规划已有 `IPathPlanner` 构造注入点，死锁受害者选择已有 `IDeadlockVictimPolicy` 与只读任务优先级、当前调度顺序和持有预约格上下文，并由真实互锁夹具及 EXP-0014–0021 消费；等待保护门限减少了反例数量，但所有候选仍存在完成数或高优先级回退。因此“可替换边界”已落地，“可替换能力已被实验证明更优”尚未完成。
+当前替换点盘点：交通策略已有 `ITrafficPolicy` 构造注入点，路径规划已有 `IPathPlanner` 构造注入点，死锁受害者选择已有 `IDeadlockVictimPolicy` 与只读任务优先级、当前调度顺序和持有预约格上下文。受控瓶颈与失败收窗已在声明范围达到生产效率资格；其它死锁/调度候选和历史豁免仍保留各自反例。所有策略共享同一 TRAF 独占真值，不以策略数量替代跨场景正确性证明。
 
 ## 5. 核心数据结构与契约
 

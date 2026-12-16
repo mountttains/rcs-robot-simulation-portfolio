@@ -393,6 +393,9 @@ public sealed class MainForm : Form
             Array.Empty<ManualTrafficLaneDirection>();
     private ScenarioTuningOptions _scenarioTuning =
         ScenarioTuningOptions.Default;
+    private readonly bool _dynamicTrafficBatchGrayRequested;
+    private readonly bool _dynamicTrafficBatchFortyRobotGrayRequested;
+    private readonly bool _leafWaiterShrinkGrayRequested;
 
     /// <summary>
     /// 车数上限。滑杆与数字框共用这一个值。
@@ -610,10 +613,19 @@ public sealed class MainForm : Form
         bool testInvariantFault = false,
         DeviceCommandAcceptance? testDeviceFailure = null,
         long? testDeviceFailureCount = null,
-        bool requireInitialMapImport = false)
+        bool requireInitialMapImport = false,
+        bool enableDynamicTrafficBatchGray = true,
+        bool enableDynamicTrafficBatchFortyRobotGray = true,
+        bool enableLeafWaiterShrinkGray = true)
     {
         ArgumentNullException.ThrowIfNull(venue);
 
+        _dynamicTrafficBatchGrayRequested =
+            enableDynamicTrafficBatchGray;
+        _dynamicTrafficBatchFortyRobotGrayRequested =
+            enableDynamicTrafficBatchFortyRobotGray;
+        _leafWaiterShrinkGrayRequested =
+            enableLeafWaiterShrinkGray;
         _mapImportRequired = requireInitialMapImport;
         _wesLoopbackPort = wesLoopbackPort ?? DefaultWesLoopbackPort;
         _testUiBlockOnStartMs = testUiBlockOnStartMs;
@@ -4675,6 +4687,8 @@ public sealed class MainForm : Form
     {
         AlgorithmProfile profile =
             algorithmProfile ?? _algorithmProfile;
+        ScenarioTuningOptions scenarioTuning =
+            ResolveScenarioTuning(venue, robotCount);
 #if DEBUG
         if (_testDeviceFailure is { } failureAcceptance)
         {
@@ -4693,7 +4707,7 @@ public sealed class MainForm : Form
                 robotPlacements: robotPlacements,
                 initialPlacementOptions:
                     InitialRobotPlacementOptions.StratifiedByWorkArea,
-                scenarioTuning: _scenarioTuning);
+                scenarioTuning: scenarioTuning);
         }
 #endif
         return ScenarioCompositionRoot.CreateSortingScenario(
@@ -4706,7 +4720,70 @@ public sealed class MainForm : Form
             robotPlacements: robotPlacements,
             initialPlacementOptions:
                 InitialRobotPlacementOptions.StratifiedByWorkArea,
-            scenarioTuning: _scenarioTuning);
+            scenarioTuning: scenarioTuning);
+    }
+
+    private ScenarioTuningOptions ResolveScenarioTuning(
+        ShowcaseVenue venue,
+        int robotCount)
+    {
+        if (_scenarioTuning.DynamicTrafficBatchProgression is not null)
+        {
+            return _scenarioTuning;
+        }
+        DynamicTrafficBatchProgressionOptions? gray =
+            DynamicTrafficBatchGrayRollout
+                .ResolveSixtyEfficiencyReciprocalBlockerShrink(
+                    _leafWaiterShrinkGrayRequested,
+                    venue,
+                    robotCount)
+            ?? DynamicTrafficBatchGrayRollout
+                .ResolveFiftyEfficiencyLeafWaiterShrink(
+                    _leafWaiterShrinkGrayRequested,
+                    venue,
+                    robotCount)
+            ?? DynamicTrafficBatchGrayRollout
+                .ResolveFortyEfficiencyLeafWaiterShrink(
+                    _leafWaiterShrinkGrayRequested,
+                    venue,
+                    robotCount)
+            ?? DynamicTrafficBatchGrayRollout
+                .ResolveThirtyEfficiencyLeafWaiterShrink(
+                    _leafWaiterShrinkGrayRequested,
+                    venue,
+                    robotCount)
+            ?? DynamicTrafficBatchGrayRollout.ResolveFortyEfficiency(
+                _dynamicTrafficBatchFortyRobotGrayRequested,
+                venue,
+                robotCount)
+            ?? DynamicTrafficBatchGrayRollout.ResolveFortyRobot(
+                _dynamicTrafficBatchFortyRobotGrayRequested,
+                venue,
+                robotCount)
+            ?? DynamicTrafficBatchGrayRollout.ResolveTwentyRobot(
+                _dynamicTrafficBatchGrayRequested,
+                venue,
+                robotCount)
+            ?? DynamicTrafficBatchGrayRollout.ResolveThirtyEfficiency(
+                _dynamicTrafficBatchGrayRequested,
+                venue,
+                robotCount)
+            ?? DynamicTrafficBatchGrayRollout.Resolve(
+                _dynamicTrafficBatchGrayRequested,
+                venue);
+        return gray is null
+            ? _scenarioTuning
+            : _scenarioTuning with
+            {
+                DynamicTrafficBatchProgression = gray,
+                EnableBlockedRequesterTailShrink =
+                    DynamicTrafficBatchGrayRollout
+                        .UsesBlockedRequesterTailShrink(
+                            venue,
+                            robotCount)
+                    || gray
+                        .BlockedRequesterTailShrinkOnlyForLeafWaiter,
+            };
     }
 
     private void UpdateMapFileNote(string? failure = null)
@@ -9138,7 +9215,9 @@ public sealed class MainForm : Form
                 _manualTrafficLaneDirections.Any(item =>
                     item.Direction != 0)
                     ? _manualTrafficLaneDirections.ToArray()
-                    : null);
+                    : null,
+            DynamicTrafficBatchProgression:
+                _scenarioTuning.DynamicTrafficBatchProgression);
         if (next == _scenarioTuning)
         {
             return;

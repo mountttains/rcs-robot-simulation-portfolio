@@ -213,6 +213,44 @@ public class InitialRobotPlacementTests
             AlgorithmProfile.Default,
             initialPlacementOptions: options);
 
+    [Fact]
+    public void AutomaticFixedLane_RequiresAcyclicProfileButExplicitMismatchStillRejected()
+    {
+        ShowcaseVenue venue = ShowcaseVenue.Default;
+        using SortingScenario generic =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                venue,
+                RobotCount,
+                2.0,
+                90.0,
+                AlgorithmProfile.Default,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+        using SortingScenario production =
+            ScenarioCompositionRoot.CreateSortingScenario(
+                venue,
+                RobotCount,
+                2.0,
+                90.0,
+                AlgorithmProfile.SortingApplicationDefault,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea);
+
+        Assert.Null(generic.FixedLaneExemptionScheduler);
+        Assert.NotNull(production.FixedLaneExemptionScheduler);
+        Assert.Throws<InvalidOperationException>(() =>
+            ScenarioCompositionRoot.CreateSortingScenario(
+                venue,
+                RobotCount,
+                2.0,
+                90.0,
+                AlgorithmProfile.Default,
+                initialPlacementOptions:
+                    InitialRobotPlacementOptions.StratifiedByWorkArea,
+                scenarioTuning: new ScenarioTuningOptions(
+                    EnableFixedLaneTraffic: true)));
+    }
+
     private static GridPosition[] RobotCells(
         SortingScenario scenario) =>
         scenario.CaptureRuntimeSnapshot(1)

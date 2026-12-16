@@ -6,6 +6,7 @@ using RobotSim.Core.Pathfinding;
 using RobotSim.Core.Simulation;
 using RobotSim.Core.Sites;
 using RobotSim.Core.Tasks;
+using RobotSim.Core.Traffic;
 
 namespace RobotSim.Core.Dispatch;
 
@@ -116,6 +117,20 @@ public sealed class SortingDispatcher
     private int _idleEvacuationAttemptCount;
     private int _idleEvacuationAcceptedCount;
     private string? _lastAssignedRobotId;
+    private readonly FixedLaneExemptionPendingDispatchQueue?
+        _fixedLaneExemptionPendingQueue;
+    private readonly IFixedLaneExemptionPendingBindingTransaction?
+        _fixedLaneExemptionPendingTransaction;
+    private readonly FixedLaneExemptionPendingRouteResolver?
+        _fixedLaneExemptionRouteResolver;
+    private readonly TaskRouteDemandCommitmentRegistry?
+        _taskRouteDemandCommitments;
+    private readonly IPathPlanner? _commitmentPathPlanner;
+    private readonly IReadOnlySet<(GridPosition From, GridPosition To)>?
+        _commitmentForbiddenTransitions;
+    private readonly Dictionary<string, FrozenTaskRoute>
+        _frozenTaskRouteCells =
+            new(StringComparer.Ordinal);
 
     // 待命格拷贝一份：调用方传入的列表可能被原地修改，
     // 而「跑了一半待命区悄悄变了」这类问题在现场极难定位。
@@ -133,13 +148,35 @@ public sealed class SortingDispatcher
         ITaskReturnPolicy? returnPolicy = null,
         ITaskPriorityPolicy? priorityPolicy = null,
         ITaskExecutionFailurePolicy? executionFailurePolicy = null,
-        ITaskPreemptionPolicy? preemptionPolicy = null)
+        ITaskPreemptionPolicy? preemptionPolicy = null,
+        FixedLaneExemptionPendingDispatchQueue?
+            fixedLaneExemptionPendingQueue = null,
+        IFixedLaneExemptionPendingBindingTransaction?
+            fixedLaneExemptionPendingTransaction = null,
+        FixedLaneExemptionPendingRouteResolver?
+            fixedLaneExemptionRouteResolver = null,
+        TaskRouteDemandCommitmentRegistry?
+            taskRouteDemandCommitments = null,
+        IPathPlanner? commitmentPathPlanner = null,
+        IReadOnlySet<(GridPosition From, GridPosition To)>?
+            commitmentForbiddenTransitions = null)
     {
         ArgumentNullException.ThrowIfNull(fleet);
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(stations);
 
         _tasksView = _tasks.AsReadOnly();
+        _fixedLaneExemptionPendingQueue =
+            fixedLaneExemptionPendingQueue;
+        _fixedLaneExemptionPendingTransaction =
+            fixedLaneExemptionPendingTransaction;
+        _fixedLaneExemptionRouteResolver =
+            fixedLaneExemptionRouteResolver;
+        _taskRouteDemandCommitments =
+            taskRouteDemandCommitments;
+        _commitmentPathPlanner = commitmentPathPlanner;
+        _commitmentForbiddenTransitions =
+            commitmentForbiddenTransitions;
         _fleet = fleet;
         _map = map;
         _stations = stations;
@@ -958,6 +995,142 @@ public sealed class SortingDispatcher
         return task;
     }
 
+    private void RefreshTaskRouteDemandCommitments(
+        IReadOnlyList<AgvSnapshot> snapshots)
+    {
+        if (_taskRouteDemandCommitments is not { } registry)
+        {
+            return;
+        }
+        ArgumentNullException.ThrowIfNull(snapshots);
+        SortingTask[] assigned = _tasks
+            .Where(task =>
+                !task.IsTerminal
+                && task.AssignedRobotId is not null)
+            .ToArray();
+        var activeIds = assigned
+            .Select(task => task.TaskId)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (string taskId in _frozenTaskRouteCells.Keys
+                     .Where(id => !activeIds.Contains(id))
+                     .ToArray())
+        {
+            _frozenTaskRouteCells.Remove(taskId);
+        }
+        var cells = new HashSet<GridPosition>();
+        var snapshotsById = snapshots.ToDictionary(
+            robot => robot.RobotId,
+            StringComparer.Ordinal);
+        foreach (SortingTask task in assigned)
+        {
+            if (!_frozenTaskRouteCells.TryGetValue(
+                    task.TaskId,
+                    out FrozenTaskRoute? route)
+                || !snapshotsById.TryGetValue(
+                    task.AssignedRobotId!,
+                    out AgvSnapshot robot))
+            {
+                continue;
+            }
+            cells.UnionWith(RemainingTaskRouteCells(
+                task,
+                route,
+                robot.ValidCell));
+        }
+        registry.Replace(
+            cells,
+            assigned.Length,
+            _frozenTaskRouteCells.Count,
+            assigned.All(task =>
+                _frozenTaskRouteCells.ContainsKey(task.TaskId)),
+            _fleet.TickCount + 1);
+    }
+
+    private void FreezeAssignedTaskRoute(
+        SortingTask task,
+        AgvSnapshot robot,
+        GridPosition pickupTarget)
+    {
+        if (_taskRouteDemandCommitments is null
+            || _commitmentPathPlanner is not { } planner
+            || robot.ValidCell is not { } start)
+        {
+            return;
+        }
+        GridPosition drop =
+            _stationServiceCells[task.DropStationId];
+        PathResult approach = planner.Plan(
+            new PathPlanningRequest(
+                _map,
+                start,
+                pickupTarget,
+                ForbiddenTransitions:
+                    _commitmentForbiddenTransitions));
+        PathResult delivery = planner.Plan(
+            new PathPlanningRequest(
+                _map,
+                pickupTarget,
+                drop,
+                ForbiddenTransitions:
+                    _commitmentForbiddenTransitions));
+        if (!approach.Success || !delivery.Success)
+        {
+            return;
+        }
+        _frozenTaskRouteCells[task.TaskId] =
+            new FrozenTaskRoute(
+                approach.Cells,
+                delivery.Cells);
+    }
+
+    private static IReadOnlyList<GridPosition> RemainingTaskRouteCells(
+        SortingTask task,
+        FrozenTaskRoute route,
+        GridPosition? currentCell)
+    {
+        if (task.State == TaskState.Returning
+            || task.State == TaskState.Dropping)
+        {
+            return currentCell is { } parked
+                ? new[] { parked }
+                : Array.Empty<GridPosition>();
+        }
+        bool delivered =
+            task.State is TaskState.ToDrop;
+        IReadOnlyList<GridPosition> selected =
+            delivered ? route.Delivery : route.Approach;
+        int start = currentCell is { } current
+            ? IndexOf(selected, current)
+            : -1;
+        if (start < 0)
+        {
+            return delivered
+                ? selected
+                : route.Approach
+                    .Concat(route.Delivery)
+                    .ToArray();
+        }
+        return delivered
+            ? selected.Skip(start).ToArray()
+            : selected.Skip(start)
+                .Concat(route.Delivery.Skip(1))
+                .ToArray();
+    }
+
+    private static int IndexOf(
+        IReadOnlyList<GridPosition> cells,
+        GridPosition target)
+    {
+        for (int index = 0; index < cells.Count; index++)
+        {
+            if (cells[index] == target)
+            {
+                return index;
+            }
+        }
+        return -1;
+    }
+
     /// <summary>
     /// 推进一步调度：分配任务 → 推进状态 → 停留计时 → 终态计产能。
     /// </summary>
@@ -982,6 +1155,8 @@ public sealed class SortingDispatcher
                 nowSeconds,
                 "当前时刻必须是非负有限数。");
         }
+
+        RefreshTaskRouteDemandCommitments(snapshots);
 
         if (_executionPort is ITaskExecutionBatchCommandPort batchPort)
         {
@@ -1907,13 +2082,28 @@ public sealed class SortingDispatcher
     /// </remarks>
     private void AssignIdleRobots(IReadOnlyList<AgvSnapshot> snapshots, double nowSeconds)
     {
+        HashSet<string> pendingExemptionTaskIds =
+            _fixedLaneExemptionPendingQueue?
+                .CaptureDemands()
+                .Select(demand => demand.TaskId)
+                .ToHashSet(StringComparer.Ordinal)
+            ?? new HashSet<string>(StringComparer.Ordinal);
+        if (_fixedLaneExemptionPendingQueue is not null)
+        {
+            ReleaseFixedLaneExemptionBindings(
+                snapshots,
+                nowSeconds,
+                pendingExemptionTaskIds);
+        }
         List<SortingTask> pending = _tasks
             .Where(t => t.State is
-                TaskState.Created or
-                TaskState.AwaitingReassignment)
+                    TaskState.Created or
+                    TaskState.AwaitingReassignment
+                && !pendingExemptionTaskIds.Contains(t.TaskId))
             .ToList();
 
-        if (pending.Count == 0)
+        if (pending.Count == 0
+            && pendingExemptionTaskIds.Count == 0)
         {
             return;
         }
@@ -1932,13 +2122,37 @@ public sealed class SortingDispatcher
             .OrderBy(s => s.RobotId, StringComparer.Ordinal)
             .ToList();
 
+        Dictionary<string, int> activePickups = CountActivePickupAssignments();
+        Dictionary<string, int> activeDrops = CountActiveDropReservations();
+        if (idle.Count > 0
+            && _fixedLaneExemptionPendingQueue is not null
+            && _fixedLaneExemptionRouteResolver is not null)
+        {
+            AutoEnqueueExemptionDependentTasks(
+                snapshots,
+                idle,
+                pendingExemptionTaskIds,
+                activePickups,
+                activeDrops);
+            pending.RemoveAll(task =>
+                pendingExemptionTaskIds.Contains(task.TaskId));
+        }
+
         if (idle.Count == 0)
         {
             return;
         }
 
-        Dictionary<string, int> activePickups = CountActivePickupAssignments();
-        Dictionary<string, int> activeDrops = CountActiveDropReservations();
+        DispatchFixedLaneExemptionDemands(
+            idle,
+            activePickups,
+            activeDrops,
+            nowSeconds);
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
 
         while (pending.Count > 0)
         {
@@ -2019,7 +2233,6 @@ public sealed class SortingDispatcher
                 throw new InvalidOperationException(
                     "任务分配策略在存在空闲机器人时返回了 null。");
             }
-
             int selectedIndex = idle.FindIndex(
                 s => string.Equals(s.RobotId, selectedId, StringComparison.Ordinal));
             if (selectedIndex < 0)
@@ -2029,6 +2242,11 @@ public sealed class SortingDispatcher
             }
 
             AgvSnapshot best = idle[selectedIndex];
+            FreezeAssignedTaskRoute(
+                task,
+                best,
+                pickupTarget);
+            RefreshTaskRouteDemandCommitments(snapshots);
             _taskEvents.EnsureCanAppend(3);
             idle.RemoveAll(s => s.RobotId == best.RobotId);
 
@@ -2065,6 +2283,206 @@ public sealed class SortingDispatcher
                 SaturatingIncrement(
                     _robotAssignmentCounts.GetValueOrDefault(
                         best.RobotId));
+        }
+    }
+
+    private void ReleaseFixedLaneExemptionBindings(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        double nowSeconds,
+        HashSet<string> pendingExemptionTaskIds)
+    {
+        if (_fixedLaneExemptionPendingQueue is not { } queue)
+        {
+            return;
+        }
+        foreach ((string robotId, string taskId) in
+                 _robotToTask.ToArray())
+        {
+            SortingTask? task = _tasks.FirstOrDefault(item =>
+                string.Equals(
+                    item.TaskId,
+                    taskId,
+                    StringComparison.Ordinal));
+            if (task?.State != TaskState.ToPickup
+                || !TaskStateMachine.IsAllowed(
+                    task.State,
+                    TaskState.AwaitingReassignment))
+            {
+                continue;
+            }
+            AgvSnapshot robot = snapshots.FirstOrDefault(item =>
+                string.Equals(
+                    item.RobotId,
+                    robotId,
+                    StringComparison.Ordinal));
+            if (!robot.HasValidCell
+                || !_fleet.TryTakeFixedLaneExemptionPending(
+                    robotId,
+                    out FixedLanePendingExemptionObservation? observation)
+                || observation is null)
+            {
+                continue;
+            }
+            TaskExecutionHandoffResult parked =
+                ParkForTaskRelease(robot, task);
+            if (!parked.IsAccepted)
+            {
+                continue;
+            }
+            RequireTransition(
+                task,
+                TaskState.AwaitingReassignment,
+                nowSeconds,
+                "FIXED_LANE_EXEMPTION_PENDING_DISPATCH",
+                observation.Reason);
+            _robotToTask.Remove(robotId);
+            task.AssignedRobotId = null;
+            task.LastSeenCell = null;
+            task.ExecutionReassignmentCount =
+                SaturatingIncrement(task.ExecutionReassignmentCount);
+            queue.Enqueue(new FixedLaneExemptionPendingDemand(
+                task.TaskId,
+                observation.TargetCell,
+                _fleet.TickCount,
+                observation.Route));
+            pendingExemptionTaskIds.Add(task.TaskId);
+        }
+    }
+
+    private void AutoEnqueueExemptionDependentTasks(
+        IReadOnlyList<AgvSnapshot> snapshots,
+        IReadOnlyList<AgvSnapshot> idle,
+        HashSet<string> pendingExemptionTaskIds,
+        Dictionary<string, int> activePickups,
+        Dictionary<string, int> activeDrops)
+    {
+        if (_fixedLaneExemptionPendingQueue is not { } queue
+            || _fixedLaneExemptionRouteResolver is not { } resolver)
+        {
+            return;
+        }
+        foreach (SortingTask task in _tasks.Where(item =>
+                     item.State is
+                         (TaskState.Created
+                          or TaskState.AwaitingReassignment)
+                     && item.AssignedRobotId is null
+                     && !pendingExemptionTaskIds.Contains(item.TaskId)
+                     && HasPickupCapacity(item, activePickups)
+                     && HasDropCapacity(item, activeDrops)))
+        {
+            GridPosition pickupTarget = GetPickupTarget(
+                task,
+                snapshots: snapshots);
+            var demand = new FixedLaneExemptionPendingDemand(
+                task.TaskId,
+                pickupTarget,
+                _fleet.TickCount);
+            bool exemptionOffersShorterRoute = idle.Any(robot =>
+            {
+                if (!robot.HasValidCell)
+                {
+                    return false;
+                }
+                int hardLength = resolver.GetHardRouteLength(
+                    robot.Cell,
+                    pickupTarget);
+                IReadOnlyList<IReadOnlyList<GridPosition>> routes =
+                    resolver.Resolve(
+                        demand,
+                        robot.RobotId,
+                        robot.Cell);
+                return hardLength < 0
+                    ? routes.Count > 0
+                    : routes.Count > 0
+                        && routes.Min(route => route.Count) < hardLength;
+            });
+            if (!exemptionOffersShorterRoute)
+            {
+                continue;
+            }
+            queue.Enqueue(demand);
+            pendingExemptionTaskIds.Add(task.TaskId);
+        }
+    }
+
+    private void DispatchFixedLaneExemptionDemands(
+        List<AgvSnapshot> idle,
+        Dictionary<string, int> activePickups,
+        Dictionary<string, int> activeDrops,
+        double nowSeconds)
+    {
+        if (_fixedLaneExemptionPendingQueue is not { } queue
+            || _fixedLaneExemptionPendingTransaction is not { } transaction)
+        {
+            return;
+        }
+        foreach (FixedLaneExemptionPendingDemand demand in
+                 queue.CaptureDemands())
+        {
+            if (idle.Count == 0)
+            {
+                break;
+            }
+            SortingTask? task = _tasks.FirstOrDefault(item =>
+                string.Equals(
+                    item.TaskId,
+                    demand.TaskId,
+                    StringComparison.Ordinal));
+            if (task is null
+                || task.State is not (
+                    TaskState.Created or
+                    TaskState.AwaitingReassignment)
+                || !HasPickupCapacity(task, activePickups)
+                || !HasDropCapacity(task, activeDrops))
+            {
+                continue;
+            }
+
+            string[] candidateRobotIds = idle
+                .Select(robot => robot.RobotId)
+                .ToArray();
+            if (!queue.TryDispatch(
+                    demand.TaskId,
+                    candidateRobotIds,
+                    _fleet.TickCount,
+                    transaction,
+                    out FixedLaneExemptionPendingDispatchReceipt? receipt)
+                || receipt is null)
+            {
+                continue;
+            }
+            int selectedIndex = idle.FindIndex(robot =>
+                string.Equals(
+                    robot.RobotId,
+                    receipt.RobotId,
+                    StringComparison.Ordinal));
+            if (selectedIndex < 0)
+            {
+                throw new InvalidOperationException(
+                    "豁免绑定事务返回了不在空闲候选集合内的机器人。");
+            }
+            idle.RemoveAt(selectedIndex);
+            _taskEvents.EnsureCanAppend(3);
+            ResetExecutionOutcomeHandling(task);
+            task.AssignedRobotId = receipt.RobotId;
+            _robotToTask[receipt.RobotId] = task.TaskId;
+            _idleEvacuations.Remove(receipt.RobotId);
+            _taskEvents.RecordAssigned(
+                task,
+                receipt.RobotId,
+                _fleet.TickCount,
+                nowSeconds);
+            RequireTransition(task, TaskState.Assigned, nowSeconds);
+            RequireTransition(task, TaskState.ToPickup, nowSeconds);
+            activePickups[task.PickupStationId] =
+                activePickups.GetValueOrDefault(task.PickupStationId) + 1;
+            activeDrops[task.DropStationId] =
+                activeDrops.GetValueOrDefault(task.DropStationId) + 1;
+            _lastAssignedRobotId = receipt.RobotId;
+            _robotAssignmentCounts[receipt.RobotId] =
+                SaturatingIncrement(
+                    _robotAssignmentCounts.GetValueOrDefault(
+                        receipt.RobotId));
         }
     }
 
@@ -3348,12 +3766,43 @@ public sealed class SortingDispatcher
             phase == TaskExecutionPhase.ToPickup
                 ? null
                 : _pickupApproachPenalties;
+        PreparedPathPlan? confirmedPath = null;
+        if (_taskRouteDemandCommitments is not null
+            && _frozenTaskRouteCells.TryGetValue(
+                task.TaskId,
+                out FrozenTaskRoute? frozen))
+        {
+            IReadOnlyList<GridPosition>? frozenCells =
+                phase == TaskExecutionPhase.ToPickup
+                    ? frozen.Approach
+                    : phase == TaskExecutionPhase.ToDrop
+                        ? frozen.Delivery
+                        : null;
+            AgvSnapshot? current = _fleet.GetSnapshot().Robots
+                .FirstOrDefault(robot => string.Equals(
+                    robot.RobotId,
+                    robotId,
+                    StringComparison.Ordinal));
+            if (frozenCells is { Count: > 1 }
+                && current?.ValidCell is { } start
+                && frozenCells[0] == start
+                && frozenCells[^1] == goal)
+            {
+                confirmedPath = new PreparedPathPlan(
+                    start,
+                    goal,
+                    _fleet.CurrentTrafficRevision,
+                    frozenCells,
+                    RequireTrafficRevision: true);
+            }
+        }
         TaskExecutionHandoffResult result = _executionPort.Handoff(
             new TaskExecutionHandoff(
                 task.TaskId,
                 robotId,
                 goal,
                 phase,
+                ConfirmedPath: confirmedPath,
                 CellPenalties: cellPenalties));
         ValidateExecutionResult(result);
         return result;
@@ -3771,6 +4220,42 @@ public sealed class SortingDispatcher
         return true;
     }
 
+    /// <summary>
+    /// 把尚未绑定机器人的任务放入独立豁免待分发队列。普通AssignIdleRobots
+    /// 不再消费该任务；只有注入的绑定事务成功后才登记robot-to-task映射。
+    /// </summary>
+    public void EnqueueFixedLaneExemptionTask(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        if (_fixedLaneExemptionPendingQueue is not { } queue)
+        {
+            throw new InvalidOperationException(
+                "当前调度器未装配固定豁免待分发队列。");
+        }
+        SortingTask task = _tasks.FirstOrDefault(item =>
+            string.Equals(
+                item.TaskId,
+                taskId,
+                StringComparison.Ordinal))
+            ?? throw new ArgumentException(
+                $"未找到任务 {taskId}。",
+                nameof(taskId));
+        if (task.State is not (
+                TaskState.Created or TaskState.AwaitingReassignment)
+            || task.AssignedRobotId is not null
+            || _robotToTask.Values.Contains(
+                taskId,
+                StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"任务 {taskId} 已绑定或不在待分发状态。");
+        }
+        queue.Enqueue(new FixedLaneExemptionPendingDemand(
+            task.TaskId,
+            _stationServiceCells[task.PickupStationId],
+            _fleet.TickCount));
+    }
+
     private static void ResetExecutionOutcomeHandling(SortingTask task)
     {
         task.LastConsumedExecutionOutcomeRobotId = null;
@@ -3875,4 +4360,8 @@ public sealed class SortingDispatcher
         long LastHandledExecutionFailureSequence,
         double? DropCompletedSeconds,
         int ExecutionReassignmentCount);
+
+    private sealed record FrozenTaskRoute(
+        IReadOnlyList<GridPosition> Approach,
+        IReadOnlyList<GridPosition> Delivery);
 }

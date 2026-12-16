@@ -246,7 +246,18 @@ public sealed record FleetTuningOptions(
     bool EnableRoutePlanningCache =
         FleetTuningOptions.DefaultEnableRoutePlanningCache,
     int RoutePlanningCacheCapacity =
-        FleetTuningOptions.DefaultRoutePlanningCacheCapacity)
+        FleetTuningOptions.DefaultRoutePlanningCacheCapacity,
+    bool AdaptiveReservationWindow = false,
+    int AdaptiveReservationMaxCells = 6,
+    int AdaptiveReservationBufferCells = 1,
+    bool DemandAwareReservationWindow = false,
+    bool ReclaimableReservationWindow = false,
+    bool PostPhysicalHandoff = false,
+    bool PostPhysicalPrefixRelease = false,
+    bool ObservedPrefixReclaim = false,
+    bool BlockerFirstTrafficDispatch = false,
+    bool PrioritizeEntryDirectionClaims = false,
+    bool ShrinkBlockedRequesterTail = false)
 {
     /// <summary>历史常量值：连续退让 3 次。</summary>
     public const int DefaultMaxRecoveryAttempts = 3;
@@ -546,6 +557,92 @@ public sealed record FleetTuningOptions(
                 nameof(MaxReservationCells),
                 MaxReservationCells,
                 "单次预约格数上限不能为负或 1；0 表示不限制，正数至少为 2。");
+        }
+
+        if (AdaptiveReservationWindow
+            && SegmentReservationCells <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AdaptiveReservationWindow),
+                "自适应预约窗口要求先启用滚动预约窗口。");
+        }
+
+        if (DemandAwareReservationWindow
+            && SegmentReservationCells <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(DemandAwareReservationWindow),
+                "需求感知预约窗口要求先启用滚动预约窗口。");
+        }
+
+        if (AdaptiveReservationWindow
+            && DemandAwareReservationWindow)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(DemandAwareReservationWindow),
+                "制动距离自适应窗口与需求感知窗口不能同时启用。");
+        }
+
+        if (ReclaimableReservationWindow
+            && (SegmentReservationCells <= 0
+                || AdaptiveReservationWindow
+                || DemandAwareReservationWindow))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ReclaimableReservationWindow),
+                "可回收窗口需要单步滚动基线，且不能与旧窗口扩窗策略叠加。");
+        }
+
+        if (PostPhysicalHandoff
+            && (SegmentReservationCells <= 0
+                || ReclaimableReservationWindow))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PostPhysicalHandoff),
+                "物理后交接需要单步滚动基线，且不能与可回收尾部叠加。");
+        }
+
+        if (PostPhysicalPrefixRelease
+            && (SegmentReservationCells <= 0
+                || ReclaimableReservationWindow))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PostPhysicalPrefixRelease),
+                "物理前缀释放需要单步滚动基线，且不能与可回收尾部叠加。");
+        }
+
+        if (PostPhysicalHandoff && PostPhysicalPrefixRelease)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PostPhysicalPrefixRelease),
+                "物理后交接与物理前缀释放不能同时启用。");
+        }
+
+        if (ObservedPrefixReclaim
+            && (SegmentReservationCells <= 0
+                || ReclaimableReservationWindow
+                || PostPhysicalHandoff
+                || PostPhysicalPrefixRelease))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(ObservedPrefixReclaim),
+                "延期物理重分配需要单步滚动基线，且不能与其它物理释放候选叠加。");
+        }
+
+        if (AdaptiveReservationMaxCells is < 2 or > 16)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AdaptiveReservationMaxCells),
+                AdaptiveReservationMaxCells,
+                "自适应预约窗口总上限必须在 2..16 格内。");
+        }
+
+        if (AdaptiveReservationBufferCells is < 0 or > 4)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(AdaptiveReservationBufferCells),
+                AdaptiveReservationBufferCells,
+                "自适应预约窗口缓冲必须在 0..4 格内。");
         }
 
         if (MaxExecutionRetryAttempts < 0)

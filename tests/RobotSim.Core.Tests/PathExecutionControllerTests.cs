@@ -530,6 +530,8 @@ public class PathExecutionControllerTests
             new DefaultPathExecutionPlanner());
         var firstCell = new GridPosition(5, 6);
         var secondCell = new GridPosition(5, 7);
+        controller.State.BeginWaiting(10);
+        controller.State.RecordWaitingFor("R02");
         controller.State.ObserveBlockedCell(firstCell, 10);
 
         BlockedCellObservation started =
@@ -552,6 +554,8 @@ public class PathExecutionControllerTests
             new BlockedCellObservation(true, secondCell, 20),
             changed);
         Assert.False(cleared.HasBlockedCell);
+        Assert.Null(controller.State.WaitingForRobotId);
+        Assert.Equal(-1, controller.State.WaitingSinceTick);
         Assert.Null(controller.State.BlockedCell);
         Assert.Equal(-1, controller.State.BlockedSinceTick);
     }
@@ -568,12 +572,16 @@ public class PathExecutionControllerTests
             "DEVICE_REJECTED",
             "注入拒绝",
             new GridPosition(5, 5));
+        controller.State.BeginWaiting(10);
+        controller.State.RecordWaitingFor("R02");
         controller.State.ObserveBlockedCell(new GridPosition(5, 6), 10);
         controller.State.DeferExecutionRetryUntil(90);
 
         controller.BeginAutomaticExecutionRetry();
 
         Assert.Null(controller.State.LastOutcome);
+        Assert.Null(controller.State.WaitingForRobotId);
+        Assert.Equal(-1, controller.State.WaitingSinceTick);
         Assert.Null(controller.State.BlockedCell);
         Assert.Equal(-1, controller.State.BlockedSinceTick);
         Assert.Equal(2, controller.State.ExecutionRetryCount);
@@ -591,11 +599,15 @@ public class PathExecutionControllerTests
             "DEADLOCK_RECOVERY_FAILED",
             "死锁恢复失败",
             new GridPosition(5, 5));
+        controller.State.BeginWaiting(10);
+        controller.State.RecordWaitingFor("R02");
         controller.State.ObserveBlockedCell(new GridPosition(5, 6), 10);
 
         controller.BeginAutomaticDeadlockRetry();
 
         Assert.Null(controller.State.LastOutcome);
+        Assert.Null(controller.State.WaitingForRobotId);
+        Assert.Equal(-1, controller.State.WaitingSinceTick);
         Assert.Null(controller.State.BlockedCell);
         Assert.Equal(-1, controller.State.BlockedSinceTick);
         Assert.Equal(0, controller.State.ExecutionRetryCount);

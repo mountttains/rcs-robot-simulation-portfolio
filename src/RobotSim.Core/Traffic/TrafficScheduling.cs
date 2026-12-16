@@ -424,7 +424,9 @@ public sealed record TrafficSchedulingRequest
         IReadOnlyList<TrafficSchedulingRobotContext> robots,
         string mapFingerprint = "unknown-map",
         long trafficRevision = 0,
-        string? trafficLayoutFingerprint = null)
+        string? trafficLayoutFingerprint = null,
+        ITrafficSchedulingAdmissionTransaction?
+            admissionTransaction = null)
     {
         if (tick < 0)
         {
@@ -497,6 +499,7 @@ public sealed record TrafficSchedulingRequest
         MapFingerprint = mapFingerprint;
         TrafficRevision = trafficRevision;
         TrafficLayoutFingerprint = trafficLayoutFingerprint;
+        AdmissionTransaction = admissionTransaction;
     }
 
     public long Tick { get; }
@@ -508,6 +511,9 @@ public sealed record TrafficSchedulingRequest
     public long TrafficRevision { get; }
 
     public string? TrafficLayoutFingerprint { get; }
+
+    public ITrafficSchedulingAdmissionTransaction?
+        AdmissionTransaction { get; }
 }
 
 /// <summary>
@@ -518,7 +524,8 @@ public sealed record TrafficSchedulingDecision(
     TrafficSchedulingAction Action,
     string Reason,
     int SelectedRouteIndex = -1,
-    IReadOnlyList<string>? BlockingRobotIds = null)
+    IReadOnlyList<string>? BlockingRobotIds = null,
+    bool RequiresRouteReplan = false)
 {
     public IReadOnlyList<string> BlockingRobotIds { get; } =
         BlockingRobotIds is null
@@ -533,6 +540,12 @@ public sealed record TrafficSchedulingDecision(
             throw new ArgumentOutOfRangeException(
                 nameof(Action),
                 "交通调度动作必须是已定义值。");
+        }
+        if (RequiresRouteReplan
+            && Action != TrafficSchedulingAction.DeferReservation)
+        {
+            throw new ArgumentException(
+                "只有暂缓本次预约的交通决定可以要求撤销路线并重规划。");
         }
 
         ArgumentException.ThrowIfNullOrWhiteSpace(Reason);
@@ -708,6 +721,67 @@ public interface ITrafficSchedulingTransitionGuidance
     IReadOnlySet<(
         GridPosition From,
         GridPosition To)> CreateForbiddenTransitions();
+}
+
+/// <summary>
+/// 可选入口持有承诺：调度器在受控等待位等待时段时，Fleet 不得通过路径准备、
+/// 事件绕行或改派把车辆带离该位置。只约束外层路线管理，不改变空间所有权。
+/// </summary>
+public interface ITrafficSchedulingRouteHoldPolicy
+{
+    bool ShouldHoldRouteAt(
+        string robotId,
+        GridPosition currentCell);
+}
+
+/// <summary>
+/// 可选阶段目标提交：自然规划路线经过受控等待位时，先只提交到该等待位的
+/// 路径前缀并暂存最终目标，待节奏许可后再恢复最终目标。
+/// </summary>
+public interface ITrafficSchedulingStagingPolicy
+{
+    bool TryGetStagingStop(
+        string robotId,
+        GridPosition currentCell,
+        GridPosition finalGoal,
+        IReadOnlyList<GridPosition> plannedCells,
+        out GridPosition stagingCell);
+}
+
+/// <summary>
+/// 调度期间同步提交空间预约的事务端口。返回 true 才表示这些格已由当前交通策略
+/// 实际预留；调度器不得用预测或本地集合模拟成功。
+/// </summary>
+public interface ITrafficSchedulingAdmissionTransaction
+{
+    bool TryReserve(
+        string robotId,
+        IReadOnlyList<GridPosition> cells);
+
+}
+
+/// <summary>
+/// Fleet 在自身执行提交边界成功收缩空间预约并保留等待格后，通知调度器移除
+/// 尚未实际进入的批次成员。调度器不得在 Schedule 内自行释放。
+/// </summary>
+public interface ITrafficSchedulingAdmissionReleaseConfirmation
+{
+    void ConfirmAdmissionReleased(
+        string robotId,
+        GridPosition retainedCell);
+}
+
+/// <summary>
+/// 已获准成员在执行期间必须持续由 TRAF 持有的格。Fleet 把该格交给执行层，
+/// 由执行窗口申请时保持“当前位置到强制保留格”的连续预约，不能自行伪造所有权。
+/// </summary>
+public interface ITrafficSchedulingReservationRetentionPolicy
+{
+    bool TryGetRetainedReservationCell(
+        string robotId,
+        IReadOnlyList<GridPosition> route,
+        int pathIndex,
+        out GridPosition retainedCell);
 }
 
 internal static class TrafficTransitionRules

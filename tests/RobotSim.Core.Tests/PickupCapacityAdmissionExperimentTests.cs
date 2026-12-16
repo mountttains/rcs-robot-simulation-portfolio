@@ -183,7 +183,18 @@ public sealed class PickupCapacityAdmissionExperimentTests(
                 station.Cell,
                 station.DwellSeconds,
                 capacity));
-            if (!isPickup || capacity == 1)
+            if (!isPickup)
+            {
+                IReadOnlyList<GridPosition> existingQueue =
+                    venue.Stations.GetQueueCells(station.Id);
+                if (existingQueue.Count > 0)
+                {
+                    queueCells[station.Id] = existingQueue;
+                    usedQueueCells.UnionWith(existingQueue);
+                }
+                continue;
+            }
+            if (capacity == 1)
             {
                 continue;
             }

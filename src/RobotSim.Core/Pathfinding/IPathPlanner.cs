@@ -26,7 +26,53 @@ public sealed record PathPlanningRequest(
     PathCostModel.PathCostWeights? CostWeights = null,
     IReadOnlySet<(
         GridPosition From,
-        GridPosition To)>? ForbiddenTransitions = null);
+        GridPosition To)>? ForbiddenTransitions = null,
+    IReadOnlyDictionary<
+        GridPosition,
+        IReadOnlyList<PathMacroTransition>>? MacroTransitions = null);
+
+/// <summary>
+/// 一次显式多格转移。Cells 含起终点与全部中间格；搜索使用与普通步相同的
+/// 步数、转向、贴边和动态格代价，不得借宏转移跳过目标函数。
+/// </summary>
+public sealed record PathMacroTransition
+{
+    public PathMacroTransition(
+        GridPosition from,
+        GridPosition to,
+        IEnumerable<GridPosition> cells)
+    {
+        ArgumentNullException.ThrowIfNull(cells);
+        GridPosition[] snapshot = cells.ToArray();
+        if (snapshot.Length < 2
+            || snapshot[0] != from
+            || snapshot[^1] != to)
+        {
+            throw new ArgumentException(
+                "路径宏转移必须包含起终点及至少一个中间移动。");
+        }
+        for (int index = 1; index < snapshot.Length; index++)
+        {
+            GridPosition previous = snapshot[index - 1];
+            GridPosition current = snapshot[index];
+            if (Math.Abs(current.Row - previous.Row)
+                + Math.Abs(current.Column - previous.Column) != 1)
+            {
+                throw new ArgumentException(
+                    "路径宏转移的格序列必须保持四邻接连续。");
+            }
+        }
+        From = from;
+        To = to;
+        Cells = Array.AsReadOnly(snapshot);
+    }
+
+    public GridPosition From { get; }
+
+    public GridPosition To { get; }
+
+    public IReadOnlyList<GridPosition> Cells { get; }
+}
 
 /// <summary>路径执行时间估计所需的机器人运动参数。</summary>
 public readonly record struct PathMotionParameters(
